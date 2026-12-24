@@ -661,7 +661,14 @@ pub(super) fn abort_focused_pane(
         // AbortScope::Current resolves to exactly this pane's swarm —
         // no cross-pane fallback.
         with_focused_pane_aliased(state, |state| {
-            handle_abort(state, Some(codex), Some(claude), swarm, AbortScope::Current);
+            handle_abort(
+                state,
+                Some(codex),
+                Some(claude),
+                swarm,
+                shadow,
+                AbortScope::Current,
+            );
         });
         return;
     }
@@ -688,9 +695,6 @@ pub(super) fn abort_focused_pane(
                 agent_id: lane_id.clone(),
             });
         }
-        // Drain any queued main-agent turn the shadow pipeline was
-        // about to dispatch once review finished.
-        crate::swarm::drain_queued_turns_for_agent_pub(state, &focused_agent);
         push_pane_system_message(
             state,
             format!("aborted shadow run ({} lanes)", shadow_lanes.len()),
@@ -710,6 +714,7 @@ pub(super) fn abort_focused_pane(
             Some(codex),
             Some(claude),
             swarm,
+            shadow,
             AbortScope::Agent(focused_agent.clone()),
         );
     });

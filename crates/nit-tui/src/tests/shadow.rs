@@ -891,3 +891,112 @@ fn final_main_prompt_treats_judge_plan_as_binding() {
     // User request stays at the end.
     assert!(prompt.contains("refactor foo.rs"));
 }
+
+#[test]
+fn operator_cancel_is_terminal_at_every_shadow_stage() {
+    for stage in 0..=4 {
+        let mut state = make_state_with_main_agent("main");
+        let mut rt = ShadowRuntime::new();
+        rt.start(&mut state, "main".into(), "request".into(), None, Some(7))
+            .unwrap();
+        let mut ids = shadow_lane_ids("main", "01").to_vec();
+        ids.push("main".into());
+        for id in &ids[..stage] {
+            rt.handle_event_outcome(&mut state, &completed_event(id, "ok"));
+        }
+        let cancelled = AgentBusEvent::TurnFailed {
+            agent_id: ids[stage].clone(),
+            mission_id: None,
+            message: nit_core::OPERATOR_CANCEL_TURN_MESSAGE.into(),
+            thread_id: None,
+            token_count: None,
+        };
+        assert!(rt
+            .handle_event_outcome(&mut state, &cancelled)
+            .dispatches
+            .is_empty());
+        assert!(!rt.has_run_for("main"));
+        assert_eq!(state.agents.agents.len(), 1);
+        for id in &ids {
+            assert!(rt
+                .handle_event_outcome(&mut state, &completed_event(id, "late"))
+                .dispatches
+                .is_empty());
+        }
+    }
+}
+
+#[test]
+fn abort_discards_deferred_writer_and_respects_scope() {
+    use crate::app::{handle_abort, AbortScope};
+    for scope in [
+        AbortScope::Current,
+        AbortScope::Agent(shadow_lane_id("main", "01", "judge")),
+        AbortScope::Agent("main".into()),
+        AbortScope::All,
+    ] {
+        let mut state = make_state_with_main_agent("main");
+        state
+            .agents
+            .agents
+            .push(codex_lane("peer", "coder", AgentStatus::Idle, false));
+        let mut rt = ShadowRuntime::new();
+        for id in ["main", "peer"] {
+            rt.start(&mut state, id.into(), "request".into(), None, None)
+                .unwrap();
+        }
+        state
+            .agents
+            .active_turns
+            .insert("main".into(), active_turn_state());
+        for id in shadow_lane_ids("main", "01") {
+            rt.handle_event_outcome(&mut state, &completed_event(&id, "ok"));
+        }
+        assert!(rt.has_run_for("main"));
+        assert!(handle_abort(
+            &mut state,
+            None,
+            None,
+            &mut Default::default(),
+            &mut rt,
+            scope.clone()
+        ));
+        assert!(!rt.has_run_for("main"));
+        assert_eq!(rt.has_run_for("peer"), scope != AbortScope::All);
+        state.agents.active_turns.remove("main");
+        assert!(rt
+            .handle_event_outcome(&mut state, &completed_event("main", "prior turn"))
+            .dispatches
+            .is_empty());
+    }
+}
+
+#[test]
+fn abort_finalizing_only_removes_queued_shadow_prompt() {
+    let mut state = make_state_with_main_agent("main");
+    let mut rt = ShadowRuntime::new();
+    rt.start(&mut state, "main".into(), "request".into(), None, Some(7))
+        .unwrap();
+    for id in shadow_lane_ids("main", "01") {
+        rt.handle_event_outcome(&mut state, &completed_event(&id, "ok"));
+    }
+    for index in [7, 8] {
+        state
+            .agents
+            .queued_codex_turns
+            .push_back(nit_core::QueuedCodexTurn {
+                session: Default::default(),
+                operator_workspace: None,
+                agent_id: "main".into(),
+                mission_id: None,
+                prompt: "prompt".into(),
+                prompt_msg_idx: Some(index),
+            });
+    }
+    state.agents.agents_get_mut("main").unwrap().queue_len = 2;
+    let targets = rt.abort_run(&mut state, "main");
+    assert!(!targets.iter().any(|id| id == "main"));
+    assert_eq!(state.agents.agents_get("main").unwrap().queue_len, 1);
+    assert_eq!(state.agents.queued_codex_turns.len(), 1);
+    assert_eq!(state.agents.queued_codex_turns[0].prompt_msg_idx, Some(8));
+}

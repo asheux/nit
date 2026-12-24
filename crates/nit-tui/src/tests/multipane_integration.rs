@@ -190,7 +190,14 @@ fn abort_in_focused_pane_only_kills_that_pane() {
     // diagnostic and returns false. The assertion is that pane A's
     // mission_id is unchanged regardless.
     let _ = with_pane_aliased(&mut state, 1, |state| {
-        handle_abort(state, None, None, &mut swarm, AbortScope::Current)
+        handle_abort(
+            state,
+            None,
+            None,
+            &mut swarm,
+            &mut crate::shadow::ShadowRuntime::new(),
+            AbortScope::Current,
+        )
     });
 
     // Pane 0's mission_id is untouched.
@@ -465,7 +472,14 @@ fn chat_slash_abort_kills_focused_pane_only() {
         test_swarm_with_active_missions(&[("mission-a", &pane_a), ("mission-b", &pane_b)]);
 
     let _ = with_pane_aliased(&mut state, 0, |state| {
-        handle_abort(state, None, None, &mut swarm, AbortScope::Current)
+        handle_abort(
+            state,
+            None,
+            None,
+            &mut swarm,
+            &mut crate::shadow::ShadowRuntime::new(),
+            AbortScope::Current,
+        )
     });
 
     assert!(!swarm.is_active_mission("mission-a"));
@@ -498,7 +512,14 @@ fn abort_when_focused_pane_has_no_mission_does_not_kill_others_mission() {
     let mut swarm = test_swarm_with_active_missions(&[("mission-b", &pane_b)]);
 
     let _ = with_pane_aliased(&mut state, 0, |state| {
-        handle_abort(state, None, None, &mut swarm, AbortScope::Current)
+        handle_abort(
+            state,
+            None,
+            None,
+            &mut swarm,
+            &mut crate::shadow::ShadowRuntime::new(),
+            AbortScope::Current,
+        )
     });
 
     assert!(
@@ -528,7 +549,14 @@ fn chat_slash_abort_all_in_pane_only_kills_pane_missions() {
         test_swarm_with_active_missions(&[("mission-a", &pane_a), ("mission-b", &pane_b)]);
 
     let _ = with_pane_aliased(&mut state, 0, |state| {
-        handle_abort(state, None, None, &mut swarm, AbortScope::All)
+        handle_abort(
+            state,
+            None,
+            None,
+            &mut swarm,
+            &mut crate::shadow::ShadowRuntime::new(),
+            AbortScope::All,
+        )
     });
     assert!(!swarm.is_active_mission("mission-a"));
     assert!(swarm.is_active_mission("mission-b"));
@@ -554,6 +582,7 @@ fn abort_agent_id_rejected_when_cross_pane() {
             None,
             None,
             &mut swarm,
+            &mut crate::shadow::ShadowRuntime::new(),
             AbortScope::Agent(pane_b.clone()),
         )
     });
@@ -924,7 +953,14 @@ fn abort_via_typed_slash_in_pane_routes_to_agent_scope() {
 
     let mut swarm = SwarmRuntime::default();
     let aborted = with_pane_aliased(&mut state, 0, |state| {
-        handle_abort(state, None, None, &mut swarm, AbortScope::Current)
+        handle_abort(
+            state,
+            None,
+            None,
+            &mut swarm,
+            &mut crate::shadow::ShadowRuntime::new(),
+            AbortScope::Current,
+        )
     });
     assert!(
         aborted,
@@ -971,6 +1007,7 @@ fn abort_focused_pane_with_non_swarm_in_flight_uses_agent_scope() {
             None,
             None,
             &mut swarm,
+            &mut crate::shadow::ShadowRuntime::new(),
             AbortScope::Agent(agent.clone()),
         )
     });

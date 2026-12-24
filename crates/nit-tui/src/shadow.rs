@@ -382,21 +382,53 @@ impl ShadowRuntime {
             .map(|(main_id, _)| main_id.clone())
     }
 
-    /// Operator-driven cancellation of an in-flight shadow run for
-    /// `main_agent_id`. Removes the run from the runtime (so any
-    /// stragglers reaching `handle_turn_failed` become no-ops and don't
-    /// re-dispatch the main prompt) and tears down the shadow lanes via
-    /// `cleanup_shadow_lanes`. Returns the lane ids the run had spun
-    /// up so the caller can route a `CancelTurn` to each one's runner —
-    /// `cleanup_shadow_lanes` only purges the in-process bookkeeping;
-    /// it cannot reach the live `codex`/`claude` child processes.
-    pub fn abort_run(&mut self, state: &mut AppState, main_agent_id: &str) -> Vec<String> {
-        let Some(run) = self.runs.remove(main_agent_id) else {
+    /// Remove the whole run before signalling the runners. Late failures and
+    /// completions must never advance a stopped run or launch a fallback.
+    pub fn abort_run(&mut self, state: &mut AppState, agent_id: &str) -> Vec<String> {
+        let Some(main) = self.run_id_for_agent(agent_id) else {
             return Vec::new();
         };
-        let lane_ids: Vec<String> = run.lanes.values().cloned().collect();
-        cleanup_shadow_lanes(state, &lane_ids);
-        lane_ids
+        let run = self.runs.remove(&main).expect("looked up active run");
+        let mut targets: Vec<String> = run.lanes.into_values().collect();
+        cleanup_shadow_lanes(state, &targets);
+        // Until finalization a busy main lane belongs to a different request.
+        if run.stage == ShadowStage::Finalizing {
+            let queued = run.prompt_msg_idx.is_some_and(|index| {
+                let agents = &mut state.agents;
+                let before = agents.queued_codex_turns.len() + agents.queued_claude_turns.len();
+                agents
+                    .queued_codex_turns
+                    .retain(|turn| turn.agent_id != main || turn.prompt_msg_idx != Some(index));
+                agents
+                    .queued_claude_turns
+                    .retain(|turn| turn.agent_id != main || turn.prompt_msg_idx != Some(index));
+                let removed =
+                    before - agents.queued_codex_turns.len() - agents.queued_claude_turns.len();
+                if let Some(lane) = agents.agents_get_mut(&main) {
+                    lane.queue_len = lane.queue_len.saturating_sub(removed);
+                }
+                removed > 0
+            });
+            if !queued {
+                targets.push(main);
+            }
+        }
+        targets
+    }
+
+    pub(crate) fn abort_all(&mut self, state: &mut AppState, pane: Option<usize>) -> Vec<String> {
+        let mains: Vec<_> = self
+            .runs
+            .keys()
+            .filter(|id| {
+                pane.is_none_or(|idx| crate::multipane::agent_id::pane_owns_agent(id, idx))
+            })
+            .cloned()
+            .collect();
+        mains
+            .into_iter()
+            .flat_map(|id| self.abort_run(state, &id))
+            .collect()
     }
 }
 
@@ -905,6 +937,11 @@ impl ShadowRuntime {
                 agent_id, message, ..
             } => {
                 outcome.dispatches = self.handle_turn_completed(state, agent_id, message);
+            }
+            AgentBusEvent::TurnFailed {
+                agent_id, message, ..
+            } if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE => {
+                self.abort_run(state, agent_id);
             }
             AgentBusEvent::TurnFailed { agent_id, .. } => {
                 if let Some(d) = self.handle_turn_failed(state, agent_id) {

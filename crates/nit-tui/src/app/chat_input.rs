@@ -1094,9 +1094,29 @@ pub(crate) fn handle_abort(
     codex: Option<&CodexRunner>,
     claude: Option<&ClaudeRunner>,
     swarm: &mut SwarmRuntime,
+    shadow: &mut ShadowRuntime,
     scope: AbortScope,
 ) -> bool {
     let multipane_focus = state.multipane.as_ref().map(|mp| mp.focused);
+    // Resolve a targeted shadow stop before the broader mission fallback.
+    // No runner event is guaranteed when review is waiting for the writer.
+    let shadow_agent = match &scope {
+        AbortScope::Current => state.agents.selected_context_agent(),
+        AbortScope::Agent(id) => Some(id.as_str()),
+        AbortScope::All => None,
+    };
+    if let Some(id) = shadow_agent
+        .filter(|id| {
+            multipane_focus.is_none_or(|idx| crate::multipane::agent_id::pane_owns_agent(id, idx))
+        })
+        .map(str::to_owned)
+    {
+        let targets = shadow.abort_run(state, &id);
+        if !targets.is_empty() {
+            state.status = Some(format!("Aborted shadow run for {id}."));
+            return cancel_targets(codex, claude, swarm, &targets);
+        }
+    }
     // Route a mission-wide `/abort` (or `/abort all`) to any in-flight multiway
     // search; the run loop owns the runtime and tears down its worktrees/refs.
     // Gated on the flag and idempotent when no search is running, so the
@@ -1110,7 +1130,15 @@ pub(crate) fn handle_abort(
     let intake_lane = cancel_pending_intake_for_scope(state, &scope);
     let agents_to_cancel = match scope {
         AbortScope::Current => resolve_current_abort(state, swarm, multipane_focus),
-        AbortScope::All => resolve_all_abort(state, codex, claude, swarm, multipane_focus),
+        AbortScope::All => {
+            let mut targets = shadow.abort_all(state, multipane_focus);
+            targets.extend(
+                resolve_all_abort(state, codex, claude, swarm, multipane_focus).unwrap_or_default(),
+            );
+            targets.sort_unstable();
+            targets.dedup();
+            Some(targets)
+        }
         AbortScope::Agent(agent_id) => resolve_agent_abort(state, agent_id, multipane_focus),
     };
     let mut targets = agents_to_cancel.unwrap_or_default();
@@ -1119,10 +1147,16 @@ pub(crate) fn handle_abort(
             targets.push(lane);
         }
     }
-    if targets.is_empty() {
-        return false;
-    }
-    for agent_id in &targets {
+    cancel_targets(codex, claude, swarm, &targets)
+}
+
+fn cancel_targets(
+    codex: Option<&CodexRunner>,
+    claude: Option<&ClaudeRunner>,
+    swarm: &mut SwarmRuntime,
+    targets: &[String],
+) -> bool {
+    for agent_id in targets {
         swarm.chat_steers.cancel(agent_id);
         if let Some(c) = codex {
             let _ = c.send(CodexCommand::CancelTurn {
@@ -1135,7 +1169,7 @@ pub(crate) fn handle_abort(
             });
         }
     }
-    true
+    !targets.is_empty()
 }
 
 fn cancel_pending_intake_for_scope(state: &mut AppState, scope: &AbortScope) -> Option<String> {
@@ -1455,7 +1489,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
     // dispatch. Always clear the input regardless of outcome so the
     // operator doesn't accidentally re-submit the abort string.
     if let Some(scope) = parse_abort_command(&raw) {
-        let aborted = handle_abort(state, codex, claude, swarm, scope);
+        let aborted = handle_abort(state, codex, claude, swarm, shadow, scope);
         reset_chat_input_and_history_nav(state);
         return aborted;
     }
