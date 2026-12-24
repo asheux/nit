@@ -1503,6 +1503,7 @@ pub(super) fn handle_agent_console_key(
                     codex,
                     claude,
                     swarm,
+                    shadow,
                     super::chat_input::AbortScope::Current,
                 );
             }
@@ -1517,6 +1518,7 @@ pub(super) fn handle_agent_console_key(
                     codex,
                     claude,
                     swarm,
+                    shadow,
                     super::chat_input::AbortScope::Current,
                 );
             }
@@ -1534,6 +1536,7 @@ pub(super) fn handle_agent_console_key(
                         codex,
                         claude,
                         swarm,
+                        shadow,
                         super::chat_input::AbortScope::Current,
                     );
                     super::chat_input::clear_chat_esc_state();

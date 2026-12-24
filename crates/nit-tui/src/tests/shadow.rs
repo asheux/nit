@@ -891,3 +891,171 @@ fn final_main_prompt_treats_judge_plan_as_binding() {
     // User request stays at the end.
     assert!(prompt.contains("refactor foo.rs"));
 }
+
+fn operator_cancelled_event(agent_id: &str) -> AgentBusEvent {
+    AgentBusEvent::TurnFailed {
+        agent_id: agent_id.into(),
+        mission_id: None,
+        message: nit_core::OPERATOR_CANCEL_TURN_MESSAGE.into(),
+        thread_id: None,
+        token_count: None,
+    }
+}
+
+#[test]
+fn late_writer_cancel_after_restart_only_releases_the_previous_turn() {
+    // Deliver the old cancellation during proposals, judging, review or
+    // after review has already parked the replacement writer.
+    for completed in [0, 2, 3, 4] {
+        let mut state = make_state_with_main_agent("main");
+        let mut rt = ShadowRuntime::new();
+        rt.start(&mut state, "main".into(), "original".into(), None, Some(1))
+            .unwrap();
+        for id in shadow_lane_ids("main", "01") {
+            rt.handle_event_outcome(&mut state, &completed_event(&id, "ok"));
+        }
+        state
+            .agents
+            .active_turns
+            .insert("main".into(), active_turn_state());
+        assert!(rt
+            .abort_run(&mut state, "main")
+            .iter()
+            .any(|id| id == "main"));
+
+        rt.start(
+            &mut state,
+            "main".into(),
+            "replacement".into(),
+            None,
+            Some(2),
+        )
+        .unwrap();
+        let ids = shadow_lane_ids("main", "02");
+        for id in &ids[..completed] {
+            rt.handle_event_outcome(&mut state, &completed_event(id, "ok"));
+        }
+        state.agents.active_turns.remove("main");
+        let mut out = rt.handle_event_outcome(&mut state, &operator_cancelled_event("main"));
+        assert!(rt.has_run_for("main"));
+        assert!(ids.iter().all(|id| rt.is_shadow_agent(id)));
+        if completed < ids.len() {
+            assert!(out.dispatches.is_empty());
+        }
+        for id in &ids[completed..] {
+            out = rt.handle_event_outcome(&mut state, &completed_event(id, "ok"));
+        }
+        assert_eq!(out.dispatches.len(), 1);
+        assert_eq!(out.dispatches[0].agent_id, "main");
+        assert_eq!(out.dispatches[0].prompt_msg_idx, Some(2));
+        assert!(out.dispatches[0].prompt.contains("replacement"));
+    }
+}
+
+#[test]
+fn operator_cancel_is_terminal_at_every_shadow_stage() {
+    for stage in 0..=4 {
+        let mut state = make_state_with_main_agent("main");
+        let mut rt = ShadowRuntime::new();
+        rt.start(&mut state, "main".into(), "request".into(), None, Some(7))
+            .unwrap();
+        let mut ids = shadow_lane_ids("main", "01").to_vec();
+        ids.push("main".into());
+        for id in &ids[..stage] {
+            rt.handle_event_outcome(&mut state, &completed_event(id, "ok"));
+        }
+        let cancelled = operator_cancelled_event(&ids[stage]);
+        assert!(rt
+            .handle_event_outcome(&mut state, &cancelled)
+            .dispatches
+            .is_empty());
+        assert!(!rt.has_run_for("main"));
+        assert_eq!(state.agents.agents.len(), 1);
+        for id in &ids {
+            assert!(rt
+                .handle_event_outcome(&mut state, &completed_event(id, "late"))
+                .dispatches
+                .is_empty());
+        }
+    }
+}
+
+#[test]
+fn abort_discards_deferred_writer_and_respects_scope() {
+    use crate::app::{handle_abort, AbortScope};
+    for scope in [
+        AbortScope::Current,
+        AbortScope::Agent(shadow_lane_id("main", "01", "judge")),
+        AbortScope::Agent("main".into()),
+        AbortScope::All,
+    ] {
+        let mut state = make_state_with_main_agent("main");
+        state
+            .agents
+            .agents
+            .push(codex_lane("peer", "coder", AgentStatus::Idle, false));
+        let mut rt = ShadowRuntime::new();
+        for id in ["main", "peer"] {
+            rt.start(&mut state, id.into(), "request".into(), None, None)
+                .unwrap();
+        }
+        state
+            .agents
+            .active_turns
+            .insert("main".into(), active_turn_state());
+        for id in shadow_lane_ids("main", "01") {
+            rt.handle_event_outcome(&mut state, &completed_event(&id, "ok"));
+        }
+        assert!(rt.has_run_for("main"));
+        assert!(handle_abort(
+            &mut state,
+            None,
+            None,
+            &mut Default::default(),
+            &mut rt,
+            scope.clone()
+        ));
+        assert!(!rt.has_run_for("main"));
+        assert_eq!(rt.has_run_for("peer"), scope != AbortScope::All);
+        state.agents.active_turns.remove("main");
+        assert!(rt
+            .handle_event_outcome(&mut state, &completed_event("main", "prior turn"))
+            .dispatches
+            .is_empty());
+    }
+}
+
+#[test]
+fn abort_finalizing_only_removes_queued_shadow_prompt() {
+    let mut state = make_state_with_main_agent("main");
+    let mut rt = ShadowRuntime::new();
+    rt.start(&mut state, "main".into(), "request".into(), None, Some(7))
+        .unwrap();
+    for id in shadow_lane_ids("main", "01") {
+        rt.handle_event_outcome(&mut state, &completed_event(&id, "ok"));
+    }
+    for index in [7, 8] {
+        state
+            .agents
+            .queued_codex_turns
+            .push_back(nit_core::QueuedCodexTurn {
+                session: Default::default(),
+                operator_workspace: None,
+                agent_id: "main".into(),
+                mission_id: None,
+                prompt: "prompt".into(),
+                prompt_msg_idx: Some(index),
+            });
+    }
+    state.agents.agents_get_mut("main").unwrap().queue_len = 2;
+    // The cancellation for the turn ahead of the writer must leave
+    // the queued request available to stop explicitly.
+    let out = rt.handle_event_outcome(&mut state, &operator_cancelled_event("main"));
+    assert!(out.dispatches.is_empty());
+    assert!(rt.has_run_for("main"));
+    let targets = rt.abort_run(&mut state, "main");
+    assert!(!targets.iter().any(|id| id == "main"));
+    assert_eq!(state.agents.agents_get("main").unwrap().queue_len, 1);
+    assert_eq!(state.agents.queued_codex_turns.len(), 1);
+    assert_eq!(state.agents.queued_codex_turns[0].prompt_msg_idx, Some(8));
+}

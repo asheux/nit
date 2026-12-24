@@ -1094,9 +1094,31 @@ pub(crate) fn handle_abort(
     codex: Option<&CodexRunner>,
     claude: Option<&ClaudeRunner>,
     swarm: &mut SwarmRuntime,
+    shadow: &mut ShadowRuntime,
     scope: AbortScope,
 ) -> bool {
     let multipane_focus = state.multipane.as_ref().map(|mp| mp.focused);
+    // Resolve a targeted shadow stop before the broader mission fallback.
+    // No runner event is guaranteed when review is waiting for the writer.
+    let shadow_agent = match &scope {
+        AbortScope::Current => state.agents.selected_context_agent(),
+        AbortScope::Agent(id) => Some(id.as_str()),
+        AbortScope::All => None,
+    };
+    if let Some(main) = shadow_agent
+        .filter(|id| {
+            multipane_focus.is_none_or(|idx| crate::multipane::agent_id::pane_owns_agent(id, idx))
+        })
+        .and_then(|id| shadow.run_id_for_agent(id))
+    {
+        let mut targets = shadow.abort_run(state, &main);
+        state.status = Some(format!("Aborted shadow run for {main}."));
+        targets.extend(cancel_pending_intake_for_scope(
+            state,
+            &AbortScope::Agent(main),
+        ));
+        return cancel_targets(codex, claude, swarm, &targets);
+    }
     // Route a mission-wide `/abort` (or `/abort all`) to any in-flight multiway
     // search; the run loop owns the runtime and tears down its worktrees/refs.
     // Gated on the flag and idempotent when no search is running, so the
@@ -1108,9 +1130,18 @@ pub(crate) fn handle_abort(
     // stranded `pending_intake` would still drive the deferred dispatch
     // even after the operator aborted.
     let intake_lane = cancel_pending_intake_for_scope(state, &scope);
+    let abort_pane = multipane_focus.is_some() && scope == AbortScope::All;
     let agents_to_cancel = match scope {
         AbortScope::Current => resolve_current_abort(state, swarm, multipane_focus),
-        AbortScope::All => resolve_all_abort(state, codex, claude, swarm, multipane_focus),
+        AbortScope::All => {
+            let mut targets = shadow.abort_all(state, multipane_focus);
+            targets.extend(
+                resolve_all_abort(state, codex, claude, swarm, multipane_focus).unwrap_or_default(),
+            );
+            targets.sort_unstable();
+            targets.dedup();
+            Some(targets)
+        }
         AbortScope::Agent(agent_id) => resolve_agent_abort(state, agent_id, multipane_focus),
     };
     let mut targets = agents_to_cancel.unwrap_or_default();
@@ -1119,10 +1150,19 @@ pub(crate) fn handle_abort(
             targets.push(lane);
         }
     }
-    if targets.is_empty() {
-        return false;
+    if abort_pane && targets.is_empty() {
+        state.status = Some("/abort all: no active work for this pane.".into());
     }
-    for agent_id in &targets {
+    cancel_targets(codex, claude, swarm, &targets)
+}
+
+fn cancel_targets(
+    codex: Option<&CodexRunner>,
+    claude: Option<&ClaudeRunner>,
+    swarm: &mut SwarmRuntime,
+    targets: &[String],
+) -> bool {
+    for agent_id in targets {
         swarm.chat_steers.cancel(agent_id);
         if let Some(c) = codex {
             let _ = c.send(CodexCommand::CancelTurn {
@@ -1135,16 +1175,19 @@ pub(crate) fn handle_abort(
             });
         }
     }
-    true
+    !targets.is_empty()
 }
 
 fn cancel_pending_intake_for_scope(state: &mut AppState, scope: &AbortScope) -> Option<String> {
     let pending = state.agents.pending_intake.as_ref()?;
-    let lane_id = pending.intake_agent_id.clone();
-    let target_id = pending.target_agent_id.clone();
+    if state.multipane.as_ref().is_some_and(|mp| {
+        !crate::multipane::agent_id::pane_owns_agent(&pending.target_agent_id, mp.focused)
+    }) {
+        return None;
+    }
     let should_cancel = match scope {
         AbortScope::Current | AbortScope::All => true,
-        AbortScope::Agent(id) => id == &lane_id || id == &target_id,
+        AbortScope::Agent(id) => id == &pending.intake_agent_id || id == &pending.target_agent_id,
     };
     if !should_cancel {
         return None;
@@ -1283,6 +1326,15 @@ fn abort_all_for_pane(
         .agents
         .iter()
         .filter(|lane| pane_owns_agent(&lane.id, pane_idx))
+        // An intake override may clone this pane's backend for another
+        // pane. Intake ownership was already resolved using its target.
+        .filter(|lane| {
+            state
+                .agents
+                .pending_intake
+                .as_ref()
+                .is_none_or(|pending| pending.intake_agent_id != lane.id)
+        })
         .map(|lane| lane.id.clone())
         .collect();
     for lane_id in pane_lanes {
@@ -1291,9 +1343,6 @@ fn abort_all_for_pane(
         }
         drain_queued_turns_for_agent_pub(state, &lane_id);
         aborted.push(lane_id);
-    }
-    if aborted.is_empty() {
-        state.status = Some("/abort all: no active work for this pane.".into());
     }
     aborted
 }
@@ -1455,7 +1504,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
     // dispatch. Always clear the input regardless of outcome so the
     // operator doesn't accidentally re-submit the abort string.
     if let Some(scope) = parse_abort_command(&raw) {
-        let aborted = handle_abort(state, codex, claude, swarm, scope);
+        let aborted = handle_abort(state, codex, claude, swarm, shadow, scope);
         reset_chat_input_and_history_nav(state);
         return aborted;
     }

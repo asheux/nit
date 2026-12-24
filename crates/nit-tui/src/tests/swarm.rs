@@ -5552,6 +5552,7 @@ fn abort_all_clears_ad_hoc_turns_before_the_runner_responds() {
         None,
         None,
         &mut runtime,
+        &mut crate::shadow::ShadowRuntime::new(),
         crate::app::AbortScope::All
     ));
     assert!(state.agents.queued_codex_turns.is_empty());
