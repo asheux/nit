@@ -24,8 +24,8 @@ use crate::swarm::{
 use crate::theme::Theme;
 use nit_core::{
     AgentAlertSeverity, AgentChannel, AgentLane, AgentLaneKind, AgentMessage, AgentOpsTab,
-    AgentStatus, AppKind, AppState, Buffer, MissionPhase, MissionRecord, MultiwaySearchMood,
-    PatchProposal, PatchStatus, SavedRunHistoryFilter,
+    AgentStatus, AppState, Buffer, MissionPhase, MissionRecord, MultiwaySearchMood, PatchProposal,
+    PatchStatus, SavedRunHistoryFilter,
 };
 use ratatui::style::Modifier;
 use std::{
@@ -810,11 +810,7 @@ fn diagnostics_view_summarizes_state_and_dedupes_runtime_info_noise() {
         Buffer::empty("x", None),
         Buffer::empty("n", None),
     );
-    state.app_kind = AppKind::Games;
-    state.games.status = nit_core::GamesStatus::Running;
-    state.games.runtime.backend = nit_games::RuntimeAcceleratorBackend::Metal;
-    state.games.runtime.metal_matches = 8192;
-    state.games.runtime.cpu_matches = 7;
+    state.visualizer.running = true;
     state
         .agents
         .diag_events
@@ -840,10 +836,7 @@ fn diagnostics_view_summarizes_state_and_dedupes_runtime_info_noise() {
     let lines = diagnostics_lines(&state, 96);
 
     assert!(lines.iter().any(|line| line.contains(" Summary")));
-    assert!(lines.iter().any(|line| line.contains("games/running")));
-    assert!(lines
-        .iter()
-        .any(|line| line.contains("metal active (gpu 8192 / cpu 7)")));
+    assert!(lines.iter().any(|line| line.contains("gol/running")));
     assert!(lines.iter().any(|line| line.contains(" Recent issues")));
     assert!(lines
         .iter()

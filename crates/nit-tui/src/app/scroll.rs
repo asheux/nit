@@ -1,14 +1,6 @@
 use crate::theme::Theme;
-use crate::widgets::{
-    artifacts_history_popup, games_analysis_popup, games_ca_sim_popup, games_match_history_popup,
-    games_replay_popup, games_run_browser_popup, games_strategy_popup, games_tm_sim_popup,
-    help_overlay,
-};
-use nit_core::{AppKind, AppState};
-use ratatui::{
-    layout::Rect,
-    widgets::{Block, Borders},
-};
+use crate::widgets::{artifacts_history_popup, help_overlay};
+use nit_core::AppState;
 
 use super::file_tree_fuzzy::fuzzy_results_len;
 use super::layout_rects::{dynamic_popup_rect, popup_text_area};
@@ -32,13 +24,6 @@ pub(super) fn popup_max_scroll(line_count: usize, text_area: ratatui::layout::Re
         return 0;
     }
     line_count.saturating_sub(text_area.height as usize)
-}
-
-pub(super) fn max_scroll_for_height(line_count: usize, height: usize) -> usize {
-    if height == 0 {
-        return 0;
-    }
-    line_count.saturating_sub(height)
 }
 
 pub(super) fn popup_page_step(text_area: ratatui::layout::Rect) -> usize {
@@ -84,166 +69,6 @@ pub(super) fn help_popup_scroll_metrics(
     popup_text_metrics(area, help_overlay::line_count())
 }
 
-pub(super) fn games_analysis_popup_max_scroll(
-    state: &AppState,
-    screen: ratatui::layout::Rect,
-    _theme: &Theme,
-) -> usize {
-    // Cheap line count — avoids rebuilding sparklines, strategy tables, and
-    // styled spans on every wheel tick. Must stay in sync with `build_lines`.
-    let area = dynamic_popup_rect(screen, games_analysis_popup::preferred_size(screen));
-    let text_area = popup_text_area(area);
-    popup_max_scroll(games_analysis_popup::line_count(state), text_area)
-}
-
-pub(super) fn games_analysis_popup_scroll_metrics(
-    state: &AppState,
-    screen: ratatui::layout::Rect,
-    _theme: &Theme,
-) -> (usize, usize) {
-    let area = dynamic_popup_rect(screen, games_analysis_popup::preferred_size(screen));
-    let text_area = popup_text_area(area);
-    (
-        popup_max_scroll(games_analysis_popup::line_count(state), text_area),
-        popup_page_step(text_area),
-    )
-}
-
-pub(super) fn games_run_browser_popup_max_scroll(
-    state: &AppState,
-    screen: ratatui::layout::Rect,
-    _theme: &Theme,
-) -> usize {
-    // Cheap line count — avoids rebuilding styled line vectors on every wheel
-    // tick. Must stay in sync with `games_run_browser_popup::build_lines`.
-    let area = dynamic_popup_rect(screen, games_run_browser_popup::preferred_size(screen));
-    let text_area = popup_text_area(area);
-    popup_max_scroll(games_run_browser_popup::line_count(state), text_area)
-}
-
-pub(super) fn games_replay_popup_max_scroll(
-    state: &AppState,
-    screen: ratatui::layout::Rect,
-    _theme: &Theme,
-) -> usize {
-    // Use the cheap `line_count` helper instead of `build_lines` — the scroll
-    // hot path does not need styled/wrapped lines just to know how many there
-    // are.
-    let area = dynamic_popup_rect(screen, games_replay_popup::preferred_size(screen));
-    let text_area = popup_text_area(area);
-    popup_max_scroll(games_replay_popup::line_count(state), text_area)
-}
-
-pub(super) fn games_strategy_popup_max_scroll(
-    state: &AppState,
-    screen: ratatui::layout::Rect,
-) -> usize {
-    let area = dynamic_popup_rect(screen, games_strategy_popup::preferred_size(screen));
-    let text_area = popup_text_area(area);
-    games_strategy_popup::max_scroll(state, text_area)
-}
-
-pub(super) fn games_tm_sim_popup_max_scroll(
-    state: &mut AppState,
-    screen: ratatui::layout::Rect,
-    theme: &Theme,
-) -> usize {
-    // Prefer the cached value from the last render. Only fall back to
-    // rebuilding `build_columns` (runs the TM simulation and formats grid +
-    // rule tables) when the cache is still the `usize::MAX` sentinel — i.e.
-    // a scroll event arrived before the first render after the popup opened.
-    let cached = state.games.tm_sim.last_max_scroll;
-    if cached != usize::MAX {
-        return cached;
-    }
-    let area = dynamic_popup_rect(screen, games_tm_sim_popup::preferred_size(screen));
-    let text_area = popup_text_area(area);
-    let (left_area, right_area) = games_tm_sim_popup::layout_for_tm_sim(text_area);
-    let computed = if let Some(right_area) = right_area {
-        let right_inner = Block::default().borders(Borders::ALL).inner(right_area);
-        let (left_lines, right_lines) = games_tm_sim_popup::build_columns(
-            state,
-            theme,
-            left_area.width.max(1) as usize,
-            right_inner.width.max(1) as usize,
-        );
-        let content_height = left_area.height.min(right_inner.height) as usize;
-        max_scroll_for_height(left_lines.len().max(right_lines.len()), content_height)
-    } else {
-        let (lines, _) =
-            games_tm_sim_popup::build_columns(state, theme, text_area.width.max(1) as usize, 0);
-        popup_max_scroll(lines.len(), text_area)
-    };
-    state.games.tm_sim.last_max_scroll = computed;
-    computed
-}
-
-pub(super) fn games_ca_sim_popup_max_scroll(
-    state: &mut AppState,
-    screen: ratatui::layout::Rect,
-    theme: &Theme,
-) -> usize {
-    // Prefer the cached value from the last render. Fall back to rebuilding
-    // `build_columns` (runs CA simulation + formats grid/rules) only when
-    // no render has populated the cache yet.
-    let cached = state.games.ca_sim.last_max_scroll;
-    if cached != usize::MAX {
-        return cached;
-    }
-    let area = dynamic_popup_rect(screen, games_ca_sim_popup::preferred_size(screen));
-    let text_area = popup_text_area(area);
-    let (left_area, right_area) = games_ca_sim_popup::layout_for_ca_sim(text_area);
-    let computed = if let Some(right_area) = right_area {
-        let right_inner = Block::default().borders(Borders::ALL).inner(right_area);
-        let (left_lines, right_lines) = games_ca_sim_popup::build_columns(
-            state,
-            theme,
-            left_area.width.max(1) as usize,
-            right_inner.width.max(1) as usize,
-        );
-        let content_height = left_area.height.min(right_inner.height) as usize;
-        max_scroll_for_height(left_lines.len().max(right_lines.len()), content_height)
-    } else {
-        let (lines, _) =
-            games_ca_sim_popup::build_columns(state, theme, text_area.width.max(1) as usize, 0);
-        popup_max_scroll(lines.len(), text_area)
-    };
-    state.games.ca_sim.last_max_scroll = computed;
-    computed
-}
-
-pub(super) fn games_match_history_max_offset(
-    state: &AppState,
-    screen: ratatui::layout::Rect,
-) -> usize {
-    let area = dynamic_popup_rect(screen, games_match_history_popup::preferred_size(screen));
-    let text_area = popup_text_area(area);
-    games_match_history_popup::max_column_offset(
-        games_match_history_total_entries(state),
-        text_area.width,
-    )
-}
-
-pub(super) fn games_match_history_max_rounds(state: &AppState) -> usize {
-    if state.games.match_history.max_rounds_seen > 0 {
-        state.games.match_history.max_rounds_seen
-    } else {
-        games_match_history_popup::max_round_limit(state.games.match_history.entries.as_slice())
-    }
-}
-
-pub(super) fn games_match_history_total_entries(state: &AppState) -> usize {
-    if state.games.match_history.total_entries > 0 {
-        state.games.match_history.total_entries
-    } else {
-        state.games.match_history.entries.len()
-    }
-}
-
-pub(super) fn games_match_history_default_rounds(state: &AppState) -> usize {
-    games_match_history_popup::default_round_limit(games_match_history_max_rounds(state))
-}
-
 pub(super) fn clamp_modal_scroll_offsets(
     state: &mut AppState,
     screen: ratatui::layout::Rect,
@@ -258,50 +83,6 @@ pub(super) fn clamp_modal_scroll_offsets(
         state.agents.global_archive_scroll = state.agents.global_archive_scroll.min(max_scroll);
         let max = state.agents.global_archive_filtered.len().saturating_sub(1);
         state.agents.global_archive_selected = state.agents.global_archive_selected.min(max);
-    }
-    if state.app_kind != AppKind::Games {
-        return;
-    }
-    if state.games.analysis.open {
-        let max_scroll = games_analysis_popup_max_scroll(state, screen, theme);
-        state.games.analysis.scroll_offset = state.games.analysis.scroll_offset.min(max_scroll);
-    }
-    if state.games.run_browser.open {
-        let max_scroll = games_run_browser_popup_max_scroll(state, screen, theme);
-        state.games.run_browser.scroll_offset =
-            state.games.run_browser.scroll_offset.min(max_scroll);
-    }
-    if state.games.replay.open {
-        let max_scroll = games_replay_popup_max_scroll(state, screen, theme);
-        state.games.replay.scroll_offset = state.games.replay.scroll_offset.min(max_scroll);
-    }
-    if state.games.strategy_inspect.open {
-        let max_scroll = games_strategy_popup_max_scroll(state, screen);
-        state.games.strategy_inspect.scroll_offset =
-            state.games.strategy_inspect.scroll_offset.min(max_scroll);
-    }
-    if state.games.tm_sim.open {
-        let max_scroll = games_tm_sim_popup_max_scroll(state, screen, theme);
-        state.games.tm_sim.scroll_offset = state.games.tm_sim.scroll_offset.min(max_scroll);
-    }
-    if state.games.ca_sim.open {
-        let max_scroll = games_ca_sim_popup_max_scroll(state, screen, theme);
-        state.games.ca_sim.scroll_offset = state.games.ca_sim.scroll_offset.min(max_scroll);
-    }
-    if state.games.match_history.open {
-        let max_offset = games_match_history_max_offset(state, screen);
-        state.games.match_history.column_offset =
-            state.games.match_history.column_offset.min(max_offset);
-        let max_rounds = games_match_history_max_rounds(state);
-        let default_rounds = games_match_history_default_rounds(state);
-        if let Some(limit) = state.games.match_history.round_limit {
-            let clamped = limit.min(max_rounds);
-            state.games.match_history.round_limit = if clamped == default_rounds {
-                None
-            } else {
-                Some(clamped)
-            };
-        }
     }
 }
 
@@ -359,54 +140,6 @@ pub(super) fn adjust_file_tree_scroll(state: &mut AppState, editor_area: ratatui
     }
     let max_scroll = total.saturating_sub(inner_height);
     state.file_tree.scroll_offset = state.file_tree.scroll_offset.min(max_scroll);
-}
-
-pub(super) fn adjust_run_browser_scroll(state: &mut AppState, screen: ratatui::layout::Rect) {
-    let area = dynamic_popup_rect(screen, games_run_browser_popup::preferred_size(screen));
-    let inner_height = area.height.saturating_sub(2) as usize;
-    if inner_height == 0 {
-        return;
-    }
-    let selected = 2
-        + usize::from(state.games.run_browser.last_error.is_some())
-        + state.games.run_browser.selected;
-    if selected < state.games.run_browser.scroll_offset {
-        state.games.run_browser.scroll_offset = selected;
-    } else if selected >= state.games.run_browser.scroll_offset + inner_height {
-        state.games.run_browser.scroll_offset = selected.saturating_sub(inner_height - 1);
-    }
-}
-
-pub(super) fn adjust_replay_scroll(state: &mut AppState, screen: ratatui::layout::Rect) {
-    let area = dynamic_popup_rect(screen, games_replay_popup::preferred_size(screen));
-    let inner_height = area.height.saturating_sub(2) as usize;
-    if inner_height == 0 {
-        return;
-    }
-    let selected = 3
-        + usize::from(state.games.replay.last_error.is_some())
-        + state.games.replay.selected_index;
-    if selected < state.games.replay.scroll_offset {
-        state.games.replay.scroll_offset = selected;
-    } else if selected >= state.games.replay.scroll_offset + inner_height {
-        state.games.replay.scroll_offset = selected.saturating_sub(inner_height - 1);
-    }
-}
-
-pub(super) fn adjust_strategy_scroll(state: &mut AppState, screen: ratatui::layout::Rect) {
-    let area = dynamic_popup_rect(screen, games_strategy_popup::preferred_size(screen));
-    let inner_height = area.height.saturating_sub(2) as usize;
-    if inner_height == 0 {
-        return;
-    }
-    let selected = 3
-        + usize::from(state.games.strategy_inspect.last_error.is_some())
-        + state.games.strategy_inspect.selected_index;
-    if selected < state.games.strategy_inspect.scroll_offset {
-        state.games.strategy_inspect.scroll_offset = selected;
-    } else if selected >= state.games.strategy_inspect.scroll_offset + inner_height {
-        state.games.strategy_inspect.scroll_offset = selected.saturating_sub(inner_height - 1);
-    }
 }
 
 pub(super) fn adjust_global_archive_scroll(

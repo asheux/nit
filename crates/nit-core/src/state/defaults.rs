@@ -11,9 +11,6 @@ const DEFAULT_SWARM_TEMPLATE: &str = "lab";
 const DEFAULT_SWARM_MISSION: &str = "auto";
 
 // `usize::MAX` sentinels meaning "no render yet, scroll is unclamped".
-pub(super) fn scroll_cache_sentinel() -> usize {
-    usize::MAX
-}
 pub(super) fn gate_monitor_max_scroll_default() -> usize {
     usize::MAX
 }

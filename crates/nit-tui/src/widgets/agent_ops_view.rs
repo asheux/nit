@@ -1,5 +1,5 @@
 use nit_core::{
-    AgentAlertSeverity, AgentLaneKind, AgentMessage, AgentOpsTab, AgentStatus, AppKind, AppState,
+    AgentAlertSeverity, AgentLaneKind, AgentMessage, AgentOpsTab, AgentStatus, AppState,
     EvidenceItem, GlobalArchiveEntry, GlobalArchiveSourceKind, McpConnectionState, PaneId,
     RosterTreeBranch, RosterTreeSelection, SavedRunHistoryFilter, UiSelectionPane,
 };
@@ -6099,11 +6099,8 @@ fn diagnostics_lines(state: &AppState, width: usize) -> Vec<String> {
         .cloned()
         .collect::<Vec<_>>();
     out.push(" Summary".into());
-    push_wrapped_kv_line(&mut out, "app", diagnostics_app_label(state), usable);
-    push_wrapped_kv_line(&mut out, "job", &diagnostics_job_status(state), usable);
-    if let Some(accel) = diagnostics_accelerator_status(state) {
-        push_wrapped_kv_line(&mut out, "accel", &accel, usable);
-    }
+    push_wrapped_kv_line(&mut out, "app", "gol", usable);
+    push_wrapped_kv_line(&mut out, "job", diagnostics_job_status(state), usable);
     if let Some(path) = diagnostics_log_file_path(state) {
         push_wrapped_kv_line(&mut out, "log", path.as_str(), usable);
     }
@@ -6158,51 +6155,13 @@ fn diagnostics_lines(state: &AppState, width: usize) -> Vec<String> {
     out
 }
 
-fn diagnostics_app_label(state: &AppState) -> &'static str {
-    match state.app_kind {
-        AppKind::Gol => "gol",
-        AppKind::Games => "games",
-    }
-}
-
-fn diagnostics_job_status(state: &AppState) -> String {
-    match state.app_kind {
-        AppKind::Games => match state.games.status {
-            nit_core::GamesStatus::Idle => "games/idle".into(),
-            nit_core::GamesStatus::Running => "games/running".into(),
-            nit_core::GamesStatus::Paused => "games/paused".into(),
-            nit_core::GamesStatus::Done => "games/done".into(),
-            nit_core::GamesStatus::Error => "games/error".into(),
-        },
-        AppKind::Gol => {
-            let state = if state.visualizer.running {
-                if state.visualizer.paused {
-                    "gol/paused"
-                } else {
-                    "gol/running"
-                }
-            } else {
-                "gol/idle"
-            };
-            state.into()
-        }
-    }
-}
-
-fn diagnostics_accelerator_status(state: &AppState) -> Option<String> {
-    if !matches!(state.app_kind, AppKind::Games) {
-        return None;
-    }
-    let runtime = &state.games.runtime;
-    match runtime.backend {
-        nit_games::RuntimeAcceleratorBackend::Metal => Some(format!(
-            "metal active (gpu {} / cpu {})",
-            runtime.metal_matches, runtime.cpu_matches
-        )),
-        nit_games::RuntimeAcceleratorBackend::Cpu if state.games.running => {
-            Some(format!("cpu (matches {})", runtime.cpu_matches))
-        }
-        _ => None,
+fn diagnostics_job_status(state: &AppState) -> &'static str {
+    if !state.visualizer.running {
+        "gol/idle"
+    } else if state.visualizer.paused {
+        "gol/paused"
+    } else {
+        "gol/running"
     }
 }
 

@@ -20,12 +20,10 @@ just run -- <args>  # cargo run -- <args>
 |-------|---------|
 | `nit` | CLI binary entry point |
 | `nit-core` | State (`AppState`), agent bus, config, buffers, substrate, genome reports, seed encoders |
-| `nit-tui` | TUI loop, widgets, swarm, shadows, intake, multipane, terminal, Codex and Claude runners, games UI |
+| `nit-tui` | TUI loop, widgets, swarm, shadows, intake, multipane, terminal, Codex and Claude runners |
 | `nit-multiway` | Best-first search engine over git worktrees (opt-in, `NIT_MULTIWAY=1`) |
 | `nit-mcp` | MCP stdio JSON-RPC server (`nit-mcp-server`) that exposes substrate tools to spawned `codex` |
-| `nit-games` | Game theory tournament engine |
 | `nit-gol` | Game of Life engine |
-| `nit-metal` | Metal GPU acceleration (macOS) |
 | `nit-syntax` | Tree-sitter highlighting (30 grammars; the language table is `nit-core::languages::LANGUAGES`) |
 | `nit-verify` | Local CBMC and Kani verification, pinned harness inputs and structured checker results |
 | `nit-utils` | Shared filesystem, hashing, and path helpers |
@@ -88,7 +86,6 @@ the quick version; keep the two in sync.
 | `NIT_SNAPSHOT_CYCLE` | unset | Force a snapshot when an attractor cycle is found. |
 | `NIT_GOL_STACK_MB` | `256` | Stack size for Game of Life worker threads. |
 | `NIT_GOL_IO_STACK_MB` | `256` | Stack size for snapshot-stress I/O threads. Falls back to `NIT_GOL_STACK_MB`. |
-| `NIT_GAMES_DISABLE_METAL` | unset | Forces the games kernel onto the CPU path. |
 
 ## Swarm size limits
 

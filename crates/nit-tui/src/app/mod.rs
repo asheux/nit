@@ -26,7 +26,6 @@ use crate::{
         ContentEvent, ContentSearchRunner, FileIndexRunner, FuzzyCommand, FuzzyEvent,
         FuzzyMatcherRunner, IndexEvent,
     },
-    games_petri_dish::GamesPetriDishRuntime,
     layout,
     petri_dish::PetriDishRuntime,
     seed_runtime::SeedRuntime,
@@ -36,10 +35,8 @@ use crate::{
     vitals::{AgentVitalsState, DiagSeverity, LabVitalsSnapshot, VitalsState},
     widgets::{
         agent_console_view, agent_ops_view, artifacts_history_popup, artifacts_popup, bottom_bar,
-        editor_view, file_tree_view, fuzzy_search_popup, games_analysis_popup, games_ca_sim_popup,
-        games_match_history_popup, games_replay_popup, games_run_browser_popup,
-        games_strategy_popup, games_tm_sim_popup, games_visualizer_view, gate_monitor_view,
-        help_overlay, protocol_picker, rule_picker, substrate_overlay, top_bar, visualizer_view,
+        editor_view, file_tree_view, fuzzy_search_popup, gate_monitor_view, help_overlay,
+        protocol_picker, rule_picker, substrate_overlay, top_bar, visualizer_view,
     },
 };
 use arboard::Clipboard;
@@ -56,12 +53,11 @@ use crossterm::{
 use ctrlc::Error as CtrlcError;
 use nit_core::{
     actions::Action, apply_action, io as core_io, AgentAlert, AgentAlertSeverity, AgentBusEvent,
-    AgentChannel, AgentDiagnosticEvent, AgentMessage, AgentOpsTab, AgentStatus, AppKind, AppState,
+    AgentChannel, AgentDiagnosticEvent, AgentMessage, AgentOpsTab, AgentStatus, AppState,
     McpConnectionState, MissionPhase, MissionRecord, Mode, PaneId, PatchProposal, PatchStatus,
     Prompt, SavedRunHistoryFilter, SearchMode, UiSelection, UiSelectionPane, YankKind,
     CONSOLE_SCROLL_BOTTOM,
 };
-use nit_games::config::GamesConfig;
 use ratatui::{
     backend::CrosstermBackend,
     layout::Rect,
@@ -90,7 +86,6 @@ mod draw;
 pub(crate) mod event_coalesce;
 mod file_tree_fuzzy;
 mod fuzzy_runtime;
-mod games_config_preview;
 mod genome_retry;
 mod input_state;
 mod key_dispatch;
@@ -119,7 +114,6 @@ pub(crate) use chords::*;
 pub(crate) use draw::*;
 pub(crate) use file_tree_fuzzy::*;
 pub(crate) use fuzzy_runtime::*;
-pub(crate) use games_config_preview::*;
 pub(crate) use genome_retry::*;
 pub(crate) use input_state::*;
 pub(crate) use key_dispatch::*;

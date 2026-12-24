@@ -1,4 +1,4 @@
-use nit_core::{AppKind, AppState, GateMonitorSubView, PaneId};
+use nit_core::{AppState, GateMonitorSubView, PaneId};
 use ratatui::{
     layout::Alignment,
     style::{Modifier, Style},
@@ -23,7 +23,7 @@ pub fn render(
         PaneId::FileTree => "NITTREE",
         PaneId::Editor if !state.station_chat_center() && state.file_tree.open => "NITTREE",
         PaneId::Visualizer if state.change_review_active() => "CHANGES",
-        PaneId::GateMonitor if state.app_kind == AppKind::Gol => {
+        PaneId::GateMonitor => {
             if state.gate_monitor_sub_view == GateMonitorSubView::Skills {
                 "NITSKILLS"
             } else {
@@ -34,7 +34,7 @@ pub fn render(
     };
     let focus = format!("FOCUS: {pane_title}");
     let (line, col) = state.line_col();
-    let metrics = build_metrics_line(state, stats, theme, line, col);
+    let metrics = build_metrics_line(stats, theme, line, col);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
@@ -67,8 +67,6 @@ pub fn render(
 struct BarStyles {
     label: Style,
     sep: Style,
-    gpu: Style,
-    dim: Style,
     value: Style,
 }
 
@@ -77,15 +75,12 @@ impl BarStyles {
         Self {
             label: Style::default().fg(theme.title),
             sep: Style::default().fg(theme.border),
-            gpu: Style::default().fg(theme.title_focused),
-            dim: theme.status_idle_style(),
             value: Style::default().fg(theme.foreground),
         }
     }
 }
 
 fn build_metrics_line(
-    state: &AppState,
     stats: &SystemStats,
     theme: &Theme,
     line: usize,
@@ -110,11 +105,6 @@ fn build_metrics_line(
     ]);
     spans.extend(gpu_spans(gpu, styles.label, styles.value));
 
-    if let Some(mut acc) = accelerator_spans(state, &styles) {
-        spans.push(Span::styled(" | ", styles.sep));
-        spans.append(&mut acc);
-    }
-
     if mem_total > 0.0 {
         spans.push(Span::styled(" | ", styles.sep));
         spans.push(Span::styled("MEM ", styles.label));
@@ -125,75 +115,6 @@ fn build_metrics_line(
     }
 
     Line::from(spans)
-}
-
-fn accelerator_spans(state: &AppState, styles: &BarStyles) -> Option<Vec<Span<'static>>> {
-    if state.app_kind != AppKind::Games {
-        return None;
-    }
-    let runtime = &state.games.runtime;
-    let show = state.games.running
-        || state.games.last_run.is_some()
-        || runtime.metal_matches > 0
-        || runtime.cpu_matches > 0
-        || runtime.metal_fallbacks > 0;
-    if !show {
-        return None;
-    }
-
-    let backend = backend_label(runtime);
-    let detail = accelerator_detail(runtime);
-
-    let mut spans = vec![
-        Span::styled("ACC ", styles.label),
-        Span::styled(backend, styles.gpu),
-    ];
-    if !detail.is_empty() {
-        spans.push(Span::styled(" ", styles.dim));
-        spans.push(Span::styled(detail, styles.gpu));
-    }
-    Some(spans)
-}
-
-fn backend_label(runtime: &nit_games::RuntimeAcceleratorStats) -> String {
-    match runtime.backend {
-        nit_games::RuntimeAcceleratorBackend::Metal => "MTL".into(),
-        nit_games::RuntimeAcceleratorBackend::Cpu => "CPU".into(),
-        nit_games::RuntimeAcceleratorBackend::None => match runtime.requested {
-            nit_games::AcceleratorMode::Cpu => "CPU?".into(),
-            nit_games::AcceleratorMode::Metal => "MTL?".into(),
-            nit_games::AcceleratorMode::Auto => "AUTO".into(),
-        },
-    }
-}
-
-fn accelerator_detail(runtime: &nit_games::RuntimeAcceleratorStats) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let counts = [
-        (runtime.metal_matches, "g"),
-        (runtime.cpu_matches, "c"),
-        (runtime.metal_fallbacks, "fb"),
-    ];
-    for (count, suffix) in counts {
-        if count > 0 {
-            parts.push(format!("{count}{suffix}"));
-        }
-    }
-    if let Some(batch_part) = batch_policy_label(runtime) {
-        parts.push(batch_part);
-    }
-    parts.join("/")
-}
-
-fn batch_policy_label(runtime: &nit_games::RuntimeAcceleratorStats) -> Option<String> {
-    let batch = runtime.metal_matches_per_batch?;
-    let inflight = runtime.metal_inflight_batches?;
-    let mut s = format!("{batch}bx{inflight}");
-    if let Some(source) = runtime.metal_policy_source_label() {
-        s.push('/');
-        s.push_str(source);
-    }
-    Some(s)
 }
 
 fn gpu_spans(gpu: GpuSummary, label_style: Style, value_style: Style) -> Vec<Span<'static>> {

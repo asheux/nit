@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use crossterm::event::{KeyCode, KeyEvent};
-use nit_core::{skills, AppKind, AppState, GateMonitorSubView, PaneId, UiSelectionPane};
+use nit_core::{skills, AppState, GateMonitorSubView, PaneId, UiSelectionPane};
 use ratatui::{
     layout::{Position, Rect},
     style::{Color, Modifier, Style},
@@ -17,7 +17,7 @@ mod catalog;
 mod document;
 
 pub(crate) fn active(state: &AppState) -> bool {
-    state.app_kind == AppKind::Gol && state.gate_monitor_sub_view == GateMonitorSubView::Skills
+    state.gate_monitor_sub_view == GateMonitorSubView::Skills
 }
 
 pub(crate) fn focused(state: &AppState) -> bool {

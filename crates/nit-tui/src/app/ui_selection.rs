@@ -1,9 +1,8 @@
 use arboard::Clipboard;
-use nit_core::{AppKind, AppState, TerminalSelectRegion, UiSelection, UiSelectionPane, YankKind};
+use nit_core::{AppState, TerminalSelectRegion, UiSelection, UiSelectionPane, YankKind};
 
 use super::chat_input::slice_by_char;
 use super::input_state::{InputState, MouseSelectAnchor, MouseSelectTarget, UiSelectionSignature};
-use super::key_predicates::games_petri_visible;
 
 pub(super) fn lines_to_strings(lines: &[ratatui::text::Line<'_>]) -> Vec<String> {
     lines
@@ -314,16 +313,7 @@ pub(super) fn mouse_drag_allowed(state: &AppState, anchor: MouseSelectAnchor) ->
     if state.rule_picker.open || state.protocol_picker.open {
         return false;
     }
-    if let Some(allowed) = drag_target_for_modal(state, anchor.target) {
-        return allowed;
-    }
-    if games_petri_visible(state) {
-        return matches!(
-            anchor.target,
-            MouseSelectTarget::Ui(UiSelectionPane::GamesPetriDish)
-        );
-    }
-    true
+    drag_target_for_modal(state, anchor.target).unwrap_or(true)
 }
 
 fn drag_target_for_modal(state: &AppState, target: MouseSelectTarget) -> Option<bool> {
@@ -347,45 +337,6 @@ fn drag_target_for_modal(state: &AppState, target: MouseSelectTarget) -> Option<
     }
     if state.show_help {
         return Some(matches!(target, MouseSelectTarget::Ui(HelpPopup)));
-    }
-    if state.app_kind != AppKind::Games {
-        return None;
-    }
-    let games = &state.games;
-    if games.analysis.open {
-        return Some(matches!(target, MouseSelectTarget::Ui(GamesAnalysisPopup)));
-    }
-    if games.run_browser.open {
-        return Some(matches!(
-            target,
-            MouseSelectTarget::Ui(GamesRunBrowserPopup)
-        ));
-    }
-    if games.replay.open {
-        return Some(matches!(target, MouseSelectTarget::Ui(GamesReplayPopup)));
-    }
-    if games.strategy_inspect.open {
-        return Some(matches!(target, MouseSelectTarget::Ui(GamesStrategyPopup)));
-    }
-    if games.tm_sim.open {
-        return Some(matches!(
-            target,
-            MouseSelectTarget::Ui(GamesTmSimPopupLeft)
-                | MouseSelectTarget::Ui(GamesTmSimPopupRight)
-        ));
-    }
-    if games.ca_sim.open {
-        return Some(matches!(
-            target,
-            MouseSelectTarget::Ui(GamesCaSimPopupLeft)
-                | MouseSelectTarget::Ui(GamesCaSimPopupRight)
-        ));
-    }
-    if games.match_history.open {
-        return Some(matches!(
-            target,
-            MouseSelectTarget::Ui(GamesMatchHistoryPopup)
-        ));
     }
     None
 }

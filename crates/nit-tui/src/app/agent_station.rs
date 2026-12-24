@@ -56,7 +56,6 @@ pub(super) fn handle_agent_station_key_with_clipboard(
         || state.rule_picker.open
         || state.protocol_picker.open
         || state.fuzzy_search.open
-        || games_modal_popup_open(state)
     {
         return false;
     }

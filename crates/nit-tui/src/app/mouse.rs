@@ -2,9 +2,7 @@
 
 use arboard::Clipboard;
 use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
-use nit_core::{
-    AgentOpsTab, AppKind, AppState, UiSelection, UiSelectionPane, CONSOLE_SCROLL_BOTTOM,
-};
+use nit_core::{AgentOpsTab, AppState, UiSelection, UiSelectionPane, CONSOLE_SCROLL_BOTTOM};
 use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Borders};
 
@@ -13,9 +11,7 @@ use crate::swarm::{SwarmRuntime, SWARM_CLONE_INFIX};
 use crate::theme::Theme;
 use crate::widgets::{
     agent_console_view, agent_ops_view, artifacts_history_popup, artifacts_popup, editor_view,
-    fuzzy_search_popup, games_analysis_popup, games_ca_sim_popup, games_match_history_popup,
-    games_replay_popup, games_run_browser_popup, games_strategy_popup, games_tm_sim_popup,
-    gate_monitor_view, help_overlay, substrate_overlay,
+    fuzzy_search_popup, gate_monitor_view, help_overlay, substrate_overlay,
 };
 
 use super::*;
@@ -181,21 +177,6 @@ fn scroll_artifacts_popup(
     bump_scroll_clamped(&mut state.agents.artifacts_popup_scroll, delta, max_scroll);
 }
 
-fn scroll_match_history_popup(mouse: &MouseEvent, screen: Rect, state: &mut AppState, delta: i32) {
-    let area = dynamic_popup_rect(screen, games_match_history_popup::preferred_size(screen));
-    if !point_in_rect(mouse.column, mouse.row, area) {
-        return;
-    }
-    let max = games_match_history_max_offset(state, screen);
-    if delta > 0 {
-        state.games.match_history.column_offset =
-            state.games.match_history.column_offset.saturating_sub(1);
-    } else if games_match_history_total_entries(state) > 0 {
-        state.games.match_history.column_offset =
-            (state.games.match_history.column_offset + 1).min(max);
-    }
-}
-
 fn scroll_main_layout_panes(
     mouse: &MouseEvent,
     screen: Rect,
@@ -359,85 +340,6 @@ fn handle_scroll_event(
             &mut state.substrate_overlay_scroll,
             max_scroll,
         );
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.analysis.open {
-        let area = dynamic_popup_rect(screen, games_analysis_popup::preferred_size(screen));
-        let max_scroll = games_analysis_popup_max_scroll(state, screen, theme);
-        scroll_clamped_in_rect(
-            &mouse,
-            area,
-            delta,
-            &mut state.games.analysis.scroll_offset,
-            max_scroll,
-        );
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.run_browser.open {
-        let area = dynamic_popup_rect(screen, games_run_browser_popup::preferred_size(screen));
-        let max_scroll = games_run_browser_popup_max_scroll(state, screen, theme);
-        scroll_clamped_in_rect(
-            &mouse,
-            area,
-            delta,
-            &mut state.games.run_browser.scroll_offset,
-            max_scroll,
-        );
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.replay.open {
-        let area = dynamic_popup_rect(screen, games_replay_popup::preferred_size(screen));
-        let max_scroll = games_replay_popup_max_scroll(state, screen, theme);
-        scroll_clamped_in_rect(
-            &mouse,
-            area,
-            delta,
-            &mut state.games.replay.scroll_offset,
-            max_scroll,
-        );
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.strategy_inspect.open {
-        let area = dynamic_popup_rect(screen, games_strategy_popup::preferred_size(screen));
-        let max_scroll = games_strategy_popup_max_scroll(state, screen);
-        scroll_clamped_in_rect(
-            &mouse,
-            area,
-            delta,
-            &mut state.games.strategy_inspect.scroll_offset,
-            max_scroll,
-        );
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.tm_sim.open {
-        let area = dynamic_popup_rect(screen, games_tm_sim_popup::preferred_size(screen));
-        let max_scroll = games_tm_sim_popup_max_scroll(state, screen, theme);
-        scroll_clamped_in_rect(
-            &mouse,
-            area,
-            delta,
-            &mut state.games.tm_sim.scroll_offset,
-            max_scroll,
-        );
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.ca_sim.open {
-        let area = dynamic_popup_rect(screen, games_ca_sim_popup::preferred_size(screen));
-        let max_scroll = games_ca_sim_popup_max_scroll(state, screen, theme);
-        scroll_clamped_in_rect(
-            &mouse,
-            area,
-            delta,
-            &mut state.games.ca_sim.scroll_offset,
-            max_scroll,
-        );
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.match_history.open {
-        scroll_match_history_popup(&mouse, screen, state, delta);
-        return true;
-    }
-    if games_petri_visible(state) {
         return true;
     }
     scroll_main_layout_panes(&mouse, screen, swarm, state, delta, theme)
@@ -993,208 +895,6 @@ pub(super) fn handle_mouse_down_with_swarm(
         }
         return true;
     }
-    if state.app_kind == AppKind::Games && state.games.run_browser.open {
-        if let Some((line_idx, col, lines)) =
-            map_run_browser_popup_mouse(mouse, screen, state, theme, false)
-        {
-            reset_ui_selection(state, input_state);
-            state.ui_selection = Some(UiSelection {
-                pane: UiSelectionPane::GamesRunBrowserPopup,
-                start_line: line_idx,
-                start_col: col,
-                end_line: line_idx,
-                end_col: col,
-            });
-            input_state.mouse_select_anchor = Some(MouseSelectAnchor {
-                target: MouseSelectTarget::Ui(UiSelectionPane::GamesRunBrowserPopup),
-                line: line_idx,
-                col,
-            });
-            update_ui_selection_text(
-                state,
-                UiSelectionPane::GamesRunBrowserPopup,
-                &lines,
-                clipboard,
-                input_state,
-            );
-        }
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.replay.open {
-        if let Some((line_idx, col, lines)) =
-            map_replay_popup_mouse(mouse, screen, state, theme, false)
-        {
-            reset_ui_selection(state, input_state);
-            state.ui_selection = Some(UiSelection {
-                pane: UiSelectionPane::GamesReplayPopup,
-                start_line: line_idx,
-                start_col: col,
-                end_line: line_idx,
-                end_col: col,
-            });
-            input_state.mouse_select_anchor = Some(MouseSelectAnchor {
-                target: MouseSelectTarget::Ui(UiSelectionPane::GamesReplayPopup),
-                line: line_idx,
-                col,
-            });
-            update_ui_selection_text(
-                state,
-                UiSelectionPane::GamesReplayPopup,
-                &lines,
-                clipboard,
-                input_state,
-            );
-        }
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.strategy_inspect.open {
-        if let Some((line_idx, col, lines)) =
-            map_strategy_popup_mouse(mouse, screen, state, theme, false)
-        {
-            reset_ui_selection(state, input_state);
-            state.ui_selection = Some(UiSelection {
-                pane: UiSelectionPane::GamesStrategyPopup,
-                start_line: line_idx,
-                start_col: col,
-                end_line: line_idx,
-                end_col: col,
-            });
-            input_state.mouse_select_anchor = Some(MouseSelectAnchor {
-                target: MouseSelectTarget::Ui(UiSelectionPane::GamesStrategyPopup),
-                line: line_idx,
-                col,
-            });
-            update_ui_selection_text(
-                state,
-                UiSelectionPane::GamesStrategyPopup,
-                &lines,
-                clipboard,
-                input_state,
-            );
-        }
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.tm_sim.open {
-        if let Some((pane, line_idx, col, lines)) =
-            map_tm_sim_popup_mouse(mouse, screen, state, theme, false)
-        {
-            reset_ui_selection(state, input_state);
-            state.ui_selection = Some(UiSelection {
-                pane,
-                start_line: line_idx,
-                start_col: col,
-                end_line: line_idx,
-                end_col: col,
-            });
-            input_state.mouse_select_anchor = Some(MouseSelectAnchor {
-                target: MouseSelectTarget::Ui(pane),
-                line: line_idx,
-                col,
-            });
-            update_ui_selection_text(state, pane, &lines, clipboard, input_state);
-        }
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.ca_sim.open {
-        if let Some((pane, line_idx, col, lines)) =
-            map_ca_sim_popup_mouse(mouse, screen, state, theme, false)
-        {
-            reset_ui_selection(state, input_state);
-            state.ui_selection = Some(UiSelection {
-                pane,
-                start_line: line_idx,
-                start_col: col,
-                end_line: line_idx,
-                end_col: col,
-            });
-            input_state.mouse_select_anchor = Some(MouseSelectAnchor {
-                target: MouseSelectTarget::Ui(pane),
-                line: line_idx,
-                col,
-            });
-            update_ui_selection_text(state, pane, &lines, clipboard, input_state);
-        }
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.match_history.open {
-        if let Some((line_idx, col, lines)) =
-            map_match_history_popup_mouse(mouse, screen, state, theme, false)
-        {
-            reset_ui_selection(state, input_state);
-            state.ui_selection = Some(UiSelection {
-                pane: UiSelectionPane::GamesMatchHistoryPopup,
-                start_line: line_idx,
-                start_col: col,
-                end_line: line_idx,
-                end_col: col,
-            });
-            input_state.mouse_select_anchor = Some(MouseSelectAnchor {
-                target: MouseSelectTarget::Ui(UiSelectionPane::GamesMatchHistoryPopup),
-                line: line_idx,
-                col,
-            });
-            update_ui_selection_text(
-                state,
-                UiSelectionPane::GamesMatchHistoryPopup,
-                &lines,
-                clipboard,
-                input_state,
-            );
-        }
-        return true;
-    }
-    if state.app_kind == AppKind::Games && state.games.analysis.open {
-        if let Some((line_idx, col, lines)) =
-            map_analysis_popup_mouse(mouse, screen, state, theme, false)
-        {
-            reset_ui_selection(state, input_state);
-            state.ui_selection = Some(UiSelection {
-                pane: UiSelectionPane::GamesAnalysisPopup,
-                start_line: line_idx,
-                start_col: col,
-                end_line: line_idx,
-                end_col: col,
-            });
-            input_state.mouse_select_anchor = Some(MouseSelectAnchor {
-                target: MouseSelectTarget::Ui(UiSelectionPane::GamesAnalysisPopup),
-                line: line_idx,
-                col,
-            });
-            update_ui_selection_text(
-                state,
-                UiSelectionPane::GamesAnalysisPopup,
-                &lines,
-                clipboard,
-                input_state,
-            );
-        }
-        return true;
-    }
-    if games_petri_visible(state) {
-        if let Some((line_idx, col, lines)) = map_games_petri_mouse(mouse, screen, state, false) {
-            reset_ui_selection(state, input_state);
-            state.ui_selection = Some(UiSelection {
-                pane: UiSelectionPane::GamesPetriDish,
-                start_line: line_idx,
-                start_col: col,
-                end_line: line_idx,
-                end_col: col,
-            });
-            input_state.mouse_select_anchor = Some(MouseSelectAnchor {
-                target: MouseSelectTarget::Ui(UiSelectionPane::GamesPetriDish),
-                line: line_idx,
-                col,
-            });
-            update_ui_selection_text(
-                state,
-                UiSelectionPane::GamesPetriDish,
-                &lines,
-                clipboard,
-                input_state,
-            );
-        }
-        return true;
-    }
     reset_ui_selection(state, input_state);
     let layout = layout::split_for_state(screen, state);
     let point = (mouse.column, mouse.row).into();
@@ -1477,10 +1177,7 @@ pub(super) fn handle_mouse_down_with_swarm(
             input_state.mouse_select_anchor = None;
             return true;
         }
-        if state.app_kind != nit_core::AppKind::Games
-            && mouse.row == layout.gate.bottom().saturating_sub(1)
-            && layout.gate.contains(point)
-        {
+        if mouse.row == layout.gate.bottom().saturating_sub(1) && layout.gate.contains(point) {
             let col = mouse.column - layout.gate.x;
             if let Some(action) = gate_monitor_view::footer_hit(col, layout.gate.width, state) {
                 state.focus = PaneId::GateMonitor;
@@ -1488,56 +1185,6 @@ pub(super) fn handle_mouse_down_with_swarm(
                 return true;
             }
         }
-    }
-    if let Some((line_idx, col, lines)) =
-        map_visualizer_side_mouse(mouse, screen, state, theme, false)
-    {
-        state.focus = PaneId::Visualizer;
-        state.ui_selection = Some(UiSelection {
-            pane: UiSelectionPane::VisualizerSide,
-            start_line: line_idx,
-            start_col: col,
-            end_line: line_idx,
-            end_col: col,
-        });
-        input_state.mouse_select_anchor = Some(MouseSelectAnchor {
-            target: MouseSelectTarget::Ui(UiSelectionPane::VisualizerSide),
-            line: line_idx,
-            col,
-        });
-        update_ui_selection_text(
-            state,
-            UiSelectionPane::VisualizerSide,
-            &lines,
-            clipboard,
-            input_state,
-        );
-        return true;
-    }
-    if let Some((line_idx, col, lines)) =
-        map_visualizer_main_mouse(mouse, screen, state, theme, false)
-    {
-        state.focus = PaneId::Visualizer;
-        state.ui_selection = Some(UiSelection {
-            pane: UiSelectionPane::VisualizerMain,
-            start_line: line_idx,
-            start_col: col,
-            end_line: line_idx,
-            end_col: col,
-        });
-        input_state.mouse_select_anchor = Some(MouseSelectAnchor {
-            target: MouseSelectTarget::Ui(UiSelectionPane::VisualizerMain),
-            line: line_idx,
-            col,
-        });
-        update_ui_selection_text(
-            state,
-            UiSelectionPane::VisualizerMain,
-            &lines,
-            clipboard,
-            input_state,
-        );
-        return true;
     }
     if let Some((line_idx, col, lines)) = map_gate_monitor_mouse(mouse, screen, state, theme, false)
     {
@@ -1925,15 +1572,6 @@ pub(super) fn handle_mouse_drag_with_swarm(
                     auto_scroll_agent_console_for_drag(mouse, screen, state);
                     map_agent_console_mouse_with_swarm(swarm, mouse, screen, state, true)
                 }
-                UiSelectionPane::GamesPetriDish => {
-                    map_games_petri_mouse(mouse, screen, state, true)
-                }
-                UiSelectionPane::VisualizerMain => {
-                    map_visualizer_main_mouse(mouse, screen, state, theme, true)
-                }
-                UiSelectionPane::VisualizerSide => {
-                    map_visualizer_side_mouse(mouse, screen, state, theme, true)
-                }
                 UiSelectionPane::ChangesPatch => {
                     use crate::widgets::change_review_view::interaction;
                     let area = layout::split(screen).visualizer;
@@ -1981,27 +1619,6 @@ pub(super) fn handle_mouse_drag_with_swarm(
                     // happened to be visible at click time.
                     auto_scroll_artifacts_popup_for_drag(swarm, mouse, screen, state);
                     map_artifacts_popup_mouse_with_swarm(swarm, mouse, screen, state, theme, true)
-                }
-                UiSelectionPane::GamesAnalysisPopup => {
-                    map_analysis_popup_mouse(mouse, screen, state, theme, true)
-                }
-                UiSelectionPane::GamesRunBrowserPopup => {
-                    map_run_browser_popup_mouse(mouse, screen, state, theme, true)
-                }
-                UiSelectionPane::GamesReplayPopup => {
-                    map_replay_popup_mouse(mouse, screen, state, theme, true)
-                }
-                UiSelectionPane::GamesStrategyPopup => {
-                    map_strategy_popup_mouse(mouse, screen, state, theme, true)
-                }
-                UiSelectionPane::GamesTmSimPopupLeft | UiSelectionPane::GamesTmSimPopupRight => {
-                    map_tm_sim_popup_mouse_for_pane(mouse, screen, state, theme, true, pane)
-                }
-                UiSelectionPane::GamesCaSimPopupLeft | UiSelectionPane::GamesCaSimPopupRight => {
-                    map_ca_sim_popup_mouse_for_pane(mouse, screen, state, theme, true, pane)
-                }
-                UiSelectionPane::GamesMatchHistoryPopup => {
-                    map_match_history_popup_mouse(mouse, screen, state, theme, true)
                 }
                 UiSelectionPane::Terminal | UiSelectionPane::TerminalPopup => {
                     terminal_region_for_pane(state, pane).and_then(|region| {

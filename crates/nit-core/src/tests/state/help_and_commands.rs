@@ -4,6 +4,34 @@
 use super::*;
 
 #[test]
+fn run_aliases_start_the_visualizer_and_reject_unknown_targets() {
+    let (_root, mut state) = empty_state("cmd-gol-run");
+    for command in [
+        ":run",
+        ":gol run",
+        ":run gol",
+        ":life run",
+        ":gol start",
+        ":run life",
+    ] {
+        state.visualizer.pending_run = false;
+        state.visualizer.pending_snapshot = false;
+        assert!(!handle_command_line(&mut state, command));
+        assert!(state.visualizer.pending_run, "{command}");
+        assert!(state.visualizer.pending_snapshot, "{command}");
+    }
+    state.visualizer.pending_run = false;
+    state.visualizer.pending_snapshot = false;
+    assert!(!handle_command_line(&mut state, ":run unknown"));
+    assert!(!state.visualizer.pending_run);
+    assert!(!state.visualizer.pending_snapshot);
+    assert_eq!(
+        state.status.as_deref(),
+        Some("Unknown command: run unknown")
+    );
+}
+
+#[test]
 fn command_help_dash_question_opens_help_popup() {
     let (_root, mut state) = empty_state("cmd-help-dash");
     assert!(!state.show_help);

@@ -3,7 +3,6 @@ use crate::{
     buffer::{Buffer, JumpEntry, JumpList},
     config::{GolSeedSource, Settings},
     gol_rules::{RuleCatalog, SelectedRule},
-    lab::AppKind,
     mode::Mode,
     pane::{PaneId, StationCenterTab},
     prompt::Prompt,
@@ -14,18 +13,15 @@ use crate::{
 };
 use nit_gol::{AttractorEvent, AutoStopPolicy, Rule};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 mod action_apply;
 mod agent_types;
 mod agents_state;
 mod cmd_line;
 mod defaults;
-mod family_run;
 pub mod file_tree;
-mod games;
 pub mod jumplist;
 pub mod multipane;
 mod multiway_view;
@@ -44,18 +40,7 @@ pub use agent_types::{
     TurnSession,
 };
 pub use agents_state::{AgentsState, SwarmDraftTarget};
-pub use family_run::{
-    apply_family_run_runtime_overrides, build_family_run_override_for_request,
-    build_family_run_override_for_request_with_timings, build_family_run_override_from_base_config,
-    build_family_run_override_from_base_config_with_timings,
-};
 pub use file_tree::{DirEntryModel, FileTreeKind, FileTreeRow, FileTreeState};
-pub use games::{
-    FamilyRunBuildTimings, GamesAnalysisRequest, GamesAnalysisState, GamesCaSimState,
-    GamesConfigPreview, GamesFamilyRunRequest, GamesMatchHistoryState, GamesReplayRequest,
-    GamesReplayState, GamesRunBrowserState, GamesRunEntry, GamesRunOverride, GamesState,
-    GamesStatus, GamesStrategyInspectState, GamesTmSimState,
-};
 pub use multipane::{DirSearchState, MultipaneState, PaneSelection, PaneSession};
 pub use multiway_view::{
     MultiwayHeader, MultiwayNodeStatus, MultiwayNodeView, MultiwaySearchMood, MultiwaySource,
@@ -69,8 +54,6 @@ pub use change_review::{ChangeReview, ChangedFile, ReviewCommit};
 pub use visualizer::{GolRenderMode, VisualizerMode, VisualizerRuleEntry, VisualizerState};
 
 use cmd_line::{apply_protocol_selection, apply_rule_selection, handle_command_line};
-use family_run::build_family_run_override;
-use games::open_games_history_popup;
 use visualizer::{
     cycle_seed_overlays, inspector_dims, jump_inspector_to_index, move_inspector,
     seed_overlay_label, set_inspector_pos,
@@ -79,13 +62,7 @@ use visualizer::{
 use defaults::{
     artifacts_popup_last_max_scroll_default, chat_input_scroll_default,
     claude_max_parallel_turns_default, codex_max_parallel_turns_default,
-    gate_monitor_max_scroll_default, scroll_cache_sentinel, swarm_default_mission_default,
-    swarm_default_template_default,
-};
-#[cfg(test)]
-use family_run::{
-    estimate_total_matches, fsm_family_cache_path, FsmFamilyCacheEntry,
-    DEFAULT_FAMILY_TM_MAX_STEPS, FSM_FAMILY_CACHE_SCHEMA_VERSION, MAX_FAMILY_RUN_MACHINES_CPU,
+    gate_monitor_max_scroll_default, swarm_default_mission_default, swarm_default_template_default,
 };
 
 const DEFAULT_LOG_CAPACITY: usize = 512;
@@ -95,22 +72,10 @@ pub enum UiSelectionPane {
     ChangesPatch,
     JobOutput,
     AgentConsole,
-    VisualizerMain,
-    VisualizerSide,
     GateMonitor,
-    GamesPetriDish,
     HelpPopup,
     ArtifactsPopup,
     ArtifactsHistoryPopup,
-    GamesAnalysisPopup,
-    GamesRunBrowserPopup,
-    GamesReplayPopup,
-    GamesStrategyPopup,
-    GamesTmSimPopupLeft,
-    GamesTmSimPopupRight,
-    GamesCaSimPopupLeft,
-    GamesCaSimPopupRight,
-    GamesMatchHistoryPopup,
     /// Embedded terminal grid (agent-chat inline pane or multipane pane).
     /// Inline and multipane terminals are mutually exclusive at runtime, so
     /// they share one variant.
@@ -236,8 +201,7 @@ pub struct Intervention {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AppState {
-    pub app_kind: AppKind,
-    /// Standard station layout; explicit labs keep their independent panes.
+    /// Active station tab, or `None` for the standalone GoL layout.
     #[serde(skip)]
     pub center_tab: Option<StationCenterTab>,
     pub workspace_root: PathBuf,
@@ -277,7 +241,6 @@ pub struct AppState {
     pub settings: Settings,
     pub debug: bool,
     pub gol_rule_selected: SelectedRule,
-    pub games: GamesState,
     pub file_tree: FileTreeState,
     pub fuzzy_search: FuzzySearchState,
     /// Vim-style in-editor search (set by `*` / `#`, navigated by `n` / `N`).
@@ -718,56 +681,6 @@ fn default_visualizer_state(settings: &Settings) -> VisualizerState {
     }
 }
 
-/// Construct the `GamesState` subtree of a fresh `AppState`. All popups
-/// and `pending_*` flags start cleared — the petri dish starts idle and
-/// only switches to `Running` once the operator dispatches `:games run`.
-fn default_games_state() -> GamesState {
-    GamesState {
-        status: GamesStatus::Idle,
-        running: false,
-        paused: false,
-        petri_hidden: false,
-        steps_per_tick: 1,
-        steps_use_match_units: false,
-        last_error: None,
-        runtime: nit_games::RuntimeAcceleratorStats::default(),
-        last_run: None,
-        last_run_path: None,
-        last_event_path: None,
-        last_history_path: None,
-        analysis: GamesAnalysisState {
-            open: false,
-            running: false,
-            source_path: None,
-            last_error: None,
-            summary: None,
-            preview: None,
-            scroll_offset: 0,
-        },
-        petri_lines: Vec::new(),
-        pending_run: false,
-        pending_run_override: None,
-        config_preview: None,
-        config_preview_pending: false,
-        pending_family_run: None,
-        family_building: false,
-        pending_close: false,
-        pending_hide: false,
-        pending_show: false,
-        pending_export: false,
-        pending_analyze: None,
-        pending_run_browser: false,
-        pending_run_load: None,
-        pending_replay: None,
-        run_browser: GamesRunBrowserState::default(),
-        replay: GamesReplayState::default(),
-        strategy_inspect: GamesStrategyInspectState::default(),
-        tm_sim: GamesTmSimState::default(),
-        ca_sim: GamesCaSimState::default(),
-        match_history: GamesMatchHistoryState::default(),
-    }
-}
-
 impl AppState {
     pub fn station_chat_center(&self) -> bool {
         self.center_tab.is_some() && self.multipane.is_none()
@@ -847,7 +760,7 @@ impl AppState {
     }
 
     pub fn change_review_active(&self) -> bool {
-        self.app_kind == AppKind::Gol && self.show_change_review
+        self.show_change_review
     }
 
     pub fn new(workspace_root: PathBuf, editor: Buffer, notes: Buffer) -> Self {
@@ -863,9 +776,7 @@ impl AppState {
             ..FuzzySearchState::default()
         };
         let visualizer = default_visualizer_state(&settings);
-        let games = default_games_state();
         Self {
-            app_kind: AppKind::Gol,
             center_tab: None,
             launched_with_file_path: false,
             pending_count: None,
@@ -896,7 +807,6 @@ impl AppState {
             settings,
             debug: false,
             gol_rule_selected,
-            games,
             file_tree,
             fuzzy_search,
             editor_search: EditorSearch::default(),

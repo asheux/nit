@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use nit_core::{AppKind, AppState, PaneId};
+use nit_core::{AppState, PaneId};
 
 use super::input_state::FocusDir;
 
@@ -79,17 +79,8 @@ pub(super) fn is_help_toggle_key(key: &KeyEvent) -> bool {
 }
 
 pub(super) fn is_petri_show_key(key: &KeyEvent, state: &AppState) -> bool {
-    match state.app_kind {
-        AppKind::Gol => {
-            if !state.visualizer.petri_hidden || !state.visualizer.running {
-                return false;
-            }
-        }
-        AppKind::Games => {
-            if !state.games.petri_hidden || !games_petri_active(state) {
-                return false;
-            }
-        }
+    if !state.visualizer.petri_hidden || !state.visualizer.running {
+        return false;
     }
     match key {
         KeyEvent {
@@ -104,93 +95,6 @@ pub(super) fn is_petri_show_key(key: &KeyEvent, state: &AppState) -> bool {
         } if modifiers.is_empty() || modifiers.contains(KeyModifiers::CONTROL) => true,
         _ => false,
     }
-}
-
-pub(super) fn games_petri_active(state: &AppState) -> bool {
-    state.games.running
-        || matches!(
-            state.games.status,
-            nit_core::GamesStatus::Paused | nit_core::GamesStatus::Done
-        )
-        || !state.games.petri_lines.is_empty()
-}
-
-pub(super) fn is_games_history_open_key(key: &KeyEvent, state: &AppState) -> bool {
-    if state.app_kind != AppKind::Games {
-        return false;
-    }
-    if !state.games.running && state.games.last_run.is_none() {
-        return false;
-    }
-    matches!(
-        key,
-        KeyEvent {
-            code: KeyCode::Char('*') | KeyCode::Char('8'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::CONTROL)
-    )
-}
-
-pub(super) fn games_petri_visible(state: &AppState) -> bool {
-    state.app_kind == AppKind::Games && games_petri_active(state) && !state.games.petri_hidden
-}
-
-pub(super) fn current_games_config_result(
-    state: &AppState,
-) -> Option<&Result<nit_games::config::NormalizedConfig, nit_games::config::ConfigError>> {
-    let version = state.editor_buffer().version();
-    state
-        .games
-        .config_preview
-        .as_ref()
-        .and_then(|preview| (preview.version == version).then_some(&preview.result))
-}
-
-pub(super) fn games_modal_popup_open(state: &AppState) -> bool {
-    if state.app_kind != AppKind::Games {
-        return false;
-    }
-    state.games.analysis.open
-        || state.games.run_browser.open
-        || state.games.replay.open
-        || state.games.strategy_inspect.open
-        || state.games.tm_sim.open
-        || state.games.ca_sim.open
-        || state.games.match_history.open
-}
-
-pub(super) fn is_games_petri_control_key(key: &KeyEvent) -> bool {
-    matches!(
-        key.code,
-        KeyCode::Char(' ')
-            | KeyCode::Null
-            | KeyCode::Char('\u{0}')
-            | KeyCode::Enter
-            | KeyCode::Char('\n')
-            | KeyCode::Char('\r')
-            | KeyCode::Char('+')
-            | KeyCode::Char('=')
-            | KeyCode::Char('-')
-            | KeyCode::Char('_')
-            | KeyCode::Tab
-            | KeyCode::Left
-            | KeyCode::Right
-            | KeyCode::Up
-            | KeyCode::Down
-            | KeyCode::Char('c')
-            | KeyCode::Char('C')
-            | KeyCode::Char('h')
-            | KeyCode::Char('H')
-            | KeyCode::Char('r')
-            | KeyCode::Char('R')
-            | KeyCode::Char('x')
-            | KeyCode::Char('X')
-            | KeyCode::Char('y')
-            | KeyCode::Char('Y')
-            | KeyCode::Char('n')
-            | KeyCode::Char('N')
-    )
 }
 
 pub(super) fn is_job_pause_key(key: &KeyEvent) -> bool {

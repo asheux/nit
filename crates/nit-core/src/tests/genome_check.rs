@@ -8,11 +8,8 @@ use crate::genome_report::compute_genome_report_fast;
 
 #[test]
 fn genome_check_files() {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("nit/src");
-    for name in ["agents/mod.rs", "games/run.rs"] {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for name in ["state/defaults.rs", "state/cmd_line.rs"] {
         let full = base.join(name);
         let text = std::fs::read_to_string(&full).unwrap();
         let report = compute_genome_report_fast(&text, Path::new(name));

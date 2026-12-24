@@ -1,12 +1,9 @@
-//! Gate Monitor pane — dual-mode widget that shows either the code-genome
-//! structural-quality dashboard (editor apps) or a per-file score table
-//! (FILESCORES sub-view), plus a compact status view in Games mode.
+//! Gate Monitor pane with code quality metrics, per-file scores, live
+//! workspace scans, and agent playbooks.
 
 use nit_core::genome_report::GenomeReport;
 use nit_core::seed::SeedEncoderId;
-use nit_core::{
-    Action, AppKind, AppState, GamesStatus, GateMonitorSubView, PaneId, UiSelectionPane,
-};
+use nit_core::{Action, AppState, GateMonitorSubView, PaneId, UiSelectionPane};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -161,10 +158,6 @@ pub fn render(
     workspace_scan: &WorkspaceScanRuntime,
     theme: &Theme,
 ) {
-    if state.app_kind == AppKind::Games {
-        // Games variant has no scroll state to cache.
-        return render_games(frame, area, state, theme);
-    }
     let focused = state.focus == PaneId::GateMonitor;
     let border_style = if focused {
         Style::default().fg(theme.border_focused)
@@ -301,24 +294,20 @@ pub fn build_lines(
     theme: &Theme,
     width: usize,
 ) -> Vec<Line<'static>> {
-    if state.app_kind == AppKind::Games {
-        build_lines_games(state, theme, width)
-    } else {
-        match state.gate_monitor_sub_view {
-            GateMonitorSubView::Skills => skills::lines(state, theme, width),
-            GateMonitorSubView::Stats => {
-                let report = state
-                    .editor_buffer()
-                    .path()
-                    .and_then(|p| state.genome_reports.get(p));
-                build_lines_genome(state, report, theme, width)
-            }
-            GateMonitorSubView::FileScores => build_lines_filescores(state, theme, width),
-            GateMonitorSubView::Live => match workspace_scan {
-                Some(ws) => build_lines_live(state, ws, theme, width),
-                None => Vec::new(),
-            },
+    match state.gate_monitor_sub_view {
+        GateMonitorSubView::Skills => skills::lines(state, theme, width),
+        GateMonitorSubView::Stats => {
+            let report = state
+                .editor_buffer()
+                .path()
+                .and_then(|p| state.genome_reports.get(p));
+            build_lines_genome(state, report, theme, width)
         }
+        GateMonitorSubView::FileScores => build_lines_filescores(state, theme, width),
+        GateMonitorSubView::Live => match workspace_scan {
+            Some(ws) => build_lines_live(state, ws, theme, width),
+            None => Vec::new(),
+        },
     }
 }
 
@@ -959,266 +948,6 @@ fn pad_to_width(text: &str, width: usize) -> String {
         out.push_str(&" ".repeat(width - count));
     }
     out
-}
-
-fn right_align(text: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let trimmed: String = text.chars().take(width).collect();
-    let count = trimmed.chars().count();
-    if count < width {
-        format!("{}{}", " ".repeat(width - count), trimmed)
-    } else {
-        trimmed
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Games mode (kept as-is)
-// ---------------------------------------------------------------------------
-
-fn render_games(frame: &mut Frame, area: ratatui::layout::Rect, state: &AppState, theme: &Theme) {
-    let focused = state.focus == PaneId::GateMonitor;
-    let border_style = if focused {
-        Style::default().fg(theme.border_focused)
-    } else {
-        Style::default().fg(theme.border)
-    };
-    let title_color = if focused {
-        theme.title_focused
-    } else {
-        theme.title
-    };
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .style(Style::default().bg(theme.background))
-        .title(Span::styled(
-            "GATE MONITOR",
-            Style::default()
-                .fg(title_color)
-                .add_modifier(Modifier::BOLD),
-        ));
-    let inner = block.inner(area);
-
-    let lines = build_lines_games(state, theme, inner.width as usize);
-    let lines = apply_ui_selection(
-        lines,
-        state.ui_selection.as_ref(),
-        UiSelectionPane::GateMonitor,
-        theme.selection_bg,
-        0,
-    );
-    let para =
-        Paragraph::new(lines).style(Style::default().bg(theme.background).fg(theme.foreground));
-    frame.render_widget(block, area);
-    frame.render_widget(para, inner);
-}
-
-fn build_lines_games(state: &AppState, theme: &Theme, width: usize) -> Vec<Line<'static>> {
-    let (ln, col) = state.line_col();
-    let label_style = theme.status_idle_style();
-    let value_style = Style::default().fg(theme.foreground);
-    let dim_style = theme.status_idle_style();
-
-    let syntax_status = state.syntax_status.as_str();
-    let mut rows: Vec<GateLine> = Vec::new();
-    rows.push(row(
-        "Focus",
-        state.focus.title().to_string(),
-        label_style,
-        Style::default().fg(theme.title_focused),
-    ));
-    rows.push(row(
-        "Mode",
-        format!("{:?}", state.mode),
-        label_style,
-        mode_style(state.mode, theme),
-    ));
-    rows.push(row(
-        "Dirty",
-        if state.editor_buffer().is_dirty() {
-            "Y"
-        } else {
-            "N"
-        }
-        .to_string(),
-        label_style,
-        if state.editor_buffer().is_dirty() {
-            Style::default()
-                .fg(theme.warning)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            dim_style
-        },
-    ));
-    rows.push(row(
-        "Ln/Col",
-        format!("{ln}/{col}"),
-        label_style,
-        value_style,
-    ));
-    rows.push(row(
-        "Bytes",
-        state.editor_buffer().bytes_len().to_string(),
-        label_style,
-        value_style,
-    ));
-    rows.push(row(
-        "Games",
-        format!("{:?}", state.games.status),
-        label_style,
-        games_status_style(state.games.status, theme),
-    ));
-    rows.push(row(
-        "Petri Open",
-        if state.games.running { "Y" } else { "N" }.to_string(),
-        label_style,
-        if state.games.running {
-            Style::default().fg(theme.title_focused)
-        } else {
-            dim_style
-        },
-    ));
-    rows.push(row(
-        "Petri Hide",
-        if state.games.petri_hidden { "Y" } else { "N" }.to_string(),
-        label_style,
-        if state.games.petri_hidden {
-            Style::default().fg(theme.warning)
-        } else {
-            dim_style
-        },
-    ));
-    rows.push(row(
-        "Petri Pause",
-        if state.games.paused { "Y" } else { "N" }.to_string(),
-        label_style,
-        if state.games.paused {
-            Style::default().fg(theme.warning)
-        } else {
-            dim_style
-        },
-    ));
-    rows.push(row(
-        "Steps/Tick",
-        state.games.steps_per_tick.to_string(),
-        label_style,
-        value_style,
-    ));
-    rows.push(row(
-        "Last Run",
-        state
-            .games
-            .last_run_path
-            .as_deref()
-            .unwrap_or("--")
-            .to_string(),
-        label_style,
-        dim_style,
-    ));
-    rows.push(row(
-        "Syntax",
-        syntax_status.to_string(),
-        label_style,
-        syntax_style(syntax_status, theme, dim_style),
-    ));
-
-    format_rows(rows, 12, width)
-}
-
-// ---------------------------------------------------------------------------
-// Shared formatting helpers (used by Games mode)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-struct GateLine {
-    label: String,
-    value: String,
-    label_style: Style,
-    value_style: Style,
-}
-
-fn row<L: Into<String>, V: Into<String>>(
-    label: L,
-    value: V,
-    label_style: Style,
-    value_style: Style,
-) -> GateLine {
-    GateLine {
-        label: label.into(),
-        value: value.into(),
-        label_style,
-        value_style,
-    }
-}
-
-fn format_rows(rows: Vec<GateLine>, label_width: usize, max_width: usize) -> Vec<Line<'static>> {
-    if max_width == 0 {
-        return Vec::new();
-    }
-    let label_width = label_width.min(max_width);
-    let value_width = max_width.saturating_sub(label_width + 1);
-    rows.into_iter()
-        .map(|row| {
-            let label = pad_to_width(&row.label, label_width);
-            if value_width == 0 {
-                Line::from(Span::styled(label, row.label_style))
-            } else {
-                let value = right_align(&row.value, value_width);
-                Line::from(vec![
-                    Span::styled(label, row.label_style),
-                    Span::raw(" "),
-                    Span::styled(value, row.value_style),
-                ])
-            }
-        })
-        .collect()
-}
-
-fn mode_style(mode: nit_core::Mode, theme: &Theme) -> Style {
-    match mode {
-        nit_core::Mode::Insert => Style::default()
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD),
-        nit_core::Mode::Visual => Style::default().fg(theme.warning),
-        nit_core::Mode::Normal => Style::default().fg(theme.foreground),
-    }
-}
-
-fn games_status_style(status: GamesStatus, theme: &Theme) -> Style {
-    match status {
-        GamesStatus::Idle => theme.status_idle_style(),
-        GamesStatus::Running => Style::default()
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD),
-        GamesStatus::Paused => Style::default().fg(theme.warning),
-        GamesStatus::Done => Style::default().fg(theme.title),
-        GamesStatus::Error => Style::default()
-            .fg(theme.error)
-            .add_modifier(Modifier::BOLD),
-    }
-}
-
-fn syntax_style(status: &str, theme: &Theme, dim_style: Style) -> Style {
-    let upper = status.to_ascii_uppercase();
-    if upper.contains("ERROR") {
-        Style::default()
-            .fg(theme.error)
-            .add_modifier(Modifier::BOLD)
-    } else if upper.contains("LAG") {
-        Style::default().fg(theme.warning)
-    } else if upper.contains("DISABLED") || upper.contains("OFF") {
-        dim_style
-    } else if upper.contains("PENDING") {
-        Style::default().fg(theme.warning)
-    } else if upper.contains("READY") || upper.contains("ON") || upper.contains("OK") {
-        Style::default().fg(theme.title_focused)
-    } else {
-        Style::default().fg(theme.foreground)
-    }
 }
 
 // ---------------------------------------------------------------------------

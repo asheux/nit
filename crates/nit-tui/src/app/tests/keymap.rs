@@ -703,170 +703,6 @@ fn non_artifact_swarm_console_row_does_not_open_artifact_popup() {
 }
 
 #[test]
-fn wrapped_visualizer_side_selection_tracks_wrapped_rows() {
-    let mut state = state_for_test();
-    state.app_kind = AppKind::Games;
-    let config = nit_games::GamesConfig::from_toml(
-        r#"
-schema_version = 1
-game = "ipd"
-rounds = 2
-repetitions = 1
-self_play = true
-
-[[strategy]]
-id = "all_c"
-type = "fsm"
-index = 1
-num_states = 1
-k = 2
-"#,
-    )
-    .expect("parse config");
-    state.games.config_preview = Some(nit_core::GamesConfigPreview {
-        version: state.editor_buffer().version(),
-        result: Ok(config.clone()),
-    });
-
-    let runtime = nit_games::RuntimeAcceleratorStats {
-        backend: nit_games::RuntimeAcceleratorBackend::Metal,
-        metal_matches: 913_936,
-        metal_matches_per_batch: Some(262_144),
-        metal_inflight_batches: Some(5),
-        metal_policy_cache_path: Some(
-            "/Users/nitrika/Library/Caches/dev.arcxlab.nit/games/metal-policy/apple_m4_max_1872106799188804901_v1.json"
-                .into(),
-        ),
-        ..nit_games::RuntimeAcceleratorStats::default()
-    };
-    state.games.last_run = Some(nit_games::output::RunSummary {
-        schema_version: nit_games::output::RUN_SUMMARY_SCHEMA_VERSION,
-        timestamp: "2026-03-11T23:19:22.86116Z".into(),
-        run_id: "c3ca2b14966fcff".into(),
-        seed: 42,
-        config_text: String::new(),
-        config: config.clone(),
-        paths: nit_games::output::RunPaths {
-            summary: Some(
-                "/Users/nitrika/Projects/Configs/nit/runs/games/2026-03-11T23-19-22.86116Z__seed-42/run_summary.json"
-                    .into(),
-            ),
-            events: None,
-            history: None,
-            definitions: None,
-            results: None,
-            config: None,
-            analysis_dir: None,
-        },
-        strategies: Vec::new(),
-        results: nit_games::output::TournamentResults {
-            ranking: vec![nit_games::output::StrategyResult {
-                id: "fsm_3495".into(),
-                name: None,
-                total_payoff: -1690,
-                average_payoff: -0.884,
-                adjusted_total_payoff: Some(-1690.0),
-                adjusted_average_payoff: Some(-0.884),
-                matches: 1,
-                wins: 0,
-                losses: 0,
-                draws: 1,
-                crashed: false,
-                crash_count: 0,
-                tm_metrics: None,
-            }],
-            pairwise: Vec::new(),
-            dominance: Vec::new(),
-        },
-        event_log: None,
-        history_log: None,
-        runtime,
-        run_dir: None,
-    });
-
-    let theme = Theme::default();
-    let screen = ratatui::layout::Rect {
-        x: 0,
-        y: 0,
-        width: 240,
-        height: 50,
-    };
-    let layout = layout::split(screen);
-    let inner = Block::default()
-        .borders(Borders::ALL)
-        .inner(layout.visualizer);
-    let layout_info = games_visualizer_view::layout_for_config(inner, &state, Some(&config));
-    let side_area = layout_info.side.expect("side panel");
-    let side_inner = Block::default().borders(Borders::ALL).inner(side_area);
-    let lines = games_visualizer_view::build_side_lines(&state, &theme, side_inner.width as usize)
-        .into_iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>();
-    let accel_cache_idx = lines
-        .iter()
-        .position(|line| line.starts_with("accel_cache: "))
-        .expect("accel_cache line");
-    let target_line = (accel_cache_idx + 1..lines.len())
-        .find(|&idx| lines[idx].starts_with("             "))
-        .expect("wrapped continuation line");
-    let line = &lines[target_line];
-    let target_col = line
-        .chars()
-        .position(|ch| ch != ' ')
-        .expect("non-space content on continuation line");
-    let expected = line
-        .chars()
-        .nth(target_col)
-        .expect("selected continuation char")
-        .to_string();
-
-    let mut input_state = InputState::new();
-    let mut clipboard = None;
-    let down = MouseEvent {
-        kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: side_inner.x.saturating_add(target_col as u16),
-        row: side_inner.y.saturating_add(target_line as u16),
-        modifiers: KeyModifiers::NONE,
-    };
-    assert!(handle_mouse_down(
-        down,
-        screen,
-        &mut state,
-        &mut input_state,
-        &mut clipboard,
-        &theme
-    ));
-
-    let drag = MouseEvent {
-        kind: MouseEventKind::Drag(crossterm::event::MouseButton::Left),
-        column: side_inner.x.saturating_add(target_col as u16 + 1),
-        row: side_inner.y.saturating_add(target_line as u16),
-        modifiers: KeyModifiers::NONE,
-    };
-    assert!(handle_mouse_drag(
-        drag,
-        screen,
-        &mut state,
-        &mut input_state,
-        &mut clipboard,
-        &theme
-    ));
-
-    let selection = state.ui_selection.expect("selection should exist");
-    assert_eq!(selection.pane, UiSelectionPane::VisualizerSide);
-    assert_eq!(selection.start_line, target_line);
-    assert_eq!(selection.end_line, target_line);
-    assert_eq!(selection.start_col, target_col);
-    assert_eq!(selection.end_col, target_col + 1);
-    assert_eq!(state.yank.as_deref(), Some(expected.as_str()));
-}
-
-#[test]
 fn scrolled_chat_selection_maps_to_visible_line_not_top() {
     let mut state = state_for_test();
     state.focus = PaneId::Notes;
@@ -1616,9 +1452,8 @@ fn command_prompt_open_key_triggers_in_normal_mode() {
 #[test]
 fn petri_show_key_matches_ctrl_caret_terminal_variants() {
     let mut state = state_for_test();
-    state.app_kind = AppKind::Games;
-    state.games.running = true;
-    state.games.petri_hidden = true;
+    state.visualizer.running = true;
+    state.visualizer.petri_hidden = true;
 
     let ctrl_six = KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL);
     assert!(is_petri_show_key(&ctrl_six, &state));
@@ -1631,55 +1466,20 @@ fn petri_show_key_matches_ctrl_caret_terminal_variants() {
 }
 
 #[test]
-fn petri_show_key_allows_done_games_session() {
+fn map_key_to_action_can_show_hidden_petri_from_editor_focus() {
     let mut state = state_for_test();
-    state.app_kind = AppKind::Games;
-    state.games.running = false;
-    state.games.status = nit_core::GamesStatus::Done;
-    state.games.petri_hidden = true;
-    state.games.petri_lines = vec!["Status: Done".into()];
-
-    let ctrl_six = KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL);
-    assert!(is_petri_show_key(&ctrl_six, &state));
-    assert!(games_petri_active(&state));
-    state.games.petri_hidden = false;
-    assert!(games_petri_visible(&state));
-}
-
-#[test]
-fn map_key_to_action_can_show_hidden_games_petri_from_editor_focus() {
-    let mut state = state_for_test();
-    state.app_kind = AppKind::Games;
+    state.show_change_review = false;
     state.focus = PaneId::Editor;
     state.mode = Mode::Insert;
-    state.games.running = true;
-    state.games.petri_hidden = true;
+    state.visualizer.running = true;
+    state.visualizer.petri_hidden = true;
     let mut input = InputState::new();
 
     let ctrl_six = KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL);
     assert_eq!(
         map_key_to_action(ctrl_six, &state, &mut input),
-        Some(Action::GamesShow)
+        Some(Action::PetriShow)
     );
-}
-
-#[test]
-fn games_history_open_key_matches_ctrl_star_variants() {
-    let mut state = state_for_test();
-    state.app_kind = AppKind::Games;
-    state.games.running = true;
-
-    let ctrl_star = KeyEvent::new(KeyCode::Char('*'), KeyModifiers::CONTROL);
-    assert!(is_games_history_open_key(&ctrl_star, &state));
-
-    let ctrl_shift_star = KeyEvent::new(
-        KeyCode::Char('*'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    );
-    assert!(is_games_history_open_key(&ctrl_shift_star, &state));
-
-    let ctrl_eight = KeyEvent::new(KeyCode::Char('8'), KeyModifiers::CONTROL);
-    assert!(is_games_history_open_key(&ctrl_eight, &state));
 }
 
 #[test]
@@ -1700,20 +1500,11 @@ fn file_tree_does_not_consume_command_or_help_toggle_keys() {
     let help = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT);
     assert!(!handle_file_tree_key(&help, &mut state, &mut syntax, area));
 
-    state.app_kind = AppKind::Games;
-    state.games.running = true;
-    state.games.petri_hidden = true;
+    state.visualizer.running = true;
+    state.visualizer.petri_hidden = true;
     let show_hidden = KeyEvent::new(KeyCode::Char('\u{1e}'), KeyModifiers::empty());
     assert!(!handle_file_tree_key(
         &show_hidden,
-        &mut state,
-        &mut syntax,
-        area
-    ));
-
-    let history = KeyEvent::new(KeyCode::Char('8'), KeyModifiers::CONTROL);
-    assert!(!handle_file_tree_key(
-        &history,
         &mut state,
         &mut syntax,
         area
@@ -1857,31 +1648,6 @@ fn toggle_roster_priority_supports_claude_and_gemini_models() {
 }
 
 #[test]
-fn background_work_active_when_games_running_or_loading() {
-    let mut state = state_for_test();
-    state.app_kind = AppKind::Games;
-    assert!(!is_background_work_active(&state));
-
-    state.games.running = true;
-    assert!(is_background_work_active(&state));
-
-    state.games.running = false;
-    state.games.run_browser.loading = true;
-    assert!(is_background_work_active(&state));
-}
-
-#[test]
-fn background_work_active_when_status_text_is_busy() {
-    let mut state = state_for_test();
-    state.app_kind = AppKind::Games;
-    state.status = Some("Games analysis started".into());
-    assert!(is_background_work_active(&state));
-
-    state.status = Some("Games tournament completed".into());
-    assert!(!is_background_work_active(&state));
-}
-
-#[test]
 fn log_line_vitals_do_not_refresh_job_heartbeat_without_real_activity() {
     let mut vitals = VitalsState::default();
     let start = Instant::now();
@@ -1896,66 +1662,18 @@ fn log_line_vitals_do_not_refresh_job_heartbeat_without_real_activity() {
 
 #[test]
 fn status_looks_busy_matches_expected_keywords() {
-    assert!(status_looks_busy("Games analysis started"));
+    assert!(status_looks_busy("Analysis started"));
     assert!(status_looks_busy("Preparing run config..."));
-    assert!(status_looks_busy("Loading replay..."));
-    assert!(!status_looks_busy("Games tournament completed"));
+    assert!(status_looks_busy("Loading workspace..."));
+    assert!(!status_looks_busy("Analysis completed"));
     assert!(!status_looks_busy("Saved"));
 }
 
 #[test]
-fn vitals_smoke_games_busy_phase_keeps_ecg_alive_before_run() {
+fn vitals_smoke_gol_run_then_stall_hits_crit_boundary() {
     let mut state = state_for_test();
-    state.app_kind = AppKind::Games;
-    state.games.pending_run = true;
-    state.status = Some("Preparing run config...".into());
-
-    let mut vitals = VitalsState::default();
-    let mut now = Instant::now();
-    let dt = Duration::from_millis(100);
-    let mut last_busy_pulse = now;
-    let mut max_sample = 0u64;
-    let mut last_snapshot = vitals.tick(
-        now,
-        dt,
-        is_lab_job_running(&state),
-        current_agent_state(&state),
-    );
-
-    for _ in 0..40 {
-        now += dt;
-        if is_background_work_active(&state)
-            && !is_lab_job_running(&state)
-            && now.saturating_duration_since(last_busy_pulse) >= BUSY_PULSE_INTERVAL
-        {
-            vitals.record_job_event(now);
-            last_busy_pulse = now;
-        }
-        last_snapshot = vitals.tick(
-            now,
-            dt,
-            is_lab_job_running(&state),
-            current_agent_state(&state),
-        );
-        max_sample = max_sample.max(*last_snapshot.ecg_samples.last().unwrap_or(&0));
-    }
-
-    assert!(
-        max_sample >= 30,
-        "expected busy pulses to animate ECG before run, got {max_sample}"
-    );
-    assert_eq!(
-        last_snapshot.criticality,
-        crate::vitals::LabCriticality::Idle
-    );
-}
-
-#[test]
-fn vitals_smoke_games_run_then_stall_hits_crit_boundary() {
-    let mut state = state_for_test();
-    state.app_kind = AppKind::Games;
-    state.games.running = true;
-    state.games.paused = false;
+    state.visualizer.running = true;
+    state.visualizer.paused = false;
 
     let mut vitals = VitalsState::default();
     let mut now = Instant::now();

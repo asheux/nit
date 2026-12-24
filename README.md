@@ -66,7 +66,6 @@ Run `nit --version` to identify your installed build and `nit update` to upgrade
 | Try editing without a live model | `nit --agents local .` |
 | Give Codex a read-only review | `nit --agents codex --codex-sandbox read-only .` |
 | Examine how source text behaves in a cellular automaton | `nit gol path/to/file`, or `:gol` from the editor |
-| Compare strategy scores in repeated games | `nit games` |
 
 **About the experimental scores.** The Game of Life lab encodes source text as a grid and observes how the pattern evolves under a chosen rule. A survival time describes that simulation. To establish whether a change fixes a bug, use a reproducing test, a diff review and checks against the intended behavior. [Interpret the lab measurements](docs/SEEDS.md)
 

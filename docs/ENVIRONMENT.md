@@ -63,6 +63,5 @@ For example, `NIT_MULTIWAY_GATES="uv run pytest -q"` runs that command inside ea
 | `NIT_SNAPSHOT_DEBUG` | Unset | Set to `1` for diagnostic snapshot output. |
 | `NIT_GOL_STACK_MB` | 256 MiB | Game of Life worker thread stack size, with a minimum of 32 MiB. |
 | `NIT_GOL_IO_STACK_MB` | Uses `NIT_GOL_STACK_MB`, otherwise 256 MiB | Override the I/O thread stack for the snapshot stress utility. |
-| `NIT_GAMES_DISABLE_METAL` | Unset | Set to `1` to disable Metal acceleration. Games with CPU support can use their CPU implementation. See [Games](GAMES.md). |
 
 nit supplies `NIT_MCP_AGENT_ID` and the connection address (`NIT_MCP_BACKCHANNEL_SOCKET` or `NIT_MCP_BACKCHANNEL_PORT`) to its MCP subprocesses automatically.

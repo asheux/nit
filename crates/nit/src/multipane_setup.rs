@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-use nit_core::{AgentsState, AppKind, AppState, Mode, PaneId, SubstrateState};
+use nit_core::{AgentsState, AppState, Mode, PaneId, SubstrateState};
 use nit_tui::claude_runner::ClaudeRunnerConfig;
 use nit_tui::codex_runner::{CodexRunnerConfig, CodexRuntimeMode};
 use nit_tui::multipane;
@@ -11,7 +11,7 @@ use nit_tui::{run, Theme};
 use crate::agents;
 use crate::cli::{AgentsArg, MultipaneArgs};
 use crate::logging::{init_tracing, install_panic_hook, log_path_for_workspace};
-use crate::workspace::{find_theme, load_notes, open_target_gol};
+use crate::workspace::{find_theme, load_notes, open_target};
 
 pub(crate) fn run_multipane(
     args: MultipaneArgs,
@@ -72,7 +72,7 @@ fn bootstrap_state(
     pane_count: usize,
     terminal_commands: &[String],
 ) -> anyhow::Result<(AppState, Theme, mpsc::Receiver<String>)> {
-    let (workspace_root, editor_buffer) = open_target_gol(Some(&cwd))?;
+    let (workspace_root, editor_buffer) = open_target(Some(&cwd))?;
     let theme = Theme::load(find_theme().as_deref());
 
     let (log_sender, log_receiver) = mpsc::channel::<String>();
@@ -83,7 +83,6 @@ fn bootstrap_state(
     let mut state = AppState::new(workspace_root, editor_buffer, notes_buffer);
     state.substrate = SubstrateState::load(&state.workspace_root);
     state.agents = roster;
-    state.app_kind = AppKind::Gol;
     state.mode = Mode::Normal;
     state.focus = PaneId::Editor;
 

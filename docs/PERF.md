@@ -50,10 +50,6 @@ One of each totals 11,623 and 4,858 estimated input tokens respectively, a 58.2%
 
 For the 16-playbook catalog at `5c97c1c`, the `nit skills` listing is 247 tokens with the same tokenizer. A single playbook ranges from 188 to 520 tokens, with a median of 266. These counts cover the listing or the Markdown body an agent chooses to read. Attaching a skill in chat inserts a reference, so the agent can decide whether to fetch the full text.
 
-## Compare game throughput
-
-From a source checkout, `cargo bench -p nit-games` runs the tournament benchmarks. To compare settings, keep the strategy list, seed, number of matches, and rounds fixed. Record whether history, event logging and acceleration are enabled. Check that scores agree before interpreting elapsed time. [Tournament guide](GAMES.md)
-
 ## Agent reply latency
 
 A background process launched by a tool can keep the CLI’s output handles open after the provider finishes its reply. In a macOS release-build terminal fixture, a cold Claude worker emitted its final result while a child kept those handles open for another 1.5 seconds. The next task received its prompt **59–61 ms** after the result across three runs, compared with 1,549 ms before the fix. Without the extra child, the same fixture took 58–60 ms across two runs. These measurements include station dispatch and fixture process startup. They exclude model generation and network time.

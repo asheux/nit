@@ -25,7 +25,6 @@ blake3 = { workspace = true }
 # mid-persist would otherwise leave behind.
 nit-utils = { path = "../nit-utils" }
 nit-gol = { path = "../nit-gol" }
-nit-games = { path = "../nit-games" }
 toml = { workspace = true }
 
 # Tree-sitter parsers (used by the seed encoders + genome report AST analysis).

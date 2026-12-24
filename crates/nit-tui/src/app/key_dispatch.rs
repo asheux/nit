@@ -3,8 +3,8 @@
 use arboard::Clipboard;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use nit_core::{
-    actions::Action, apply_action, AgentChannel, AgentMessage, AgentOpsTab, AppKind, AppState,
-    JumpEntry, Mode, PaneId, Prompt, SearchMode, YankKind,
+    actions::Action, apply_action, AgentChannel, AgentMessage, AgentOpsTab, AppState, JumpEntry,
+    Mode, PaneId, Prompt, SearchMode, YankKind,
 };
 
 use crate::{syntax::SyntaxRuntime, vitals::VitalsState};
@@ -83,7 +83,6 @@ pub(super) fn handle_editor_buffer_shortcuts(
         || state.rule_picker.open
         || state.protocol_picker.open
         || state.show_help
-        || games_modal_popup_open(state)
     {
         return false;
     }
@@ -477,7 +476,6 @@ pub(super) fn handle_paste_event(
         || state.rule_picker.open
         || state.protocol_picker.open
         || state.show_help
-        || games_modal_popup_open(state)
     {
         return false;
     }
@@ -595,9 +593,6 @@ pub(super) fn map_key_to_action(
     }
 
     if state.command_line.is_none() && state.prompt.is_none() {
-        if is_games_history_open_key(&key, state) {
-            return Some(Action::GamesHistoryOpen);
-        }
         // Top-level overlay: `Ctrl+Shift+T` opens the modal terminal popup from
         // Normal mode and (via the chat-input passthrough) chat focus alike.
         if is_terminal_popup_toggle_key(&key) {
@@ -657,20 +652,14 @@ pub(super) fn map_key_to_action(
     }
 
     if !state.change_review_active() && is_petri_show_key(&key, state) {
-        return Some(match state.app_kind {
-            AppKind::Gol => Action::PetriShow,
-            AppKind::Games => Action::GamesShow,
-        });
+        return Some(Action::PetriShow);
     }
 
     if !state.change_review_active() && is_global_run_key(&key) {
-        return Some(match state.app_kind {
-            AppKind::Gol => Action::VisualizerRun,
-            AppKind::Games => Action::GamesRun,
-        });
+        return Some(Action::VisualizerRun);
     }
 
-    if state.app_kind == AppKind::Gol && !state.change_review_active() {
+    if !state.change_review_active() {
         if let Some(action) = visualizer_ctrl_action(&key, state) {
             return Some(action);
         }

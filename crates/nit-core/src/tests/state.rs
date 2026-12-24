@@ -15,16 +15,6 @@ mod change_ops;
 mod count_prefix;
 #[path = "state/definition.rs"]
 mod definition;
-#[path = "state/games_family_build.rs"]
-mod games_family_build;
-#[path = "state/games_inspect.rs"]
-mod games_inspect;
-#[path = "state/games_matches_estimate.rs"]
-mod games_matches_estimate;
-#[path = "state/games_metal_diagnostics.rs"]
-mod games_metal_diagnostics;
-#[path = "state/games_tm_family.rs"]
-mod games_tm_family;
 #[path = "state/help_and_commands.rs"]
 mod help_and_commands;
 #[path = "state/indent_tab.rs"]
@@ -47,16 +37,5 @@ fn empty_state(label: &str) -> (std::path::PathBuf, AppState) {
         Buffer::empty("x", None),
         Buffer::empty("n", None),
     );
-    (root, state)
-}
-
-fn games_state_with_config(label: &str, config: &str) -> (std::path::PathBuf, AppState) {
-    let root = temp_dir(label);
-    let mut state = AppState::new(
-        root.clone(),
-        Buffer::from_str("x", config, None),
-        Buffer::empty("n", None),
-    );
-    state.app_kind = AppKind::Games;
     (root, state)
 }

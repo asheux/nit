@@ -73,7 +73,7 @@ pub(super) const APP_TEST_SUBMODULES: &[AppTestSubModule] = &[
     },
     AppTestSubModule {
         file: "popups.rs",
-        focus: "fuzzy / help / artifacts / replay / strategy / global_archive / swarm_artifacts",
+        focus: "fuzzy / help / artifacts / global_archive / swarm_artifacts",
     },
     AppTestSubModule {
         file: "roster.rs",
