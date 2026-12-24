@@ -7,6 +7,44 @@ use std::collections::HashSet;
 #[cfg(test)]
 mod tests;
 
+// Deserialize verdict-bearing fields directly. A Value map would silently
+// overwrite an earlier result, diagnostic, or status with a duplicate key.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+enum Message {
+    Version {
+        program: String,
+    },
+    Diagnostic {
+        message_type: String,
+        message_text: String,
+    },
+    Properties {
+        result: Vec<Property>,
+    },
+    Status {
+        c_prover_status: String,
+    },
+    Coverage(Coverage),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Coverage {
+    goals: Vec<Goal>,
+    total_goals: usize,
+    goals_covered: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Goal {
+    goal: String,
+    status: String,
+    description: String,
+    source_location: Location,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Property {
@@ -63,30 +101,47 @@ fn witness(trace: &[Value]) -> Vec<String> {
         .collect()
 }
 
-fn one<'a>(messages: &'a [Value], key: &str) -> Result<&'a Value> {
-    let mut matches = messages.iter().filter(|msg| msg.get(key).is_some());
-    let first = matches
-        .next()
-        .with_context(|| format!("missing {key} from CBMC"))?;
-    ensure!(matches.next().is_none(), "ambiguous {key} from CBMC");
-    Ok(first)
+#[derive(Default)]
+struct Evidence {
+    program: Option<String>,
+    properties: Option<Vec<Property>>,
+    status: Option<String>,
+    coverage: Option<Coverage>,
 }
 
-fn check_diagnostics(messages: &[Value], coverage: bool) -> Result<()> {
-    for message in messages {
-        let severity = message["messageType"].as_str();
-        if !matches!(severity, Some("WARNING" | "ERROR")) {
-            continue;
+fn parse(data: &[u8], coverage: bool) -> Result<Evidence> {
+    let mut evidence = Evidence::default();
+    for message in serde_json::from_slice::<Vec<Message>>(data)? {
+        match message {
+            Message::Version { program } if evidence.program.is_none() => {
+                evidence.program = Some(program);
+            }
+            Message::Properties { result } if !coverage && evidence.properties.is_none() => {
+                evidence.properties = Some(result);
+            }
+            Message::Status { c_prover_status } if !coverage && evidence.status.is_none() => {
+                evidence.status = Some(c_prover_status);
+            }
+            Message::Coverage(goals) if coverage && evidence.coverage.is_none() => {
+                evidence.coverage = Some(goals);
+            }
+            Message::Diagnostic {
+                message_type,
+                message_text,
+            } => {
+                if message_type == "STATUS-MESSAGE"
+                    || (coverage
+                        && message_type == "WARNING"
+                        && expected_coverage_warning(&message_text))
+                {
+                    continue;
+                }
+                bail!("CBMC diagnostic: {message_text}");
+            }
+            _ => bail!("duplicate or unexpected CBMC result"),
         }
-        let text = message["messageText"]
-            .as_str()
-            .context("missing diagnostic")?;
-        if coverage && severity == Some("WARNING") && expected_coverage_warning(text) {
-            continue;
-        }
-        bail!("CBMC diagnostic: {text}");
     }
-    Ok(())
+    Ok(evidence)
 }
 
 // Coverage disables unwinding checks and may skip a synthetic C++
@@ -102,19 +157,13 @@ fn expected_coverage_warning(text: &str) -> bool {
         && text.ends_with(" (missing source location)"))
 }
 
-fn results(code: i32, messages: &[Value], report: &mut Report) -> Result<Verdict> {
-    let version = one(messages, "program")?["program"]
-        .as_str()
-        .context("unknown program")?;
+fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
+    let evidence = parse(data, false)?;
+    let version = evidence.program.context("missing CBMC version")?;
     ensure!(version.starts_with("CBMC 6."), "expected CBMC 6.x");
-    report.checker = version.into();
-    check_diagnostics(messages, false)?;
-    ensure!(
-        messages.iter().all(|row| row.get("goals").is_none()),
-        "unexpected coverage results in proof pass"
-    );
-    let status = &one(messages, "cProverStatus")?["cProverStatus"];
-    let props = Vec::<Property>::deserialize(&one(messages, "result")?["result"])?;
+    report.checker = version;
+    let status = evidence.status.context("missing CBMC status")?;
+    let props = evidence.properties.context("missing CBMC result")?;
     let mut ids = HashSet::new();
     let mut assertions = 0;
     let mut failure = false;
@@ -165,30 +214,26 @@ fn results(code: i32, messages: &[Value], report: &mut Report) -> Result<Verdict
 
 // Coverage alone disables unwinding assertions. It can only veto a
 // successful proof, never turn an insufficient bound into success.
-fn coverage(messages: &[Value], report: &Report) -> Result<()> {
-    check_diagnostics(messages, true)?;
+fn coverage(data: &[u8], report: &Report) -> Result<()> {
+    let evidence = parse(data, true)?;
     ensure!(
-        one(messages, "program")?["program"] == report.checker,
+        evidence.program.as_ref() == Some(&report.checker),
         "CBMC version changed between passes"
     );
+    let coverage = evidence.coverage.context("missing CBMC coverage goals")?;
+    let goals = coverage.goals;
     ensure!(
-        messages
-            .iter()
-            .all(|row| row.get("result").is_none() && row.get("cProverStatus").is_none()),
-        "unexpected proof results in coverage pass"
-    );
-    let row = one(messages, "goals")?;
-    let goals = row["goals"].as_array().context("invalid coverage report")?;
-    ensure!(
-        !goals.is_empty() && row["totalGoals"] == goals.len() && row["goalsCovered"] == goals.len(),
+        !goals.is_empty()
+            && coverage.total_goals == goals.len()
+            && coverage.goals_covered == goals.len(),
         "not all assertions are reachable. Check assumptions and dead code"
     );
     let mut covered = Vec::new();
     let mut ids = HashSet::new();
-    for goal in goals {
-        ensure!(goal["status"] == "satisfied", "unreachable assertion");
-        let id = goal["goal"].as_str().context("missing coverage goal ID")?;
-        let loc = Location::deserialize(&goal["sourceLocation"])?;
+    for goal in &goals {
+        ensure!(goal.status == "satisfied", "unreachable assertion");
+        let id = goal.goal.as_str();
+        let loc = &goal.source_location;
         ensure!(
             !id.is_empty()
                 && ids.insert(id)
@@ -196,12 +241,7 @@ fn coverage(messages: &[Value], report: &Report) -> Result<()> {
                 && loc.property_id.as_deref() == Some(id),
             "invalid coverage goal ID"
         );
-        covered.push((
-            loc.site()?,
-            goal["description"]
-                .as_str()
-                .context("missing coverage description")?,
-        ));
+        covered.push((loc.site()?, goal.description.as_str()));
     }
     let mut expected: Vec<_> = report
         .checks
@@ -218,7 +258,7 @@ fn coverage(messages: &[Value], report: &Report) -> Result<()> {
     Ok(())
 }
 
-fn run(runner: &Runner<'_>, report: &Report, flags: &[&str]) -> Result<(i32, Vec<Value>)> {
+fn run(runner: &Runner<'_>, report: &Report, flags: &[&str]) -> Result<(i32, Vec<u8>)> {
     let bound = report.unwind.to_string();
     let mut args = vec!["--unwind", &bound, "--json-ui", report.harness.as_str()];
     for name in report.inputs_blake3.keys() {
@@ -229,8 +269,7 @@ fn run(runner: &Runner<'_>, report: &Report, flags: &[&str]) -> Result<(i32, Vec
         }
     }
     args.extend_from_slice(flags);
-    let (code, data) = runner.run("cbmc", &args)?;
-    Ok((code, serde_json::from_slice(&data)?))
+    runner.run("cbmc", &args)
 }
 
 pub(super) fn check(runner: &Runner<'_>, report: &mut Report) -> Result<Verdict> {

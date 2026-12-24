@@ -107,3 +107,27 @@ fn late_change_invalidates_a_finished_proof() {
     plan.revalidate(&mut report);
     assert_eq!(report.verdict, Verdict::Inconclusive);
 }
+
+#[cfg(unix)]
+#[test]
+fn redirected_parent_directory_invalidates_the_plan() {
+    use std::{fs, os::unix::fs::symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for version in ["v1", "v2"] {
+        fs::create_dir(dir.join(version)).unwrap();
+        fs::write(dir.join(version).join("impl.c"), version).unwrap();
+    }
+    let current = dir.join("current");
+    symlink("v1", &current).unwrap();
+    let harness = dir.join("harness.c");
+    fs::copy(example("reserve.c"), &harness).unwrap();
+    let plan = Plan::new(&harness, &[current.join("impl.c")], 16, 30).unwrap();
+    assert!(plan.within(dir));
+    fs::remove_file(&current).unwrap();
+    symlink("v2", current).unwrap();
+    assert!(!plan.within(dir));
+    let report = plan.verify(&AtomicBool::new(false));
+    assert_eq!(report.verdict, Verdict::Inconclusive);
+    assert!(report.reason.contains("redirected: impl.c"), "{report:?}");
+}

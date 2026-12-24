@@ -86,11 +86,32 @@ pub fn visible(message: &str, limit: usize) -> String {
 /// listed implementation files may change between attempts.
 #[derive(Clone, Debug)]
 pub struct Plan {
-    files: Vec<(String, PathBuf)>,
+    files: Vec<Input>,
     pinned: blake3::Hash,
     rust: bool,
     unwind: u32,
     timeout: Duration,
+}
+
+#[derive(Clone, Debug)]
+struct Input {
+    name: String,
+    // Keep the operator's path too. A symlinked parent can change targets
+    // without changing any bytes at the original resolved location.
+    requested: PathBuf,
+    resolved: PathBuf,
+}
+
+impl Input {
+    fn check_path(&self) -> Result<()> {
+        ensure!(
+            self.requested.canonicalize()? == self.resolved
+                && self.resolved.canonicalize()? == self.resolved,
+            "proof input redirected: {}",
+            self.name
+        );
+        Ok(())
+    }
 }
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -127,7 +148,8 @@ impl Plan {
             Some("c" | "cpp" | "cc" | "cxx") => false,
             _ => bail!("expected a .c, .cpp, .cc, .cxx or .rs harness"),
         };
-        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        let mut files: Vec<Input> = Vec::new();
+        let cwd = std::env::current_dir()?;
         for path in std::iter::once(harness).chain(sources.iter().map(PathBuf::as_path)) {
             let name = path
                 .file_name()
@@ -141,7 +163,7 @@ impl Plan {
                 "invalid proof filename: {name}"
             );
             ensure!(
-                !files.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)),
+                !files.iter().any(|f| f.name.eq_ignore_ascii_case(name)),
                 "duplicate proof filename: {name}"
             );
             let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -160,9 +182,14 @@ impl Plan {
                 path.symlink_metadata()?.is_file(),
                 "expected a regular file: {name}"
             );
-            files.push((name.to_owned(), path.canonicalize()?));
+            let requested = cwd.join(path);
+            files.push(Input {
+                name: name.to_owned(),
+                resolved: requested.canonicalize()?,
+                requested,
+            });
         }
-        let pinned = blake3::hash(&read(&files[0].1, MAX_BYTES)?);
+        let pinned = blake3::hash(&read(&files[0].resolved, MAX_BYTES)?);
         Ok(Self {
             files,
             pinned,
@@ -174,17 +201,19 @@ impl Plan {
 
     /// Avoid proving an unrelated checkout when the editor switches roots.
     pub fn within(&self, workspace: &Path) -> bool {
-        workspace
-            .canonicalize()
-            .is_ok_and(|root| self.files.iter().all(|(_, path)| path.starts_with(&root)))
+        workspace.canonicalize().is_ok_and(|root| {
+            self.files
+                .iter()
+                .all(|f| f.resolved.starts_with(&root) && f.check_path().is_ok())
+        })
     }
 
     pub fn harness(&self) -> &str {
-        &self.files[0].0
+        &self.files[0].name
     }
 
     pub fn sources(&self) -> impl Iterator<Item = &str> {
-        self.files.iter().skip(1).map(|(name, _)| name.as_str())
+        self.files.iter().skip(1).map(|f| f.name.as_str())
     }
 
     // Copy a fixed, bounded set into a fresh directory. Both CBMC passes
@@ -192,12 +221,11 @@ impl Plan {
     fn snapshot(&self, dest: Option<&Path>) -> Result<BTreeMap<String, String>> {
         let mut remaining = MAX_BYTES;
         let mut hashes = BTreeMap::new();
-        for (name, path) in &self.files {
-            ensure!(
-                path.canonicalize()? == *path,
-                "proof input redirected: {name}"
-            );
-            let bytes = read(path, remaining).with_context(|| format!("reading {name}"))?;
+        for input in &self.files {
+            let name = &input.name;
+            input.check_path()?;
+            let bytes =
+                read(&input.resolved, remaining).with_context(|| format!("reading {name}"))?;
             remaining -= bytes.len() as u64;
             let hash = blake3::hash(&bytes);
             if name == self.harness() {
