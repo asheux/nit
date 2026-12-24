@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod cbmc;
+mod control;
+pub use control::ControlReport;
 mod kani;
 mod process;
 
@@ -26,6 +28,8 @@ pub enum Verdict {
 #[derive(Debug, Serialize)]
 pub struct Check {
     pub property: String,
+    /// Explicit CBMC assertion whose reported source file is the pinned harness.
+    pub harness_assertion: bool,
     pub description: String,
     pub location: String,
     pub status: String,
@@ -253,6 +257,10 @@ impl Plan {
     }
 
     pub fn verify(&self, cancel: &AtomicBool) -> Report {
+        self.verify_until(cancel, Instant::now() + self.timeout)
+    }
+
+    fn verify_until(&self, cancel: &AtomicBool, deadline: Instant) -> Report {
         let mut report = Report {
             verdict: Verdict::Inconclusive,
             checker: if self.rust { "Kani" } else { "CBMC" }.into(),
@@ -262,19 +270,19 @@ impl Plan {
             checks: vec![],
             reason: String::new(),
         };
-        match self.run(cancel, &mut report) {
+        match self.run(cancel, deadline, &mut report) {
             Ok(verdict) => report.verdict = verdict,
             Err(error) => report.reason = visible(&format!("{error:#}"), 1200),
         }
         report
     }
 
-    fn run(&self, cancel: &AtomicBool, report: &mut Report) -> Result<Verdict> {
+    fn run(&self, cancel: &AtomicBool, deadline: Instant, report: &mut Report) -> Result<Verdict> {
         let dir = tempfile::tempdir()?;
         report.inputs_blake3 = self.snapshot(Some(dir.path()))?;
         let runner = process::Runner {
             dir: dir.path(),
-            deadline: Instant::now() + self.timeout,
+            deadline,
             cancel,
         };
         let verdict = if self.rust {

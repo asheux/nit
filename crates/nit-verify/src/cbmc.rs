@@ -194,11 +194,14 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
                     .is_some_and(|s| !s.is_empty() && s != "coverage")
         };
         ensure!(valid_metadata, "missing or inconsistent property metadata");
-        if loc.property_class.as_deref() == Some("assertion") && loc.file == report.harness {
+        let harness_assertion =
+            loc.property_class.as_deref() == Some("assertion") && loc.file == report.harness;
+        if harness_assertion {
             assertions += 1;
         }
         let failed = p.status == "FAILURE";
         report.checks.push(Check {
+            harness_assertion,
             location: loc.site()?,
             property: p.property,
             description: p.description,
