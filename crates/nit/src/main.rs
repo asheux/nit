@@ -5,6 +5,7 @@ mod bootstrap;
 mod cli;
 mod logging;
 mod multipane_setup;
+mod proof_profile;
 mod quality;
 mod update;
 mod verify;
@@ -23,6 +24,23 @@ use crate::workspace::{find_theme, load_notes, open_target};
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse_from(cli::normalize_lab_args(std::env::args()));
+
+    if cli.forget_proof {
+        anyhow::ensure!(
+            cli.command.is_none() && cli.lab.is_none(),
+            "--forget-proof expects only a workspace"
+        );
+        let (root, _) = open_target(cli.path.as_deref())?;
+        println!(
+            "{}",
+            if proof_profile::forget(&root)? {
+                "Removed the remembered proof for this workspace."
+            } else {
+                "This workspace has no remembered proof."
+            }
+        );
+        return Ok(());
+    }
 
     let proof = if let Some(harness) = cli.require_proof.as_deref() {
         anyhow::ensure!(
@@ -101,9 +119,28 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Gol { path }) => path.or(cli.path),
         _ => cli.path,
     };
-    let (app_state, theme, log_receiver) =
+    let (mut app_state, theme, log_receiver) =
         prepare_app_state(target_path.as_deref(), backend_selection, review_on_launch)?;
 
+    let proof = if review_on_launch {
+        let root = &app_state.workspace_root;
+        app_state.verification_status = Some("Checking source · no proof configured".into());
+        if let Some(plan) = proof {
+            anyhow::ensure!(plan.within(root), "proof inputs must be in this workspace");
+            if cli.remember_proof {
+                plan.input_fingerprint()?;
+                proof_profile::remember(root, &plan)?;
+            }
+            Some(plan)
+        } else {
+            use anyhow::Context;
+            proof_profile::load(root).context(
+                "Cannot use the saved proof. Review the harness and use --require-proof with --remember-proof again, or run nit --forget-proof in this workspace"
+            )?
+        }
+    } else {
+        None
+    };
     run_with_proof(
         app_state,
         theme,

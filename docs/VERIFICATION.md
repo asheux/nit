@@ -60,6 +60,26 @@ Nit can automatically start a team on this request. [Routing rules and overrides
 
 While that mission is active, Nit keeps direct commands such as `@all`, `@new` and `@shadow` in the draft so they cannot start an untracked writer on the mission. Send a task follow-up during execution instead. Other missions and programs can still edit the same files. Nit checks both the requested paths and file contents again before accepting a result.
 
+## Check saved inputs on launch
+
+Plain `nit` starts a background check in the single-pane editor. When there is no saved proof, Nit samples up to 32 code files once, with limits of 512 KiB per file and 4 MiB in total. The title shows how many parsed, had syntax errors or were skipped. This sample cannot establish correctness. It launches no checker and takes no verification instructions from the checkout.
+
+To run a formal check on every launch, first review the harness and implementation. From this repository, with CBMC installed, try a disposable workspace.
+
+```sh
+demo=$(mktemp -d)
+cp examples/verification/reserve.c "$demo/"
+cp examples/verification/fits.c "$demo/code.c"
+./target/release/nit --agents local --remember-proof \
+  --require-proof "$demo/reserve.c" --proof-source "$demo/code.c" "$demo"
+```
+
+Quit with Ctrl+Q. Run `./target/release/nit "$demo"` to open it again, or run `nit` from that directory with an installed build. In another terminal replace `code.c` with the contents of `overflow.c` from the examples and save. The title changes from **Proof verified on disk** to **Proof failed on disk**. Restore the contents of `fits.c` and watch the check run again. Unsaved buffers are outside the proof. Nit polls for changes and rechecks content every five seconds even when timestamps are preserved. A missing checker, timeout or insufficient bound leaves the result **inconclusive**. Run `nit verify` on the same inputs to inspect the details.
+
+- `--require-proof` alone with its sources applies to one session and overrides any saved choice. Add `--remember-proof` to save the choice for that exact workspace root. Use direct paths inside the workspace.
+- The saved profile pins the reviewed harness by digest. Changing the harness blocks reuse. Review the replacement and save it again, or run `./target/release/nit --forget-proof "$demo"` to remove the profile. The selected implementation files can change. [Review the trust implications](SECURITY.md#automatic-proof-checks) before changing branches.
+- Background checks never start a writer. Each swarm in a proof-enabled session runs a separate, fresh check before completion. A passing result covers only the modeled properties of the checked inputs.
+
 ## Interpret a result
 
 | CLI exit | JSON verdict | Meaning |

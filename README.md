@@ -21,7 +21,7 @@ For independent reviews, `nit multipane --panes 4` opens four conversations. For
 
 In a fresh chat, try “Fix the parser offset, add regression tests and update the documentation.” Nit can choose a small team automatically, explain its choice and assign one writer. Use `@queue` to keep a request on one lane or `NIT_AUTO_SWARM=0` to disable inference. [How routing works](docs/SWARM.md#start-from-one-prompt)
 
-Run a reviewed C/C++ or standalone Rust proof harness with `nit verify`. To require the same check at the end of a swarm, start Nit with `--require-proof HARNESS --proof-source FILE`. Nit runs CBMC or Kani locally and can return a counterexample to the writer. A successful check covers the modeled properties of those inputs. [Try a failing example and verify the fix](docs/VERIFICATION.md)
+The single-pane editor starts checking on launch. Without a saved proof, the title shows a small local syntax sample. To check a specific property automatically, review a C/C++ or standalone Rust harness and run `nit --remember-proof --require-proof HARNESS --proof-source FILE .` once in a trusted workspace. Future launches run CBMC or Kani in the background and recheck saved changes. Swarms must pass a fresh proof to finish. Use `nit verify` for a one-off check. [Try a failing example and verify the fix](docs/VERIFICATION.md)
 
 ### Review a change
 

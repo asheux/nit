@@ -237,6 +237,9 @@ pub struct AppState {
     pub prompt: Option<Prompt>,
     pub show_help: bool,
     pub status: Option<String>,
+    /// Single-pane launch checks. Never restore a verdict from a saved session.
+    #[serde(skip)]
+    pub verification_status: Option<String>,
     pub settings: Settings,
     pub debug: bool,
     pub gol_rule_selected: SelectedRule,
@@ -771,6 +774,7 @@ impl AppState {
             prompt: None,
             show_help: false,
             status: None,
+            verification_status: None,
             settings,
             debug: false,
             gol_rule_selected,

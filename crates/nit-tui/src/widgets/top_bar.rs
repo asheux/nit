@@ -206,10 +206,15 @@ pub fn render(
         }
     }
 
+    let verification = state.verification_status.as_deref();
+    let title = match verification {
+        Some(label) => format!(" {label} "),
+        None => " NEURAL INTERFACE TERMINAL ".to_string(),
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .title(Span::styled(
-            " NEURAL INTERFACE TERMINAL ",
+            title,
             Style::default()
                 .fg(theme.title)
                 .bg(theme.background)

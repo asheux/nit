@@ -108,3 +108,9 @@ pub fn is_excluded_directory(dir_component: &str, gitignored: &[String]) -> bool
 pub fn walk_source_files(root: &Path, gitignored: &[String]) -> Vec<PathBuf> {
     SourceTreeWalker::rooted_at(root, gitignored.to_vec()).collect()
 }
+
+/// Lazily visit regular code files without following directory links.
+pub(crate) fn startup_files(root: &Path, ignored: Vec<String>) -> impl Iterator<Item = PathBuf> {
+    SourceTreeWalker::rooted_at(root, ignored)
+        .filter(|path| crate::workspace_scan::is_code_file(path))
+}

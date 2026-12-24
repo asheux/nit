@@ -208,6 +208,50 @@ impl Plan {
         })
     }
 
+    /// Canonical paths in checker order, starting with the harness.
+    pub fn input_paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().map(|file| file.resolved.as_path())
+    }
+
+    /// Enrollment stores paths relative to the canonical workspace root.
+    /// Reject symlinked aliases inside the workspace whose spellings would be lost.
+    pub fn direct_inputs_within(&self, root: &Path) -> bool {
+        self.within(root)
+            && self.files.iter().all(|input| {
+                let Ok(relative) = input.resolved.strip_prefix(root) else {
+                    return false;
+                };
+                let Some(prefix) = input
+                    .requested
+                    .ancestors()
+                    .nth(relative.components().count())
+                else {
+                    return false;
+                };
+                // Allow platform aliases above the workspace (e.g. /tmp on
+                // macOS), but never strip a link inside it back to the root.
+                input.requested.ends_with(relative)
+                    && prefix.canonicalize().is_ok_and(|dir| dir == root)
+                    && prefix
+                        .ancestors()
+                        .skip(1)
+                        .all(|dir| dir.canonicalize().is_ok_and(|p| !p.starts_with(root)))
+            })
+    }
+
+    pub fn harness_digest(&self) -> String {
+        self.pinned.to_string()
+    }
+
+    pub fn unwind(&self) -> u32 {
+        self.unwind
+    }
+
+    /// Recheck the requested paths and the pinned harness without invoking a checker.
+    pub fn input_fingerprint(&self) -> Result<BTreeMap<String, String>> {
+        self.snapshot(None)
+    }
+
     pub fn harness(&self) -> &str {
         &self.files[0].name
     }

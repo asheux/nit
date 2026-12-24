@@ -97,6 +97,8 @@ mod provenance;
 mod runner;
 mod scroll;
 mod source_review;
+mod startup_proof;
+mod startup_source;
 mod terminal;
 mod ui_selection;
 mod vitals_log;
