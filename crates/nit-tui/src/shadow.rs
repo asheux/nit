@@ -166,6 +166,36 @@ struct ShadowRun {
     outputs: HashMap<String, String>,
 }
 
+enum QueuedWriter {
+    Codex(usize),
+    Claude(usize),
+}
+
+impl ShadowRun {
+    // A writer dispatched by the pipeline can still be queued behind
+    // another turn. Match the original prompt, not just the shared lane.
+    fn queued_writer(&self, state: &AppState) -> Option<QueuedWriter> {
+        let index = self.prompt_msg_idx?;
+        let agents = &state.agents;
+        agents
+            .queued_codex_turns
+            .iter()
+            .position(|turn| {
+                turn.agent_id == self.main_agent_id && turn.prompt_msg_idx == Some(index)
+            })
+            .map(QueuedWriter::Codex)
+            .or_else(|| {
+                agents
+                    .queued_claude_turns
+                    .iter()
+                    .position(|turn| {
+                        turn.agent_id == self.main_agent_id && turn.prompt_msg_idx == Some(index)
+                    })
+                    .map(QueuedWriter::Claude)
+            })
+    }
+}
+
 #[derive(Default)]
 pub struct ShadowRuntime {
     /// Active runs keyed by main agent id (one concurrent run per main agent).
@@ -280,14 +310,14 @@ impl ShadowRuntime {
                     // Prior turn just cleared — dispatch the deferred shadow prompt now.
                     return finalize_main_dispatch(run, state);
                 }
-                ShadowStage::Finalizing => {
+                ShadowStage::Finalizing if run.queued_writer(state).is_none() => {
                     // Shadow-augmented turn completed → tear down.
                     let lane_ids: Vec<String> = run.lanes.values().cloned().collect();
                     self.runs.remove(&main_agent_id);
                     cleanup_shadow_lanes(state, &lane_ids);
                 }
                 _ => {
-                    // Unrelated prior-turn completion during Proposing/Judging/Reviewing.
+                    // The main turn ended before our writer started.
                 }
             }
             return Vec::new();
@@ -372,7 +402,7 @@ impl ShadowRuntime {
         })
     }
 
-    fn run_id_for_agent(&self, agent_id: &str) -> Option<String> {
+    pub(crate) fn run_id_for_agent(&self, agent_id: &str) -> Option<String> {
         if self.runs.contains_key(agent_id) {
             return Some(agent_id.to_string());
         }
@@ -382,21 +412,49 @@ impl ShadowRuntime {
             .map(|(main_id, _)| main_id.clone())
     }
 
-    /// Operator-driven cancellation of an in-flight shadow run for
-    /// `main_agent_id`. Removes the run from the runtime (so any
-    /// stragglers reaching `handle_turn_failed` become no-ops and don't
-    /// re-dispatch the main prompt) and tears down the shadow lanes via
-    /// `cleanup_shadow_lanes`. Returns the lane ids the run had spun
-    /// up so the caller can route a `CancelTurn` to each one's runner —
-    /// `cleanup_shadow_lanes` only purges the in-process bookkeeping;
-    /// it cannot reach the live `codex`/`claude` child processes.
-    pub fn abort_run(&mut self, state: &mut AppState, main_agent_id: &str) -> Vec<String> {
-        let Some(run) = self.runs.remove(main_agent_id) else {
+    /// Remove the whole run before signalling the runners. Late failures and
+    /// completions must never advance a stopped run or launch a fallback.
+    pub fn abort_run(&mut self, state: &mut AppState, agent_id: &str) -> Vec<String> {
+        let Some(main) = self.run_id_for_agent(agent_id) else {
             return Vec::new();
         };
-        let lane_ids: Vec<String> = run.lanes.values().cloned().collect();
-        cleanup_shadow_lanes(state, &lane_ids);
-        lane_ids
+        let run = self.runs.remove(&main).expect("looked up active run");
+        let mut targets: Vec<String> = run.lanes.values().cloned().collect();
+        cleanup_shadow_lanes(state, &targets);
+        // Until finalization a busy main lane belongs to a different request.
+        if run.stage == ShadowStage::Finalizing {
+            if let Some(queued) = run.queued_writer(state) {
+                match queued {
+                    QueuedWriter::Codex(i) => {
+                        state.agents.queued_codex_turns.remove(i);
+                    }
+                    QueuedWriter::Claude(i) => {
+                        state.agents.queued_claude_turns.remove(i);
+                    }
+                }
+                if let Some(lane) = state.agents.agents_get_mut(&main) {
+                    lane.queue_len = lane.queue_len.saturating_sub(1);
+                }
+            } else {
+                targets.push(main);
+            }
+        }
+        targets
+    }
+
+    pub(crate) fn abort_all(&mut self, state: &mut AppState, pane: Option<usize>) -> Vec<String> {
+        let mains: Vec<_> = self
+            .runs
+            .keys()
+            .filter(|id| {
+                pane.is_none_or(|idx| crate::multipane::agent_id::pane_owns_agent(id, idx))
+            })
+            .cloned()
+            .collect();
+        mains
+            .into_iter()
+            .flat_map(|id| self.abort_run(state, &id))
+            .collect()
     }
 }
 
@@ -905,6 +963,18 @@ impl ShadowRuntime {
                 agent_id, message, ..
             } => {
                 outcome.dispatches = self.handle_turn_completed(state, agent_id, message);
+            }
+            AgentBusEvent::TurnFailed {
+                agent_id, message, ..
+            } if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE => {
+                if self.has_run_for(agent_id) {
+                    // A stopped writer's cancellation can arrive after a new
+                    // run starts on this main. As with completion, only a
+                    // finalizing writer belongs to the current run.
+                    outcome.dispatches = self.handle_turn_completed(state, agent_id, message);
+                } else {
+                    self.abort_run(state, agent_id);
+                }
             }
             AgentBusEvent::TurnFailed { agent_id, .. } => {
                 if let Some(d) = self.handle_turn_failed(state, agent_id) {

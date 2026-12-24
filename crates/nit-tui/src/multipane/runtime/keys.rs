@@ -661,7 +661,14 @@ pub(super) fn abort_focused_pane(
         // AbortScope::Current resolves to exactly this pane's swarm —
         // no cross-pane fallback.
         with_focused_pane_aliased(state, |state| {
-            handle_abort(state, Some(codex), Some(claude), swarm, AbortScope::Current);
+            handle_abort(
+                state,
+                Some(codex),
+                Some(claude),
+                swarm,
+                shadow,
+                AbortScope::Current,
+            );
         });
         return;
     }
@@ -674,27 +681,15 @@ pub(super) fn abort_focused_pane(
     // through, otherwise `/abort` posts "no active mission for this
     // pane" while propose / judge keep burning tokens.
     if shadow.has_run_for(&focused_agent) {
-        let shadow_lanes = shadow.abort_run(state, &focused_agent);
-        // CancelTurn for each shadow lane — `cleanup_shadow_lanes`
-        // (called inside `abort_run`) only purges in-process
-        // bookkeeping; the runner subprocesses are still alive and
-        // would otherwise keep streaming until they hit their idle
-        // reaper.
-        for lane_id in &shadow_lanes {
-            let _ = codex.send(crate::codex_runner::CodexCommand::CancelTurn {
-                agent_id: lane_id.clone(),
-            });
-            let _ = claude.send(crate::claude_runner::ClaudeCommand::CancelTurn {
-                agent_id: lane_id.clone(),
-            });
-        }
-        // Drain any queued main-agent turn the shadow pipeline was
-        // about to dispatch once review finished.
-        crate::swarm::drain_queued_turns_for_agent_pub(state, &focused_agent);
-        push_pane_system_message(
+        handle_abort(
             state,
-            format!("aborted shadow run ({} lanes)", shadow_lanes.len()),
+            Some(codex),
+            Some(claude),
+            swarm,
+            shadow,
+            AbortScope::Agent(focused_agent),
         );
+        push_pane_system_message(state, "aborted shadow run".into());
         return;
     }
     // Stale mission id, or never had a real swarm overlay. Surgically
@@ -710,6 +705,7 @@ pub(super) fn abort_focused_pane(
             Some(codex),
             Some(claude),
             swarm,
+            shadow,
             AbortScope::Agent(focused_agent.clone()),
         );
     });
