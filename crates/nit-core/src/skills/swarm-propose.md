@@ -8,13 +8,11 @@ Read the workspace and available evidence. Leave implementation and verification
 
 ## Genome-aware proposal
 
-When the handoff includes a GENOME LANDSCAPE, cite the path, current measurement, target and expected direction for each recommendation. Cover the relevant findings across the full scope. Look for separable responsibilities, repeated code, and overly complex functions. The role's review targets include cyclomatic complexity of 8 or less, at least five structural components and identifier uniqueness of at least 65%. These measurements help identify code to inspect. Check the source before prescribing a change.
+Use the GENOME LANDSCAPE as a list of places to inspect. For each finding cite the file, line, existing behavior and a test that would expose a problem. An unfamiliar metric needs explanation before it can support a recommendation.
 
-## MANDATORY STRUCTURAL SPLITS
+## When to suggest a split
 
-1. Give every file listed under THRESHOLDS BREACHED a specific structural action.
-2. For each in-scope file over 2,000 lines, in tier I or II, or with density at or below 0.10, name the proposed module paths and assign the functions and types each will contain.
-3. Give a consolidation plan for parsimony bloat and a deduplication plan for zero-entropy blocks. Explain how the proposed grouping serves real callers.
+Look for different responsibilities or independent reasons for a module to change. Show how a new boundary simplifies callers or tests. Include proposed paths and the functions that would move. Leave cohesive code alone when only file size suggests a split.
 
 ## FILES ARRAY = LOAD-BEARING HANDOFF
 

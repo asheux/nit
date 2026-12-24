@@ -8,12 +8,6 @@ use super::{
     NO_REVERT_CLAUSE,
 };
 
-impl SwarmRun {
-    pub(super) fn genome_only(&self) -> bool {
-        self.gate_custom.is_none() && self.gate_bundle == Some(GateBundle::Genome)
-    }
-}
-
 pub(super) fn build_verify_prompt(state: &AppState, run: &SwarmRun) -> String {
     let effective = run_effective_gates(state, run);
     let scope = effective_scope_files(state, run);
@@ -31,7 +25,6 @@ pub(super) fn build_verify_prompt(state: &AppState, run: &SwarmRun) -> String {
     for gate in effective.iter() {
         out.push_str(&format!("- {}: `{}`\n", gate.name, gate.command));
     }
-    push_verify_genome_section(&mut out, run);
     push_verify_schema(&mut out);
     out
 }
@@ -83,17 +76,6 @@ fn push_verify_scope(
     }
 }
 
-fn push_verify_genome_section(out: &mut String, run: &SwarmRun) {
-    let Some(genome_results) = run.genome_gate_results.as_ref() else {
-        return;
-    };
-    out.push_str("\nGenome gate (pre-evaluated by nit):\n");
-    out.push_str(&genome_results.output);
-    out.push_str(
-        "\nNit appends this local result itself. Return only the listed gate rows. The local metric is advisory unless selected as the gate bundle.\n",
-    );
-}
-
 fn push_verify_schema(out: &mut String) {
     out.push_str("\nReport schema:\n");
     out.push_str("{\"overall_ok\":true,\"gates\":[{\"name\":\"fmt\",\"command\":\"...\",\"ok\":true,\"status\":\"pass|fail|skip\",\"notes\":\"(optional)\"}]}\n");
@@ -124,9 +106,6 @@ pub(super) fn validate_gate_report(
     if expected.is_empty() {
         return Err("no gates selected".into());
     }
-    if run.genome_only() {
-        return Err("only Nit can report the local Genome gate".into());
-    }
     let mut rows = std::collections::HashMap::new();
     for row in &report.gates {
         if rows.insert(row.name.as_str(), row).is_some() {
@@ -148,16 +127,11 @@ pub(super) fn validate_gate_report(
     if let Some(name) = rows.keys().next() {
         return Err(format!("unexpected gate '{name}'"));
     }
-    if let Some(result) = run.genome_gate_results.as_ref() {
-        if !report.gates.iter().any(|row| row.name == result.row.name) {
-            report.gates.push(result.row.clone());
-        }
-    }
     Ok(report)
 }
 
 // Returns `None` to advance to `Synthesizing` (PASS, no integrator, retries
-// exhausted, only-genome failures, or unparseable report). Otherwise builds
+// exhausted, or unparseable report). Otherwise builds
 // the retry fix task, appends it, rolls stage back to `Executing`, and
 // returns the integrator dispatch.
 pub(super) fn try_dispatch_gate_retry(
@@ -217,11 +191,8 @@ pub(super) fn try_dispatch_gate_retry(
     })
 }
 
-// Genome is a structural-quality signal, not a correctness gate. Repeated
-// "try harder" dispatches waste budget and risk reverting real work to pass
-// vacuously, so accept the degraded score and move on.
 fn needs_fix(gate: &GateReportGate) -> bool {
-    gate.ui_status() == "FAIL" && gate.command != super::types::LOCAL_GENOME_COMMAND
+    gate.ui_status() == "FAIL"
 }
 
 pub(super) fn enqueue_retry_task(
@@ -255,9 +226,6 @@ pub(super) fn enqueue_retry_task(
     run.gate_retry_count = attempt;
     run.gate_output = None;
     run.gate_report = None;
-    // The integrator is about to change files, so any cached genome result
-    // would describe a stale workspace — clear it.
-    run.genome_gate_results = None;
     run.stage = SwarmStage::Executing;
 }
 

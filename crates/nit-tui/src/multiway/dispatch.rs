@@ -98,7 +98,7 @@ fn all_command_body(command: &str) -> Option<&str> {
 ///
 /// `@all` broadcasts one prompt to a fan-out of agents and compares their
 /// independent results; the multiway analogue is one expansion of width
-/// `k = fan_out` whose children are valued and value-ranked on the frontier, the
+/// `k = fan_out` whose children are checked and ordered by ID on the frontier, the
 /// best reported — `Explore` keeps the whole fan-out visible rather than pruning
 /// to a single line. `k` is clamped to the FD-bounded swarm ceiling with the same
 /// [`clamp_fork_width`] [`MultiwayRuntime::start`] applies, so the bound holds even

@@ -112,6 +112,15 @@ pub(super) fn read_workspace_custom_gates(
                     .ok_or_else(|| format!("invalid swarm.gates.custom[{idx}].scoped_command"))
             })
             .transpose()?;
+        // Custom labels are free-form. A legacy pseudo-command cannot
+        // stand in for an executable check, even if only used when scoped.
+        for value in std::iter::once(&command).chain(scoped_command.iter()) {
+            if GateBundle::from_label(value) == Some(GateBundle::Genome)
+                || value == "(evaluated locally by nit)"
+            {
+                return Err(super::RETIRED_GENOME_GATE.into());
+            }
+        }
         gates.push(Gate {
             name: name.into(),
             command,

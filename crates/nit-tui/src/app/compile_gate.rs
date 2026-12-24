@@ -10,8 +10,7 @@
 //!
 //! Drain path: `drain_compile_results` runs every frame next to
 //! `drain_genome_results`. For each error the worker returns, we look
-//! up the writer of the cited file via the same helpers the genome
-//! retry path uses (`genome_turn_modified` → substrate
+//! up the writer of the cited file (`genome_turn_modified` → substrate
 //! `ExclusiveWrite` claim → triggering agent fallback). The writer
 //! sees advisory diagnostics during a swarm. Outside a swarm it
 //! gets a continuation dispatched through `dispatch_agent_prompt`
@@ -35,7 +34,7 @@ use crate::compile_gate_worker::{
 };
 use crate::vitals::VitalsState;
 
-/// Per-agent retry budget. Matches the genome retry shape (3). After
+/// Per-agent compiler repair budget. After
 /// the budget exhausts the gate stops firing for that agent for the
 /// current turn — further fixes go through the test/review lanes.
 pub(super) const COMPILE_GATE_RETRY_LIMIT: u8 = 3;
@@ -86,7 +85,7 @@ pub(super) fn drain_compile_results(
     claude: &ClaudeRunner,
 ) {
     while let Ok(result) = gate.rx.try_recv() {
-        apply_compile_result(state, vitals, codex, claude, result);
+        apply_compile_result(state, vitals, codex, claude, &gate.cancellations, result);
     }
 }
 
@@ -95,8 +94,10 @@ fn apply_compile_result(
     vitals: &mut VitalsState,
     codex: &CodexRunner,
     claude: &ClaudeRunner,
+    cancellations: &RetryCancellations,
     result: CompileCheckResult,
 ) {
+    let cancelled = cancellations.cancelled_since(&result.triggering_agent_id, result.retry_epoch);
     let errors = match result.outcome {
         CompileOutcome::CheckFailed(err) => {
             state.agents.diag_events.push(AgentDiagnosticEvent {
@@ -109,9 +110,11 @@ fn apply_compile_result(
             return;
         }
         CompileOutcome::Passed => {
-            state
-                .compile_retry_counts
-                .remove(&result.triggering_agent_id);
+            if !cancelled {
+                state
+                    .compile_retry_counts
+                    .remove(&result.triggering_agent_id);
+            }
             return;
         }
         CompileOutcome::Diagnostics(errors) => errors,
@@ -124,7 +127,15 @@ fn apply_compile_result(
         errors_by_owner.entry(owner).or_default().push(err);
     }
     for (agent_id, errors) in errors_by_owner {
-        if swarm_owns_retry(state, &agent_id, result.mission_id.as_deref()) {
+        let advisory = if cancelled || cancellations.cancelled_since(&agent_id, result.retry_epoch)
+        {
+            Some("Turn cancelled.")
+        } else if swarm_owns_retry(state, &agent_id, result.mission_id.as_deref()) {
+            Some("The swarm controls retries.")
+        } else {
+            None
+        };
+        if let Some(reason) = advisory {
             crate::swarm::push_system_alert(
                 state,
                 result.mission_id.as_deref(),
@@ -133,10 +144,7 @@ fn apply_compile_result(
             state.agents.diag_events.push(AgentDiagnosticEvent {
                 severity: nit_core::AgentAlertSeverity::Warn,
                 source: "compile-gate".into(),
-                message: format!(
-                    "[{agent_id}] {} compile error(s). The swarm controls retries.",
-                    errors.len()
-                ),
+                message: format!("[{agent_id}] {} compile error(s). {reason}", errors.len()),
                 at: timestamp_label(state),
             });
             state.agents.note_event();
@@ -255,8 +263,7 @@ fn build_retry_prompt(attempt: u8, limit: u8, errors: &[CompileError]) -> String
            adjacent file (function signature, struct field, trait impl) to \
            match.\n\
          - Do NOT add new tests, do NOT refactor unrelated code, do NOT \
-           reformat. The genome retry / review lanes will surface those \
-           concerns separately.\n\
+           reformat.\n\
          - Respect the original permissions and file scope. If a fix requires \
            editing outside that scope, report the blocker and stop.\n\
          - When done, reply briefly listing the files you touched.\n",
@@ -359,6 +366,7 @@ mod tests {
         let (claude, claude_commands) = ClaudeRunner::test_channel();
         let mut vitals = VitalsState::default();
         let result = |outcome| CompileCheckResult {
+            retry_epoch: 0,
             crates: vec!["example".into()],
             triggering_agent_id: "writer".into(),
             mission_id: None,
@@ -370,6 +378,7 @@ mod tests {
             &mut vitals,
             &codex,
             &claude,
+            &RetryCancellations::default(),
             result(CompileOutcome::CheckFailed("bad manifest".into())),
         );
         assert_eq!(state.compile_retry_counts["writer"], 2);
@@ -383,6 +392,7 @@ mod tests {
             &mut vitals,
             &codex,
             &claude,
+            &RetryCancellations::default(),
             result(CompileOutcome::Passed),
         );
         assert!(!state.compile_retry_counts.contains_key("writer"));
@@ -398,6 +408,7 @@ mod tests {
         let (codex, codex_commands) = CodexRunner::test_channel();
         let (claude, claude_commands) = ClaudeRunner::test_channel();
         let result = CompileCheckResult {
+            retry_epoch: 0,
             triggering_agent_id: "worker".into(),
             mission_id: Some("mis-001".into()),
             crates: vec!["example".into()],
@@ -413,12 +424,102 @@ mod tests {
             &mut VitalsState::default(),
             &codex,
             &claude,
+            &RetryCancellations::default(),
             result,
         );
         let message = state.agents.messages.last().unwrap();
         assert_eq!(message.mission_id.as_deref(), Some("mis-001"));
         assert!(message.text.contains("lib.rs:1:2 unclosed delimiter"));
         assert!(state.compile_retry_counts.is_empty());
+        assert!(codex_commands.try_recv().is_err());
+        assert!(claude_commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn operator_stop_after_writes_suppresses_new_and_late_automatic_retries() {
+        let mut state = test_state();
+        let workspace = tempfile::tempdir().unwrap();
+        state.workspace_root = workspace.path().into();
+        let agent = "writer";
+        let path = state.workspace_root.join("crates/example/src/lib.rs");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "fn parse() {}").unwrap();
+        state
+            .genome_turn_modified
+            .insert(agent.into(), [path.clone()].into_iter().collect());
+        let genome = crate::genome_worker::GenomeWorker::new();
+        dispatch_turn_genome_evals(&mut state, &genome, agent, &None);
+        assert_eq!(state.genome_eval_batches[agent].pending, 1);
+        let gate = CompileGateWorker::new();
+        let (codex, codex_commands) = CodexRunner::test_channel();
+        let (claude, claude_commands) = ClaudeRunner::test_channel();
+        let mut vitals = VitalsState::default();
+        let pending = CompileCheckResult {
+            retry_epoch: gate.cancellations.epoch(),
+            triggering_agent_id: agent.into(),
+            mission_id: None,
+            crates: vec!["example".into()],
+            outcome: CompileOutcome::Diagnostics(vec![CompileError {
+                rel_path: "crates/example/src/lib.rs".into(),
+                line: 1,
+                col: 2,
+                message: "partial write".into(),
+            }]),
+        };
+        crate::app::event_drain::drain_codex_event(
+            &mut state,
+            &mut vitals,
+            &codex,
+            &claude,
+            &mut SwarmRuntime::default(),
+            &mut crate::shadow::ShadowRuntime::default(),
+            Some(&genome),
+            Some(&gate),
+            AgentBusEvent::TurnFailed {
+                agent_id: agent.into(),
+                mission_id: None,
+                thread_id: None,
+                token_count: None,
+                message: nit_core::OPERATOR_CANCEL_TURN_MESSAGE.into(),
+            },
+        );
+        assert!(!state.genome_eval_batches.contains_key(agent));
+        // Replay the old completion on a reused direct-chat lane.
+        state
+            .genome_eval_batches
+            .entry(agent.into())
+            .or_default()
+            .pending = 1;
+        let mut scan = crate::workspace_scan::WorkspaceScanRuntime::new();
+        let old = genome
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        genome.deliver(old);
+        drain_genome_results(&mut state, &genome, &mut scan);
+        assert!(!state.genome_reports.contains_key(&path));
+        assert_eq!(state.genome_eval_batches[agent].pending, 1);
+        assert!(!genome.cancellations.cancelled_since("other", 0));
+        assert!(!gate
+            .cancellations
+            .cancelled_since(agent, gate.cancellations.epoch()));
+        apply_compile_result(
+            &mut state,
+            &mut vitals,
+            &codex,
+            &claude,
+            &gate.cancellations,
+            pending,
+        );
+        assert!(state
+            .agents
+            .messages
+            .last()
+            .unwrap()
+            .text
+            .contains("partial write"));
+        assert!(state.compile_retry_counts.is_empty());
+        assert!(state.genome_retry_counts.is_empty());
         assert!(codex_commands.try_recv().is_err());
         assert!(claude_commands.try_recv().is_err());
     }

@@ -9,6 +9,8 @@ on:
       - "crates/nit-tui/src/swarm/**"
       - "crates/nit-tui/src/tests/swarm.rs"
       - "crates/nit/src/verify.rs"
+      - "crates/nit/src/quality.rs"
+      - "crates/nit/tests/quality.rs"
       - "crates/nit/tests/verification.rs"
       - "examples/verification/**"
 
@@ -36,5 +38,5 @@ jobs:
       - name: Check both backends, deliberate failures and the swarm repair loop
         run: |
           cargo test --locked -p nit-verify -- --include-ignored
-          cargo test --locked -p nit --test verification -- --include-ignored
+          cargo test --locked -p nit --test verification --test quality -- --include-ignored
           cargo test --locked -p nit-tui --lib local_proof_tests -- --include-ignored

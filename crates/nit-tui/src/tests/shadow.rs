@@ -760,8 +760,8 @@ fn proposer_a_and_b_receive_distinct_lens_framings() {
 }
 
 // Swarm parallel's role contract is the strongest part of the prompt —
-// GENOME-AWARE PROPOSAL, RECOMMENDATION COVERAGE, MANDATORY STRUCTURAL
-// SPLITS. Shadow proposers must inherit the same clauses so single-agent
+// GENOME-AWARE PROPOSAL, RECOMMENDATION COVERAGE, conditional structural
+// splits. Shadow proposers must inherit the same clauses so single-agent
 // mode doesn't produce weaker proposals than parallel mode for the same
 // request.
 #[test]
@@ -788,8 +788,9 @@ fn proposer_prompts_include_swarm_role_contract_clauses() {
             "proposer prompt missing RECOMMENDATION COVERAGE clause"
         );
         assert!(
-            d.prompt.contains("MANDATORY STRUCTURAL SPLITS"),
-            "proposer prompt missing MANDATORY STRUCTURAL SPLITS clause"
+            d.prompt
+                .contains("Report only findings supported by the source"),
+            "proposers must give evidence for their recommendations"
         );
     }
 }

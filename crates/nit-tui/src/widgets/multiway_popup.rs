@@ -3,10 +3,10 @@
 //! A toggleable overlay alongside `artifacts_popup` / `gate_monitor_view` that
 //! renders the *whole* best-first search as a depth-indented tree (v1's DAG is a
 //! tree; Phase-4 merges show as multi-parent refs). Each node is one row,
-//! coloured red→green by value with a status glyph, its score/tier, and its turn
+//! identified by a status glyph and its turn
 //! summary; the best/kept path is gold and the frontier pick the engine will
 //! expand next carries a spinner. A header shows mood·k, turns/nodes vs budget,
-//! best score/tier, and the live stop reason.
+//! and the live stop reason.
 //!
 //! This is pure rendering over [`nit_core::MultiwayView`]: the widget owns no
 //! state and reads the live model passed in, so closing and reopening it is
@@ -156,20 +156,12 @@ fn header_lines(header: &MultiwayHeader, theme: &Theme) -> Vec<Line<'static>> {
         Span::styled(header.frontier.to_string(), value),
     ]);
 
-    let best = Style::default()
-        .fg(value_color(header.best_score, theme))
-        .add_modifier(Modifier::BOLD);
     let stop = header
         .stop_reason
         .clone()
         .unwrap_or_else(|| "searching…".to_string());
     let line2 = Line::from(vec![
-        Span::styled("best ", dim),
-        Span::styled(
-            format!("{:.2} {}", header.best_score, header.best_tier.numeral()),
-            best,
-        ),
-        Span::styled("   ", dim),
+        Span::styled("unranked   ", dim),
         Span::styled(
             stop,
             Style::default()
@@ -226,7 +218,6 @@ fn node_line(
     } else {
         (status_glyph(node.status), status_color(node.status, theme))
     };
-    let score_color = node.score.map_or(theme.border, |s| value_color(s, theme));
     let budget = (width as usize)
         .saturating_sub(node.depth as usize * 2 + 28)
         .max(8);
@@ -236,13 +227,7 @@ fn node_line(
         Span::styled(format!("{glyph} "), Style::default().fg(glyph_color)),
         Span::styled(
             format!("{} ", node.short_id),
-            Style::default().fg(score_color),
-        ),
-        Span::styled(
-            score_label(node),
-            Style::default()
-                .fg(score_color)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(glyph_color),
         ),
         Span::styled(
             format!("  {}", first_line(&node.summary, budget)),
@@ -306,14 +291,6 @@ fn collapse_marker(depth: u16, hidden: usize, theme: &Theme) -> Line<'static> {
     ])
 }
 
-fn score_label(node: &MultiwayNodeView) -> String {
-    match (node.score, node.tier) {
-        (Some(score), Some(tier)) => format!("{score:.2} {}", tier.numeral()),
-        (Some(score), None) => format!("{score:.2}"),
-        (None, _) => "·".to_string(),
-    }
-}
-
 /// Status glyphs match the spec in `docs/MULTIWAY.md` (Phase 6b).
 fn status_glyph(status: MultiwayNodeStatus) -> &'static str {
     match status {
@@ -334,39 +311,6 @@ fn status_color(status: MultiwayNodeStatus, theme: &Theme) -> Color {
         MultiwayNodeStatus::GateFailed => theme.error,
         MultiwayNodeStatus::Solution => theme.accent,
         MultiwayNodeStatus::Dominated => theme.border,
-    }
-}
-
-/// Map a value in `0.0..=1.0` to a red→amber→green ramp through the theme's
-/// error/warning/success colours, so the gradient tracks the operator's palette.
-fn value_color(score: f32, theme: &Theme) -> Color {
-    let s = score.clamp(0.0, 1.0);
-    if s < 0.5 {
-        lerp_color(theme.error, theme.warning, s * 2.0)
-    } else {
-        lerp_color(theme.warning, theme.success, (s - 0.5) * 2.0)
-    }
-}
-
-fn lerp_color(a: Color, b: Color, t: f32) -> Color {
-    let (ar, ag, ab) = rgb(a);
-    let (br, bg, bb) = rgb(b);
-    Color::Rgb(
-        lerp_channel(ar, br, t),
-        lerp_channel(ag, bg, t),
-        lerp_channel(ab, bb, t),
-    )
-}
-
-fn lerp_channel(a: u8, b: u8, t: f32) -> u8 {
-    let t = t.clamp(0.0, 1.0);
-    (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8
-}
-
-fn rgb(color: Color) -> (u8, u8, u8) {
-    match color {
-        Color::Rgb(r, g, b) => (r, g, b),
-        _ => (200, 200, 200),
     }
 }
 

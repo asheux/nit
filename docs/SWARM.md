@@ -16,12 +16,12 @@ Nit checks the prompt locally before sending it. An English request starting wit
 
 - Nit uses the selected model and clones of that model. It normally selects three to six agents including the planner, capped by the runner's parallel turn limit and available file descriptors. The planner can assign several tasks to each agent, so a mission can cost more turns than its team size.
 - The team can investigate alternatives concurrently. One integrator owns edits. Use `@swarm 4 template=parallel` followed by your request to allow multiple writers with separate file scopes.
-- Questions and smaller requests keep the existing chat, [shadow](SHADOWS.md) or [intake](INTAKE.md) behavior. Existing mission follow-ups, busy agents and multipane chats keep their own routing. The classifier is a heuristic and can miss or misread a request.
+- Questions and smaller requests keep the existing chat, [shadow](SHADOWS.md) or [intake](INTAKE.md) behavior. Existing direct provider conversations, mission follow-ups, busy agents and multipane chats keep their own routing. The classifier is a heuristic and can miss or misread a request.
 - To bypass automatic routing for one fresh turn, use `@queue MESSAGE`. To turn off task-based team selection for the session, run `NIT_AUTO_SWARM=0 nit .`. Explicit commands and roster choices still apply.
 
 **Automatically selected teams skip command gates and Nit's background Cargo check**, including on their follow-ups. Workers retain their usual provider permissions for assigned work. Review the commands in a project before using an explicit swarm to run them.
 
-When you launch Nit with `--require-proof HARNESS --proof-source FILE`, even a small implementation request can start a **lab** mission with two or three agents. The local proof gate applies to swarm missions, including automatically selected ones. A plain chat is outside that gate. If coverage matters, use an explicit `@swarm` and check the reported proof result for the expected files and properties.
+When you launch Nit with `--require-proof HARNESS --proof-source FILE`, even a small implementation request can start a **lab** mission with two or three agents. The local proof gate applies to swarm missions, including automatically selected ones. A plain chat is outside that gate. An existing direct conversation keeps its context. With a proof configured, the Multiway roster default cannot intercept the request and an explicit Multiway search retains the draft with an explanation. If coverage matters, use an explicit `@swarm` and check the reported proof result for the expected files and properties.
 
 Open **Agent Ops → DAG** to see task IDs, owners, dependencies and blocked work. **Agent Chat** shows active and queued turns. After completion, open **Agent Ops → Artifacts** for the selected mission and inspect the diff, task outputs and verification report.
 
@@ -101,7 +101,7 @@ To select a bundle, add the following to `.nit/config.toml`.
 default = "rust-ci"
 ```
 
-Other values are `auto`, `node-ci`, `python-ci`, `go-ci`, `genome` and `none`. Selecting `genome` explicitly requires local genome evidence even when optional background checks are disabled. Custom gates take precedence and replace the built-in list.
+Other values are `auto`, `node-ci`, `python-ci`, `go-ci` and `none`. Custom gates take precedence over built-ins. The former `genome` gate is retired. Replace an explicit selection with a reviewed command or supported bundle. Nit rejects the old selection to avoid silently dropping a required check.
 
 ```toml
 [[swarm.gates.custom]]
@@ -112,9 +112,9 @@ scoped_command = "cargo test {cargo_packages}"
 
 When the prompt identifies paths under `crates/<pkg>/`, a scoped Rust gate can restrict the check to those packages. `{cargo_packages}` expands to Cargo's `-p <pkg>` arguments. `{packages}` expands to package names. A root-level or otherwise unmapped scope uses the full command. A scoped pass covers only those packages.
 
-During a swarm, file conflicts, coordination warnings, genome measurements and background compiler diagnostics remain available for inspection. They cannot independently start another writing turn. The swarm scheduler controls repair tasks, including retries during verification.
+During a swarm, file conflicts, coordination warnings, source observations and background compiler diagnostics remain available for inspection. They cannot independently start another writing turn. The swarm scheduler controls repair tasks, including retries during verification.
 
-The optional `genome-quality` check reports structural and simulation-derived metrics for touched files. Its thresholds can flag a file for closer inspection. They do not establish functional correctness or performance. Inspect the source change and the tests or benchmarks that exercise it. [Code encoders and scores](SEEDS.md)
+[Source review](QUALITY.md) shows functions, branches and substitutions worth checking. Nit no longer runs simulations, ranks work by tiers or initiates rewrites based on a score.
 
 ## Find the evidence
 

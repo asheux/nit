@@ -148,10 +148,8 @@ const LAB_DEFAULT_LENSES: &[&str] = &[
     "LENS C (incremental/staged): prefer a multi-step plan that converts \
      the current shape into the target shape through atomic, reversible \
      steps. Optimise for safety and roll-back at each step.",
-    "LENS D (performance/genome-first): target the files the GENOME \
-     LANDSCAPE flags as lowest-tier or highest-leverage. Accept more \
-     invasive changes when they unlock a tier jump or eliminate parsimony \
-     bloat.",
+    "LENS D (performance): identify hot paths and unnecessary work. Propose \
+     a focused benchmark to check the expected improvement.",
     "LENS E (safety/invariants): prioritise invariants, error handling, \
      edge cases the tests don't cover. Be defensive about assumptions; \
      flag anything the current tests don't exercise.",

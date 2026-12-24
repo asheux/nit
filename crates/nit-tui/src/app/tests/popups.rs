@@ -588,7 +588,6 @@ fn swarm_artifacts_popup_follows_final_report() {
         "[[swarm.gates.custom]]\nname = 'tests'\ncommand = 'cargo test'\n",
     )
     .unwrap();
-    state.settings.genome.genome_gate_enabled = true;
     state.agents.messages.clear();
     state.agents.missions.clear();
     state.agents.agents.clear();
@@ -664,9 +663,8 @@ fn swarm_artifacts_popup_follows_final_report() {
         }) if mid == &mission_id && task_id == "t1"
     ));
 
-    // The event loop dispatches the verifier only after the advisory
-    // genome worker returns. A premature completion must have no effect.
-    assert!(clone_outcome.dispatches.is_empty());
+    assert_eq!(clone_outcome.dispatches.len(), 1);
+    assert_eq!(clone_outcome.dispatches[0].agent_id, clone_id);
     let verify_event = AgentBusEvent::TurnCompleted {
         agent_id: clone_id.clone(),
         mission_id: Some(mission_id.clone()),
@@ -674,21 +672,6 @@ fn swarm_artifacts_popup_follows_final_report() {
         token_count: None,
         message: r#"{"overall_ok":true,"gates":[{"name":"tests","command":"cargo test","ok":true,"status":"pass"}]}"#.into(),
     };
-    assert!(swarm
-        .handle_event_outcome(&mut state, &verify_event)
-        .dispatches
-        .is_empty());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let turns = swarm.poll_genome_gates(&mut state);
-        if !turns.is_empty() {
-            assert_eq!(turns.len(), 1);
-            assert_eq!(turns[0].agent_id, clone_id);
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
     verify_event.apply(&mut state);
     let verify_outcome = swarm.handle_event_outcome(&mut state, &verify_event);
     assert_eq!(verify_outcome.dispatches.len(), 1);

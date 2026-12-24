@@ -48,13 +48,15 @@ pub use buffer::{
     LineDiffStatus, JUMPLIST_CAPACITY,
 };
 pub use config::{
-    AgentGenomeConfig, EditorConfig, GenomeGateConfig, GolConfig, GolRuleConfig, GolRulesConfig,
-    GolSearchConfig, GolSearchIntensity, GolSeedSource, GolSnapshotsConfig, GolUserRule,
-    HighlightConfig, HighlightEngine, Settings, SnapshotPrunePolicy,
+    AgentGenomeConfig, EditorConfig, GolConfig, GolRuleConfig, GolRulesConfig, GolSearchConfig,
+    GolSearchIntensity, GolSeedSource, GolSnapshotsConfig, GolUserRule, HighlightConfig,
+    HighlightEngine, Settings, SnapshotPrunePolicy,
 };
 pub use cursor::Cursor;
+#[cfg(any(test, feature = "genome-study"))]
+pub use genome_report::compute_genome_report;
 pub use genome_report::{
-    compute_genome_diff, compute_genome_report, format_genome_diff, format_genome_report,
+    compute_genome_diff, compute_source_report, format_genome_diff, format_genome_report,
     EncoderDiff, EncoderScore, GenomeDiff, GenomeRecommendation, GenomeReport, GenomeTier,
     GrowthClass, ParsimonyInfo, RecommendationSeverity, GENOME_AGENT_INSTRUCTIONS,
 };
@@ -88,14 +90,14 @@ pub use state::{
     AgentDiagnosticEvent, AgentLane, AgentLaneKind, AgentMessage, AgentOpsTab, AgentStatus,
     AgentTurnState, AgentsState, AppState, ClaimRetryRequest, DirEntryModel, DirSearchState,
     EvidenceItem, FileTreeKind, FileTreeRow, FileTreeState, GateMonitorSubView, GenomeEvalBatch,
-    GenomeShadowEval, GlobalArchiveEntry, GlobalArchiveSourceKind, GolRenderMode, Intervention,
-    JobState, LogBuffer, McpConnectionState, McpStatus, Metrics, MissionPhase, MissionRecord,
-    MultipaneState, MultiwayHeader, MultiwayNodeStatus, MultiwayNodeView, MultiwaySearchMood,
-    MultiwaySource, MultiwayView, PaneSelection, PaneSession, PatchProposal, PatchStatus,
-    PendingIntake, PendingMultiway, QueuedClaudeTurn, QueuedCodexTurn, RosterTreeBranch,
-    RosterTreeSelection, SavedRunHistoryFilter, SavedRunHistoryPendingAction, SubstrateOverlayTab,
-    SyntaxDebugInfo, TerminalPopupState, TerminalSelectRegion, UiSelection, UiSelectionPane,
-    VisualizerMode, VisualizerRuleEntry, VisualizerState, YankKind, CONSOLE_SCROLL_BOTTOM,
+    GlobalArchiveEntry, GlobalArchiveSourceKind, GolRenderMode, Intervention, JobState, LogBuffer,
+    McpConnectionState, McpStatus, Metrics, MissionPhase, MissionRecord, MultipaneState,
+    MultiwayHeader, MultiwayNodeStatus, MultiwayNodeView, MultiwaySearchMood, MultiwaySource,
+    MultiwayView, PaneSelection, PaneSession, PatchProposal, PatchStatus, PendingIntake,
+    PendingMultiway, QueuedClaudeTurn, QueuedCodexTurn, RosterTreeBranch, RosterTreeSelection,
+    SavedRunHistoryFilter, SavedRunHistoryPendingAction, SubstrateOverlayTab, SyntaxDebugInfo,
+    TerminalPopupState, TerminalSelectRegion, UiSelection, UiSelectionPane, VisualizerMode,
+    VisualizerRuleEntry, VisualizerState, YankKind, CONSOLE_SCROLL_BOTTOM,
 };
 pub use state::{SwarmDraftTarget, YankRegister};
 pub use substrate::{

@@ -41,30 +41,12 @@ pub(super) fn handle_turn_started(
         }
     }
 
-    // Genome baseline capture: on a fresh per-agent retry (count == 0), seed
-    // any missing baselines from current reports. Never overwrite existing
-    // baselines — in parallel mode a sibling agent's in-flight retry may
-    // still be comparing against the original snapshot for that file.
-    let fresh_turn = state
-        .genome_retry_counts
-        .get(agent_id)
-        .copied()
-        .unwrap_or(0)
-        == 0;
-    if fresh_turn {
-        for (file_path, cached_report) in state.genome_reports.iter() {
-            state
-                .genome_baselines
-                .entry(file_path.clone())
-                .or_insert_with(|| cached_report.clone());
-        }
-    }
+    state.genome_eval_batches.remove(agent_id);
     state
         .genome_turn_modified
         .entry(agent_id.to_string())
         .or_default()
         .clear();
-    state.genome_shadow_evals.clear();
     state.genome_turn_active.insert(agent_id.to_string());
 }
 

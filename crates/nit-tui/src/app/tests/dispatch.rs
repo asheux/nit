@@ -98,7 +98,7 @@ fn swarm_conflicts_and_interventions_warn_without_dispatching_writers() {
 }
 
 #[test]
-fn late_swarm_genome_measurements_do_not_launch_a_new_writer() {
+fn late_swarm_source_reports_update_cache_without_queuing_writes() {
     let mut state = state_for_test_in_workspace("swarm-genome-late");
     let mut lane = fresh_lane("worker", nit_core::AgentLaneKind::Codex);
     lane.current_mission = Some("mis-001".into());
@@ -106,17 +106,10 @@ fn late_swarm_genome_measurements_do_not_launch_a_new_writer() {
     state.agents.missions.push(verifying_swarm());
     state.settings.genome.genome_context_enabled = true;
     let path = state.workspace_root.join("parser.rs");
-    fs::write(&path, "fn main() {}").unwrap();
-    state.genome_baselines.insert(
-        path.clone(),
-        seeded_genome_report(path.clone(), nit_core::GenomeTier::Replicator),
-    );
+    fs::write(&path, "fn parse() {}\n".repeat(60)).unwrap();
     state
         .genome_turn_modified
         .insert("worker".into(), [path.clone()].into_iter().collect());
-    let mut vitals = VitalsState::default();
-    let (codex, codex_commands) = CodexRunner::test_channel();
-    let (claude, claude_commands) = ClaudeRunner::test_channel();
     let mut scan = crate::workspace_scan::WorkspaceScanRuntime::new();
     let genome = crate::genome_worker::GenomeWorker::new();
     dispatch_turn_genome_evals(&mut state, &genome, "worker", &Some("mis-001".into()));
@@ -128,15 +121,60 @@ fn late_swarm_genome_measurements_do_not_launch_a_new_writer() {
     let deadline = Instant::now() + std::time::Duration::from_secs(10);
     while state.genome_eval_batches.contains_key("worker") {
         assert!(Instant::now() < deadline);
-        drain_genome_results(&mut state, &genome, &mut scan, &mut vitals, &codex, &claude);
+        drain_genome_results(&mut state, &genome, &mut scan);
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     assert!(state.genome_reports.contains_key(&path));
-    assert_eq!(state.genome_quality_deltas["worker"], -1);
+    assert_eq!(state.genome_reports[&path].function_scores.len(), 60);
     assert!(state.last_genome_diff.is_some());
     assert!(state.genome_retry_counts.is_empty());
-    assert!(codex_commands.try_recv().is_err());
-    assert!(claude_commands.try_recv().is_err());
+}
+
+#[test]
+fn agent_context_shows_source_ranges_without_presets_or_other_agents_results() {
+    use crate::codex_runner::CodexCommand;
+
+    let mut state = state_for_test();
+    state
+        .agents
+        .agents
+        .push(fresh_lane("worker", nit_core::AgentLaneKind::Codex));
+    let path = state.workspace_root.join("parser.rs");
+    let text = "fn parse(ok: bool) { if ok { return; } }";
+    let report = nit_core::genome_report::compute_source_report(text, &path);
+    assert!(!report.has_measurements());
+    state.genome_reports.insert(path.clone(), report);
+    state
+        .genome_turn_modified
+        .insert("worker".into(), [path].into_iter().collect());
+    state.last_genome_diff = Some("unrelated.rs boosted to tier V".into());
+    let mut vitals = VitalsState::default();
+    let (codex, rx) = CodexRunner::test_channel();
+    super::super::dispatch::dispatch_agent_prompt(
+        &mut state,
+        &mut vitals,
+        Some(&codex),
+        None,
+        "worker".into(),
+        None,
+        "Check parser".into(),
+    );
+    let CodexCommand::RunTurn { prompt, .. } = rx.try_recv().unwrap() else {
+        panic!("expected a turn");
+    };
+    assert!(prompt.contains("parser.rs"));
+    assert!(prompt.contains("lines 1-1: 2 control-flow nodes, nesting-weighted count 3"));
+    assert!(!prompt.to_ascii_lowercase().contains("simulation"));
+    assert!(prompt.contains("[/genome context]\n\nCheck parser"));
+    for stale in [
+        "1.00",
+        "tier III",
+        "unrelated.rs",
+        "weakest encoder",
+        "IMPROVED",
+    ] {
+        assert!(!prompt.contains(stale), "{prompt}");
+    }
 }
 
 #[test]

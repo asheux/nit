@@ -142,3 +142,12 @@ fn duplicate_fields_cannot_mask_missing_coverage() {
         assert!(coverage(duplicate.as_bytes(), &report).is_err(), "{key}");
     }
 }
+
+#[test]
+fn only_numeric_release_versions_are_accepted() {
+    for version in ["CBMC 6.preview", "CBMC 6.11.pre", "CBMC 6.11.0beta"] {
+        let mut input = proof();
+        input[0]["program"] = json!(version);
+        assert!(results(0, &encode(&input), &mut report()).is_err());
+    }
+}

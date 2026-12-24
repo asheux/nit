@@ -6,7 +6,37 @@
 
 use std::path::Path;
 
-use crate::genome_report::compute_genome_report_fast;
+use crate::genome_report::{analyze_function_scores, compute_genome_report_fast};
+
+#[test]
+fn source_analysis_distinguishes_missing_grammar_parse_error_and_no_functions() {
+    assert_eq!(
+        analyze_function_scores("hello", Path::new("unknown.txt")).unwrap_err(),
+        "unsupported language"
+    );
+    let path = Path::new("declarations.rs");
+    assert_eq!(
+        analyze_function_scores("fn broken(", path).unwrap_err(),
+        "syntax error"
+    );
+    assert!(analyze_function_scores("struct S;", path)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn source_analysis_matches_editor_metrics_for_valid_functions() {
+    let code = "fn f(x: bool) { if x { while x {} } }";
+    let path = Path::new("nested.rs");
+    let scores = analyze_function_scores(code, path).unwrap();
+    assert_eq!(scores.len(), 1);
+    assert_eq!(scores[0].cyclomatic, 2);
+    assert_eq!(scores[0].cognitive, 3);
+    let report = compute_genome_report_fast(code, path);
+    assert!(!report.has_measurements());
+    assert_eq!(scores[0].node_count, report.function_scores[0].node_count);
+    assert_eq!(scores[0].cognitive, report.function_scores[0].cognitive);
+}
 
 #[test]
 fn flat_function_records_low_cognitive_complexity() {
@@ -104,4 +134,15 @@ fn hard(items: &[i32]) -> i32 {
 fn empty_file_yields_no_function_scores() {
     let report = compute_genome_report_fast("", Path::new("empty.rs"));
     assert!(report.function_scores.is_empty());
+}
+
+#[test]
+fn python_lambda_keyword_does_not_count_as_a_second_function() {
+    let scores = crate::genome_report::analyze_function_scores(
+        "f = lambda x: x\n",
+        std::path::Path::new("a.py"),
+    )
+    .unwrap();
+    assert_eq!(scores.len(), 1);
+    assert_eq!(scores[0].kind, "lambda");
 }

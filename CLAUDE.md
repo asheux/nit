@@ -31,12 +31,12 @@ just run -- <args>  # cargo run -- <args>
 ## Key source files
 
 - `crates/nit-tui/src/app/mod.rs`: main event loop, input handling, key dispatch.
-- `crates/nit-tui/src/app/genome_retry.rs`: genome retry prompt and `GENOME_RETRY_LIMIT = 3`. There is no file-size gate on retries; the encoder's under-20-significant-lines auto-pass and the parsimony detector cover trivial files.
+- `crates/nit-tui/src/app/source_review.rs` reports source observations. Claim and arbiter corrections share a budget. Source analysis cannot trigger a rewrite.
 - `crates/nit-tui/src/app/dispatch.rs`: agent prompt dispatch (Codex and Claude routing, queues).
 - `crates/nit-tui/src/app/chat_input.rs`: chat command parsing (`@all`, `@swarm`, `@shadow`, `@multiway`, `@new`, `@queue`, `/abort`).
 - `crates/nit-core/src/agent_bus/`: `AgentBusEvent` and how events apply to state.
 - `crates/nit-core/src/state/`: `AppState`, `AgentsState`, `AgentLane`, `MissionRecord`, queue types, `AgentOpsTab` (8 UI tabs plus one internal `Patch` tab).
-- `crates/nit-core/src/genome_report/`: genome tier scoring, parsimony detector, soft-bottleneck lift.
+- `crates/nit-core/src/genome_report/` contains the syntax analysis used by the editor and `nit quality`. The historical simulation comparison requires the research feature `genome-study`.
 - `crates/nit-core/src/languages.rs`: the `LANGUAGES` table (extensions, filenames, shebangs, injection aliases, `is_code`). Used by `nit-syntax` detection, the file watcher, the swarm scope walk, and the seed encoders. To add a language: append a `LanguageInfo` here, add the grammar dep and arm in `nit-syntax/src/language/grammars.rs`, and add a `SeedLanguage::ts_language` arm in `nit-core/src/seed/encoders/lang.rs` if the encoders should score it.
 - `crates/nit-tui/src/swarm/`: swarm orchestrator (DAG planning and execution, gate bundles `rust-ci` / `node-ci` / `python-ci` / `go-ci`, custom gates, validator, repair, budgets).
 - `crates/nit-tui/src/shadow.rs`: shadow pipeline (`propose-a` / `propose-b`, then `judge`, then `review`, then the main agent).
@@ -76,7 +76,7 @@ the quick version; keep the two in sync.
 | `NIT_STRICT_CHECKLIST` | unset | `1` makes a missed checklist file on an integrate turn emit a Warning signal and re-dispatch, instead of an Info diag. |
 | `NIT_NO_COMPILE_GATE` | unset | Skips the `cargo check` nit runs on each crate an integrator touched (`app/compile_gate.rs`). |
 | `NIT_MULTIWAY` | `0` | `1` enables the multiway engine, `@multiway`, `mode=multiway`, the graph view, and the roster controls. Read once in `MultiwayRuntime::from_env`. Claude-only, single-pane. See `docs/MULTIWAY.md`. |
-| `NIT_MULTIWAY_GATES` | unset | Unset: auto-detect the gate bundle per worktree. Set: `;`-separated commands that replace it (argv-split, no shell, all must pass). Empty: no gates, genome-only. |
+| `NIT_MULTIWAY_GATES` | unset | Unset: auto-detect the gate bundle per worktree. Set: `;`-separated commands that replace it (argv-split, no shell, all must pass). An empty value disables command gates. |
 | `NIT_MCP_TURN_TIMEOUT_SECS` | none | Hard timeout for a Codex MCP turn. `0` or unset means no limit. |
 | `NIT_MCP_TURN_IDLE_TIMEOUT_SECS` | disabled | Idle timeout for a Codex MCP turn, for example `600`. |
 | `NIT_AUTO_SWARM` | enabled | Set to `0`, `false`, `no` or `off` to disable task-based team selection in single-pane chat. Explicit commands and roster choices still apply. |

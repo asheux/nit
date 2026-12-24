@@ -1,4 +1,3 @@
-use nit_core::GenomeTier;
 use nit_multiway::policy::{frontier_admission, is_solution, Budget, Mood, SearchPolicy};
 use nit_multiway::Value;
 
@@ -53,22 +52,22 @@ fn frontier_admission_scales_width_to_mood() {
 }
 
 #[test]
-fn only_ungated_top_tier_nodes_are_solutions() {
+fn only_ungated_explicit_goals_are_solutions() {
     let solved = Value {
         gated: false,
         score: 0.9,
-        tier: GenomeTier::Replicator,
+        terminal: true,
     };
     assert!(is_solution(&solved));
 
-    // A gate failure disqualifies a node even at the top tier...
+    // A gate failure disqualifies a node even with an explicit goal...
     assert!(!is_solution(&Value {
         gated: true,
         ..solved
     }));
-    // ...and anything below Replicator runs to budget instead of stopping early.
+    // ...and anything without an explicit goal runs to budget instead of stopping early.
     assert!(!is_solution(&Value {
-        tier: GenomeTier::Methuselah,
+        terminal: false,
         ..solved
     }));
 }

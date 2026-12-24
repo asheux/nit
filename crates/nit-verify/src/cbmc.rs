@@ -160,7 +160,17 @@ fn expected_coverage_warning(text: &str) -> bool {
 fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
     let evidence = parse(data, false)?;
     let version = evidence.program.context("missing CBMC version")?;
-    ensure!(version.starts_with("CBMC 6."), "expected CBMC 6.x");
+    // Official builds append a parenthesized revision to the numeric version.
+    let release = version
+        .strip_prefix("CBMC 6.")
+        .and_then(|s| s.split_whitespace().next());
+    let numeric = |part: &str| part.parse::<u32>().is_ok_and(|n| n.to_string() == part);
+    ensure!(
+        release
+            .and_then(|s| s.split_once('.'))
+            .is_some_and(|(minor, patch)| numeric(minor) && numeric(patch)),
+        "expected CBMC 6.x.y"
+    );
     report.checker = version;
     let status = evidence.status.context("missing CBMC status")?;
     let props = evidence.properties.context("missing CBMC result")?;

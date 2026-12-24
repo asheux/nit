@@ -21,7 +21,6 @@ fn worker_result_tags_workspace_scan_true() {
     loop {
         if let Ok(result) = worker.rx.try_recv() {
             assert!(result.workspace_scan);
-            assert!(!result.shadow);
             assert!(!result.save_eval);
             assert_eq!(result.path, file);
             assert!(result.report.is_some());

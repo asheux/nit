@@ -4,7 +4,6 @@
 //! ([`is_solution`]), and — once Phase 4 merging is enabled — which sibling pair to
 //! recombine ([`merge_candidates`]).
 
-use nit_core::GenomeTier;
 use serde::{Deserialize, Serialize};
 
 use crate::node::NodeId;
@@ -71,11 +70,9 @@ pub fn frontier_admission(mood: Mood, viable: usize) -> usize {
     admit.max(1)
 }
 
-/// Whether a node is an accepted terminal that ends the search early. v1 has no
-/// configurable goal — run-to-budget is the norm — so only an un-gated node at the
-/// top genome tier ([`GenomeTier::Replicator`]) short-circuits the loop.
+/// Passing build or test gates alone never establishes task completion.
 pub fn is_solution(value: &Value) -> bool {
-    !value.gated && value.tier >= GenomeTier::Replicator
+    value.is_viable() && value.terminal
 }
 
 /// Pick the two strongest sibling candidates to merge from one expansion's viable

@@ -41,13 +41,9 @@ fn empty_run() -> SwarmRun {
         synthesis_prompt: None,
         gate_output: None,
         gate_report: None,
-        genome_gate_results: None,
-        genome_gate_pending: None,
-        genome_review_pending: None,
         report_status: None,
         report_output: None,
         scope_files: Vec::new(),
-        initial_genome_baselines: HashMap::new(),
         gate_retry_count: 0,
         verifier_retry_budget: crate::swarm::constants::VERIFIER_RETRY_BUDGET_DEFAULT,
         repair_round: 0,
@@ -148,7 +144,7 @@ fn apply_prompt_budget_preserves_file_checklist_under_pressure() {
     assert!(prompt.len() > PROMPT_BUDGET_INTEGRATE);
 
     let task = integrate_task();
-    let _ = apply_prompt_budget(&mut prompt, PROMPT_BUDGET_INTEGRATE, &task, 3);
+    apply_prompt_budget(&mut prompt, PROMPT_BUDGET_INTEGRATE, &task, 3);
 
     assert!(prompt.contains("## FILE CHECKLIST"));
     for path in &checklist {
@@ -163,7 +159,7 @@ fn apply_prompt_budget_preserves_file_checklist_under_pressure() {
 }
 
 #[test]
-fn apply_prompt_budget_three_stage_order() {
+fn apply_prompt_budget_truncates_before_dropping_payloads() {
     let checklist: Vec<String> = (0..5).map(|i| format!("file_{i}.rs")).collect();
     let refs: Vec<&str> = checklist.iter().map(String::as_str).collect();
 
@@ -171,7 +167,7 @@ fn apply_prompt_budget_three_stage_order() {
     let task = integrate_task();
 
     let mut stage1 = starting.clone();
-    let _ = apply_prompt_budget(&mut stage1, 200_000, &task, 3);
+    apply_prompt_budget(&mut stage1, 200_000, &task, 3);
     assert!(
         stage1.contains("truncated under prompt budget"),
         "Stage 1 should leave per-dep truncation markers"
@@ -182,7 +178,7 @@ fn apply_prompt_budget_three_stage_order() {
     );
 
     let mut stage2 = starting.clone();
-    let _ = apply_prompt_budget(&mut stage2, 60_000, &task, 3);
+    apply_prompt_budget(&mut stage2, 60_000, &task, 3);
     assert!(
         stage2.contains("Dropped propose dep payload"),
         "Stage 2 should replace proposer payloads with a breadcrumb when Stage 1 alone is insufficient"
@@ -212,8 +208,7 @@ fn nit_prompt_tiers_zero_is_byte_identical() {
     let task = integrate_task();
     let original = integrate_prompt_with_checklist(&["a.rs", "b.rs"], 100_000);
     let mut prompt = original.clone();
-    let diag = apply_prompt_budget(&mut prompt, budget, &task, 0);
-    assert!(diag.is_none());
+    apply_prompt_budget(&mut prompt, budget, &task, 0);
     assert_eq!(
         prompt, original,
         "apply_prompt_budget must be a no-op when budget == usize::MAX"

@@ -1,6 +1,6 @@
 //! Code-file predicates + adaptive concurrency cap for the workspace
 //! genome scan. Kept out of `runtime` so other modules (file-watcher,
-//! genome-retry) can pull in `is_code_file` without dragging the runtime
+//! source review) can pull in `is_code_file` without dragging the runtime
 //! along.
 
 use std::path::Path;
@@ -25,7 +25,7 @@ pub fn workspace_scan_max_in_flight() -> usize {
 }
 
 /// True when the file's central-table entry has `is_code = true` — a
-/// programming-language source worth scoring with the genome encoders.
+/// programming-language source eligible for source analysis.
 /// Narrower than the file-watcher's `is_trackable_source` (which also
 /// keeps markdown / json / toml for buffer-reload hooks) because
 /// evaluating data files against the GoL simulation produces no signal.

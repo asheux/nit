@@ -2,7 +2,7 @@
 //!
 //! Walks one or more root directories, samples source files per language,
 //! runs the REAL `nit_core::compute_genome_report` on each (Conway B3/S23,
-//! MAX_GENERATIONS=3000, the production path), and writes one JSON Lines
+//! MAX_GENERATIONS=3000, historical study), and writes one JSON Lines
 //! record per file: the full `GenomeReport` (per-encoder generations
 //! survived, density, components, peak population, cycle period, growth
 //! class, tier, cross-encoder consistency, parsimony block, function
@@ -13,7 +13,7 @@
 //! metrics that feed the encoders, or does it merely re-encode them?
 //!
 //! Usage:
-//!   cargo run -p nit-core --release --example genome_corpus -- \
+//!   cargo run -p nit-core --release --features genome-study --example genome_corpus -- \
 //!       <out.jsonl> <root1> [root2 ...]
 //!
 //! Env knobs:
@@ -218,7 +218,7 @@ fn main() {
     }
 
     eprintln!(
-        "genome_corpus: {} files, {} threads, gens=3000 (production)",
+        "genome_corpus: {} files, {} threads, gens=3000 (historical study)",
         files.len(),
         threads
     );

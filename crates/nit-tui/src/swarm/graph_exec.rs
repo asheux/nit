@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use nit_core::AppState;
 
-use super::budgets::{apply_prompt_budget, stage3_diag_message};
+use super::budgets::apply_prompt_budget;
 use super::{
     dependency_payload_text, dependency_payload_text_full, find_swarm_cycle_path,
     merge_task_artifacts, normalize_role_label, parse_task_artifacts, partition_files_for_shard,
@@ -731,15 +731,9 @@ pub(super) fn build_task_prompt(
     prompt
 }
 
-// Single chokepoint for the three-stage truncation: halve per-dep payloads
-// → drop proposer (then judge) payloads → shrink the GENOME LANDSCAPE block.
-// Invariants intentionally NEVER dropped: FILE CHECKLIST, role contract,
-// operator request, SIGN-OFF sentinel. Hooked here so retry continuations,
-// `reactivate_for_followup` re-plans, and genome-retry re-dispatches all
-// pass through the same enforcement point. Stage 3 only fires when the
-// landscape has already been appended (e.g. genome-retry paths); the
-// dispatch-time landscape augmentation runs after this hook and is
-// independently bounded by `build_propose_genome_landscape`.
+// Shorten dependency output while preserving checklists, role contracts,
+// operator requests and the sign-off sentinel. The bounded source context
+// is appended separately at dispatch.
 fn enforce_prompt_budget(run: &SwarmRun, task: &SwarmTask, prompt: &mut String) {
     let role = task.role.as_deref();
     let budget =
@@ -749,11 +743,7 @@ fn enforce_prompt_budget(run: &SwarmRun, task: &SwarmTask, prompt: &mut String) 
         return;
     }
     let effective_dep_count = effective_dep_count_for_payload(run, task);
-    if let Some(diag) = apply_prompt_budget(prompt, budget, task, effective_dep_count) {
-        if let Some(msg) = stage3_diag_message(&diag) {
-            tracing::warn!(mission_id = %run.mission_id, task_id = %task.id, "{msg}");
-        }
-    }
+    apply_prompt_budget(prompt, budget, task, effective_dep_count);
 }
 
 pub(super) fn effective_dep_count_for_payload(run: &SwarmRun, task: &SwarmTask) -> usize {

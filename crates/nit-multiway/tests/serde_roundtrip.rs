@@ -9,7 +9,6 @@
 
 mod common;
 
-use nit_core::GenomeTier;
 use nit_multiway::graph::Graph;
 use nit_multiway::node::NodeStatus;
 use nit_multiway::policy::{Budget, Mood, SearchPolicy};
@@ -27,15 +26,15 @@ fn a_searched_dag_round_trips_byte_for_byte_through_save_and_load() {
     let op = ScratchDir::new("serde_op");
     let wt = ScratchDir::new("serde_wt");
 
-    // Root forks a viable `hi` and a gated `bad`; `hi` forks the `win` Replicator
+    // Root forks a viable `hi` and a gated `bad`; `hi` forks the `win` goal
     // (accepted as the solution) and a lower `low` (left Open on the frontier). The
     // result exercises Expanded, Open, GateFailed and Solution nodes plus Fork edges.
     let children: &[(&str, &[&str])] = &[("", &["hi", "bad"]), ("hi", &["win", "low"])];
-    let valuer = FakeValuer::new(viable(0.0, GenomeTier::StillLife))
-        .with_label("hi", viable(0.80, GenomeTier::Methuselah))
+    let valuer = FakeValuer::new(viable(0.0, false))
+        .with_label("hi", viable(0.80, false))
         .with_label("bad", gated())
-        .with_label("win", viable(0.95, GenomeTier::Replicator))
-        .with_label("low", viable(0.30, GenomeTier::Spaceship));
+        .with_label("win", viable(0.95, true))
+        .with_label("low", viable(0.30, false));
 
     let mut engine = build_engine(&op, &wt, "serde", children, valuer);
     let policy = SearchPolicy {
@@ -73,13 +72,13 @@ fn a_searched_dag_round_trips_byte_for_byte_through_save_and_load() {
     assert_eq!(loaded.len(), engine.graph.len());
 
     // Populated `Some(Value)` survives the trip — the gap `tests/graph.rs` leaves,
-    // asserted here on real search output: the accepted Replicator comes back whole.
+    // asserted here on real search output: the accepted goal comes back whole.
     let win = loaded
         .node(&outcome.best.expect("best node"))
         .expect("solution node present");
     assert_eq!(win.status, NodeStatus::Solution);
     let value = win.value.expect("solution node is valued");
-    assert_eq!(value.tier, GenomeTier::Replicator);
+    assert!(value.terminal);
     assert!(!value.gated);
     // And a gate-failed node persisted too, so every status the loop emits round-trips.
     assert!(loaded

@@ -19,7 +19,7 @@ Rank every proposal on all six axes. When proposals agree, identify a risk they 
 
 ## LANDSCAPE-AWARE JUDGING
 
-When GENOME LANDSCAPE or THRESHOLDS BREACHED is present, cite its measurements. Prioritize justified improvements to large, low-tier, low-density or parsimony-capped files. Explain when a proposed change neglects a higher-leverage problem. Consult `genome-encoders` for the four encodings and their limits. The role favors functions with complexity at or below 8, varied token roles and at least five structural components where they fit the code.
+Use the GENOME LANDSCAPE to prioritize inspection of changed code. Prefer proposals with concrete behavioral evidence and clear tests. A metric change alone cannot justify a refactor. Consult `genome-encoders` for interpretation.
 
 ## FILES ARRAY = SCOPE HINT
 

@@ -144,7 +144,8 @@ impl Export {
             patch.is_some_and(|p| *version == format!("0.69.{p}"))
                 && self.schema_version == "0.1.0"
                 && self.run_state == "COMPLETE"
-                && self.outcome.kind == "COMPLETED",
+                && self.outcome.kind == "COMPLETED"
+                && self.outcome.verdict.is_none(),
             "incomplete or unsupported Kani report (expected 0.69.x)"
         );
         let options = &self.configuration.checks;
@@ -403,6 +404,9 @@ mod tests {
         let input = evidence();
         assert_eq!(parse(0, &input.to_string()).unwrap(), Verdict::Verified);
         assert!(parse(1, &input.to_string()).is_err());
+        let mut conflicting = input.clone();
+        conflicting["outcome"]["verdict"] = json!("FAILURE");
+        assert!(parse(0, &conflicting.to_string()).is_err());
         let duplicate = input.to_string().replace(
             r#""checks_total":1"#,
             r#""checks_total":2,"checks_total":1"#,

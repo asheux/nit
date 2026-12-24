@@ -1,18 +1,15 @@
-use std::sync::mpsc;
-
 use nit_core::{AgentMessage, AppState, MissionPhase, MissionRecord};
 
 use super::types::{FollowupContext, FollowupMessage, FollowupTaskSnapshot};
 use super::{
     assign_clone_roles_for_parallel_coverage, blocked_on, build_planner_prompt,
-    build_verify_prompt, classify_swarm_mission_kind, dashboard_gate_rows,
-    deduplicate_inherited_role_hints, direct_role_hint_for_agent, ensure_size_clones,
-    enumerate_scope_files, explicit_swarm_mission_kind_from_prompt, gate_bundle_label,
-    is_priority_agent, next_mission_id, planner_role_hint_for_agent,
-    push_system_message_to_mission, read_workspace_custom_gates, run_gates_label, stage_label,
-    swarm_mission_title, task_state_dashboard_label, timestamp_label, Gate, GateBundle,
-    SwarmDashboardView, SwarmDispatch, SwarmMissionKind, SwarmPersistenceView, SwarmRun,
-    SwarmRuntime, SwarmSessionConfig, SwarmSize, SwarmStage, SwarmTaskDashboardRow,
+    classify_swarm_mission_kind, dashboard_gate_rows, deduplicate_inherited_role_hints,
+    direct_role_hint_for_agent, ensure_size_clones, enumerate_scope_files,
+    explicit_swarm_mission_kind_from_prompt, gate_bundle_label, is_priority_agent, next_mission_id,
+    planner_role_hint_for_agent, push_system_message_to_mission, read_workspace_custom_gates,
+    run_gates_label, stage_label, swarm_mission_title, task_state_dashboard_label, timestamp_label,
+    Gate, GateBundle, SwarmDashboardView, SwarmDispatch, SwarmMissionKind, SwarmPersistenceView,
+    SwarmRun, SwarmRuntime, SwarmSessionConfig, SwarmSize, SwarmStage, SwarmTaskDashboardRow,
     SwarmTaskPersistenceView, SwarmTaskState, SwarmTemplate, SYSTEM_ALERT_KIND,
 };
 use super::{SwarmCommand, SwarmLaunch};
@@ -32,92 +29,6 @@ impl SwarmRuntime {
         if let Some(run) = self.runs.get_mut(mission_id) {
             run.scope_files = scope;
         }
-    }
-
-    /// Polls pending genome gate evaluations. When a background thread
-    /// finishes, stores the result and returns dispatches that the main
-    /// loop kicks off — without ever blocking.
-    pub fn poll_genome_gates(&mut self, state: &mut AppState) -> Vec<SwarmDispatch> {
-        let mut dispatches = Vec::new();
-        for run in self.runs.values_mut() {
-            let Some(pending) = run.genome_gate_pending.take() else {
-                continue;
-            };
-            run.genome_gate_results = match pending.rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Empty) => {
-                    run.genome_gate_pending = Some(pending);
-                    continue;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => None,
-            };
-            if run.genome_only() {
-                // No project commands. Consume the evidence directly without
-                // giving a verifier a writable session to transcribe it.
-                dispatches.push(super::runtime_events::finish_genome_gate(state, run));
-                continue;
-            }
-            if run.genome_gate_results.is_none() {
-                push_system_message_to_mission(
-                    state,
-                    &run.mission_id,
-                    "Advisory Genome gate evaluation failed.".into(),
-                );
-            }
-            push_system_message_to_mission(
-                state,
-                &run.mission_id,
-                format!(
-                    "Starting VERIFY ({}) on agent {}",
-                    pending.label, pending.verifier
-                ),
-            );
-            dispatches.push(SwarmDispatch {
-                read_only: false,
-                agent_id: pending.verifier,
-                mission_id: run.mission_id.clone(),
-                prompt: build_verify_prompt(state, run),
-                task_role: None,
-            });
-        }
-        dispatches
-    }
-
-    /// Polls pending genome review prompt builds. Empty prompt = nothing
-    /// to evaluate; reviewer is silently skipped. Disconnected channels
-    /// (worker panic / drop) are also skipped silently so the swarm never
-    /// stalls.
-    pub fn poll_genome_reviews(&mut self, state: &mut AppState) -> Vec<SwarmDispatch> {
-        let mut dispatches = Vec::new();
-        for run in self.runs.values_mut() {
-            let Some(pending) = run.genome_review_pending.take() else {
-                continue;
-            };
-            match pending.rx.try_recv() {
-                Ok(prompt) => {
-                    if prompt.is_empty() {
-                        continue;
-                    }
-                    push_system_message_to_mission(
-                        state,
-                        &run.mission_id,
-                        format!("Dispatching genome review to {}", pending.reviewer_id),
-                    );
-                    dispatches.push(SwarmDispatch {
-                        read_only: true,
-                        agent_id: pending.reviewer_id,
-                        mission_id: run.mission_id.clone(),
-                        prompt,
-                        task_role: Some("genome-reviewer".into()),
-                    });
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    run.genome_review_pending = Some(pending);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {}
-            }
-        }
-        dispatches
     }
 
     pub fn is_active_mission(&self, mission_id: &str) -> bool {
@@ -159,22 +70,11 @@ impl SwarmRuntime {
         self.run_for_mission(mission_id).map(stage_label)
     }
 
-    /// Hint describing background work blocking the current stage (e.g.
-    /// `"genome gate"` while the pre-verify evaluation is running). Lets
-    /// the UI explain why `Verifying …` appears to hang with no visible
-    /// agent activity.
+    /// Explain a local proof that is running without a visible agent.
     pub fn swarm_stage_hint(&self, mission_id: &str) -> Option<&'static str> {
-        let run = self.run_for_mission(mission_id)?;
-        if self.proofs_pending.contains_key(mission_id) {
-            return Some("local proof");
-        }
-        if run.genome_gate_pending.is_some() {
-            return Some("genome gate");
-        }
-        if run.genome_review_pending.is_some() {
-            return Some("genome review");
-        }
-        None
+        self.proofs_pending
+            .contains_key(mission_id)
+            .then_some("local proof")
     }
 
     pub fn session_config(&self, mission_id: &str) -> Option<SwarmSessionConfig> {
@@ -291,17 +191,12 @@ impl SwarmRuntime {
         run.synthesis_prompt = None;
         run.gate_output = None;
         run.gate_report = None;
-        run.genome_gate_results = None;
         run.report_status = None;
         run.report_output = None;
         run.gate_retry_count = 0;
         run.repair_round = 0;
         run.last_plan_json = None;
         run.prior_violations.clear();
-        // Re-anchor baselines so the follow-up's genome review and gate
-        // measure deltas from THIS follow-up's work — not cumulative
-        // deltas from the original swarm's starting point.
-        run.initial_genome_baselines = state.genome_reports.clone();
         state.genome_mission_modified.remove(mission_id);
         run.prior_followup_snapshot = Some(prior_snapshot);
         self.runs.insert(mission_id.to_string(), run);
@@ -635,13 +530,9 @@ impl SwarmRuntime {
                 synthesis_prompt: None,
                 gate_output: None,
                 gate_report: None,
-                genome_gate_results: None,
-                genome_gate_pending: None,
-                genome_review_pending: None,
                 report_status: None,
                 report_output: None,
                 scope_files,
-                initial_genome_baselines: state.genome_reports.clone(),
                 gate_retry_count: 0,
                 verifier_retry_budget: super::constants::VERIFIER_RETRY_BUDGET_DEFAULT,
                 repair_round: 0,
@@ -701,10 +592,6 @@ impl SwarmRuntime {
             run.report_output = None;
         }
         crate::app::mark_mission_provenance_dirty(state, mission_id);
-        // A follow-up may reuse this mission ID. Drop the old channels
-        // before parking the run so no stale result can dispatch a turn.
-        run.genome_gate_pending = None;
-        run.genome_review_pending = None;
         let agent_ids: Vec<String> = run.agent_ids.clone();
         run.report_status = Some("ABORTED".into());
         for task in run.tasks.iter_mut() {
@@ -1153,6 +1040,9 @@ fn resolve_gates(spawn_cwd: &std::path::Path) -> Result<GateSetup, String> {
     let custom = read_workspace_custom_gates(config.as_ref())?;
     let default = super::read_workspace_gate_default(config.as_ref())?;
     let gate_selection = GateBundle::detect_with_default(spawn_cwd, default.as_deref());
+    if gate_selection.bundle == Some(GateBundle::Genome) {
+        return Err(super::RETIRED_GENOME_GATE.into());
+    }
     let selection_source = match custom.as_ref() {
         Some(gates) => format!("custom({} gates)|{}", gates.len(), gate_selection.source),
         None => gate_selection.source,

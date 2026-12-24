@@ -1238,14 +1238,7 @@ pub(super) fn run_loop(
             // that changed on disk and route every event through the
             // workspace-scan runtime for genome cache invalidation.
             drain_file_watcher(state, syntax, &file_watcher, &mut workspace_scan);
-            drain_genome_results(
-                state,
-                &genome_worker,
-                &mut workspace_scan,
-                &mut vitals,
-                &codex_runner,
-                &claude_runner,
-            );
+            drain_genome_results(state, &genome_worker, &mut workspace_scan);
             super::compile_gate::drain_compile_results(
                 state,
                 &compile_gate,
@@ -1306,33 +1299,6 @@ pub(super) fn run_loop(
 
             // Auto-compute genome report for the active editor buffer if missing.
             maybe_compute_genome_report(state, &genome_worker);
-
-            // Poll background genome gate evaluations — dispatches the
-            // verifier agent once results arrive (never blocks).
-            for mut dispatch in swarm.poll_genome_gates(state) {
-                augment_dispatch_prompt_with_landscape(state, &swarm, &mut dispatch);
-                dispatch_swarm_prompt(
-                    state,
-                    &mut vitals,
-                    Some(&codex_runner),
-                    Some(&claude_runner),
-                    dispatch,
-                );
-            }
-
-            // Poll background genome review prompt builds — dispatches the
-            // genome reviewer agent once the per-file genome reports finish
-            // computing (never blocks the main loop on the GoL sim).
-            for mut dispatch in swarm.poll_genome_reviews(state) {
-                augment_dispatch_prompt_with_landscape(state, &swarm, &mut dispatch);
-                dispatch_swarm_prompt(
-                    state,
-                    &mut vitals,
-                    Some(&codex_runner),
-                    Some(&claude_runner),
-                    dispatch,
-                );
-            }
 
             let popup_live_cwd = if state.terminal_popup.visible {
                 terminal_popup_session
@@ -1778,11 +1744,7 @@ fn multiway_status_line(event: &crate::multiway::MultiwayEvent) -> String {
             nodes,
             turns,
             frontier,
-            best_score,
-            best_tier,
-        } => format!(
-            "multiway: {nodes} nodes · {turns} turns · frontier {frontier} · best {best_score:.3} ({best_tier:?})"
-        ),
+        } => format!("multiway: {nodes} nodes · {turns} turns · frontier {frontier}"),
         // No node survived its gates (`best` is None): surface the NIT_MULTIWAY_GATES
         // steer instead of the empty-handed node/turn summary.
         crate::multiway::MultiwayEvent::Done(outcome) => {

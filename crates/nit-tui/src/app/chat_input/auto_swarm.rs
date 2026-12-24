@@ -28,7 +28,13 @@ pub(super) fn infer(
     }
 
     let id = chat_recipient(state)?;
-    if is_any_clone_agent_id(id) || is_agent_busy(state, id) || is_agent_family_busy(state, id) {
+    // A new planner cannot see constraints established in a direct session.
+    if state.agents.codex_thread_ids.contains_key(id)
+        || state.agents.claude_session_ids.contains_key(id)
+        || is_any_clone_agent_id(id)
+        || is_agent_busy(state, id)
+        || is_agent_family_busy(state, id)
+    {
         return None;
     }
     let capacity = if state.agents.agents_get(id)?.is_codex() {

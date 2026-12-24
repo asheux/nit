@@ -1,6 +1,6 @@
 # Compare candidate changes in Git worktrees
 
-Multiway is an experimental, single-pane Claude workflow. Use it to try alternative changes to the same task without applying them to your checked-out files. Each candidate runs in a separate Git worktree. Nit checks it with your gates, ranks the surviving candidates and saves a graph of the search.
+Multiway is an experimental, single-pane Claude workflow. Use it to try alternative changes to the same task without applying them to your checked-out files. Each candidate runs in a separate Git worktree. Nit checks candidates against the configured gates and saves a graph of the search.
 
 ## Enable and run
 
@@ -12,7 +12,7 @@ Open a Git workspace with `NIT_MULTIWAY=1 nit --agents claude .`, then enter a r
 
 | Option | Meaning | Default |
 |---|---|---|
-| `mood` | How wide the search stays. `explore` keeps every viable branch, `exploit` follows the current best, `balanced` sits between. | `balanced` |
+| `mood` | How wide the search stays. `explore` keeps every viable branch, `exploit` follows one viable branch, `balanced` sits between. | `balanced` |
 | `k` | How many candidates each expansion forks. Clamped by the effective swarm size. | `3` |
 
 The default search budget is 64 candidate nodes and 32 turns. The broadcast form below uses one expansion.
@@ -35,7 +35,7 @@ Add the `mode=multiway` token to `@shadow`, `@swarm`, `@all`, or an ordinary cha
   `N` maps to `k`. `parallel` and `bulk` map to `explore`, `lab` to
   `balanced`. The mission type selects the task role. nit assigns the run its own archive ID.
 - `@all mode=multiway <task>`: one expansion with `k` equal to the fan-out
-  count, value-ranked.
+  count.
 - A bare chat prompt with the token runs with the default mood and `k`, and the
   prompt is the task.
 
@@ -57,12 +57,11 @@ The popup shows the whole search as a depth-indented tree, one node per row:
 
 | Element | Meaning |
 |---|---|
-| Header | Mood and `k`, turns and nodes against the budget, best score and tier, and the stop reason. |
-| Row colour | The node's value, red to green. |
+| Header | Mood and `k`, turns and nodes against the budget, frontier size, and the stop reason. |
+| Row colour | The node’s search status. |
 | Status glyph | frontier `●`, held `⊙`, expanded `○`, gate-failed `✗`, solution `★`. |
-| Score and tier | The node's value and genome tier. |
 | Turn summary | What the agent tried, with its changed-file count. |
-| Gold path | The best path kept so far. |
+| Gold path | First-parent path to one viable candidate, selected by commit ID. |
 | Next marker | The node the engine will expand next. |
 
 Nodes deeper than six levels collapse into one marker.
@@ -82,34 +81,34 @@ A typed `mode=` or `mood=` token always overrides the roster selection.
 
 ## Choose the checks that candidates must pass
 
-Each candidate receives a structural score from the genome report. Its inputs include simulation generations for different source encodings and their agreement. A failed gate excludes a candidate from further expansion. A high score ranks the candidate within this search. Check behavior, maintainability and performance independently before adopting a change. [Code encoders and scores](SEEDS.md)
+A failed check excludes a candidate from further expansion and from the result. Successful candidates remain unranked. Check behavior, maintainability and performance before adopting a change.
 
-By default nit detects a gate bundle per worktree: `rust-ci`, `node-ci`,
+By default Nit detects a gate bundle once in the original checkout and runs it in each worktree. Supported bundles include `rust-ci`, `node-ci`,
 `python-ci`, or `go-ci`. These are the same bundles used by [swarm verification](SWARM.md#verification-gates).
 `NIT_MULTIWAY_GATES` overrides them:
 
 | Value | Effect |
 |---|---|
-| Unset | Auto-detect the bundle. |
+| Unset | Auto-detect the bundle. If none is available, only the conflict marker check runs. |
 | `;`-separated commands | Those commands replace the bundle. Each is split into argv and run in the worktree with no shell. All must pass. |
-| Empty (`NIT_MULTIWAY_GATES=`) | Skip configured build and test commands. Rank using the structural score. |
+| Empty (`NIT_MULTIWAY_GATES=`) | Skip build and test commands. Only the conflict marker check remains. |
 
-A gate program that cannot be started fails that node instead of aborting the
+The retired `genome` gate is rejected. A gate program that cannot be started fails that node instead of aborting the
 search. When every candidate fails its gates, the result says so and points at
 the override. For a `uv` project that means
 `NIT_MULTIWAY_GATES="uv run pytest -q"`. Nit also checks scanned source files for matching opening and closing Git conflict markers.
 
 ## How candidates are selected
 
-After each expansion, `exploit` follows the highest-ranked viable candidate, `balanced` retains about half, and `explore` retains all viable candidates. If preferred candidates run out, the scheduler can return to a candidate it held in reserve.
+Viable candidates tie. Nit orders them by ascending commit ID for a deterministic choice within a saved graph. A different run can generate different commit IDs. After each expansion, `exploit` follows the first viable child, `balanced` keeps the first half rounded up, and `explore` keeps all viable children. The scheduler can return to other candidates on the frontier.
 
-Balanced and explore can merge the top two viable candidates from one expansion. A clean merge uses `git merge-tree --write-tree`, available with Git 2.38 or newer. If there is a conflict, a Claude judge turn can resolve it in an isolated worktree. Nit checks the merged result before considering it for further work. Exploit follows a single branch.
+Balanced and explore can merge the first two viable candidates from one expansion. A clean merge uses `git merge-tree --write-tree`, available with Git 2.38 or newer. If there is a conflict, a Claude judge turn can resolve it in an isolated worktree. Nit checks the merged result before considering it for further work. Exploit follows a single branch.
 
-Candidate edits and commits stay in temporary worktrees and refs, which Nit cleans up after a run or cancellation. The working checkout is not automatically updated with the top candidate. Early success means a candidate passed the configured gates and reached the Replicator score threshold.
+Candidate edits and commits stay in temporary worktrees and refs, which Nit cleans up after a run or cancellation. Your checkout stays unchanged. Live searches stop when the budget runs out or when the frontier empties.
 
 ## Interpret a result
 
-Read the stop reason, the gate outcomes and the number of turns used. A “solution” met the configured gates and tier threshold. Passing a weak or empty gate set says little about correctness. The search tests candidates sequentially and can stop when it exhausts its budget without finding a viable change. The saved graph records what was tried. In the original repository, use `git show <commit>` with the candidate’s commit ID from that graph to read its patch. To keep a candidate, create a named branch at its commit while the object is still available. Git can eventually prune commits left without a reference.
+Read the stop reason, the gate outcomes and the number of turns used. The highlighted candidate is one option to review. Passing a weak or empty gate set says little about correctness. Older graphs may show a historical solution status. Nit ignores their saved scores and tiers. The saved graph records what was tried. In the original repository, use `git show <commit>` with the candidate’s commit ID from that graph to read its patch. To keep a candidate, create a named branch at its commit while the object is still available. Git can eventually prune commits left without a reference.
 
 To export a saved graph from a source checkout, replace the path with your mission's graph file.
 

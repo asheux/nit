@@ -5,8 +5,7 @@
 //! the runtime assembles — real `GitWorldStore` over a temp git repo, the engine's
 //! best-first loop, atomic DAG persistence, and store-drop teardown — with the one
 //! agent-shaped seam replaced by a scripted backend: `FakeTurnExecutor` for the
-//! turns and `FakeValuer` for the genome+gate verdicts (so a "solution" tier is
-//! reproducible without a real genome run; the live `GenomeValuer` is covered by
+//! turns and `FakeValuer` for scripted verdicts (the live `GateValuer` is covered by
 //! `multiway_valuer.rs`). The Phase 3 run uses the `NoMergeOracle` placeholder; the
 //! Phase 4 case drives the production `JudgeMergeOracle` via `run_merging`, with the
 //! judge turn scripted, so the same offline stack exercises a real adjudicated merge.
@@ -23,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nit_core::{GenomeTier, MultiwayView};
+use nit_core::MultiwayView;
 use nit_multiway::frontier::Frontier;
 use nit_multiway::git_store::GitWorldStore;
 use nit_multiway::graph::Graph;
@@ -38,7 +37,7 @@ use nit_tui::multiway::executor::{JudgeMergeOracle, NoMergeOracle};
 use nit_tui::multiway::runtime::{
     all_gated_hint, resolve_gate_override, select_valuer, ALL_GATED_HINT,
 };
-use nit_tui::multiway::GenomeValuer;
+use nit_tui::multiway::GateValuer;
 
 struct ScratchDir(PathBuf);
 
@@ -164,12 +163,12 @@ fn init_operator_repo(dir: &Path) {
     git_text(dir, &["commit", "-m", "initial"]);
 }
 
-/// The scripted scenario: three speculative edits — a replicator-tier solution, an
+/// The scripted scenario: three speculative edits — a terminal solution, an
 /// edit the gate rejects, and a viable runner-up — paired with the label-keyed
 /// verdicts the valuer returns. Distinct files and labels give each child a distinct
 /// tree (so no two collide on one commit), and the label each turn stamps is the
 /// content the valuer keys on, flowing through the same `value(&Path)` seam the real
-/// genome valuer uses.
+/// gate valuer uses.
 fn scripted_backends() -> (FakeTurnExecutor, FakeValuer) {
     let executor = FakeTurnExecutor::new(vec![
         scripted_edit(
@@ -187,14 +186,14 @@ fn scripted_backends() -> (FakeTurnExecutor, FakeValuer) {
     let valuer = FakeValuer::new(Value {
         gated: false,
         score: 0.30,
-        tier: GenomeTier::Spaceship,
+        terminal: false,
     })
     .with_label(
         "solution",
         Value {
             gated: false,
             score: 0.95,
-            tier: GenomeTier::Replicator,
+            terminal: true,
         },
     )
     .with_label(
@@ -202,7 +201,7 @@ fn scripted_backends() -> (FakeTurnExecutor, FakeValuer) {
         Value {
             gated: true,
             score: 0.50,
-            tier: GenomeTier::Spaceship,
+            terminal: false,
         },
     )
     .with_label(
@@ -210,7 +209,7 @@ fn scripted_backends() -> (FakeTurnExecutor, FakeValuer) {
         Value {
             gated: false,
             score: 0.40,
-            tier: GenomeTier::Methuselah,
+            terminal: false,
         },
     );
     (executor, valuer)
@@ -281,7 +280,7 @@ fn multiway_search_persists_gated_solution_and_leaves_operator_untouched() {
         .and_then(|node| node.value)
         .expect("the solution node is valued");
     assert!(!solution_value.gated);
-    assert!(solution_value.tier >= GenomeTier::Replicator);
+    assert!(solution_value.terminal);
     assert_eq!(outcome.best.as_ref(), Some(&solution_id));
 
     // The gate machinery ran: the rejected edit is in the DAG, marked non-viable, and
@@ -387,7 +386,7 @@ fn multiway_merge_adjudicates_a_conflict_into_a_viable_two_parent_node() {
     let valuer = FakeValuer::new(Value {
         gated: false,
         score: 0.50,
-        tier: GenomeTier::Methuselah,
+        terminal: false,
     });
 
     let mut engine = Engine::new(store, forks, valuer, JudgeMergeOracle::new(judge));
@@ -673,7 +672,7 @@ fn run_observed_streams_a_view_per_expansion_and_cleans_up() {
     let mission = "mis-observed-001";
     let store = GitWorldStore::new(op, worktrees_home.path(), mission).expect("construct store");
 
-    // A label-keyed tree with no Replicator-tier node never early-stops on a
+    // A label-keyed tree with no terminal node never early-stops on a
     // solution, so the search expands until the node cap — several expansions, so
     // "one view per expand" is a plural claim, not a 1:1 coincidence.
     let executor = LabelKeyedExecutor::new(&[
@@ -684,14 +683,14 @@ fn run_observed_streams_a_view_per_expansion_and_cleans_up() {
     let valuer = FakeValuer::new(Value {
         gated: false,
         score: 0.30,
-        tier: GenomeTier::Spaceship,
+        terminal: false,
     })
     .with_label(
         "hi",
         Value {
             gated: false,
             score: 0.80,
-            tier: GenomeTier::Methuselah,
+            terminal: false,
         },
     )
     .with_label(
@@ -699,7 +698,7 @@ fn run_observed_streams_a_view_per_expansion_and_cleans_up() {
         Value {
             gated: false,
             score: 0.30,
-            tier: GenomeTier::Spaceship,
+            terminal: false,
         },
     );
     let policy = SearchPolicy {
@@ -765,7 +764,7 @@ fn run_observed_streams_a_view_per_expansion_and_cleans_up() {
 }
 
 /// Phase 8.1: `NIT_MULTIWAY_GATES` resolves to a tri-state ONCE at construction.
-/// The empty string is the documented fail-open — `Some(vec![])`, genome-only —
+/// The empty string is the documented fail-open — `Some(vec![])`, conflict checks only —
 /// and must stay distinct from `None` (unset, auto-detect); a lone separator or
 /// whitespace collapses to the same empty set, never back to `None`.
 #[test]
@@ -790,7 +789,7 @@ fn gate_override_resolves_to_a_tristate() {
 
 /// The resolved override drives valuer selection: a non-empty set runs those
 /// commands (a failing one gates, a passing one does not), the empty set is
-/// genome-only, and `None` routes to `for_tree` verbatim. Uses the always-present
+/// conflict checks only, and `None` routes to `for_tree` verbatim. Uses the always-present
 /// `true`/`false` utilities so the gate verdict is deterministic and offline.
 #[test]
 fn select_valuer_honors_the_gate_override_modes() {
@@ -817,13 +816,13 @@ fn select_valuer_honors_the_gate_override_modes() {
         !value(Some(vec!["true".to_owned()])).gated,
         "a passing gate must not gate a clean tree"
     );
-    // EMPTY: genome-only — no command runs, so a clean tree is never gated.
+    // EMPTY: conflict checks only — no command runs, so a clean tree is never gated.
     assert!(!value(Some(Vec::new())).gated);
 
     // UNSET: routes to `for_tree`, byte-identical to a direct call (a bare tree
-    // detects no bundle, so the fallback is itself genome-only).
+    // detects no bundle, so the fallback is itself conflict checks only).
     let unset = value(None);
-    let for_tree = GenomeValuer::for_tree(tree.path())
+    let for_tree = GateValuer::for_tree(tree.path())
         .value(tree.path())
         .expect("valuation runs");
     assert_eq!(unset, for_tree, "unset must route through for_tree");
@@ -832,7 +831,7 @@ fn select_valuer_honors_the_gate_override_modes() {
 
 /// The all-gated steer fires exactly when a finished search kept no viable node
 /// (`best` is `None`) and names the override, the clean-worktree example, and the
-/// genome-only escape — so the operator can act on it without reading the docs.
+/// option to run conflict checks only — so the operator can act on it without reading the docs.
 #[test]
 fn all_gated_hint_fires_only_when_no_node_survives() {
     let none_survived = SearchOutcome {
@@ -843,10 +842,10 @@ fn all_gated_hint_fires_only_when_no_node_survives() {
     };
     let hint = all_gated_hint(&none_survived).expect("an all-gated finish surfaces the steer");
     assert_eq!(hint, ALL_GATED_HINT);
-    assert!(hint.contains("all candidates gate-failed"));
+    assert!(hint.contains("no viable candidates"));
     assert!(hint.contains("NIT_MULTIWAY_GATES"));
     assert!(hint.contains("uv run pytest -q"));
-    assert!(hint.contains("NIT_MULTIWAY_GATES= for genome-only"));
+    assert!(hint.contains("NIT_MULTIWAY_GATES= for conflict checks only"));
 
     let solved = SearchOutcome {
         best: Some(NodeId::new("node-1")),
@@ -881,7 +880,7 @@ fn an_all_gated_search_yields_no_best_and_surfaces_the_steer() {
     let valuer = FakeValuer::new(Value {
         gated: true,
         score: 0.20,
-        tier: GenomeTier::Spaceship,
+        terminal: false,
     });
     let policy = SearchPolicy {
         mood: Mood::Explore,

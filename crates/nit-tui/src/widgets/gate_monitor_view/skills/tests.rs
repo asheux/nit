@@ -135,7 +135,7 @@ fn filters_by_each_field_and_retains_valid_keyboard_and_mouse_selection() {
     state.focus = PaneId::GateMonitor;
     for (query, id) in [
         ("genome-quality", "genome-quality"),
-        ("COMPare encoders", "genome-encoders"),
+        ("COMPare source revisions", "genome-encoders"),
         ("Research", "research-evidence"),
         ("revalidate assumptions", "workspace-claims"),
     ] {

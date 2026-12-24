@@ -6,7 +6,7 @@
 //! expansion, so it stays cheap: one pre-order walk of the DAG plus a lineage
 //! trace, no I/O and no allocation beyond the view itself.
 
-use nit_core::{GenomeTier, MultiwayHeader, MultiwayNodeStatus, MultiwayNodeView, MultiwayView};
+use nit_core::{MultiwayHeader, MultiwayNodeStatus, MultiwayNodeView, MultiwayView};
 use nit_multiway::frontier::Frontier;
 use nit_multiway::graph::Graph;
 use nit_multiway::node::{Node, NodeId, NodeStatus};
@@ -43,19 +43,6 @@ fn build_header(
     policy: &SearchPolicy,
     stop_reason: Option<StopReason>,
 ) -> MultiwayHeader {
-    // `RunStats` seeds `best_score` at -inf, so read it only once a best exists;
-    // the tier comes off that node's value.
-    let (best_score, best_tier) = match snap.best.as_ref() {
-        Some(id) => (
-            snap.best_score,
-            graph
-                .node(id)
-                .and_then(|node| node.value.as_ref())
-                .map(|value| value.tier)
-                .unwrap_or(GenomeTier::StillLife),
-        ),
-        None => (0.0, GenomeTier::StillLife),
-    };
     MultiwayHeader {
         mood: mood_label(policy.mood).to_owned(),
         k: policy.k,
@@ -64,8 +51,6 @@ fn build_header(
         nodes: graph.len(),
         max_nodes: policy.budget.max_nodes,
         frontier: frontier.len(),
-        best_score,
-        best_tier,
         stop_reason: stop_reason.map(|reason| stop_label(reason).to_owned()),
     }
 }
@@ -76,8 +61,6 @@ fn node_view(id: &NodeId, depth: u16, node: &Node) -> MultiwayNodeView {
         short_id: short_id(id.as_str()),
         depth,
         status: project_status(node.status),
-        score: node.value.map(|value| value.score),
-        tier: node.value.map(|value| value.tier),
         summary: node.summary.clone(),
         changed: node.changed_paths.len(),
         parents: node.parents.iter().map(|p| short_id(p.as_str())).collect(),

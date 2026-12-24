@@ -8,8 +8,8 @@ use super::{GenomeRecommendation, ParsimonyInfo, RecommendationSeverity};
 /// false-positive cases (`state/multipane.rs`, accessor-heavy structs) and
 /// should not be moved without re-validating.
 pub(super) struct ParsimonyThresholds {
-    /// Min significant lines before parsimony analysis runs at all. Below this,
-    /// files are too small for meaningful bloat detection.
+    /// Minimum significant lines for the average function size check and
+    /// minimum nonblank lines for the comment ratio check.
     pub min_lines: usize,
     /// Avg fn body lines below which the over-split heuristic fires (when
     /// combined with a high enough fn count).
@@ -72,9 +72,9 @@ pub(super) fn compute_parsimony(
     text: &str,
     file_path: &Path,
     significant_lines: usize,
-) -> ParsimonyInfo {
+) -> (ParsimonyInfo, Vec<GenomeRecommendation>) {
     let Some(tree) = ts_parse(text, file_path) else {
-        return ParsimonyInfo::default();
+        return Default::default();
     };
     let root = tree.root_node();
 
@@ -98,7 +98,7 @@ pub(super) fn compute_parsimony(
         0.0
     };
 
-    let info = ParsimonyInfo {
+    let mut info = ParsimonyInfo {
         fn_count,
         avg_fn_body_lines,
         item_density,
@@ -108,10 +108,21 @@ pub(super) fn compute_parsimony(
         bloat_detected: false,
     };
 
-    ParsimonyInfo {
-        bloat_detected: detect_bloat(&info, significant_lines, scan.non_blank_lines),
-        ..info
+    // Apply the sample-size checks before emitting either warnings or
+    // threshold hints. A comment ratio uses all nonblank lines as its base.
+    let mut recommendations = Vec::new();
+    if significant_lines >= THRESHOLDS.min_lines {
+        emit_over_split_rec(&info, &mut recommendations);
     }
+    if scan.non_blank_lines >= THRESHOLDS.min_lines {
+        emit_comment_padding_rec(&info, &mut recommendations);
+    }
+    emit_duplicate_comments_rec(&info, &mut recommendations);
+    emit_tiny_fns_rec(&info, &mut recommendations);
+    info.bloat_detected = recommendations
+        .iter()
+        .any(|rec| rec.severity == RecommendationSeverity::Warning);
+    (info, recommendations)
 }
 
 fn mean_or_zero(sizes: &[usize]) -> f32 {
@@ -162,26 +173,6 @@ fn scan_comments(text: &str) -> CommentScan {
         prev_nonblank_comment = Some(t);
     }
     scan
-}
-
-fn detect_bloat(info: &ParsimonyInfo, significant_lines: usize, non_blank_lines: usize) -> bool {
-    let over_split = significant_lines >= THRESHOLDS.min_lines
-        && info.fn_count >= THRESHOLDS.min_fn_count
-        && info.avg_fn_body_lines > 0.0
-        && info.avg_fn_body_lines < THRESHOLDS.avg_fn_body_threshold;
-
-    // For comment padding, use non_blank_lines (not significant_lines) as the
-    // minimum — the whole point of comment padding is that it inflates total
-    // lines while keeping significant (code-only) lines low.
-    let comment_padded = non_blank_lines >= THRESHOLDS.min_lines
-        && info.comment_ratio > THRESHOLDS.comment_ratio_threshold;
-
-    let too_many_tiny = info.fn_count >= THRESHOLDS.tiny_fn_min_count
-        && info.tiny_fn_fraction > THRESHOLDS.tiny_fn_fraction_threshold;
-
-    let duplicate_comments = info.duplicate_comment_lines >= THRESHOLDS.duplicate_comment_threshold;
-
-    over_split || comment_padded || too_many_tiny || duplicate_comments
 }
 
 fn count_items_recursive(
@@ -270,16 +261,6 @@ fn count_fn_body_lines(node: &tree_sitter::Node<'_>, text: &str) -> usize {
         .count()
 }
 
-pub(super) fn generate_parsimony_recommendations(
-    parsimony: &ParsimonyInfo,
-    recs: &mut Vec<GenomeRecommendation>,
-) {
-    emit_over_split_rec(parsimony, recs);
-    emit_comment_padding_rec(parsimony, recs);
-    emit_duplicate_comments_rec(parsimony, recs);
-    emit_tiny_fns_rec(parsimony, recs);
-}
-
 fn emit_over_split_rec(p: &ParsimonyInfo, recs: &mut Vec<GenomeRecommendation>) {
     let avg_below =
         p.avg_fn_body_lines > 0.0 && p.avg_fn_body_lines < THRESHOLDS.avg_fn_body_threshold;
@@ -291,10 +272,8 @@ fn emit_over_split_rec(p: &ParsimonyInfo, recs: &mut Vec<GenomeRecommendation>) 
             metric: "parsimony".into(),
             severity: RecommendationSeverity::Warning,
             message: format!(
-                "Over-engineered: {} functions averaging {:.1} lines each. \
-                 Tier capped at IV (Methuselah). Consolidate trivially small \
-                 functions — merge related logic instead of splitting into \
-                 many tiny functions to inflate genome scores.",
+                "{} functions average {:.1} significant lines each. \
+                 Check whether related helpers would be clearer together.",
                 p.fn_count, p.avg_fn_body_lines,
             ),
             location: None,
@@ -320,12 +299,10 @@ fn emit_comment_padding_rec(p: &ParsimonyInfo, recs: &mut Vec<GenomeRecommendati
             metric: "comment_padding".into(),
             severity: RecommendationSeverity::Warning,
             message: format!(
-                "Comment padding detected: {:.0}% of non-blank lines are comments. \
-                 Tier capped at IV (Methuselah). Comments improve genome token \
-                 diversity scores but adding them to game the system is penalized. \
-                 Keep doc comments on public API items; remove trivial or redundant \
-                 comments on private helpers and obvious logic.",
+                "Comments account for {:.0}% of nonblank lines, above the {:.0}% review threshold. \
+                 Check for repetition and preserve useful documentation.",
                 p.comment_ratio * 100.0,
+                THRESHOLDS.comment_ratio_threshold * 100.0,
             ),
             location: None,
         });
@@ -334,9 +311,9 @@ fn emit_comment_padding_rec(p: &ParsimonyInfo, recs: &mut Vec<GenomeRecommendati
             metric: "comment_padding".into(),
             severity: RecommendationSeverity::Info,
             message: format!(
-                "Comment ratio is {:.0}%. Approaching the 40% parsimony threshold. \
-                 Ensure comments explain non-obvious logic rather than restating code.",
+                "Comments account for {:.0}% of nonblank lines. The review threshold is {:.0}%.",
                 p.comment_ratio * 100.0,
+                THRESHOLDS.comment_ratio_threshold * 100.0,
             ),
             location: None,
         });
@@ -351,9 +328,7 @@ fn emit_duplicate_comments_rec(p: &ParsimonyInfo, recs: &mut Vec<GenomeRecommend
         metric: "duplicate_comments".into(),
         severity: RecommendationSeverity::Warning,
         message: format!(
-            "Found {} consecutive-duplicate comment line(s). Tier capped at \
-             IV (Methuselah). A repeated comment never adds information — \
-             delete the duplicate.",
+            "Found {} consecutive-duplicate comment line(s). Check for accidental repetition.",
             p.duplicate_comment_lines,
         ),
         location: None,
@@ -372,11 +347,8 @@ fn emit_tiny_fns_rec(p: &ParsimonyInfo, recs: &mut Vec<GenomeRecommendation>) {
         metric: "tiny_functions".into(),
         severity: RecommendationSeverity::Warning,
         message: format!(
-            "Predicate over-extraction: {tiny_count} of {} functions have \
-             <= {tiny_lines} significant lines ({:.0}%). Tier capped at \
-             IV (Methuselah). Inline trivial predicates, combine related \
-             checks into single functions, and use macros for repetitive stubs \
-             instead of copy-pasting function bodies.",
+            "{tiny_count} of {} functions have at most {tiny_lines} significant lines ({:.0}%). \
+             Check for redundant wrappers or repeated logic.",
             p.fn_count,
             p.tiny_fn_fraction * 100.0,
         ),

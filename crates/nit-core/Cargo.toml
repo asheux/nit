@@ -6,6 +6,10 @@ edition = "2021"
 license = "MIT"
 rust-version.workspace = true
 
+[features]
+# Reproduce historical measurements in the research examples only.
+genome-study = []
+
 [dependencies]
 ropey = { workspace = true }
 unicode-segmentation = { workspace = true }
@@ -65,3 +69,19 @@ tree-sitter-swift = "0.7"
 # (see nit-syntax's Cargo.toml). The seed encoders score it like any other
 # language.
 tree-sitter-awk = { path = "../../vendor/tree-sitter-awk" }
+
+[[example]]
+name = "genome_study"
+required-features = ["genome-study"]
+
+[[example]]
+name = "quality_bench"
+required-features = ["genome-study"]
+
+[[example]]
+name = "genome_pairs"
+required-features = ["genome-study"]
+
+[[example]]
+name = "genome_corpus"
+required-features = ["genome-study"]

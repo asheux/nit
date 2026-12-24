@@ -33,11 +33,10 @@ pub use agent_types::{
     AgentAlert, AgentAlertSeverity, AgentChannel, AgentConsoleRow, AgentConsoleRowKind,
     AgentConsoleRowsCache, AgentConsoleRowsCacheKey, AgentConsoleTab, AgentDiagnosticEvent,
     AgentLane, AgentLaneKind, AgentMessage, AgentOpsTab, AgentStatus, AgentTurnReceipt,
-    AgentTurnState, EvidenceItem, GenomeEvalBatch, GenomeShadowEval, GlobalArchiveEntry,
-    GlobalArchiveSourceKind, McpConnectionState, McpStatus, MissionPhase, MissionRecord,
-    PatchProposal, PatchStatus, PendingIntake, QueuedClaudeTurn, QueuedCodexTurn, RosterTreeBranch,
-    RosterTreeSelection, SavedRunHistoryFilter, SavedRunHistoryPendingAction, TurnOutcome,
-    TurnSession,
+    AgentTurnState, EvidenceItem, GenomeEvalBatch, GlobalArchiveEntry, GlobalArchiveSourceKind,
+    McpConnectionState, McpStatus, MissionPhase, MissionRecord, PatchProposal, PatchStatus,
+    PendingIntake, QueuedClaudeTurn, QueuedCodexTurn, RosterTreeBranch, RosterTreeSelection,
+    SavedRunHistoryFilter, SavedRunHistoryPendingAction, TurnOutcome, TurnSession,
 };
 pub use agents_state::{AgentsState, SwarmDraftTarget};
 pub use file_tree::{DirEntryModel, FileTreeKind, FileTreeRow, FileTreeState};
@@ -286,22 +285,12 @@ pub struct AppState {
     pub rule_persistence: crate::rule_config::RulePersistence,
     /// In-memory hot tier of the genome report cache, hydrated at launch from
     /// the file-per-report disk tier under `.nit/genome/v1/<shard>/`. Read by
-    /// the agent ops UI, dispatch landscape builder, and retry comparator.
+    /// the agent ops UI, dispatch landscape builder, and source review.
     #[serde(skip)]
     pub genome_reports: crate::genome_report_cache::GenomeReportMap,
-    /// Last genome diff text — surfaced to agents in retry prompts.
+    /// Last source analysis summary for the current session.
     #[serde(skip)]
     pub last_genome_diff: Option<String>,
-    /// Direction of the last quality change: `+1` improved, `-1` degraded,
-    /// `0` unchanged.
-    #[serde(skip)]
-    pub genome_quality_delta: i32,
-    /// Baseline genome reports captured before the agent's first turn.
-    /// Retries compare against THESE baselines, not the previous iteration —
-    /// otherwise an agent that swings between equally bad shapes would
-    /// never trip the regression check.
-    #[serde(skip)]
-    pub genome_baselines: crate::genome_report_cache::GenomeReportMap,
     /// Files modified during each agent's current turn.
     #[serde(skip)]
     pub genome_turn_modified: HashMap<String, HashSet<PathBuf>>,
@@ -339,11 +328,6 @@ pub struct AppState {
     /// (advisory).
     #[serde(skip)]
     pub compile_retry_counts: HashMap<String, u8>,
-    /// Per-agent quality delta from the last authoritative evaluation batch.
-    /// Read by `build_genome_retry_prompt` to decide whether to retry.
-    /// Missing entry treated as 0 (no data → no retry).
-    #[serde(skip)]
-    pub genome_quality_deltas: HashMap<String, i32>,
     /// Claim-violation retry requests queued by `agent_bus` when a
     /// FileWrite auto-claim conflicts. Drained by the TUI event loop after
     /// each event-apply cycle; shares `genome_retry_count` as its budget.
@@ -353,24 +337,7 @@ pub struct AppState {
     /// `pending_claim_retries`; shares `genome_retry_count` as budget.
     #[serde(skip)]
     pub pending_interventions: Vec<Intervention>,
-    /// Consecutive turns where quality met or exceeded the agent's
-    /// adaptive minimum tier. Drives the adaptive-threshold ladder up
-    /// to Tier V (Replicator).
-    #[serde(skip)]
-    pub genome_agent_streak: HashMap<String, u8>,
-    /// Effective minimum tier per agent, elevated by adaptive thresholds.
-    #[serde(skip)]
-    pub genome_agent_min_tier: HashMap<String, crate::genome_report::GenomeTier>,
-    /// Real-time per-file shadow evaluation results during an active turn.
-    /// Populated by the file watcher; cleared on `TurnStarted`.
-    #[serde(skip)]
-    pub genome_shadow_evals: HashMap<PathBuf, GenomeShadowEval>,
-    /// Per-agent in-flight evaluation batches. Each completed turn opens
-    /// one batch keyed by `agent_id`; results tagged with that id decrement
-    /// `pending` until it reaches 0, then the retry decision fires for
-    /// THAT agent. Keeping batches per-agent lets parallel swarm turns
-    /// finalize independently — otherwise a later turn's
-    /// `dispatch_turn_genome_evals` would clobber an earlier agent's slot.
+    /// Per-agent evaluation batches close when the last result arrives.
     #[serde(skip)]
     pub genome_eval_batches: HashMap<String, GenomeEvalBatch>,
     /// Set by `Action::Save` to request a background genome evaluation.
@@ -828,20 +795,14 @@ impl AppState {
             genome_reports: HashMap::new(),
             last_genome_diff: None,
             genome_computing: false,
-            genome_quality_delta: 0,
-            genome_baselines: HashMap::new(),
             genome_turn_modified: HashMap::new(),
             genome_mission_modified: HashMap::new(),
             genome_turn_active: HashSet::new(),
             genome_retry_count: 0,
             genome_retry_counts: HashMap::new(),
             compile_retry_counts: HashMap::new(),
-            genome_quality_deltas: HashMap::new(),
             pending_claim_retries: Vec::new(),
             pending_interventions: Vec::new(),
-            genome_agent_streak: HashMap::new(),
-            genome_agent_min_tier: HashMap::new(),
-            genome_shadow_evals: HashMap::new(),
             genome_eval_batches: HashMap::new(),
             genome_save_eval_pending: None,
             gate_monitor_scroll: 0,

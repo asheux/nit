@@ -23,6 +23,10 @@ In a fresh chat, try “Fix the parser offset, add regression tests and update t
 
 Run a reviewed C/C++ or standalone Rust proof harness with `nit verify`. To require the same check at the end of a swarm, start Nit with `--require-proof HARNESS --proof-source FILE`. Nit runs CBMC or Kani locally and can return a counterexample to the writer. A successful check covers the modeled properties of those inputs. [Try a failing example and verify the fix](docs/VERIFICATION.md)
 
+### Review a change
+
+Run `nit quality` in a Git checkout. It lists changed functions and highlights edits such as `<=` becoming `<`, even if the function is just as long and complex as before. Use `nit quality --json` for agent workflows. Select a boundary case and run its test. [Read the evidence and limits](docs/QUALITY.md) · [Development plan](docs/ROADMAP.md)
+
 ### Follow up while Codex is working
 
 To send a correction to an active Codex turn, launch Nit with the app-server runtime. This example keeps the review read-only.
@@ -67,6 +71,6 @@ Run `nit --version` to identify your installed build and `nit update` to upgrade
 | Give Codex a read-only review | `nit --agents codex --codex-sandbox read-only .` |
 | Examine how source text behaves in a cellular automaton | `nit gol path/to/file`, or `:gol` from the editor |
 
-**About the experimental scores.** The Game of Life lab encodes source text as a grid and observes how the pattern evolves under a chosen rule. A survival time describes that simulation. To establish whether a change fixes a bug, use a reproducing test, a diff review and checks against the intended behavior. [Interpret the lab measurements](docs/SEEDS.md)
+**About the standalone visualizer.** The Game of Life lab encodes source text as a grid and observes how the pattern evolves under a chosen rule. A survival time describes that simulation. To establish whether a change fixes a bug, use a reproducing test, a diff review and checks against the intended behavior. [Interpret the lab measurements](docs/SEEDS.md)
 
 Press F1 in the editor for controls. The guides cover daily workflows, what agents can access, and how to interpret results. [Browse the documentation](docs/README.md) · [Tour the editor](https://nit.tools/#features) · [MIT license](LICENSE)

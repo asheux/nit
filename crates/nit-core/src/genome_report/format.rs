@@ -9,12 +9,37 @@ use super::{
 pub fn format_genome_report(report: &GenomeReport) -> String {
     let mut out = String::new();
     out.push_str(&format!("[genome report] {}\n", report.file_path.display()));
-    out.push_str(&format!(
-        "Quality: {} (tier {}, consistency {:.2})\n",
-        report.quality_level(),
-        report.tier.numeral(),
-        report.cross_encoder_consistency
-    ));
+    if report.is_source_only() {
+        for rec in &report.recommendations {
+            out.push_str(&format!("{}\n", rec.message));
+        }
+        if report.function_scores.is_empty() && report.recommendations.is_empty() {
+            out.push_str("No recognized functions.\n");
+        }
+        for score in report.function_scores.iter().take(3) {
+            out.push_str(&format!(
+                "Review lines {}–{} · weighted flow {} · control nodes {}\n",
+                score.start_line, score.end_line, score.cognitive, score.cyclomatic
+            ));
+        }
+        return out;
+    }
+    if !report.has_measurements() {
+        // Old cached presets can also contain stale auto-pass and tier-cap
+        // advice. Render the observed source counts directly instead.
+        out.push_str("Simulation skipped. No measured tier or consistency.\n");
+        if let Some(line) = format_parsimony_line(&report.parsimony) {
+            out.push_str(&line);
+        }
+        let duplicates = report.parsimony.duplicate_comment_lines;
+        if duplicates > 0 {
+            out.push_str(&format!(
+                "Consecutive duplicate comment lines: {duplicates}\n"
+            ));
+        }
+        return out;
+    }
+    out.push_str(&format!("Simulation band: {}\n", report.quality_level()));
     out.push_str(&format!(
         "Tier: {} ({}) [grid {}x{}]\n",
         report.tier.numeral(),
@@ -52,6 +77,10 @@ pub fn format_genome_report(report: &GenomeReport) -> String {
 pub fn format_genome_diff(diff: &GenomeDiff) -> String {
     let mut out = String::new();
     out.push_str(&format!("[genome diff] {}\n", diff.file_path.display()));
+    if diff.encoder_diffs.is_empty() {
+        out.push_str("No comparable simulation measurements.\n");
+        return out;
+    }
 
     let tier_arrow = match diff.tier_after.cmp(&diff.tier_before) {
         std::cmp::Ordering::Greater => "upgraded",
@@ -85,11 +114,7 @@ fn format_parsimony_line(p: &ParsimonyInfo) -> Option<String> {
     if p.fn_count == 0 && p.comment_ratio == 0.0 {
         return None;
     }
-    let bloat_tag = if p.bloat_detected {
-        " [BLOAT — tier capped]"
-    } else {
-        ""
-    };
+    let bloat_tag = if p.bloat_detected { " [BLOAT]" } else { "" };
     Some(format!(
         "Parsimony: {} fns, avg {:.1} lines/fn, {:.0}% tiny, {:.0}% comments{}\n",
         p.fn_count,

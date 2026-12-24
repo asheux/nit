@@ -24,7 +24,7 @@ Codex uses its own sandbox configuration when you omit the flag. Nit defaults th
 
 ## Understand swarm permissions
 
-Nit starts a fresh provider turn for each swarm assignment, including queued tasks. Planning, synthesis, genome review and tasks marked `writes=false` request the Codex read-only sandbox or restrict Claude to Read, Glob and Grep with configured MCP servers excluded. A read-only Claude task cannot run tests or fetch web sources. Look for the separate verification report to see which commands ran.
+Nit starts a fresh provider turn for each swarm assignment, including queued tasks. Planning, synthesis and tasks marked `writes=false` request the Codex read-only sandbox or restrict Claude to Read, Glob and Grep with configured MCP servers excluded. A read-only Claude task cannot run tests or fetch web sources. Look for the separate verification report to see which commands ran.
 
 Writing tasks and the command verifier use the provider permissions you configured. The plan controls which tasks may write. A file list in a task guides the agent and does not restrict filesystem access.
 

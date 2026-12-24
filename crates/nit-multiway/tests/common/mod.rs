@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nit_core::GenomeTier;
 use nit_multiway::git_store::GitWorldStore;
 use nit_multiway::search::Engine;
 use nit_multiway::testing::{
@@ -86,11 +85,11 @@ pub fn init_operator_repo(dir: &Path) {
     git(&["commit", "-m", "initial"]);
 }
 
-pub fn viable(score: f32, tier: GenomeTier) -> Value {
+pub fn viable(score: f32, terminal: bool) -> Value {
     Value {
         gated: false,
         score,
-        tier,
+        terminal,
     }
 }
 
@@ -98,7 +97,7 @@ pub fn gated() -> Value {
     Value {
         gated: true,
         score: 0.0,
-        tier: GenomeTier::StillLife,
+        terminal: false,
     }
 }
 

@@ -1,20 +1,8 @@
 //! Background `cargo check` runner that fires after writer turns finish.
 //!
-//! Closes the operator-reported parallel-swarm gap where one integrator
-//! adds a call-site change (e.g. a 6-arg call to a 5-arg function)
-//! while a different integrator owns the callee and never updates the
-//! signature. Pre-gate, the diff lands in `genome_turn_modified` /
-//! `genome_mission_modified` and the genome eval batch finalises with
-//! no compile attempt — the error only surfaces when the operator runs
-//! `cargo run` after the swarm reports DONE.
-//!
-//! Shape mirrors `genome_worker.rs`: short-lived threads, one
-//! `CompileCheckResult` per check, returned via mpsc. The main loop
-//! drains results in `app::runner`, attributes errors per file to the
-//! agent that wrote that file (via `genome_turn_modified` /
-//! `genome_mission_modified` / substrate claims — same lookup the
-//! genome retry path uses), and dispatches a retry continuation to
-//! that agent with a budget capped by `COMPILE_GATE_RETRY_LIMIT`.
+//! One `CompileCheckResult` is returned per check. The main loop routes
+//! diagnostics to the writer using per-turn attribution and file claims.
+//! Repair attempts are capped by `COMPILE_GATE_RETRY_LIMIT`.
 //!
 //! A check passes only on a successful exit. Failures without source
 //! locations are surfaced to the operator instead of guessing a writer.
@@ -39,6 +27,7 @@ pub struct CompileError {
 
 #[derive(Debug)]
 pub struct CompileCheckResult {
+    pub(crate) retry_epoch: u64,
     /// Crate(s) `cargo check` was invoked with. Used by the drain
     /// loop to debounce repeat checks for the same crate set.
     pub crates: Vec<String>,
@@ -60,6 +49,7 @@ pub enum CompileOutcome {
 pub struct CompileGateWorker {
     tx: Sender<CompileCheckResult>,
     pub rx: Receiver<CompileCheckResult>,
+    pub(crate) cancellations: crate::app::RetryCancellations,
 }
 
 impl Default for CompileGateWorker {
@@ -71,7 +61,11 @@ impl Default for CompileGateWorker {
 impl CompileGateWorker {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx }
+        Self {
+            tx,
+            rx,
+            cancellations: Default::default(),
+        }
     }
 
     /// Spawn a one-shot thread that runs `cargo check -p <crate>...`
@@ -86,11 +80,17 @@ impl CompileGateWorker {
         mission_id: Option<String>,
     ) -> bool {
         let tx = self.tx.clone();
+        let retry_epoch = self.cancellations.epoch();
         std::thread::Builder::new()
             .name("compile-gate".into())
             .spawn(move || {
-                let result =
-                    run_cargo_check(workspace_root, crates, triggering_agent_id, mission_id);
+                let result = run_cargo_check(
+                    workspace_root,
+                    crates,
+                    triggering_agent_id,
+                    mission_id,
+                    retry_epoch,
+                );
                 let _ = tx.send(result);
             })
             .is_ok()
@@ -102,6 +102,7 @@ fn run_cargo_check(
     crates: Vec<String>,
     triggering_agent_id: String,
     mission_id: Option<String>,
+    retry_epoch: u64,
 ) -> CompileCheckResult {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&workspace_root);
@@ -126,6 +127,7 @@ fn run_cargo_check(
         Err(e) => CompileOutcome::CheckFailed(format!("could not start cargo check: {e}")),
     };
     CompileCheckResult {
+        retry_epoch,
         crates,
         outcome,
         triggering_agent_id,
@@ -231,6 +233,7 @@ mod tests {
             vec!["fixture".into()],
             "writer".into(),
             None,
+            0,
         );
         let CompileOutcome::CheckFailed(detail) = result.outcome else {
             panic!(

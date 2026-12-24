@@ -12,14 +12,14 @@ use super::{
     ensure_deps_resolve, ensure_integrate_task, ensure_judge_task_for_multi_proposer,
     ensure_proposer_task, fallback_tasks, gate_bundle_label, initialize_task_graph,
     is_chat_clone_agent_id, is_provider_rate_limit_failure, mark_task_finished, mark_task_running,
-    maybe_resolve_deadlock, maybe_spawn_genome_review, parse_gate_report, parse_plan_from_planner,
+    maybe_resolve_deadlock, parse_gate_report, parse_plan_from_planner,
     push_system_message_to_mission, read_workspace_dag_validation_mode, refresh_task_readiness,
-    repair_swarm_dag, run_gates_label, shard_integrate_for_large_scope, spawn_genome_gate_eval,
+    repair_swarm_dag, run_gates_label, shard_integrate_for_large_scope,
     structural_compliance_missing_files, structural_split_gaps, tag_last_agent_message_kind,
     tasks_terminal_count, try_dispatch_gate_retry, update_mission_final, update_mission_phase,
-    update_mission_status, GenomeGatePending, ParsedSwarmPlan, SwarmArtifactFocus,
-    SwarmDagValidationMode, SwarmDispatch, SwarmEventOutcome, SwarmRun, SwarmRuntime, SwarmStage,
-    SwarmTaskState, DEFAULT_DAG_VALIDATION_MODE, REPAIR_RETRY_LIMIT,
+    update_mission_status, ParsedSwarmPlan, SwarmArtifactFocus, SwarmDagValidationMode,
+    SwarmDispatch, SwarmEventOutcome, SwarmRun, SwarmRuntime, SwarmStage, SwarmTaskState,
+    DEFAULT_DAG_VALIDATION_MODE, REPAIR_RETRY_LIMIT,
 };
 
 // Cap on re-dispatches when an output fails the sign-off check. Past this
@@ -139,14 +139,11 @@ impl SwarmRuntime {
                     .get(mid)
                     .map_or(&[], |inbox| inbox.deferred_writers.as_slice()),
             ),
-            SwarmStage::Verifying if run.genome_gate_pending.is_none() && !run.genome_only() => {
+            SwarmStage::Verifying => {
                 handle_completed_verifying(state, outcome, &mut run, agent_id, message)
             }
             SwarmStage::Synthesizing if agent_id == run.planner_agent_id => {
                 handle_completed_synthesizing(self, state, outcome, &mut run, agent_id, message)
-            }
-            SwarmStage::Synthesizing if run.verifier_agent_id.as_deref() == Some(agent_id) => {
-                handle_genome_review_terminal(state, &mut run, agent_id, message, false)
             }
             _ => RunFate::Active,
         };
@@ -171,14 +168,11 @@ impl SwarmRuntime {
             SwarmStage::Executing => {
                 handle_failed_executing(state, outcome, &mut run, agent_id, message)
             }
-            SwarmStage::Verifying if run.genome_gate_pending.is_none() && !run.genome_only() => {
+            SwarmStage::Verifying => {
                 handle_failed_verifying(state, outcome, &mut run, agent_id, message)
             }
             SwarmStage::Synthesizing if agent_id == run.planner_agent_id => {
                 handle_failed_synthesizing(state, outcome, &mut run, agent_id, message)
-            }
-            SwarmStage::Synthesizing if run.verifier_agent_id.as_deref() == Some(agent_id) => {
-                handle_genome_review_terminal(state, &mut run, agent_id, message, true)
             }
             _ => RunFate::Active,
         };
@@ -454,6 +448,15 @@ fn handle_failed_planning(
     message: &str,
 ) -> RunFate {
     tag_last_agent_message_kind(state, agent_id, &run.mission_id, "plan");
+    if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
+        let notice = format!("Planning cancelled by operator on {agent_id}. No tasks started.");
+        run.report_status = Some("ABORTED".into());
+        run.report_output = Some(notice.clone());
+        super::push_system_alert_to_mission(state, &run.mission_id, notice);
+        update_mission_final(state, &run.mission_id, "ABORTED");
+        cleanup_swarm_clones_for_mission(state, &run.mission_id);
+        return RunFate::Completed;
+    }
     let available = non_planner_agents(run);
     let multi_integrator = allows_multiple_integrators(run);
     let parsed = fallback_tasks(
@@ -999,22 +1002,6 @@ fn handle_completed_verifying(
     RunFate::Active
 }
 
-pub(super) fn finish_genome_gate(state: &mut AppState, run: &mut SwarmRun) -> SwarmDispatch {
-    if let Some(result) = run.genome_gate_results.as_ref() {
-        run.gate_output = Some(result.output.clone());
-        run.gate_report = Some(super::GateReport {
-            overall_ok: result.row.ui_status() == "PASS",
-            gates: vec![result.row.clone()],
-        });
-    } else {
-        let error = "VERIFY result: ERROR (local Genome evaluation unavailable)";
-        run.gate_output = Some(error.into());
-        run.gate_report = None;
-        super::push_system_alert_to_mission(state, &run.mission_id, error.into());
-    }
-    advance_after_gates(state, run)
-}
-
 fn advance_after_gates(state: &mut AppState, run: &mut SwarmRun) -> SwarmDispatch {
     if let Some(report) = run.gate_report.as_ref() {
         let label = if report.overall_ok { "PASS" } else { "FAIL" };
@@ -1037,7 +1024,6 @@ fn advance_after_gates(state: &mut AppState, run: &mut SwarmRun) -> SwarmDispatc
     if let Some(retry_dispatch) = try_dispatch_gate_retry(run, state) {
         return retry_dispatch;
     }
-    maybe_spawn_genome_review(run, state);
     run.stage = SwarmStage::Synthesizing;
     update_mission_phase(state, &run.mission_id, MissionPhase::Report);
     update_mission_status(state, run, Some(tasks_terminal_count(&run.tasks)));
@@ -1076,7 +1062,6 @@ fn handle_completed_synthesizing(
         _ if !tasks_ok => "FAILED",
         _ => "DONE",
     };
-    drop_pending_genome_review_at_synth_terminal(state, run);
     if final_status == "DONE" && runtime.requires_proof() {
         if runtime.begin_proof(state, run) {
             return RunFate::Active;
@@ -1103,10 +1088,40 @@ fn handle_failed_executing(
         .get(agent_id)
         .is_some_and(|files| !files.is_empty());
 
-    // Retry write-role tasks once on failure — agent may have crashed
-    // due to a transient issue (rate limit, context overflow, etc.).
-    // Reset to Ready so it gets re-dispatched with its dep outputs.
-    if try_retry_failed_task(state, run, agent_id, message) {
+    if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
+        // A targeted stop drains this lane only. Neither a queued task nor a
+        // later reviewer or gate failure may implicitly reopen the lane.
+        let Some(active) = run.tasks.iter().find(|task| {
+            task.agent_id == agent_id
+                && matches!(
+                    task.state,
+                    SwarmTaskState::Running | SwarmTaskState::Dispatched
+                )
+        }) else {
+            return RunFate::Active;
+        };
+        super::push_system_alert_to_mission(
+            state,
+            &run.mission_id,
+            format!(
+                "Task '{}' cancelled by operator on {agent_id}. No automatic retry.",
+                active.id
+            ),
+        );
+        for task in &mut run.tasks {
+            if task.agent_id == agent_id
+                && matches!(task.state, SwarmTaskState::Pending | SwarmTaskState::Ready)
+            {
+                task.state = SwarmTaskState::Skipped;
+            }
+        }
+        if run.integrator_agent_id.as_deref() == Some(agent_id) {
+            run.integrator_agent_id = None;
+        }
+        if run.verifier_agent_id.as_deref() == Some(agent_id) {
+            run.verifier_agent_id = None;
+        }
+    } else if try_retry_failed_task(state, run, agent_id, message) {
         refresh_task_readiness(run);
         emit_unresolved_dep_signals(state, run);
         outcome.dispatches.extend(dispatch_ready_tasks(run));
@@ -1244,49 +1259,10 @@ fn handle_failed_synthesizing(
         mission_id: run.mission_id.clone(),
     });
     update_mission_final(state, &run.mission_id, "ERROR");
-    drop_pending_genome_review_at_synth_terminal(state, run);
     cleanup_swarm_clones_for_mission(state, &run.mission_id);
     RunFate::Completed
 }
 
-// `swarm_stage_hint` falls back to `completed_runs`; a leftover
-// `genome_review_pending` keeps the breather pinned to "genome review"
-// after the run terminates. Drop it + leave a console breadcrumb.
-fn drop_pending_genome_review_at_synth_terminal(state: &mut AppState, run: &mut SwarmRun) {
-    if run.genome_review_pending.take().is_some() {
-        push_system_message_to_mission(
-            state,
-            &run.mission_id,
-            "Genome review skipped (synth completed first).".into(),
-        );
-    }
-}
-
-// Reviewer is advisory; never propagate to mission failure.
-fn handle_genome_review_terminal(
-    state: &mut AppState,
-    run: &mut SwarmRun,
-    agent_id: &str,
-    message: &str,
-    failed: bool,
-) -> RunFate {
-    tag_last_agent_message_kind(state, agent_id, &run.mission_id, "genome-review");
-    let preview: String = message.chars().take(180).collect();
-    let (verb, tail) = if failed {
-        ("failed ", " — synthesis continues.")
-    } else {
-        ("", "")
-    };
-    push_system_message_to_mission(
-        state,
-        &run.mission_id,
-        format!("Genome review {verb}({agent_id}): {preview}{tail}"),
-    );
-    RunFate::Active
-}
-
-// After every task is terminal: open verify (with optional async genome
-// gate) or jump straight to synth when there are no gates / no verifier.
 fn transition_after_tasks(
     state: &mut AppState,
     outcome: &mut SwarmEventOutcome,
@@ -1301,34 +1277,18 @@ fn transition_after_tasks(
         run.stage = SwarmStage::Verifying;
         update_mission_phase(state, &run.mission_id, MissionPhase::Verify);
         update_mission_status(state, run, Some(done));
-        // The setting controls advisory checks. An explicitly selected
-        // Genome bundle always needs local evidence.
-        if run.genome_only() || state.settings.genome.genome_gate_enabled {
-            let message = if run.genome_only() {
-                "Evaluating the local Genome gate.".into()
-            } else {
-                format!("Evaluating Genome before VERIFY ({label}) on agent {verifier}")
-            };
-            run.genome_gate_pending = Some(GenomeGatePending {
-                rx: spawn_genome_gate_eval(state, run),
-                label,
-                verifier,
-            });
-            push_system_message_to_mission(state, &run.mission_id, message);
-        } else {
-            push_system_message_to_mission(
-                state,
-                &run.mission_id,
-                format!("Starting VERIFY ({label}) on agent {verifier}"),
-            );
-            outcome.dispatches.push(SwarmDispatch {
-                read_only: false,
-                agent_id: verifier,
-                mission_id: run.mission_id.clone(),
-                prompt: build_verify_prompt(state, run),
-                task_role: None,
-            });
-        }
+        push_system_message_to_mission(
+            state,
+            &run.mission_id,
+            format!("Starting VERIFY ({label}) on agent {verifier}"),
+        );
+        outcome.dispatches.push(SwarmDispatch {
+            read_only: false,
+            agent_id: verifier,
+            mission_id: run.mission_id.clone(),
+            prompt: build_verify_prompt(state, run),
+            task_role: None,
+        });
     } else {
         run.stage = SwarmStage::Synthesizing;
         update_mission_phase(state, &run.mission_id, MissionPhase::Report);

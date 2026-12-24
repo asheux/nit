@@ -1,9 +1,4 @@
-//! Phase 1 acceptance for the real genome+gates `Valuer` (`nit_tui::multiway`):
-//! a failing gate marks a worktree non-viable (`gated`) while its genome score
-//! is still measured, a passing gate leaves it viable, and a better-structured
-//! tree scores strictly higher. Gates are injected as deterministic `true` /
-//! `false` commands so the test is not a flaky multi-second `cargo` spawn.
-
+//! Exercise hard gates, conflict checks and equal treatment of viable candidates.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,56 +10,14 @@ use nit_multiway::search::{Engine, StopReason};
 use nit_multiway::testing::{FakeMergeOracle, FakeTurnExecutor, ScriptedTurn};
 use nit_multiway::traits::{ResolvedState, Task, TurnStatus};
 use nit_multiway::Valuer;
-use nit_tui::multiway::GenomeValuer;
+use nit_tui::multiway::GateValuer;
 
 /// A program guaranteed absent from `PATH`, so spawning it ENOENTs. Before Phase
 /// 8.2 the spawn error surfaced as `Err` and aborted the entire search on its
 /// first valuation; it must now gate the node and let the search finish.
 const MISSING_GATE: &str = "nit-multiway-no-such-gate-program";
 
-/// Idiomatic enum + `match` state machine — scores Spaceship.
-const BETTER: &str = r#"
-pub enum State {
-    Idle,
-    Running,
-    Paused,
-    Stopped,
-}
-
-pub struct Machine {
-    state: State,
-    ticks: u32,
-}
-
-impl Machine {
-    pub fn new() -> Self {
-        Self { state: State::Idle, ticks: 0 }
-    }
-
-    pub fn step(&mut self) {
-        self.ticks += 1;
-        self.state = match self.state {
-            State::Idle => State::Running,
-            State::Running if self.ticks > 5 => State::Paused,
-            State::Running => State::Running,
-            State::Paused => State::Stopped,
-            State::Stopped => State::Stopped,
-        };
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self.state {
-            State::Idle => "idle",
-            State::Running => "running",
-            State::Paused => "paused",
-            State::Stopped => "stopped",
-        }
-    }
-}
-"#;
-
-/// A worktree still holding both Git conflict bookends — the unresolved (dead) merge
-/// the Phase-4 valuer must force-gate regardless of its genome score.
+const SOURCE: &str = "fn test() {}";
 const CONFLICTED: &str = r#"
 pub fn tally(items: &[u32]) -> u32 {
     let mut total = 0;
@@ -91,82 +44,47 @@ pub fn tally(items: &[u32]) -> u32 {
 }
 "#;
 
-/// One function buried under a deeply nested if/else pyramid — scores Still Life.
-const WORSE: &str = r#"
-fn process(a: i64, b: i64, c: i64, d: i64) -> i64 {
-    let mut x = 0;
-    if a > 0 {
-        if b > 0 {
-            if c > 0 {
-                if d > 0 {
-                    x = a + b + c + d;
-                } else {
-                    x = a + b + c;
-                }
-            } else {
-                if d > 0 {
-                    x = a + b + d;
-                } else {
-                    x = a + b;
-                }
-            }
-        } else {
-            if c > 0 {
-                x = a + c;
-            } else {
-                x = a;
-            }
-        }
-    } else {
-        x = 0;
-    }
-    x
-}
-"#;
-
 #[test]
-fn failing_gate_marks_tree_gated_but_still_scored() {
-    let tree = ScratchTree::new("failing-gate", BETTER);
-    let value = GenomeValuer::new(vec!["false".to_string()])
+fn failing_gate_marks_tree_gated() {
+    let tree = ScratchTree::new("failing-gate", SOURCE);
+    let value = GateValuer::new(vec!["false".to_string()])
         .value(tree.path())
         .expect("valuation succeeds");
 
     assert!(value.gated, "a non-zero gate exit must gate the node out");
-    assert!(
-        value.score > 0.0,
-        "the genome score is measured even when gated"
-    );
 }
 
 #[test]
 fn passing_gate_leaves_tree_viable() {
-    let tree = ScratchTree::new("passing-gate", BETTER);
-    let value = GenomeValuer::new(vec!["true".to_string()])
+    let tree = ScratchTree::new("passing-gate", SOURCE);
+    let value = GateValuer::new(vec!["true".to_string()])
         .value(tree.path())
         .expect("valuation succeeds");
 
     assert!(!value.gated);
-    assert!(value.score > 0.0);
+    assert_eq!(value, nit_multiway::Value::gate_verdict(false));
 }
 
 #[test]
-fn better_tree_scores_strictly_higher() {
-    let better_tree = ScratchTree::new("better", BETTER);
-    let worse_tree = ScratchTree::new("worse", WORSE);
-    let pass = || GenomeValuer::new(vec!["true".to_string()]);
-
-    let better = pass()
-        .value(better_tree.path())
-        .expect("valuation succeeds");
-    let worse = pass().value(worse_tree.path()).expect("valuation succeeds");
-
-    assert!(!better.gated && !worse.gated);
-    assert!(
-        better.score > worse.score,
-        "better tree must score higher: {} vs {}",
-        better.score,
-        worse.score
+fn viable_edits_are_unranked() {
+    let first = ScratchTree::new("a", SOURCE);
+    let second = ScratchTree::new("b", RESOLVED);
+    let valuer = GateValuer::new(Vec::new());
+    assert_eq!(
+        valuer.value(first.path()).unwrap(),
+        valuer.value(second.path()).unwrap()
     );
+}
+
+#[test]
+fn retired_gate_is_rejected() {
+    let tree = ScratchTree::new("retired", SOURCE);
+    for gate in ["genome", "genome-quality", "(evaluated locally by nit)"] {
+        assert!(matches!(
+            GateValuer::new(vec![gate.into()]).value(tree.path()),
+            Err(nit_tui::multiway::ValuerError::RetiredGate)
+        ));
+    }
 }
 
 #[test]
@@ -177,7 +95,7 @@ fn unresolved_conflict_markers_force_gate_the_tree() {
     // the Phase-4 safety net so a botched judge adjudication never passes as viable.
     let conflicted = ScratchTree::new("conflicted", CONFLICTED);
     let resolved = ScratchTree::new("resolved", RESOLVED);
-    let ungated = || GenomeValuer::new(Vec::new());
+    let ungated = || GateValuer::new(Vec::new());
 
     let dead = ungated()
         .value(conflicted.path())
@@ -188,28 +106,23 @@ fn unresolved_conflict_markers_force_gate_the_tree() {
     );
 
     // The resolved twin proves the markers — not the content or a gate — were the
-    // gate, and its genome is still measured.
+    // gate.
     let clean = ungated()
         .value(resolved.path())
         .expect("valuation succeeds");
     assert!(!clean.gated, "the resolved twin is viable");
-    assert!(clean.score > 0.0, "the genome score is still measured");
 }
 
 #[test]
 fn missing_gate_program_gates_node_instead_of_aborting() {
-    let tree = ScratchTree::new("enoent-gate", BETTER);
-    let value = GenomeValuer::new(vec![MISSING_GATE.to_string()])
+    let tree = ScratchTree::new("enoent-gate", SOURCE);
+    let value = GateValuer::new(vec![MISSING_GATE.to_string()])
         .value(tree.path())
         .expect("a gate program that cannot be spawned must not abort valuation");
 
     assert!(
         value.gated,
         "a gate whose program cannot be spawned gates the node out"
-    );
-    assert!(
-        value.score > 0.0,
-        "the genome is still measured even when the gate program is missing"
     );
 }
 
@@ -219,13 +132,13 @@ fn missing_gate_program_lets_the_search_run_to_completion() {
         eprintln!("skipping: git not found on PATH");
         return;
     }
-    // A real engine over a real GitWorldStore valued by the genuine GenomeValuer,
+    // A real engine over a real GitWorldStore valued by the genuine GateValuer,
     // whose only gate is a program that ENOENTs. Each forked child must gate rather
     // than abort, so the frontier drains and the run stops cleanly — the exact
     // robustness Phase 8.2 buys over the pre-fix `Err`-and-abort-on-first-valuation.
-    let op = ScratchTree::new("enoent-op", BETTER);
+    let op = ScratchTree::new("enoent-op", SOURCE);
     init_git_repo(op.path());
-    let worktrees = ScratchTree::new("enoent-wt", BETTER);
+    let worktrees = ScratchTree::new("enoent-wt", SOURCE);
 
     let store =
         GitWorldStore::new(op.path(), worktrees.path(), "enoent").expect("construct git store");
@@ -233,7 +146,7 @@ fn missing_gate_program_lets_the_search_run_to_completion() {
         tree: op.path().to_path_buf(),
     });
     let scripts = vec![scripted_edit("child_a.rs"), scripted_edit("child_b.rs")];
-    let valuer = GenomeValuer::new(vec![MISSING_GATE.to_string()]);
+    let valuer = GateValuer::new(vec![MISSING_GATE.to_string()]);
     let mut engine = Engine::new(store, FakeTurnExecutor::new(scripts), valuer, oracle);
 
     let policy = SearchPolicy {
@@ -274,14 +187,14 @@ fn missing_gate_program_lets_the_search_run_to_completion() {
     );
 }
 
-/// One scripted fork turn writing `file` (the BETTER fixture) into the worktree,
-/// so each child carries real genome content and the missing-program gate is what
+/// One scripted fork turn writing `file` (the SOURCE fixture) into the worktree,
+/// so each child carries source code and the missing-program gate is what
 /// decides its verdict.
 fn scripted_edit(file: &str) -> ScriptedTurn {
     ScriptedTurn {
         status: TurnStatus::Edited,
         summary: format!("add {file}"),
-        writes: vec![(PathBuf::from(file), BETTER.to_string())],
+        writes: vec![(PathBuf::from(file), SOURCE.to_string())],
         label: None,
     }
 }

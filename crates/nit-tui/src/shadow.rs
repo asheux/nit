@@ -574,32 +574,9 @@ fn cleanup_shadow_lanes(state: &mut AppState, lane_ids: &[String]) {
 // Prompt builders
 // ---------------------------------------------------------------------------
 
-/// System-awareness preamble shared by every shadow role. Each shadow agent
-/// runs in its own isolated context, so it won't see the full genome
-/// instructions the main agent receives through the normal dispatch pipeline
-/// unless we paste them inline. This ensures proposers, judges, and reviewers
-/// all factor nit's quality/parsimony constraints into their outputs.
+/// Give isolated shadow contexts the same source review guidance.
 fn nit_system_awareness() -> String {
-    let mut out = String::from(
-        "## NIT SYSTEM AWARENESS\n\
-         You are operating inside nit, an agentic coding lab that scores \
-         structural code quality by encoding source files as Game of Life \
-         genomes. The main agent you are advising will be graded on this \
-         system. Factor these constraints into whatever you produce:\n\n\
-         - Tier ladder: I Still Life · II Oscillator · III Spaceship · \
-         IV Methuselah · V Replicator. Minimum acceptable tier is III.\n\
-         - A parsimony check penalises over-engineering: tiny trivial \
-         functions, padded comments, artificial type/trait variety, \
-         near-duplicate function bodies. Detected bloat caps the tier at \
-         IV regardless of GoL performance.\n\
-         - Prefer the simplest correct solution. Do not split clear \
-         functions into micro-helpers to inflate structure. Do not add \
-         comments that restate the code.\n\
-         - Files with >40% comment lines, or where >50% of functions are \
-         <=5 lines, are auto-flagged and tier-capped.\n\n\
-         Genome contract (follow this when \
-         proposing/judging/reviewing):\n",
-    );
+    let mut out = String::from("## NIT SYSTEM AWARENESS\n");
     out.push_str(nit_core::GENOME_AGENT_INSTRUCTIONS);
     out
 }
@@ -657,7 +634,7 @@ fn proposer_lens(variant: &str) -> &'static str {
              what's causing the problem, propose the consolidation, split, \
              or abstraction the system is asking for. A larger diff is fine \
              when it lands on a better overall shape. Prefer moves that \
-             unlock parsimony-capped tiers or reduce structural bottlenecks."
+             simplify the public interface or remove duplicated logic."
         }
         _ => {
             "LENS — draft one concrete solution candidate; be opinionated \
@@ -708,7 +685,7 @@ fn build_judge_prompt(user_prompt: &str, proposal_a: &str, proposal_b: &str) -> 
          for the main agent to execute.\n\n\
          DECISION AXES:\n\
          - Correctness: does the approach actually solve the user's request?\n\
-         - Landscape fit: does it target the lowest-tier / highest-leverage \
+         - Landscape fit: does it check the relevant changed functions and \
            files surfaced in the GENOME LANDSCAPE?\n\
          - Parsimony: does it avoid gaming metrics through over-engineering?\n\
          - Blast radius: is the diff scoped to what the user asked for?\n\
@@ -777,7 +754,7 @@ pub(crate) fn build_merge_judge_prompt(
          sides rather than discarding one branch wholesale.\n\
          - Edit the files under OURS so they hold the reconciled result, and leave \
          NO conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`).\n\
-         - The merged tree is re-scored by the genome+gates valuer, so the result \
+         - The merged tree must pass configured checks. The result \
          must compile and read as if a single author wrote it.\n\n\
          {role_contract}\n",
         awareness = nit_system_awareness(),
@@ -794,8 +771,8 @@ fn build_review_prompt(user_prompt: &str, judged_plan: &str) -> String {
          You are Shadow-Reviewer, a hidden support agent. Stress-test the \
          judged plan below: look for missed edge cases, broken assumptions, \
          unstated dependencies, and concrete file paths the plan should \
-         touch but doesn't. Flag anything that risks tripping nit's \
-         parsimony detector or dropping the tier below III.\n\n\
+         touch but doesn't. Identify missing regression tests and \
+         any behavior the proposed checks leave uncovered.\n\n\
          {role_contract}\n\n\
          ## USER REQUEST\n{user_prompt}\n\n\
          ## JUDGED PLAN (stress-test this)\n{judged_plan}\n",

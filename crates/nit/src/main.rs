@@ -5,6 +5,7 @@ mod bootstrap;
 mod cli;
 mod logging;
 mod multipane_setup;
+mod quality;
 mod update;
 mod verify;
 mod workspace;
@@ -37,6 +38,10 @@ fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    if let Some(Command::Quality(args)) = &cli.command {
+        return args.run(cli.path.as_deref());
+    }
+
     if let Some(Command::Verify(args)) = &cli.command {
         std::process::exit(args.run(cli.path.as_deref())?);
     }

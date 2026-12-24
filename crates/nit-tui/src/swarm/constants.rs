@@ -70,8 +70,6 @@ pub(super) const COMPUTATIONAL_RESEARCH_ROLE_LEGACY: &str = "computational resea
 
 // Role-contract clauses below keep three classes of rule single-source
 // across propose/integrate/judge/review/test contracts AND retry prompts.
-// Earlier drafts drifted (NO REVERT wording differed between gate-retry
-// and genome-retry; "don't pad small files" had three variants).
 
 // Verifier roles (test, review) inject this into their role contract so
 // they know that emitting structured `findings` in their swarm_artifacts

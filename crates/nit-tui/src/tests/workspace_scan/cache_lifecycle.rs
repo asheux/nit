@@ -19,7 +19,6 @@ fn worker_result_carries_workspace_scan_flag() {
     loop {
         if let Ok(result) = worker.rx.try_recv() {
             assert!(result.workspace_scan);
-            assert!(!result.shadow);
             assert!(!result.save_eval);
             assert_eq!(result.path, file);
             assert!(result.report.is_some());
@@ -37,7 +36,7 @@ fn worker_result_carries_workspace_scan_flag() {
 fn persist_then_delete_round_trip() {
     let root = temp_workspace();
     let file = write_file(&root, "src/lib.rs", "fn main() {}\n");
-    let report = nit_core::compute_genome_report("fn main() {}\n", &file);
+    let report = nit_core::genome_report::compute_source_report("fn main() {}\n", &file);
     nit_core::agent_bus::persist_genome_report(&root, &report);
 
     let map = nit_core::agent_bus::load_genome_reports(&root);

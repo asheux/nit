@@ -90,12 +90,16 @@ impl WorkspaceScanRuntime {
 
         nit_core::agent_bus::gc_genome_cache(&workspace_root);
 
-        // The in-memory map is cleared at startup so `insert` won't conflict.
-        // If memory and disk ever disagree on a follow-up session, the disk
-        // cache is authoritative.
-        for (path, report) in loaded {
-            state.genome_reports.insert(path, report);
-        }
+        // Old cache entries may carry a fresh timestamp but no source review.
+        // Leave them on disk until a new review replaces them.
+        state
+            .genome_reports
+            .retain(|_, r| r.is_source_only() && !r.has_measurements());
+        state.genome_reports.extend(
+            loaded
+                .into_iter()
+                .filter(|(_, r)| r.is_source_only() && !r.has_measurements()),
+        );
     }
 
     /// Full hydrate: ensure the disk cache is loaded, walk the workspace,

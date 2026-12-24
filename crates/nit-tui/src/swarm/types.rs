@@ -1,10 +1,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::mpsc,
 };
-
-use nit_core::GenomeReport;
 
 use super::{normalize_role_label, read_workspace_gate_default, COMPUTATIONAL_RESEARCH_ROLE};
 
@@ -185,10 +182,9 @@ pub(crate) enum GateBundle {
     Node,
     Python,
     Go,
+    /// Recognized for migration diagnostics only.
     Genome,
 }
-
-pub(super) const LOCAL_GENOME_COMMAND: &str = "(evaluated locally by nit)";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Gate {
@@ -432,11 +428,7 @@ impl GateBundle {
                     scoped_command: None,
                 },
             ],
-            GateBundle::Genome => vec![Gate {
-                name: "genome-quality".into(),
-                command: LOCAL_GENOME_COMMAND.into(),
-                scoped_command: None,
-            }],
+            GateBundle::Genome => Vec::new(),
         }
     }
 }
@@ -833,21 +825,6 @@ pub(super) struct FilePreState {
     pub(super) line_count: usize,
 }
 
-// `label` is the display string ("rust-ci", "custom", ...) used in system
-// messages; the actual gate list is read from the `SwarmRun`.
-pub(super) struct GenomeGatePending {
-    pub(super) rx: mpsc::Receiver<super::workers::GenomeGateResult>,
-    pub(super) label: String,
-    pub(super) verifier: String,
-}
-
-// Empty prompt = worker had nothing to evaluate; reviewer is silently
-// skipped in that case.
-pub(super) struct GenomeReviewPending {
-    pub(super) rx: mpsc::Receiver<String>,
-    pub(super) reviewer_id: String,
-}
-
 /// Captured the moment a completed run is re-activated for a follow-up so
 /// the new planner prompt can splice the prior synthesis, artifacts, gate
 /// report, and scope verbatim without consulting state that the wipe
@@ -947,20 +924,12 @@ pub(super) struct SwarmRun {
     pub(super) synthesis_prompt: Option<String>,
     pub(super) gate_output: Option<String>,
     pub(super) gate_report: Option<GateReport>,
-    pub(super) genome_gate_results: Option<super::workers::GenomeGateResult>,
-    pub(super) genome_gate_pending: Option<GenomeGatePending>,
-    pub(super) genome_review_pending: Option<GenomeReviewPending>,
     pub(super) report_status: Option<String>,
     pub(super) report_output: Option<String>,
     /// Files in the scope referenced by the operator prompt. Populated at
     /// run creation; injected into integrate task prompts so agents cannot
     /// skip files.
     pub(super) scope_files: Vec<String>,
-    /// Genome reports frozen at swarm start; the "before" side of the final
-    /// review. Per-turn `state.genome_baselines` is unsuitable here — it
-    /// gets cleared between agent turns and re-captured from post-edit
-    /// state on the next `TurnStarted`, making every review show `+0.00`.
-    pub(super) initial_genome_baselines: HashMap<PathBuf, GenomeReport>,
     /// Bumped per gate-FAIL retry; capped by `settings.swarm.gate_retry_limit`
     /// (default 3). Each increment dispatches a fix task to the integrator
     /// and re-enters `Verifying`.

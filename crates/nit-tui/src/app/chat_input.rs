@@ -424,6 +424,8 @@ fn dispatch_agent_turn_for_model_kind(
     force_new: bool,
     is_claude: bool,
 ) {
+    // This is a fresh user request. Internal corrections bypass this path.
+    state.genome_retry_counts.remove(agent_id);
     if force_new {
         if is_claude {
             state
@@ -1457,6 +1459,18 @@ pub(crate) fn submit_chat_input_and_dispatch(
         reset_chat_input_and_history_nav(state);
         return aborted;
     }
+    // Multiway cannot run the required local proof. Reject conflicts before
+    // an active mission can consume a leading mode token as a follow-up.
+    if state.agents.multiway_enabled
+        && swarm.requires_proof()
+        && (parse_multiway_command(&raw).is_some()
+            || multiway_dispatch::extract_mode_multiway(&raw).0)
+    {
+        state.status = Some(
+            "Draft kept. Multiway cannot run the required local proof. Use @swarm without mode=multiway.".into(),
+        );
+        return false;
+    }
     let direct_address = raw.split_whitespace().next() == Some("@agent")
         && super::followup_mission(state, swarm).is_none()
         && state
@@ -1489,7 +1503,6 @@ pub(crate) fn submit_chat_input_and_dispatch(
             reset_chat_input_and_history_nav(state);
             return true;
         }
-        // Canonical `@multiway <task>` — the explicit form, behaviour unchanged.
         if parse_multiway_command(&raw).is_some() {
             state.agents.pending_multiway = Some(nit_core::PendingMultiway {
                 source: nit_core::MultiwaySource::Explicit,
@@ -1523,7 +1536,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
         // engine with the roster's default mood. `classify` returning `None` (empty
         // or a body-less prefix) falls through to the normal parsers below rather
         // than hijacking them.
-        if state.agents.multiway_default_mode_on {
+        if state.agents.multiway_default_mode_on && !swarm.requires_proof() {
             if let Some(source) = multiway_dispatch::classify(&raw) {
                 state.agents.pending_multiway = Some(nit_core::PendingMultiway {
                     source,

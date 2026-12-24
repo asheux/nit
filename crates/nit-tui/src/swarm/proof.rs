@@ -126,12 +126,13 @@ impl SwarmRuntime {
                 self.proof_reports.insert(mid.clone(), report);
             }
             if verdict == Some(Verdict::Counterexample) {
-                if let Some(dispatch) = self
+                if let Some(mut dispatch) = self
                     .proof
                     .as_ref()
                     .and_then(|plan| retry(state, &mut run, plan, &summary))
                 {
                     self.runs.insert(mid.clone(), run);
+                    self.attach_followups(state, &mut dispatch);
                     updates.push((mid, Some(dispatch)));
                     continue;
                 }

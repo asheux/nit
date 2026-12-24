@@ -74,6 +74,8 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Check a trusted proof harness with CBMC or Kani without starting the editor
     Verify(crate::verify::Verify),
+    /// Prioritize functions for review in the working tree or named files
+    Quality(crate::quality::Quality),
     /// List saved swarm follow-ups in this workspace, or read one by receipt ID
     Followups { id: Option<String> },
     /// Browse built-in NitSkills or read one by name

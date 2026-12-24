@@ -932,8 +932,6 @@ fn fake_multiway_view() -> nit_core::MultiwayView {
             nodes: 1,
             max_nodes: 10,
             frontier: 0,
-            best_score: 0.0,
-            best_tier: nit_core::GenomeTier::StillLife,
             stop_reason: None,
         },
         nodes: Vec::new(),

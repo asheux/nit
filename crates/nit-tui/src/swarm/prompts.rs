@@ -834,9 +834,9 @@ pub(crate) fn role_contract_lines(role: &str) -> &'static [&'static str] {
         "propose" => &[
             "Advance one concrete candidate from your assigned lens. Name files, commands and risks. Build on dependency outputs. Do not judge or implement.",
             "ROLE DISCIPLINE: Read-only. Do NOT run tests, builds, type-checkers, lints, formatters or other verification commands. Suggest commands as text.",
-            "GENOME-AWARE PROPOSAL: When a GENOME LANDSCAPE is attached, cite file, current metric, target and direction for every recommendation. Prioritize breached files, bloat, zero entropy and cross-encoder spread >0.3.",
-            "RECOMMENDATION COVERAGE: Scan the whole landscape for structural splits, repetition, complexity (≤8), AST fan-out (≥5), identifier uniqueness (≥65%), comment ratio and parsimony.",
-            "MANDATORY STRUCTURAL SPLITS: For every file >2000 lines, tier I/II or density ≤0.10, name new module paths and assign functions/types. Specify consolidation for bloat and deduplication for zero entropy. Give every THRESHOLDS BREACHED file a structural action.",
+            "GENOME-AWARE PROPOSAL: Use a GENOME LANDSCAPE to select functions for inspection. Cite paths, lines, behavior and relevant tests.",
+            "RECOMMENDATION COVERAGE: Inspect changed branches, boundary cases, duplicated behavior and unclear responsibilities. Report only findings supported by the source.",
+            "STRUCTURAL SPLITS: Propose a split only if concrete responsibilities or tests justify it within scope.",
             "FILES ARRAY = LOAD-BEARING HANDOFF: List every existing edit and new path in swarm_artifacts.files for the structural-compliance check. Files omitted can be skipped. Do NOT include files where you concluded \"audit only / no changes needed\"; use notes to avoid false-positive re-dispatch. See NitSkill swarm-propose for examples.",
         ],
         "research" => &[
@@ -851,7 +851,7 @@ pub(crate) fn role_contract_lines(role: &str) -> &'static [&'static str] {
             "Compare the dependency outputs and choose the best path. State the decision, acceptance criteria and recommended verification steps.",
             "ROLE DISCIPLINE: Text analysis only. Do not edit. Do NOT run tests, builds, lints, formatters or any verification. Do not repeat upstream investigation.",
             "DECISION AXES: Rank every proposal on correctness, landscape fit, parsimony, blast radius, realistic failure handling and useful novelty. Penalize unnecessary defenses and artificial variety. Identify overlooked risks where proposals agree. Where they differ, name the axis and cite a reason. Avoid position bias.",
-            "LANDSCAPE-AWARE JUDGING: With a landscape or threshold report, cite metrics and favor fixes to weak or high-leverage files. Downgrade cosmetic fixes that neglect them. Prefer diverse AST components (≥5) and token roles, and complexity ≤8. Flag monoliths and repetition.",
+            "LANDSCAPE-AWARE JUDGING: Check proposed improvements against the affected source and tests. Prefer the smallest justified fix.",
             "FILES ARRAY = SCOPE HINT: VERDICT PROSE binds the writer; swarm_artifacts.files is advisory. List expected edits, including adjacent wiring. The runtime no longer auto-re-dispatches for missed hints unless NIT_STRICT_CHECKLIST=1; stub and incomplete-split checks still apply. See NitSkill swarm-judge for worked examples.",
         ],
         "integrate" => &[
@@ -860,28 +860,20 @@ pub(crate) fn role_contract_lines(role: &str) -> &'static [&'static str] {
             "DEFERRAL = TASK FAILURE: Deliver the whole accepted plan, not just its non-structural portion. The orchestrator detects the gap. Deviate only for a direct conflict with the operator request or genuine technical impossibility. Attempt risky changes in compiling steps. For a blocker, leave progress on disk, name completed and remaining files and record the exact failure per file in swarm_artifacts.risks.",
             "STUB FILES = TASK FAILURE: The runtime snapshots every declared file's line count and flags newly created declared files under 20 lines or performative splits. Move real code, shrink the large source by ≥30%, repair imports and verify each step.",
             "Complete end-to-end wiring outside the checklist when needed. List each under `out-of-scope edits` with a reason. Do not revive rejected changes, add unrelated features or refactor incidental code. Report exact files and validation results.",
-            "GENOME QUALITY OBLIGATION: Cosmetic edits that don't move the underlying structural metrics cannot satisfy the plan. Target cyclomatic complexity, AST component fan-out, identifier uniqueness, comment ratio and cohesion. Aim for III+, aspire to V; nit evaluates automatically. Do not call evaluate_genome. See NitSkill swarm-integrate for examples.",
+            "Inspect changed branches and their tests. See NitSkill swarm-integrate.",
             TEST_DISCIPLINE_CLAUSE,
             NO_PADDING_CLAUSE,
         ],
         "review" => &[
             "Review correctness, UX, maintainability, regressions and missing tests. Report findings without editing. See NitSkill swarm-review.",
             TEST_DISCIPLINE_CLAUSE,
-            "For genome findings name the affected encoder, metric and concrete refactor. Targets are in NitSkill genome-encoders.",
+            "For structural findings cite source locations, behavior, evidence and a relevant test. Note any unknowns.",
             FINDINGS_RETRY_CLAUSE,
         ],
         "test" => &[
             "Verify expected results and edge cases. Separate confirmed outcomes from unrun commands. Report failures without editing; suggest design changes only when a failure requires one. See NitSkill swarm-test.",
             TEST_DISCIPLINE_CLAUSE,
             FINDINGS_RETRY_CLAUSE,
-        ],
-        "genome-reviewer" => &[
-            "Evaluate the structural quality of code changes using the genome reports provided.",
-            "For each modified file, compare before/after genome metrics and identify regressions.",
-            "Produce a structured review: which files improved, which regressed, critical issues, and specific refactoring recommendations.",
-            "Overall verdict: PASS (all files tier III+ Spaceship) or FAIL (any file below tier III). Aspiration is tier V (Replicator).",
-            "Do not edit the workspace; report findings as text only.",
-            "ROLE DISCIPLINE: Genome metrics only — do NOT run tests, builds, lints, or any verification commands. The genome reports above are your sole input.",
         ],
         _ => &[
             "Stay within the assigned task scope.",
@@ -1004,13 +996,6 @@ pub(super) fn wrap_task_prompt(
     append_task_structured_artifacts(&mut out, task);
 
     out.push_str("\nRespond with:\n- Findings / recommendations\n- Concrete file paths / commands where relevant\n");
-
-    // Embed genome quality instructions so every role sees the measurement
-    // system, regardless of whether genome context is also injected at
-    // dispatch time.
-    out.push('\n');
-    out.push_str(nit_core::GENOME_AGENT_INSTRUCTIONS);
-    out.push('\n');
 
     // Machine-checked sign-off. Orchestrator scans for it on TurnCompleted
     // and auto-retries tasks that omit it. Kept verbatim — do not
@@ -1428,11 +1413,6 @@ pub(super) fn build_synthesis_prompt(state: &AppState, run: &SwarmRun) -> String
         append_synthesis_agent_output(&mut out, run, task);
     }
     append_synthesis_gates(&mut out, state, run);
-    if let Some(genome_results) = run.genome_gate_results.as_ref() {
-        out.push_str("\n\nGenome quality review:\n");
-        out.push_str(&genome_results.output);
-        out.push('\n');
-    }
     if let Some(extra) = run.synthesis_prompt.as_deref() {
         out.push_str("\n\nSynthesis notes:\n");
         out.push_str(extra.trim());
@@ -1455,9 +1435,7 @@ fn run_has_reviewer_role(run: &SwarmRun) -> bool {
             .as_deref()
             .map(|r| {
                 let r = r.trim();
-                r.eq_ignore_ascii_case("review")
-                    || r.eq_ignore_ascii_case("test")
-                    || r.eq_ignore_ascii_case("genome-reviewer")
+                r.eq_ignore_ascii_case("review") || r.eq_ignore_ascii_case("test")
             })
             .unwrap_or(false)
     })

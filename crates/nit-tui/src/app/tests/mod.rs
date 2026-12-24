@@ -36,8 +36,8 @@ pub(super) const APP_TEST_SUBMODULES: &[AppTestSubModule] = &[
         focus: "editor / scratchpad / render-verify markdown",
     },
     AppTestSubModule {
-        file: "genome_retry.rs",
-        focus: "genome retry / dispatch eval batches / worker / shadow main",
+        file: "source_review.rs",
+        focus: "source reports / dispatch eval batches / worker",
     },
     AppTestSubModule {
         file: "helpers.rs",

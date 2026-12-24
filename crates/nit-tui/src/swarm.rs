@@ -37,7 +37,9 @@ mod signals;
 mod types;
 pub mod validator;
 mod verifier_retry;
-mod workers;
+
+pub(crate) const RETIRED_GENOME_GATE: &str =
+    "The Genome gate has been retired. Configure real tests in .nit/config.toml using a supported swarm.gates.default or swarm.gates.custom commands.";
 
 #[cfg(test)]
 mod test_fixtures;
@@ -277,9 +279,8 @@ pub(crate) use types::{
     SwarmArtifactFocus, SwarmEventOutcome,
 };
 use types::{
-    parse_swarm_template, FilePreState, FollowupContext, FollowupMessage, Gate, GenomeGatePending,
-    GenomeReviewPending, SwarmDagValidationMode, SwarmRun, SwarmStage, SwarmTaskState,
-    DEFAULT_DAG_VALIDATION_MODE,
+    parse_swarm_template, FilePreState, FollowupContext, FollowupMessage, Gate,
+    SwarmDagValidationMode, SwarmRun, SwarmStage, SwarmTaskState, DEFAULT_DAG_VALIDATION_MODE,
 };
 pub use types::{
     GateReport, GateReportGate, SwarmArtifactCommand, SwarmArtifactDiff, SwarmArtifactFile,
@@ -287,7 +288,6 @@ pub use types::{
     SwarmGateDashboardRow, SwarmMissionKind, SwarmPersistenceView, SwarmSize, SwarmTask,
     SwarmTaskArtifacts, SwarmTaskDashboardRow, SwarmTaskPersistenceView, SwarmTemplate,
 };
-use workers::{maybe_spawn_genome_review, spawn_genome_gate_eval};
 
 #[cfg(test)]
 pub(crate) use test_fixtures::{

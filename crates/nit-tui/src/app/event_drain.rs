@@ -7,8 +7,7 @@
 //! Callers hand events in one at a time after `super::event_coalesce`
 //! has dropped dominated heartbeats from the per-tick batch. The
 //! pipeline ordering is load-bearing — see inline comments. The
-//! `genome_worker` argument is `None` for multipane (no genome retries
-//! in v1).
+//! `genome_worker` argument is `None` for multipane.
 use nit_core::{AgentBusEvent, AgentChannel, AppState};
 
 use super::dispatch::{
@@ -18,11 +17,11 @@ use super::dispatch::{
     enqueue_claude_turn, enqueue_codex_turn, maybe_dispatch_next_queued_claude_turn,
     maybe_dispatch_next_queued_codex_turn,
 };
-use super::genome_retry::{
+use super::popup_keys::maybe_follow_swarm_artifact_in_popup;
+use super::source_review::{
     dispatch_shadow_outcome, dispatch_turn_genome_evals, drain_pending_claim_retries,
     drain_pending_interventions,
 };
-use super::popup_keys::maybe_follow_swarm_artifact_in_popup;
 use super::vitals_log::record_agent_bus_vitals;
 use crate::claude_runner::ClaudeRunner;
 use crate::codex_runner::CodexRunner;
@@ -128,6 +127,26 @@ fn drain_event_inner(
 
     apply_fn(state, &event);
 
+    // The runners report an operator stop via TurnFailed. Partial writes
+    // must not turn that stop into an automatic repair, even if an older
+    // background check completes after this lane has been reused.
+    let cancelled = match &event {
+        AgentBusEvent::TurnFailed {
+            agent_id, message, ..
+        } if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE => {
+            if let Some(genome) = genome_worker {
+                genome.cancellations.cancel(agent_id);
+                state.genome_eval_batches.remove(agent_id);
+                state.genome_turn_active.remove(agent_id);
+            }
+            if let Some(gate) = compile_gate {
+                gate.cancellations.cancel(agent_id);
+            }
+            true
+        }
+        _ => false,
+    };
+
     if let Some((agent_id, mission_id)) = pending {
         do_clear(state, agent_id.as_str(), mission_id.as_deref());
     }
@@ -149,6 +168,8 @@ fn drain_event_inner(
         maybe_dispatch_next_queued_codex_turn(state, vitals, Some(codex));
         maybe_dispatch_next_queued_claude_turn(state, vitals, Some(claude));
         cleanup_chat_clone_for_finished_event(state, &event);
+    }
+    if finished && !cancelled {
         if let Some(genome) = genome_worker {
             maybe_dispatch_genome_evals(state, genome, &event);
         }
@@ -332,6 +353,7 @@ fn resume_intake_dispatch(
 }
 
 fn apply_resume_prompt_idx(state: &mut AppState, agent_id: &str, idx: usize, is_claude: bool) {
+    state.genome_retry_counts.remove(agent_id);
     if is_claude {
         state
             .agents
@@ -355,7 +377,7 @@ fn cleanup_chat_clone_for_finished_event(state: &mut AppState, event: &AgentBusE
 
 // Failed-but-wrote runs still queue genome work: integrators routinely
 // hit max-turns or exit non-zero after the real edits already landed,
-// and skipping evals there silently disables the retry pipeline.
+// and the next review needs to see those changes.
 fn maybe_dispatch_genome_evals(state: &mut AppState, genome: &GenomeWorker, event: &AgentBusEvent) {
     match event {
         AgentBusEvent::TurnCompleted {

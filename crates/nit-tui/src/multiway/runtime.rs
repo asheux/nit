@@ -1,5 +1,5 @@
 //! Phase 3 + 4 wiring: [`MultiwayRuntime`] runs the pure `nit-multiway` [`Engine`]
-//! over the real `GitWorldStore` + genome/gates [`GenomeValuer`] + the
+//! over the real `GitWorldStore` + hard gate [`GateValuer`] + the
 //! spawned-agent [`RunnerExecutor`], with Phase 4 merge enabled: a
 //! [`JudgeMergeOracle`] adjudicates conflicting joins. The executor and the oracle
 //! share one [`RunnerExecutor`] via `Arc` — so one `claude` runner and one event
@@ -18,7 +18,7 @@
 //! store is never parked in a retained collection, which is what would leak.
 //!
 //! [`Engine`]: nit_multiway::search::Engine
-//! [`GenomeValuer`]: crate::multiway::valuer::GenomeValuer
+//! [`GateValuer`]: crate::multiway::valuer::GateValuer
 //! [`RunnerExecutor`]: crate::multiway::executor::RunnerExecutor
 
 use std::collections::HashMap;
@@ -28,7 +28,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use nit_core::{GenomeTier, MultiwayView};
+use nit_core::MultiwayView;
 use nit_multiway::frontier::Frontier;
 use nit_multiway::git_store::GitWorldStore;
 use nit_multiway::graph::Graph;
@@ -39,7 +39,7 @@ use nit_multiway::traits::Task;
 use crate::claude_runner::ClaudeRunner;
 use crate::multiway::build_multiway_view;
 use crate::multiway::executor::{JudgeMergeOracle, RunnerExecutor, SharedExecutor};
-use crate::multiway::valuer::GenomeValuer;
+use crate::multiway::valuer::GateValuer;
 use crate::swarm::effective_max_swarm_size;
 
 const NIT_MULTIWAY_ENV: &str = "NIT_MULTIWAY";
@@ -56,8 +56,6 @@ pub enum MultiwayEvent {
         nodes: usize,
         turns: usize,
         frontier: usize,
-        best_score: f32,
-        best_tier: GenomeTier,
     },
     /// A full search snapshot streamed after each expansion for the live popup,
     /// drained where `drive_multiway` already polls the channel.
@@ -104,7 +102,7 @@ pub struct MultiwayRuntime {
     /// Gate-command override resolved ONCE from `NIT_MULTIWAY_GATES` at
     /// construction (mirrors `enabled`), so a mid-mission env change can't flip
     /// valuation. `None` keeps language auto-detection; `Some` — including the
-    /// empty genome-only set — overrides it. See [`resolve_gate_override`].
+    /// empty command set — overrides it. See [`resolve_gate_override`].
     gate_override: Option<Vec<String>>,
     runs: HashMap<String, ActiveRun>,
 }
@@ -271,11 +269,11 @@ pub fn clamp_fork_width(k: usize, cap: usize) -> usize {
 /// Resolve the `NIT_MULTIWAY_GATES` override into a gate-command set, ONCE at
 /// runtime construction (mirrors [`multiway_flag_enabled`]). Tri-state:
 /// - unset (`None`) -> `None`: auto-detect the language gate bundle.
-/// - empty (`Some("")`) -> `Some(vec![])`: genome-only, the operator fail-open.
+/// - empty (`Some("")`) -> `Some(vec![])`: conflict checks only, the operator fail-open.
 /// - `"a ; b"` -> `Some(vec!["a", "b"])`: run exactly these, all-must-pass.
 ///
 /// Entries split on `;` and are trimmed; blanks drop, so `";"` and `"   "` both
-/// collapse to the genome-only set, never to `None`. Each entry stays one string
+/// collapse to the command set, never to `None`. Each entry stays one string
 /// — the argv whitespace-split (no shell) happens later at spawn time. The
 /// `raw.map(..)` over `Option<&str>` is load-bearing: `.ok().filter(..)` would
 /// fold the empty string into `None` and silently kill the documented fail-open.
@@ -290,13 +288,13 @@ pub fn resolve_gate_override(raw: Option<&str>) -> Option<Vec<String>> {
 }
 
 /// Pick the node valuer from the resolved gate override. An explicit set —
-/// including the empty genome-only set — is used verbatim via [`GenomeValuer::new`];
+/// including an empty command set — is used verbatim via [`GateValuer::new`];
 /// `None` falls back to language auto-detection on the operator tree, byte-identical
 /// to the pre-override path.
-pub fn select_valuer(gate_override: Option<Vec<String>>, operator_cwd: &Path) -> GenomeValuer {
+pub fn select_valuer(gate_override: Option<Vec<String>>, operator_cwd: &Path) -> GateValuer {
     match gate_override {
-        Some(commands) => GenomeValuer::new(commands),
-        None => GenomeValuer::for_tree(operator_cwd),
+        Some(commands) => GateValuer::new(commands),
+        None => GateValuer::for_tree(operator_cwd),
     }
 }
 
@@ -314,6 +312,7 @@ fn run_search(
 ) -> Result<SearchOutcome, String> {
     let store = GitWorldStore::for_mission(operator_cwd, mission).map_err(|e| e.to_string())?;
     let valuer = select_valuer(gate_override, operator_cwd);
+    valuer.validate().map_err(|e| e.to_string())?;
     let executor = SharedExecutor::new(RunnerExecutor::new(
         runner,
         model,
@@ -345,8 +344,7 @@ fn run_search(
     persisted?;
     // The observer only ever fires mid-search (stop_reason None), so without this
     // the popup header reads "searching…" forever after the loop ends. Stream one
-    // final view carrying the terminal stop reason; best_score is read off the
-    // winning node the same way `progress_snapshot` does.
+    // final view carrying the terminal stop reason.
     let final_snapshot = RunSnapshot {
         turns_spent: outcome.turns_spent,
         nodes_expanded: outcome.nodes_expanded,
@@ -405,9 +403,9 @@ fn persist_dag(mission: &str, graph: &Graph) -> Result<(), String> {
 
 /// The steer shown when a finished search kept no viable node. `uv run pytest -q`
 /// is the canonical clean-worktree gate; the trailing `NIT_MULTIWAY_GATES=` form is
-/// the genome-only escape. Kept as a `const` so the terminal renderer and the tests
+/// the option to run conflict checks only. Kept as a `const` so the terminal renderer and the tests
 /// share one source of truth for the wording.
-pub const ALL_GATED_HINT: &str = "all candidates gate-failed; set NIT_MULTIWAY_GATES to a command that runs in a clean worktree (e.g. uv run pytest -q), or NIT_MULTIWAY_GATES= for genome-only.";
+pub const ALL_GATED_HINT: &str = "no viable candidates. Set NIT_MULTIWAY_GATES to a command that runs in a clean worktree (e.g. uv run pytest -q), or NIT_MULTIWAY_GATES= for conflict checks only.";
 
 /// Operator hint for a finished search whose every candidate failed its gates:
 /// `outcome.best` is `None` because gated children never commit, so they are never
@@ -418,18 +416,9 @@ pub fn all_gated_hint(outcome: &SearchOutcome) -> Option<&'static str> {
 }
 
 fn progress_snapshot(graph: &Graph, frontier: usize, outcome: &SearchOutcome) -> MultiwayEvent {
-    let (best_score, best_tier) = outcome
-        .best
-        .as_ref()
-        .and_then(|id| graph.node(id))
-        .and_then(|node| node.value.as_ref())
-        .map(|value| (value.score, value.tier))
-        .unwrap_or((0.0, GenomeTier::StillLife));
     MultiwayEvent::Progress {
         nodes: graph.len(),
         turns: outcome.turns_spent,
         frontier,
-        best_score,
-        best_tier,
     }
 }

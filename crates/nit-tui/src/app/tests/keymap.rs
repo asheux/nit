@@ -499,7 +499,6 @@ fn roster_enter_toggles_selected_backend() {
 fn write_swarm_run_provenance_persists_final_report_markdown() {
     let mut state = state_for_test_in_workspace("swarm-final-report");
     fs::write(state.workspace_root.join("Cargo.toml"), "[workspace]\n").unwrap();
-    state.settings.genome.genome_gate_enabled = false;
     state.agents.messages.clear();
     state.agents.missions.clear();
     state.agents.agents.clear();
@@ -1903,12 +1902,6 @@ fn artifact_popup_queues_when_artifact_agent_is_busy() {
     assert_eq!(state.agents.queued_codex_turns[0].agent_id, "agent-b");
 }
 
-// Shadow single-agent retry must fire the same way swarm-parallel retries
-// fire for writer agents: keyed on the agent's id, driven by
-// `genome_turn_modified[agent_id]` + `genome_quality_deltas[agent_id]`,
-// bounded by `genome_retry_counts[agent_id]`. The shadow pipeline doesn't
-// change any of that — the main agent is just another writer from the
-// retry mechanism's perspective.
 #[test]
 fn parse_abort_handles_plain_command() {
     use super::super::chat_input::{parse_abort_command, AbortScope};
