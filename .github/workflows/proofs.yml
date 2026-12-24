@@ -1,0 +1,42 @@
+name: Local proof checks
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/proofs.yml"
+      - "crates/nit-verify/**"
+      - "crates/nit-tui/src/swarm/**"
+      - "crates/nit-tui/src/tests/swarm.rs"
+      - "crates/nit/src/verify.rs"
+      - "crates/nit/src/quality.rs"
+      - "crates/nit/tests/quality.rs"
+      - "crates/nit/tests/verification.rs"
+      - "examples/verification/**"
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install CBMC and editor build dependencies
+        run: |
+          curl -fsSL --retry 3 -o cbmc.deb https://github.com/diffblue/cbmc/releases/download/cbmc-6.11.0/ubuntu-24.04-cbmc-6.11.0-Linux.deb
+          echo "b3721aa541038384d7801ea3aeabbcddc3e8845ac8f1cbff637cf8dec7481ac8  cbmc.deb" | sha256sum --check
+          sudo apt-get update
+          sudo apt-get install -y ./cbmc.deb libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libdbus-1-dev pkg-config
+      - name: Install Kani with the supported JSON schema
+        run: |
+          cargo +stable install --locked kani-verifier --version 0.69.0
+          cargo kani setup
+      - name: Check both backends, deliberate failures and the swarm repair loop
+        run: |
+          cargo test --locked -p nit-verify -- --include-ignored
+          cargo test --locked -p nit --test verification --test quality -- --include-ignored
+          cargo test --locked -p nit-tui --lib local_proof_tests -- --include-ignored

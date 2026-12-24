@@ -427,7 +427,7 @@ fn explicit_prompt_mission_overrides_roster_default_mission() {
 }
 
 #[test]
-fn propose_dispatch_receives_genome_landscape_from_cached_reports() {
+fn legacy_cached_report_exposes_no_simulation_in_propose_dispatch() {
     // Setup: workspace with one scope file, `state.genome_reports` has its
     // report (as would be the case after `WorkspaceScanRuntime::hydrate`
     // loaded it from `.nit/genome/`). The propose-role augment must pull
@@ -452,8 +452,48 @@ fn propose_dispatch_receives_genome_landscape_from_cached_reports() {
     .expect("landscape section should be produced when reports exist");
     assert!(section.contains("GENOME LANDSCAPE"));
     assert!(section.contains("src/lib.rs"));
-    assert!(section.contains("tier II"));
-    assert!(section.contains("0.42"));
+    assert!(!section.contains("tier") && !section.contains("consistency"));
+    assert!(!section.contains("0.42"));
+    assert!(section.contains("source analysis unavailable"));
+}
+
+#[test]
+fn landscape_prioritizes_three_function_ranges_across_scope_without_scoring_presets() {
+    let mut state = state_for_test();
+    let scope = vec!["a.rs".to_string(), "b.rs".into(), "a.rs".into()];
+    for (rel, source) in [
+        ("a.rs", "fn a() { if true { if false {} } }\nfn b() { if true {} }\nfn c() {}"),
+        ("b.rs", "fn f() { if true { if true { return; } } }\nfn g() { if true {} if false {} }\nfn h() {}"),
+    ] {
+        let path = state.workspace_root.join(rel);
+        let report = nit_core::compute_source_report(source, &path);
+        state.genome_reports.insert(path, report);
+    }
+    let section =
+        super::super::dispatch::build_propose_genome_landscape(&state, &scope, Some("review"))
+            .unwrap();
+    assert_eq!(section.matches("control-flow nodes").count(), 3);
+    let first = section
+        .find("\"b.rs\" lines 1-1: 3 control-flow nodes, nesting-weighted count 6")
+        .unwrap();
+    let second = section.find("\"a.rs\" lines 1-1").unwrap();
+    let third = section.find("\"b.rs\" lines 2-2").unwrap();
+    assert!(first < second && second < third);
+    assert_eq!(section.matches("3 functions").count(), 2);
+    for misleading in [
+        "tier IV",
+        "1.00",
+        "THRESHOLDS BREACHED",
+        "MANDATORY",
+        "worst-scoring",
+    ] {
+        assert!(!section.contains(misleading), "{section}");
+    }
+    state.settings.genome.genome_context_enabled = false;
+    assert!(
+        super::super::dispatch::build_propose_genome_landscape(&state, &scope, Some("review"))
+            .is_none()
+    );
 }
 
 #[test]
@@ -488,7 +528,7 @@ fn shadow_proposer_prompt_receives_genome_landscape() {
 
     state.genome_reports.insert(
         file.clone(),
-        seeded_genome_report(file.clone(), nit_core::GenomeTier::StillLife),
+        nit_core::compute_source_report("fn main() {}", &file),
     );
 
     let mut dispatch = crate::shadow::ShadowDispatch {
@@ -507,7 +547,8 @@ fn shadow_proposer_prompt_receives_genome_landscape() {
         dispatch.prompt
     );
     assert!(dispatch.prompt.contains("main.rs"));
-    assert!(dispatch.prompt.contains("tier I"));
+    assert!(dispatch.prompt.contains("1 function"));
+    assert!(!dispatch.prompt.contains("tier"));
 }
 
 #[test]
@@ -525,7 +566,7 @@ fn shadow_judge_role_receives_judge_framing_not_propose_framing() {
 
     state.genome_reports.insert(
         file.clone(),
-        seeded_genome_report(file.clone(), nit_core::GenomeTier::Oscillator),
+        nit_core::compute_source_report("fn main() {}", &file),
     );
 
     let mut dispatch = crate::shadow::ShadowDispatch {
@@ -535,9 +576,10 @@ fn shadow_judge_role_receives_judge_framing_not_propose_framing() {
         prompt_msg_idx: None,
     };
     super::augment_shadow_prompt_with_landscape(&state, &mut dispatch);
-    // Judge framing includes the phrase "weigh proposals against this".
     assert!(
-        dispatch.prompt.contains("weigh proposals against this"),
+        dispatch
+            .prompt
+            .contains("Compare proposals against the requested behavior"),
         "judge framing missing; prompt was: {}",
         dispatch.prompt
     );
@@ -545,8 +587,7 @@ fn shadow_judge_role_receives_judge_framing_not_propose_framing() {
 
 #[test]
 fn shadow_review_role_uses_integrate_framing() {
-    // Shadow's "review" role maps to the landscape's "integrate" framing
-    // (target these metrics with your edits).
+    // Shadow review uses the integration role for its final check.
     let mut state = state_for_test_in_workspace("shadow-review-landscape");
     let file = state.workspace_root.join("main.rs");
     fs::write(&file, "fn main() {}\n").unwrap();
@@ -557,7 +598,7 @@ fn shadow_review_role_uses_integrate_framing() {
 
     state.genome_reports.insert(
         file.clone(),
-        seeded_genome_report(file.clone(), nit_core::GenomeTier::Spaceship),
+        nit_core::compute_source_report("fn main() {}", &file),
     );
 
     let mut dispatch = crate::shadow::ShadowDispatch {
@@ -568,9 +609,7 @@ fn shadow_review_role_uses_integrate_framing() {
     };
     super::augment_shadow_prompt_with_landscape(&state, &mut dispatch);
     assert!(
-        dispatch
-            .prompt
-            .contains("target these metrics with your edits"),
+        dispatch.prompt.contains("Keep edits within scope"),
         "integrate framing missing; prompt was: {}",
         dispatch.prompt
     );
@@ -580,11 +619,12 @@ fn shadow_review_role_uses_integrate_framing() {
 fn swarm_dispatch_augment_gates_non_landscape_roles() {
     // research / test / planner must NOT receive a landscape section —
     // they either operate on external sources or run verification commands,
-    // neither of which wants per-file tier numbers bloating the prompt.
+    // neither of which wants unrelated source observations bloating the prompt.
     let state = state_for_test_in_workspace("swarm-role-gate");
     let swarm = crate::swarm::SwarmRuntime::default();
     for role in ["research", "test", "planner", "computational-research"] {
         let mut dispatch = crate::swarm::SwarmDispatch {
+            read_only: true,
             agent_id: format!("clone-{role}"),
             mission_id: "mission-xyz".into(),
             prompt: format!("{role} prompt"),
@@ -625,7 +665,7 @@ fn lab_and_parallel_templates_produce_equivalent_propose_prompts() {
     fs::write(&abs, "fn main() {}\n").unwrap();
     state.genome_reports.insert(
         abs.clone(),
-        seeded_genome_report(abs.clone(), nit_core::GenomeTier::Oscillator),
+        nit_core::compute_source_report("fn main() {}", &abs),
     );
 
     let mut parallel_runtime = test_runtime_with_running_tasks_and_template(
@@ -643,6 +683,7 @@ fn lab_and_parallel_templates_produce_equivalent_propose_prompts() {
     lab_runtime.set_scope_files_for_test("mission-lab", vec![rel.clone()]);
 
     let make_dispatch = |mission: &str| SwarmDispatch {
+        read_only: true,
         agent_id: "clone-1".into(),
         mission_id: mission.into(),
         prompt: "propose task body".into(),
@@ -676,9 +717,8 @@ fn lab_and_parallel_templates_produce_equivalent_propose_prompts() {
 
     for expected in [
         "GENOME LANDSCAPE",
-        "use this to ground your proposal",
-        "tier II",
-        "0.42",
+        "Ground proposals in the requested behavior",
+        "1 function",
         "src/lib.rs",
     ] {
         assert!(
@@ -705,7 +745,7 @@ fn lab_template_augments_all_landscape_roles() {
     fs::write(&abs, "fn main() {}\n").unwrap();
     state.genome_reports.insert(
         abs.clone(),
-        seeded_genome_report(abs.clone(), nit_core::GenomeTier::Oscillator),
+        nit_core::compute_source_report("fn main() {}", &abs),
     );
 
     for role in ["propose", "integrate", "judge", "review"] {
@@ -717,6 +757,7 @@ fn lab_template_augments_all_landscape_roles() {
         rt.set_scope_files_for_test(&format!("mission-{role}"), vec![rel.clone()]);
 
         let mut dispatch = crate::swarm::SwarmDispatch {
+            read_only: true,
             agent_id: "clone-1".into(),
             mission_id: format!("mission-{role}"),
             prompt: format!("{role} task body"),
@@ -729,19 +770,13 @@ fn lab_template_augments_all_landscape_roles() {
             "lab-template {role} dispatch missing landscape"
         );
         assert!(
-            dispatch.prompt.contains("tier II"),
-            "lab-template {role} dispatch missing landscape numbers"
+            dispatch.prompt.contains("src/lib.rs") && !dispatch.prompt.contains("tier"),
+            "lab-template {role} dispatch must include source context only"
         );
     }
 }
 
-// Regression: swarm's review role used to be the only read-only role that
-// didn't receive the landscape augment, even though its role contract
-// requires citing encoders. `augment_dispatch_prompt_with_landscape` now
-// includes "review" in the landscape-eligible set and
-// `build_propose_genome_landscape` emits a review-specific framing ("cite
-// these metrics when flagging issues") instead of falling through to the
-// propose framing.
+// Review dispatches receive read-only review guidance instead of proposal instructions.
 #[test]
 fn swarm_review_role_receives_genome_landscape() {
     use crate::swarm::SwarmRuntime;
@@ -756,11 +791,10 @@ fn swarm_review_role_receives_genome_landscape() {
     fs::write(&abs, "fn main() {}\n").unwrap();
     state.genome_reports.insert(
         abs.clone(),
-        seeded_genome_report(abs.clone(), nit_core::GenomeTier::Oscillator),
+        nit_core::compute_source_report("fn main() {}", &abs),
     );
 
-    // Exercise the landscape builder directly with the review role: the
-    // framing must mention citing encoders when flagging issues.
+    // Reviewers should verify findings against the current source.
     let section = super::super::dispatch::build_propose_genome_landscape(
         &state,
         std::slice::from_ref(&rel),
@@ -768,13 +802,13 @@ fn swarm_review_role_receives_genome_landscape() {
     )
     .expect("review framing should produce a landscape section");
     assert!(section.contains("GENOME LANDSCAPE"));
-    assert!(section.contains("cite these metrics when flagging issues"));
+    assert!(section.contains("Trace relevant paths in the current source"));
     assert!(
-        section.contains("complexity_field"),
-        "review framing should name concrete encoders"
+        section.contains("Cite concrete failures or risks"),
+        "review framing should require actionable evidence"
     );
     assert!(section.contains("src/lib.rs"));
-    assert!(section.contains("tier II"));
+    assert!(!section.contains("tier") && !section.contains("consistency"));
 
     // And the runtime-wide augment helper must now include review in its
     // eligible-role set. Build a SwarmRuntime with a run that has
@@ -787,6 +821,7 @@ fn swarm_review_role_receives_genome_landscape() {
     runtime.set_scope_files_for_test("mission-review", vec![rel.clone()]);
 
     let mut dispatch = crate::swarm::SwarmDispatch {
+        read_only: true,
         agent_id: "clone-1".into(),
         mission_id: "mission-review".into(),
         prompt: "review task body".into(),
@@ -804,6 +839,7 @@ fn swarm_review_role_receives_genome_landscape() {
     );
     assert!(dispatch
         .prompt
-        .contains("cite these metrics when flagging issues"));
-    assert!(dispatch.prompt.contains("tier II"));
+        .contains("Trace relevant paths in the current source"));
+    assert!(dispatch.prompt.contains("1 function"));
+    assert!(!dispatch.prompt.contains("tier"));
 }

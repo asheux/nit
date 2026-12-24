@@ -7,22 +7,21 @@
 //! Callers hand events in one at a time after `super::event_coalesce`
 //! has dropped dominated heartbeats from the per-tick batch. The
 //! pipeline ordering is load-bearing — see inline comments. The
-//! `genome_worker` argument is `None` for multipane (no genome retries
-//! in v1).
+//! `genome_worker` argument is `None` for multipane.
 use nit_core::{AgentBusEvent, AgentChannel, AppState};
 
 use super::dispatch::{
-    apply_claude_event, apply_swarm_task_role, augment_dispatch_prompt_with_landscape,
-    claude_session_context_not_found, clear_claude_session_context_for_agent,
-    clear_codex_thread_context_for_agent, codex_thread_context_not_found, dispatch_agent_prompt,
+    apply_claude_event, augment_dispatch_prompt_with_landscape, claude_session_context_not_found,
+    clear_claude_session_context_for_agent, clear_codex_thread_context_for_agent,
+    codex_thread_context_not_found, dispatch_agent_prompt, dispatch_swarm_prompt,
     enqueue_claude_turn, enqueue_codex_turn, maybe_dispatch_next_queued_claude_turn,
     maybe_dispatch_next_queued_codex_turn,
 };
-use super::genome_retry::{
+use super::popup_keys::maybe_follow_swarm_artifact_in_popup;
+use super::source_review::{
     dispatch_shadow_outcome, dispatch_turn_genome_evals, drain_pending_claim_retries,
     drain_pending_interventions,
 };
-use super::popup_keys::maybe_follow_swarm_artifact_in_popup;
 use super::vitals_log::record_agent_bus_vitals;
 use crate::claude_runner::ClaudeRunner;
 use crate::codex_runner::CodexRunner;
@@ -128,6 +127,26 @@ fn drain_event_inner(
 
     apply_fn(state, &event);
 
+    // The runners report an operator stop via TurnFailed. Partial writes
+    // must not turn that stop into an automatic repair, even if an older
+    // background check completes after this lane has been reused.
+    let cancelled = match &event {
+        AgentBusEvent::TurnFailed {
+            agent_id, message, ..
+        } if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE => {
+            if let Some(genome) = genome_worker {
+                genome.cancellations.cancel(agent_id);
+                state.genome_eval_batches.remove(agent_id);
+                state.genome_turn_active.remove(agent_id);
+            }
+            if let Some(gate) = compile_gate {
+                gate.cancellations.cancel(agent_id);
+            }
+            true
+        }
+        _ => false,
+    };
+
     if let Some((agent_id, mission_id)) = pending {
         do_clear(state, agent_id.as_str(), mission_id.as_deref());
     }
@@ -139,16 +158,7 @@ fn drain_event_inner(
     maybe_follow_swarm_artifact_in_popup(state, swarm, swarm_outcome.artifact_focus.as_ref());
     for mut dispatch in swarm_outcome.dispatches {
         augment_dispatch_prompt_with_landscape(state, swarm, &mut dispatch);
-        apply_swarm_task_role(state, &dispatch);
-        dispatch_agent_prompt(
-            state,
-            vitals,
-            Some(codex),
-            Some(claude),
-            dispatch.agent_id,
-            Some(dispatch.mission_id),
-            dispatch.prompt,
-        );
+        dispatch_swarm_prompt(state, vitals, Some(codex), Some(claude), dispatch);
     }
 
     drain_intake_outcome(state, vitals, codex, claude, &event);
@@ -158,11 +168,13 @@ fn drain_event_inner(
         maybe_dispatch_next_queued_codex_turn(state, vitals, Some(codex));
         maybe_dispatch_next_queued_claude_turn(state, vitals, Some(claude));
         cleanup_chat_clone_for_finished_event(state, &event);
+    }
+    if finished && !cancelled {
         if let Some(genome) = genome_worker {
             maybe_dispatch_genome_evals(state, genome, &event);
         }
         if let Some(gate) = compile_gate {
-            maybe_dispatch_compile_check_on_event(state, gate, &event);
+            maybe_dispatch_compile_check_on_event(state, swarm, gate, &event);
         }
     }
 
@@ -310,7 +322,7 @@ fn resume_intake_dispatch(
                 vitals,
                 Some(base_id),
                 resume.mission_id,
-                resume.prompt,
+                resume.prompt.into(),
                 Some(resume.prompt_msg_idx),
             );
         } else {
@@ -319,7 +331,7 @@ fn resume_intake_dispatch(
                 vitals,
                 Some(base_id),
                 resume.mission_id,
-                resume.prompt,
+                resume.prompt.into(),
                 Some(resume.prompt_msg_idx),
             );
         }
@@ -341,6 +353,7 @@ fn resume_intake_dispatch(
 }
 
 fn apply_resume_prompt_idx(state: &mut AppState, agent_id: &str, idx: usize, is_claude: bool) {
+    state.genome_retry_counts.remove(agent_id);
     if is_claude {
         state
             .agents
@@ -364,7 +377,7 @@ fn cleanup_chat_clone_for_finished_event(state: &mut AppState, event: &AgentBusE
 
 // Failed-but-wrote runs still queue genome work: integrators routinely
 // hit max-turns or exit non-zero after the real edits already landed,
-// and skipping evals there silently disables the retry pipeline.
+// and the next review needs to see those changes.
 fn maybe_dispatch_genome_evals(state: &mut AppState, genome: &GenomeWorker, event: &AgentBusEvent) {
     match event {
         AgentBusEvent::TurnCompleted {
@@ -396,6 +409,7 @@ fn maybe_dispatch_genome_evals(state: &mut AppState, genome: &GenomeWorker, even
 // still left a half-applied diff that needs to compile.
 fn maybe_dispatch_compile_check_on_event(
     state: &AppState,
+    swarm: &SwarmRuntime,
     gate: &CompileGateWorker,
     event: &AgentBusEvent,
 ) {
@@ -418,5 +432,12 @@ fn maybe_dispatch_compile_check_on_event(
         }
         _ => return,
     };
+    // cargo check can run a repository build script outside the provider sandbox.
+    if mission_id
+        .as_deref()
+        .is_some_and(|mid| swarm.is_inferred_mission(mid))
+    {
+        return;
+    }
     super::compile_gate::maybe_dispatch_compile_check(state, gate, agent_id, mission_id);
 }

@@ -3,7 +3,6 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::path::Path;
 
-use nit_core::GenomeTier;
 use serde::{Deserialize, Serialize};
 
 use crate::edge::Edge;
@@ -98,8 +97,8 @@ impl Graph {
     }
 
     /// Emit the DAG as a self-contained Graphviz DOT document: one statement per
-    /// node (a tier-ramp fill, a status shape, and a label of short-id · tier ·
-    /// score · the turn's first summary line · file count) and one per edge (typed
+    /// node (a status fill and shape, and a label of short-id ·
+    /// the turn's first summary line · file count) and one per edge (typed
     /// `Turn`/`Fork`/`Merge`/`Backtrack`), with the best-score lineage and every
     /// gate-failed node marked. Pure — no I/O and no process spawn; a caller pipes
     /// the string to `dot -Tpng` itself. Every attribute string is escaped because
@@ -128,7 +127,7 @@ impl Graph {
         out
     }
 
-    /// The "kept path": from the highest-scored viable node, follow first parents (a
+    /// The "kept path": from a viable solution, then highest priority, follow first parents (a
     /// merge's `parents[0]`) back to the root. v1 emits no `EdgeKind::Backtrack`, so
     /// status + best-score lineage — not edge kind — is the only sound way to recover
     /// the path the search settled on. The visited guard stops a malformed cycle from
@@ -138,12 +137,20 @@ impl Graph {
             .nodes
             .iter()
             .filter_map(|(id, node)| {
-                node.value
-                    .filter(|v| !v.gated)
-                    .map(|v| (id.clone(), v.score))
+                node.value.filter(|v| !v.gated).map(|v| {
+                    (
+                        id.clone(),
+                        v.score,
+                        v.terminal || node.status == NodeStatus::Solution,
+                    )
+                })
             })
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(id, _)| id);
+            .max_by(|a, b| {
+                a.2.cmp(&b.2)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| b.0.cmp(&a.0))
+            })
+            .map(|(id, _, _)| id);
         let mut path = BTreeSet::new();
         while let Some(id) = cursor {
             if !path.insert(id.clone()) {
@@ -156,14 +163,12 @@ impl Graph {
 }
 
 /// One node statement. The label collapses to just the short id and summary for an
-/// unvalued node (the root), and grows tier/score/file-count as the node is valued
+/// unvalued node (the root), and gains a file count as the node is valued
 /// and its turn recorded; `on_path` nodes gain a gold border.
 fn dot_node_stmt(id: &NodeId, node: &Node, on_path: bool) -> String {
     let short: String = id.as_str().chars().take(7).collect();
     let mut label = dot_escape(&short);
-    if let Some(value) = node.value.as_ref() {
-        label.push_str(&format!(" · {} · {:.2}", value.tier.numeral(), value.score));
-    }
+    label.push_str(&format!(" · {:?}", node.status));
     if let Some(first) = node.summary.lines().next().filter(|line| !line.is_empty()) {
         label.push_str("\\n");
         label.push_str(&dot_escape(first));
@@ -172,9 +177,11 @@ fn dot_node_stmt(id: &NodeId, node: &Node, on_path: bool) -> String {
         label.push_str(&format!("\\n({} files)", node.changed_paths.len()));
     }
 
-    let fill = node.value.as_ref().map_or("#cccccc", |v| tier_fill(v.tier));
-    // Gate-failed nodes dash their border on top of the tier fill so a pruned
-    // branch reads as pruned at a glance, not just by its red ramp.
+    let fill = match node.status {
+        NodeStatus::GateFailed => "#d64545",
+        NodeStatus::Solution => "#2ea043",
+        _ => "#cccccc",
+    };
     let style = if node.status == NodeStatus::GateFailed {
         "filled,dashed"
     } else {
@@ -208,17 +215,6 @@ fn dot_escape(raw: &str) -> String {
         }
     }
     out
-}
-
-/// A red→green fill ramp over the genome tiers, so a viewer reads value by colour.
-fn tier_fill(tier: GenomeTier) -> &'static str {
-    match tier {
-        GenomeTier::StillLife => "#d64545",
-        GenomeTier::Oscillator => "#e08c3b",
-        GenomeTier::Spaceship => "#e0c93b",
-        GenomeTier::Methuselah => "#8cc63f",
-        GenomeTier::Replicator => "#2ea043",
-    }
 }
 
 /// A distinct node shape per search status, so frontier/held/pruned/solution nodes

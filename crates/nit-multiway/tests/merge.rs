@@ -17,13 +17,12 @@
 //!
 //! Two doubles are defined here rather than in `testing`: the marker-leaving judge
 //! and the marker-gating valuer stand in for the production `JudgeMergeOracle` +
-//! genome force-gate, which live in nit-tui and so are unreachable from this crate.
+//! conflict check, which live in nit-tui and so are unreachable from this crate.
 
 mod common;
 
 use std::path::{Path, PathBuf};
 
-use nit_core::GenomeTier;
 use nit_multiway::git_store::{GitStoreError, GitWorktree, GitWorldStore};
 use nit_multiway::graph::Graph;
 use nit_multiway::node::{Node, NodeId, NodeStatus};
@@ -140,7 +139,7 @@ impl MergeOracle for LeavesConflictMarkers {
 }
 
 /// Gates any tree whose [`CONFLICT_FILE`] still carries both conflict bookends;
-/// every other tree is viable. Stands in for the genome valuer's marker force-gate
+/// every other tree is viable. Stands in for the gate valuer's marker force-gate
 /// (which lives in nit-tui), so the engine can be shown gating a dead merge here.
 struct MarkerGatingValuer;
 
@@ -153,12 +152,9 @@ impl Valuer for MarkerGatingValuer {
             && text.lines().any(|line| line.starts_with(">>>>>>> "));
         Ok(Value {
             gated,
-            score: if gated { 0.0 } else { 0.5 },
-            tier: if gated {
-                GenomeTier::StillLife
-            } else {
-                GenomeTier::Spaceship
-            },
+            // A failed merge must never win, even with a higher scripted priority.
+            score: if gated { 1.0 } else { 0.5 },
+            terminal: false,
         })
     }
 }
@@ -324,6 +320,12 @@ fn unresolved_conflict_markers_gate_the_merge_without_aborting() {
     // and the search ran on to exhaust its budget rather than failing.
     assert_eq!(merged.status, NodeStatus::GateFailed);
     assert!(merged.value.expect("merge node is valued").gated);
+    assert!(
+        merged
+            .parents
+            .contains(&outcome.best.expect("viable parent")),
+        "a gate-failed merge cannot displace either viable parent"
+    );
     assert_eq!(outcome.stop_reason, StopReason::BudgetExhausted);
 }
 

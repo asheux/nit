@@ -6,12 +6,11 @@
 //! `run_merging` driving the **identical** search — observing surfaces progress
 //! without changing the outcome. Commit SHAs are timestamp-derived, so two
 //! independent runs never share `NodeId`s; the equivalence checks compare a
-//! SHA-independent structural fingerprint (status · tier · score · arity) plus the
+//! SHA-independent structural fingerprint (status · terminal · score · arity) plus the
 //! scalar outcome, not the raw DAG.
 
 mod common;
 
-use nit_core::GenomeTier;
 use nit_multiway::frontier::Frontier;
 use nit_multiway::graph::Graph;
 use nit_multiway::policy::{Budget, Mood, SearchPolicy};
@@ -23,14 +22,13 @@ use common::{build_engine, build_merge_engine, git_present, task, viable, Scratc
 
 use std::path::PathBuf;
 
-/// A self-replicating Spaceship plateau: every expansion re-admits a `step`, so
+/// A self-replicating plateau: every expansion re-admits a `step`, so
 /// only the turn budget stops the search and it runs several expansions — enough
 /// for the once-per-expand count to be meaningful.
 const PLATEAU: &[(&str, &[&str])] = &[("", &["step", "step"]), ("step", &["step", "step"])];
 
 fn plateau_valuer() -> FakeValuer {
-    FakeValuer::new(viable(0.0, GenomeTier::StillLife))
-        .with_label("step", viable(0.50, GenomeTier::Spaceship))
+    FakeValuer::new(viable(0.0, false)).with_label("step", viable(0.50, false))
 }
 
 fn plateau_policy() -> SearchPolicy {
@@ -46,7 +44,7 @@ fn plateau_policy() -> SearchPolicy {
 }
 
 /// A SHA-free structural fingerprint of the DAG: a sorted multiset of each node's
-/// status, value (tier · score · gated) and parent arity. Two runs of the same
+/// status, value (terminal · score · gated) and parent arity. Two runs of the same
 /// fixture differ only in their commit SHAs, which this deliberately omits, so an
 /// equal fingerprint proves the searches were structurally identical.
 fn fingerprint(graph: &Graph) -> Vec<String> {
@@ -55,7 +53,7 @@ fn fingerprint(graph: &Graph) -> Vec<String> {
         .map(|(_, node)| {
             let value = node.value.map_or_else(
                 || "none".to_owned(),
-                |v| format!("{}|{:.4}|{}", v.tier.numeral(), v.score, v.gated),
+                |v| format!("{}|{:.4}|{}", v.terminal, v.score, v.gated),
             );
             format!("{:?}|{}|{}", node.status, value, node.parents.len())
         })
@@ -64,15 +62,15 @@ fn fingerprint(graph: &Graph) -> Vec<String> {
     rows
 }
 
-/// The tier and score of the outcome's best node, looked up in that run's own
+/// The terminal and score of the outcome's best node, looked up in that run's own
 /// graph — comparable across runs even though the `NodeId` keying it is not.
-fn best_value(graph: &Graph, outcome: &SearchOutcome) -> Option<(GenomeTier, f32)> {
+fn best_value(graph: &Graph, outcome: &SearchOutcome) -> Option<(bool, f32)> {
     outcome
         .best
         .as_ref()
         .and_then(|id| graph.node(id))
         .and_then(|node| node.value)
-        .map(|v| (v.tier, v.score))
+        .map(|v| (v.terminal, v.score))
 }
 
 #[test]

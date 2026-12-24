@@ -53,7 +53,7 @@ fn skill_lookup_lists_summaries_and_loads_only_the_requested_body() {
         (serde_json::json!({}), "genome-quality"),
         (
             serde_json::json!({"name": "genome-encoders"}),
-            "ENCODER GUIDE",
+            "Compare source revisions",
         ),
     ] {
         let request = serde_json::json!({

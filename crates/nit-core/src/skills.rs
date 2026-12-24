@@ -26,14 +26,14 @@ pub fn definitions() -> &'static [Skill] {
         skill!(
             "Code structure",
             "genome-quality",
-            "Interpret a genome tier",
-            "Read a file’s simulation score and understand its limits."
+            "Review changed functions",
+            "Review changed branches and the tests that exercise them."
         ),
         skill!(
             "Code structure",
             "genome-encoders",
-            "Compare encoders",
-            "Trace a score change back to the source features each encoder uses."
+            "Compare source revisions",
+            "Read operator changes and nesting counts from the source."
         ),
         skill!(
             "Swarm workflow",
@@ -76,6 +76,12 @@ pub fn definitions() -> &'static [Skill] {
             "swarm-verification",
             "Verify a mission",
             "Interpret gate results and retry the checks that failed."
+        ),
+        skill!(
+            "Swarm workflow",
+            "formal-verification",
+            "Check a formal specification",
+            "Draft a proof harness, review its assumptions and interpret a local counterexample."
         ),
         skill!(
             "Swarm workflow",

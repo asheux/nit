@@ -97,7 +97,7 @@ For separate conversations in a grid, use [Multipane](MULTIPANE.md). For an enab
 
 ## Run a simulation
 
-Use `:gol` to switch the Changes pane to the Game of Life visualizer, or launch with `nit gol`. In either lab, `Ctrl+Enter` runs the simulation or tournament, and `F6` pauses or resumes it. The seed used in the GoL lab is a grid derived from source text. The chosen rule determines how its cells evolve. Use `:changes` to return to Git.
+Use `:gol` to switch the Changes pane to the Game of Life visualizer, or launch with `nit gol`. `Ctrl+Enter` runs the simulation, and `F6` pauses or resumes it. The seed used in the GoL lab is a grid derived from source text. The chosen rule determines how its cells evolve. Use `:changes` to return to Git.
 
 | In the GoL visualizer | Control |
 |---|---|
@@ -108,13 +108,3 @@ Use `:gol` to switch the Changes pane to the Game of Life visualizer, or launch 
 | Choose a rule | `:gol rules` lists rules. `:gol rule conway` selects Conway's rule. `:gol rule B3/S23` specifies the same birth and survival counts directly. |
 
 In the GoL **Petri Dish**, `Space` pauses or resumes, `Enter` steps one generation while paused, `+`/`-` changes speed, and `s` saves a snapshot. `Ctrl+R` reseeds from the editor. `F2` or `Ctrl+P` opens the rule picker, `p` opens protocols, `t` toggles wrapping, and `o` cycles automatic stopping. `g` searches for rules and `a` applies the best proposal. `h` hides the simulation and `Esc` closes it.
-
-Launch `nit games` for strategy tournaments. Use `:games run`, `:games status`, and `:games stop`. In the tournament, `Space` pauses, `Enter` steps one round while paused, `+`/`-` adjusts speed, and `Tab` switches to the inspector. Use `:games runs` to browse results, `:games replay` to replay a match, and `:games history` to inspect its history. For strategy inspection, simulation, export, and analysis, see [Games](GAMES.md).
-
-| Explore a Games result | Command |
-|---|---|
-| Hide, resume viewing, or export a tournament | `:games hide`, `:games show`, `:games export`. |
-| Browse strategies from a run or configuration | `:games strategy run`, `:games strategy config`, or `:games strategy all`. |
-| Read a strategy's definition | `:games inspect <strategy_id>`. For a Turing machine, supply `{rule,states,symbols}` to inspect those parameters directly. |
-| Try an input | `:games tm [run\|config] <input> [steps] [strategy_id]` or `:games ca [run\|config] <input> [steps] [strategy_id]`. |
-| Analyze a history log | `:games analyze [path] [tail=N] [samples=N]`. |

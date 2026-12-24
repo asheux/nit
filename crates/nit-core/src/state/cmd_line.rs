@@ -1,11 +1,10 @@
 use super::*;
-use crate::{buffer::Buffer, io, lab::AppKind, prompt::Prompt};
+use crate::{buffer::Buffer, io, prompt::Prompt};
 
-mod games_inspect;
 mod helpers;
 
 pub(super) use helpers::{apply_protocol_selection, apply_rule_selection};
-use helpers::{is_help_command_tokens, lab_from_tokens, log_rule_list, log_rule_overview};
+use helpers::{is_help_command_tokens, log_rule_list, log_rule_overview};
 
 /// `:q` semantics, launch-mode-aware. Returns `true` when the caller
 /// should exit the app, `false` when control stays in the editor
@@ -230,18 +229,7 @@ pub(super) fn handle_command_line(state: &mut AppState, input: &str) -> bool {
         .filter(|token| !token.is_empty())
         .collect::<Vec<_>>();
     let tokens: Vec<&str> = normalized;
-    if let Some(target_lab) = lab_from_tokens(&tokens) {
-        if target_lab != state.app_kind {
-            state.status = Some(format!(
-                "{} lab not active (current: {}). Use --lab {} to start.",
-                target_lab.label(),
-                state.app_kind.label(),
-                target_lab
-            ));
-            return false;
-        }
-    }
-    if tokens.as_slice() == ["skills"] && state.app_kind == AppKind::Gol {
+    if tokens.as_slice() == ["skills"] {
         state.gate_monitor_sub_view = crate::GateMonitorSubView::Skills;
         state.skill_reader_open = false;
         state.skill_filter.clear();
@@ -270,7 +258,7 @@ pub(super) fn handle_command_line(state: &mut AppState, input: &str) -> bool {
         }
     }
     match tokens.as_slice() {
-        ["changes"] if state.app_kind == AppKind::Gol => {
+        ["changes"] => {
             state.show_change_review = true;
             state.change_review.refresh = true;
             state.focus = PaneId::Visualizer;
@@ -380,203 +368,38 @@ pub(super) fn handle_command_line(state: &mut AppState, input: &str) -> bool {
             }
             false
         }
-        ["run"] => match state.app_kind {
-            AppKind::Gol => {
-                state.visualizer.pending_run = true;
-                state.visualizer.pending_snapshot = true;
-                state.status = Some("Petri dish queued".into());
-                false
-            }
-            AppKind::Games => {
-                state.games.pending_run_override = None;
-                state.games.pending_family_run = None;
-                state.games.family_building = false;
-                state.games.pending_run = true;
-                state.status = Some("Games tournament queued".into());
-                false
-            }
-        },
-        ["gol", "run"] | ["run", "gol"] | ["life", "run"] | ["gol", "start"] | ["run", "life"] => {
+        ["run"]
+        | ["gol", "run"]
+        | ["run", "gol"]
+        | ["life", "run"]
+        | ["gol", "start"]
+        | ["run", "life"] => {
             state.visualizer.pending_run = true;
             state.visualizer.pending_snapshot = true;
             state.status = Some("Petri dish queued".into());
             false
         }
-        _ if tokens.first() == Some(&"games")
-            && tokens.get(1) == Some(&"run")
-            && tokens.len() > 2 =>
-        {
-            let (force, family) = if tokens.get(2) == Some(&"force") {
-                match tokens.get(3).copied() {
-                    Some(family) => (true, family),
-                    None => {
-                        state.status = Some(
-                            "Usage: :games run force <fsm|ca|tm> {params} (e.g. :games run force fsm {3, 2})"
-                                .into(),
-                        );
-                        return false;
-                    }
-                }
-            } else {
-                (false, tokens[2])
-            };
-
-            if state.games.family_building {
-                state.status = Some("Family run preparation already in progress".into());
-                return false;
-            }
-
-            match build_family_run_override(state, family, trimmed, force) {
-                Ok(request) => {
-                    state.games.pending_run_override = None;
-                    state.games.pending_run = false;
-                    state.games.pending_family_run = Some(request);
-                    state.games.family_building = true;
-                    let mode = if force { "forced, " } else { "" };
-                    state.status = Some(format!("Preparing family run ({mode}{family})..."));
-                }
-                Err(err) => {
-                    state.games.pending_family_run = None;
-                    state.games.family_building = false;
-                    state.status = Some(err)
-                }
-            }
-            false
-        }
-        ["games", "run"] | ["run", "games"] => {
-            state.games.pending_run_override = None;
-            state.games.pending_family_run = None;
-            state.games.family_building = false;
-            state.games.pending_run = true;
-            state.status = Some("Games tournament queued".into());
-            false
-        }
-        ["gol", "hide"] | ["hide", "gol"] => {
+        ["gol", "hide"] | ["hide", "gol"] | ["petri", "hide"] | ["hide", "petri"] => {
             state.visualizer.pending_hide = true;
             state.status = Some("Petri dish hiding".into());
             false
         }
-        ["gol", "show"] | ["show", "gol"] => {
+        ["gol", "show"] | ["show", "gol"] | ["petri", "show"] | ["show", "petri"] => {
             state.visualizer.pending_show = true;
             state.status = Some("Petri dish showing".into());
             false
         }
-        ["gol", "stop"] | ["life", "stop"] => {
+        ["gol", "stop"] | ["life", "stop"] | ["run", "stop"] => {
             state.visualizer.pending_close = true;
             state.status = Some("Petri dish closing".into());
             false
         }
-        ["run", "stop"] if state.app_kind == AppKind::Gol => {
-            state.visualizer.pending_close = true;
-            state.status = Some("Petri dish closing".into());
-            false
-        }
-        ["games", "hide"] | ["hide", "games"] => {
-            state.games.pending_hide = true;
-            state.status = Some("Games tournament hiding".into());
-            false
-        }
-        ["games", "show"] | ["show", "games"] => {
-            state.games.pending_show = true;
-            state.status = Some("Games tournament showing".into());
-            false
-        }
-        ["games", "stop"] | ["stop", "games"] => {
-            state.games.pending_close = true;
-            state.status = Some("Games tournament closing".into());
-            false
-        }
-        ["games", "status"] => {
-            state.status = Some(format!("Games status: {:?}", state.games.status));
-            false
-        }
-        ["games", "runs"] | ["games", "browse"] | ["games", "browser"] => {
-            state.games.replay.open = false;
-            state.games.match_history.open = false;
-            state.games.run_browser.open = true;
-            state.games.run_browser.loading = true;
-            state.games.run_browser.last_error = None;
-            state.games.run_browser.entries.clear();
-            state.games.run_browser.selected = 0;
-            state.games.run_browser.scroll_offset = 0;
-            state.games.pending_run_browser = true;
-            state.status = Some("Games run browser opened".into());
-            false
-        }
-        ["games", "replay"] => {
-            if state.games.last_run.is_none() {
-                state.status = Some("No run loaded for replay".into());
-            } else {
-                state.games.run_browser.open = false;
-                state.games.match_history.open = false;
-                state.games.replay.open = true;
-                state.games.replay.loading = false;
-                state.games.replay.last_error = None;
-                state.games.replay.selected_pair = None;
-                state.games.replay.selected_index = 0;
-                state.games.replay.title = None;
-                state.games.replay.lines.clear();
-                state.games.replay.scroll_offset = 0;
-                state.games.replay.cycle = None;
-                state.status = Some("Games replay opened".into());
-            }
-            false
-        }
-        ["games", "history"] | ["games", "hist"] | ["games", "plot"] | ["games", "plots"] => {
-            open_games_history_popup(state);
-            false
-        }
-        ["history"] | ["hist"] | ["plot"] | ["plots"] if state.app_kind == AppKind::Games => {
-            open_games_history_popup(state);
-            false
-        }
-        _ if tokens.first() == Some(&"games") && tokens.get(1) == Some(&"inspect") => {
-            games_inspect::handle_games_inspect(state, &tokens, trimmed);
-            false
-        }
-        ["games", "strategy"]
-        | ["games", "strategies"]
-        | ["games", "strategy", "run"]
-        | ["games", "strategies", "run"] => {
-            games_inspect::handle_games_strategy_run(state);
-            false
-        }
-        ["games", "strategy", "all"]
-        | ["games", "strategies", "all"]
-        | ["games", "strategy", "config"]
-        | ["games", "strategies", "config"] => {
-            games_inspect::handle_games_strategy_config(state);
-            false
-        }
-        _ if tokens.first() == Some(&"games") && tokens.get(1) == Some(&"tm") => {
-            games_inspect::handle_games_tm(state, &tokens, trimmed);
-            false
-        }
-        _ if tokens.first() == Some(&"games") && tokens.get(1) == Some(&"ca") => {
-            games_inspect::handle_games_ca(state, &tokens, trimmed);
-            false
-        }
-        _ if tokens.first() == Some(&"games")
-            && matches!(tokens.get(1), Some(&"analyze") | Some(&"analyse")) =>
-        {
-            games_inspect::handle_games_analyze(state, trimmed);
-            false
-        }
-        ["games", "export"] => {
-            state.games.pending_export = true;
-            false
-        }
-        ["gol", "seed"] => {
+        ["gol", "seed"] | ["seed", "view"] => {
             state.visualizer.seed_view = state.visualizer.seed_view.next();
             state.status = Some(format!("Seed view: {}", state.visualizer.seed_view.label()));
             false
         }
-        ["seed", "view"] if state.app_kind == AppKind::Gol => {
-            state.visualizer.seed_view = state.visualizer.seed_view.next();
-            state.status = Some(format!("Seed view: {}", state.visualizer.seed_view.label()));
-            false
-        }
-        ["gol", "encoder"] => {
+        ["gol", "encoder"] | ["seed", "encoder"] => {
             state.visualizer.seed_encoder = state.visualizer.seed_encoder.next();
             state.visualizer.pending_reseed = true;
             state.status = Some(format!(
@@ -585,26 +408,7 @@ pub(super) fn handle_command_line(state: &mut AppState, input: &str) -> bool {
             ));
             false
         }
-        ["gol", "encoder", name] => {
-            if let Some(id) = SeedEncoderId::from_str_name(name) {
-                state.visualizer.seed_encoder = id;
-                state.visualizer.pending_reseed = true;
-                state.status = Some(format!("Encoder: {}", id.label()));
-            } else {
-                state.status = Some(format!("Unknown encoder: {name}"));
-            }
-            false
-        }
-        ["seed", "encoder"] if state.app_kind == AppKind::Gol => {
-            state.visualizer.seed_encoder = state.visualizer.seed_encoder.next();
-            state.visualizer.pending_reseed = true;
-            state.status = Some(format!(
-                "Encoder: {}",
-                state.visualizer.seed_encoder.label()
-            ));
-            false
-        }
-        ["seed", "encoder", name] if state.app_kind == AppKind::Gol => {
+        ["gol", "encoder", name] | ["seed", "encoder", name] => {
             if let Some(id) = SeedEncoderId::from_str_name(name) {
                 state.visualizer.seed_encoder = id;
                 state.visualizer.pending_reseed = true;
@@ -636,16 +440,6 @@ pub(super) fn handle_command_line(state: &mut AppState, input: &str) -> bool {
         }
         _ if tokens.first() == Some(&"gol") && tokens.get(1) == Some(&"rules") => {
             log_rule_list(state);
-            false
-        }
-        ["petri", "hide"] | ["hide", "petri"] if state.app_kind == AppKind::Gol => {
-            state.visualizer.pending_hide = true;
-            state.status = Some("Petri dish hiding".into());
-            false
-        }
-        ["petri", "show"] | ["show", "petri"] if state.app_kind == AppKind::Gol => {
-            state.visualizer.pending_show = true;
-            state.status = Some("Petri dish showing".into());
             false
         }
         other => {

@@ -26,7 +26,7 @@ nit skills swarm-integrate
 nit skills genome-quality
 ```
 
-In Agent Chat, enter `/skills` or `/skills swarm-integrate` for the same references without starting a model turn. The catalog includes the propose, judge, integrate and verification roles, plus the genome encoders and quality measures. Each agent can read the relevant reference on demand. For structural metrics, interpret the result alongside the actual diff, tests and measured behavior. A higher simulation tier alone does not establish a better implementation. [Code encoders and scores](SEEDS.md)
+Use `/skills` or `/skills swarm-integrate` in chat to read the same references without starting a model turn. For function ranges and operator changes, see [Source review](QUALITY.md).
 
 ## MCP tools
 

@@ -7,7 +7,7 @@ pub type GenomeReportMap = HashMap<PathBuf, GenomeReport>;
 
 pub fn tier_histogram(map: &GenomeReportMap) -> [u32; 5] {
     let mut hist = [0u32; 5];
-    for report in map.values() {
+    for report in map.values().filter(|r| r.has_measurements()) {
         hist[report.tier as usize] += 1;
     }
     hist

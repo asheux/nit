@@ -20,24 +20,23 @@ just run -- <args>  # cargo run -- <args>
 |-------|---------|
 | `nit` | CLI binary entry point |
 | `nit-core` | State (`AppState`), agent bus, config, buffers, substrate, genome reports, seed encoders |
-| `nit-tui` | TUI loop, widgets, swarm, shadows, intake, multipane, terminal, Codex and Claude runners, games UI |
+| `nit-tui` | TUI loop, widgets, swarm, shadows, intake, multipane, terminal, Codex and Claude runners |
 | `nit-multiway` | Best-first search engine over git worktrees (opt-in, `NIT_MULTIWAY=1`) |
 | `nit-mcp` | MCP stdio JSON-RPC server (`nit-mcp-server`) that exposes substrate tools to spawned `codex` |
-| `nit-games` | Game theory tournament engine |
 | `nit-gol` | Game of Life engine |
-| `nit-metal` | Metal GPU acceleration (macOS) |
 | `nit-syntax` | Tree-sitter highlighting (30 grammars; the language table is `nit-core::languages::LANGUAGES`) |
+| `nit-verify` | Local CBMC and Kani verification, pinned harness inputs and structured checker results |
 | `nit-utils` | Shared filesystem, hashing, and path helpers |
 
 ## Key source files
 
 - `crates/nit-tui/src/app/mod.rs`: main event loop, input handling, key dispatch.
-- `crates/nit-tui/src/app/genome_retry.rs`: genome retry prompt and `GENOME_RETRY_LIMIT = 3`. There is no file-size gate on retries; the encoder's under-20-significant-lines auto-pass and the parsimony detector cover trivial files.
+- `crates/nit-tui/src/app/source_review.rs` reports source observations. Claim and arbiter corrections share a budget. Source analysis cannot trigger a rewrite.
 - `crates/nit-tui/src/app/dispatch.rs`: agent prompt dispatch (Codex and Claude routing, queues).
 - `crates/nit-tui/src/app/chat_input.rs`: chat command parsing (`@all`, `@swarm`, `@shadow`, `@multiway`, `@new`, `@queue`, `/abort`).
 - `crates/nit-core/src/agent_bus/`: `AgentBusEvent` and how events apply to state.
 - `crates/nit-core/src/state/`: `AppState`, `AgentsState`, `AgentLane`, `MissionRecord`, queue types, `AgentOpsTab` (8 UI tabs plus one internal `Patch` tab).
-- `crates/nit-core/src/genome_report/`: genome tier scoring, parsimony detector, soft-bottleneck lift.
+- `crates/nit-core/src/genome_report/` contains the syntax analysis used by the editor and `nit quality`. The historical simulation comparison requires the research feature `genome-study`.
 - `crates/nit-core/src/languages.rs`: the `LANGUAGES` table (extensions, filenames, shebangs, injection aliases, `is_code`). Used by `nit-syntax` detection, the file watcher, the swarm scope walk, and the seed encoders. To add a language: append a `LanguageInfo` here, add the grammar dep and arm in `nit-syntax/src/language/grammars.rs`, and add a `SeedLanguage::ts_language` arm in `nit-core/src/seed/encoders/lang.rs` if the encoders should score it.
 - `crates/nit-tui/src/swarm/`: swarm orchestrator (DAG planning and execution, gate bundles `rust-ci` / `node-ci` / `python-ci` / `go-ci`, custom gates, validator, repair, budgets).
 - `crates/nit-tui/src/shadow.rs`: shadow pipeline (`propose-a` / `propose-b`, then `judge`, then `review`, then the main agent).
@@ -77,24 +76,24 @@ the quick version; keep the two in sync.
 | `NIT_STRICT_CHECKLIST` | unset | `1` makes a missed checklist file on an integrate turn emit a Warning signal and re-dispatch, instead of an Info diag. |
 | `NIT_NO_COMPILE_GATE` | unset | Skips the `cargo check` nit runs on each crate an integrator touched (`app/compile_gate.rs`). |
 | `NIT_MULTIWAY` | `0` | `1` enables the multiway engine, `@multiway`, `mode=multiway`, the graph view, and the roster controls. Read once in `MultiwayRuntime::from_env`. Claude-only, single-pane. See `docs/MULTIWAY.md`. |
-| `NIT_MULTIWAY_GATES` | unset | Unset: auto-detect the gate bundle per worktree. Set: `;`-separated commands that replace it (argv-split, no shell, all must pass). Empty: no gates, genome-only. |
+| `NIT_MULTIWAY_GATES` | unset | Unset: auto-detect the gate bundle per worktree. Set: `;`-separated commands that replace it (argv-split, no shell, all must pass). An empty value disables command gates. |
 | `NIT_MCP_TURN_TIMEOUT_SECS` | none | Hard timeout for a Codex MCP turn. `0` or unset means no limit. |
 | `NIT_MCP_TURN_IDLE_TIMEOUT_SECS` | disabled | Idle timeout for a Codex MCP turn, for example `600`. |
+| `NIT_AUTO_SWARM` | enabled | Set to `0`, `false`, `no` or `off` to disable task-based team selection in single-pane chat. Explicit commands and roster choices still apply. |
 | `NIT_INTAKE_DISABLED` | unset | `1` turns the intake agent off. Read on every dispatch. |
 | `NIT_SNAPSHOT_QUEUE` | `64` | Snapshot writer channel capacity. |
 | `NIT_SNAPSHOT_DEBUG` | unset | Verbose snapshot logging to stderr. |
 | `NIT_SNAPSHOT_CYCLE` | unset | Force a snapshot when an attractor cycle is found. |
 | `NIT_GOL_STACK_MB` | `256` | Stack size for Game of Life worker threads. |
 | `NIT_GOL_IO_STACK_MB` | `256` | Stack size for snapshot-stress I/O threads. Falls back to `NIT_GOL_STACK_MB`. |
-| `NIT_GAMES_DISABLE_METAL` | unset | Forces the games kernel onto the CPU path. |
 
 ## Swarm size limits
 
 The user-facing ceiling table is in `docs/SWARM.md` under "Static and effective ceilings".
 
-- Static cap: `MAX_SWARM_SIZE = 256` (`crates/nit-tui/src/swarm/constants.rs`).
+- Static cap: `MAX_SWARM_SIZE = 256` (`crates/nit-tui/src/swarm/capacity.rs`).
 - Effective cap: `min(MAX_SWARM_SIZE, max(1, (fd_limit - 32) / 4))`, from
-  `compute_effective_max_swarm_size` in `crates/nit-tui/src/swarm/limits.rs`. Each
+  `compute_effective_max_swarm_size` in `crates/nit-tui/src/swarm/capacity.rs`. Each
   in-flight turn opens 4 fds. The macOS default `ulimit -n 256` gives 56 agents; run
   `ulimit -n 4096` and restart to lift it.
 - `NIT_CLAUDE_POOL=1` parks `default_claude_pool_size()` workers at 4 fds each, so the

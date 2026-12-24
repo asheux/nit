@@ -3,8 +3,6 @@
 
 use std::fs;
 
-use nit_core::GenomeReport;
-
 use crate::workspace_scan::WorkspaceScanRuntime;
 
 use super::{cleanup, make_state, temp_workspace, write_file};
@@ -13,7 +11,7 @@ use super::{cleanup, make_state, temp_workspace, write_file};
 fn purges_phantom_report_on_hydrate() {
     let root = temp_workspace();
     let deleted_path = root.join("src").join("gone.rs");
-    let phantom = nit_core::compute_genome_report("fn gone() {}\n", &deleted_path);
+    let phantom = nit_core::genome_report::compute_source_report("fn gone() {}\n", &deleted_path);
     nit_core::agent_bus::persist_genome_report(&root, &phantom);
 
     let mut state = make_state(root.clone());
@@ -31,17 +29,7 @@ fn purges_phantom_report_on_hydrate() {
 fn delete_event_clears_cached_report() {
     let root = temp_workspace();
     let file_path = root.join("src/lib.rs");
-    let mut report = GenomeReport {
-        file_path: file_path.clone(),
-        encoder_scores: Vec::new(),
-        cross_encoder_consistency: 0.0,
-        tier: nit_core::GenomeTier::StillLife,
-        recommendations: Vec::new(),
-        timestamp_ms: 1,
-        grid_size: 32,
-        parsimony: Default::default(),
-        function_scores: Vec::new(),
-    };
+    let mut report = nit_core::genome_report::compute_source_report("", &file_path);
     report.timestamp_ms = 1;
     nit_core::agent_bus::persist_genome_report(&root, &report);
 
@@ -61,7 +49,7 @@ fn external_deletion_drops_cache_and_queue() {
     let file = write_file(&root, "src/lib.rs", "fn main() {}\n");
 
     let mut state = make_state(root.clone());
-    let report = nit_core::compute_genome_report("fn main() {}\n", &file);
+    let report = nit_core::genome_report::compute_source_report("fn main() {}\n", &file);
     state.genome_reports.insert(file.clone(), report);
 
     let mut scan = WorkspaceScanRuntime::with_max_in_flight(1);

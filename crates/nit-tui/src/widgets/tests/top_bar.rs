@@ -78,33 +78,17 @@ fn format_path_label_handles_no_home_dir() {
 }
 
 #[test]
-fn status_label_non_compact_keeps_full_message() {
+fn status_label_keeps_full_message() {
     assert_eq!(
-        build_status_label("Games tournament queued", false),
-        "STATUS: Games tournament queued"
+        build_status_label("Verification queued"),
+        "STATUS: Verification queued"
     );
 }
 
 #[test]
-fn status_label_compact_maps_routine_states() {
+fn status_label_sanitizes_error_detail() {
     assert_eq!(
-        build_status_label("Games tournament queued", true),
-        "STATUS: QUEUED"
-    );
-    assert_eq!(
-        build_status_label("Games analysis started", true),
-        "STATUS: BUSY"
-    );
-    assert_eq!(
-        build_status_label("Games tournament completed", true),
-        "STATUS: DONE"
-    );
-}
-
-#[test]
-fn status_label_compact_sanitizes_error_detail() {
-    assert_eq!(
-        build_status_label("Games tournament failed: timeout", true),
+        build_status_label("Verification failed: timeout"),
         "STATUS: ERROR"
     );
 }
@@ -123,7 +107,7 @@ fn minify_status_text_keeps_short_colon_values() {
 fn file_error_preserves_the_reason_in_the_station_header() {
     let status = minify_status_text("Save failed: permission denied (os error 13)");
     assert_eq!(
-        build_status_label(&status, false),
+        build_status_label(&status),
         "STATUS: Save failed: permission denied"
     );
 }

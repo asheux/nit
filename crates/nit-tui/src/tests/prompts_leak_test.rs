@@ -185,6 +185,7 @@ fn make_run(spawn_cwd: &Path, gate_bundle: Option<GateBundle>, scope: Vec<String
         integrator_locked: false,
         verifier_agent_id: Some("a2".into()),
         gate_bundle,
+        launch: crate::swarm::SwarmLaunch::Requested,
         gate_custom: None,
         gate_selection: "test".into(),
         agent_ids: vec!["planner".into(), "a1".into(), "a2".into()],
@@ -193,13 +194,9 @@ fn make_run(spawn_cwd: &Path, gate_bundle: Option<GateBundle>, scope: Vec<String
         synthesis_prompt: None,
         gate_output: None,
         gate_report: None,
-        genome_gate_results: None,
-        genome_gate_pending: None,
-        genome_review_pending: None,
         report_status: None,
         report_output: None,
         scope_files: scope,
-        initial_genome_baselines: std::collections::HashMap::new(),
         gate_retry_count: 0,
         verifier_retry_budget: crate::swarm::constants::VERIFIER_RETRY_BUDGET_DEFAULT,
         repair_round: 0,
@@ -610,7 +607,6 @@ fn wrap_task_prompt_omits_file_checklist_for_non_integrate_roles() {
         "judge",
         "review",
         "test",
-        "genome-reviewer",
     ] {
         let task = read_only_task(role);
         let prompt = wrap_task_prompt(
@@ -773,7 +769,7 @@ fn at_shadow_alone_does_not_dispatch() {
 }
 
 // `dispatch_agent_prompt` is the chokepoint every dispatch path funnels
-// through (chat, swarm, shadow, intake resume, genome retry, agent
+// through (chat, swarm, shadow, intake resume, agent
 // follow-ups). The empty-prompt guard there protects future callers from
 // silently spawning a no-op turn even if they skip the upstream
 // `is_empty()` check.

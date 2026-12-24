@@ -1,62 +1,73 @@
-//! Genome report engine: structural quality feedback for agent code changes.
-//!
-//! Runs four quality encoders (three AST-driven + one hybrid) on a source file,
-//! simulates Conway's Game of Life on each resulting grid, and produces a
-//! [`GenomeReport`] with per-encoder metrics, a composite tier, cross-encoder
-//! consistency, and targeted recommendations.
+//! Source analysis for files, changed functions and agent prompts.
+//! The historical grid experiment is confined to tests and research examples.
 
 use std::fmt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(test, feature = "genome-study"))]
 use nit_gol::Rule;
 
+#[cfg(any(test, feature = "genome-study"))]
 use crate::config::GolSeedSource;
-use crate::seed::{encode_seed, SeedEncoderId, SeedInput, SeedParams};
+use crate::seed::SeedEncoderId;
+#[cfg(any(test, feature = "genome-study"))]
+use crate::seed::{encode_seed, SeedInput, SeedParams};
 
+pub mod delta;
 mod format;
 mod function_scores;
 mod instructions;
+#[cfg(any(test, feature = "genome-study"))]
 mod outlier;
+#[cfg(any(test, feature = "genome-study"))]
 mod parsimony;
+#[cfg(any(test, feature = "genome-study"))]
 mod recommendations;
+#[cfg(any(test, feature = "genome-study"))]
 mod simulation;
+#[cfg(any(test, feature = "genome-study"))]
 mod source_scan;
 
 pub use format::{format_genome_diff, format_genome_report};
-use function_scores::{compute_function_scores, surface_top_offender_recommendation};
+#[cfg(any(test, feature = "genome-study"))]
+use function_scores::surface_top_offender_recommendation;
+pub use function_scores::{analyze_function_scores, compute_function_scores};
 pub use instructions::GENOME_AGENT_INSTRUCTIONS;
+#[cfg(any(test, feature = "genome-study"))]
 pub use recommendations::generate_recommendations;
 
 /// Percentage of the gap between the worst and second-worst AST encoder used
 /// to lift the soft bottleneck. Capped by `simulation::SOFT_BOTTLENECK_MAX_LIFT`.
+#[cfg(any(test, feature = "genome-study"))]
 const SOFT_BOTTLENECK_LIFT_PCT: u32 = 15;
 
-/// Below this threshold a file is trivially small (module re-exports, bare
-/// `lib.rs`, etc.) and cannot produce meaningful AST structure. Auto-pass at
-/// Tier III so agents are not incentivised to pad small files.
+/// Below this threshold we skip the simulation while retaining source metrics.
+#[cfg(any(test, feature = "genome-study"))]
 const GENOME_MIN_SIGNIFICANT_LINES: usize = 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GenomeReport {
+    /// Source-only reports never contain simulated measurements. Older caches
+    /// predate this mode and deserialize as simulation reports.
+    #[serde(default)]
+    pub source_only: bool,
     pub file_path: std::path::PathBuf,
     pub encoder_scores: Vec<EncoderScore>,
+    /// Meaningful only when [`Self::has_measurements`] is true. Small-file
+    /// reports retain the historic 1.0 placeholder for compatibility.
     pub cross_encoder_consistency: f32,
     pub tier: GenomeTier,
     pub recommendations: Vec<GenomeRecommendation>,
     pub timestamp_ms: u64,
     /// Adaptive grid dimension chosen by `simulation::adaptive_grid_size`.
     pub grid_size: usize,
-    /// Parsimony analysis — detects over-engineered code that games genome scores.
+    /// Source patterns worth reviewing, including repeated comments and tiny functions.
     #[serde(default)]
     pub parsimony: ParsimonyInfo,
-    /// Per-function structural scores, sorted by `cognitive` descending —
-    /// the worst-offender first. Surfaces the *specific* function an
-    /// agent or operator should refactor, instead of the file-level
-    /// average that today's `tier` averages away. Empty when no
-    /// function-like nodes were found (data files, declarations-only
-    /// modules).
+    /// Per-function counts, sorted by `cognitive` descending. Empty when no
+    /// function-like nodes were recognized. These do not determine the tier.
     #[serde(default)]
     pub function_scores: Vec<FunctionScore>,
 }
@@ -70,13 +81,10 @@ pub struct FunctionScore {
     pub end_line: u32,
     pub node_count: u32,
     pub max_depth: u8,
-    /// Cognitive complexity (Sonar): sum of `1 + cf_depth` over every
-    /// control-flow node. Penalises nested ladders that plain cyclomatic
-    /// treats as linear branch count.
+    /// Sum of `1 + cf_depth` over nodes Nit classifies as control flow.
     pub cognitive: u32,
-    /// Plain cyclomatic equivalent — count of `RoleBand::ControlFlow`
-    /// nodes inside the function. Retained alongside `cognitive` so
-    /// callers can compare the two.
+    /// Count of nodes Nit classifies as control flow. This proxy includes
+    /// nested functions and may include returns, depending on the grammar.
     pub cyclomatic: u32,
 }
 
@@ -124,11 +132,11 @@ pub struct EncoderScore {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GrowthClass {
-    /// Population expanded over time (early < late) — structurally resilient code.
+    /// Late sampled population exceeded the early sample by more than 15%.
     Expanding,
-    /// Population remained stable — well-balanced code.
+    /// Samples were within 15%, or a cycle ended the run before both samples.
     Stable,
-    /// Population declined over time (early > late) — structurally fragile code.
+    /// Late sampled population fell more than 15% below the early sample.
     Collapsing,
     /// Population died out completely.
     Extinct,
@@ -213,7 +221,20 @@ const QUALITY_THRESHOLDS: &[(GenomeTier, f32, &str)] = &[
 ];
 
 impl GenomeReport {
+    pub fn is_source_only(&self) -> bool {
+        self.source_only
+    }
+
+    /// Whether the report contains simulation results. This also identifies
+    /// older cached presets, whose tier and consistency were assigned directly.
+    pub fn has_measurements(&self) -> bool {
+        !self.encoder_scores.is_empty()
+    }
+
     pub fn quality_level(&self) -> &'static str {
+        if !self.has_measurements() {
+            return "Unmeasured";
+        }
         for &(tier, threshold, label) in QUALITY_THRESHOLDS {
             if self.tier == tier && self.cross_encoder_consistency >= threshold {
                 return label;
@@ -225,6 +246,9 @@ impl GenomeReport {
     /// Short reason why quality is at its current level. Returns `None` if
     /// quality meets the tier's consistency threshold.
     pub fn quality_reason(&self) -> Option<&'static str> {
+        if !self.has_measurements() {
+            return Some("simulation skipped");
+        }
         if self.tier == GenomeTier::StillLife {
             return Some("low tier");
         }
@@ -269,6 +293,34 @@ pub struct EncoderDiff {
     pub generations_delta: i32,
 }
 
+/// One syntax parse for editor saves, turn feedback and workspace indexing.
+/// Tier and consistency are compatibility placeholders, never measurements.
+pub fn compute_source_report(text: &str, file_path: &Path) -> GenomeReport {
+    let mut recommendations = Vec::new();
+    let function_scores = analyze_function_scores(text, file_path).unwrap_or_else(|reason| {
+        recommendations.push(GenomeRecommendation {
+            metric: "analysis_unavailable".into(),
+            severity: RecommendationSeverity::Info,
+            message: format!("Source analysis unavailable ({reason})."),
+            location: None,
+        });
+        Vec::new()
+    });
+    GenomeReport {
+        source_only: true,
+        file_path: file_path.to_path_buf(),
+        encoder_scores: Vec::new(),
+        cross_encoder_consistency: 0.0,
+        tier: GenomeTier::Spaceship,
+        recommendations,
+        timestamp_ms: now_millis(),
+        grid_size: 0,
+        parsimony: ParsimonyInfo::default(),
+        function_scores,
+    }
+}
+
+#[cfg(any(test, feature = "genome-study"))]
 pub fn compute_genome_report(text: &str, file_path: &Path) -> GenomeReport {
     compute_genome_report_inner(text, file_path, simulation::MAX_GENERATIONS)
 }
@@ -279,6 +331,7 @@ pub fn compute_genome_report_fast(text: &str, file_path: &Path) -> GenomeReport 
     compute_genome_report_inner(text, file_path, 500)
 }
 
+#[cfg(any(test, feature = "genome-study"))]
 fn compute_genome_report_inner(text: &str, file_path: &Path, max_generations: u32) -> GenomeReport {
     let significant_lines = count_significant_lines(text, Some(file_path));
     // Parsimony runs FIRST regardless of file size — its job is to catch
@@ -286,13 +339,15 @@ fn compute_genome_report_inner(text: &str, file_path: &Path, max_generations: u3
     // small files too. Auto-passing a small file shouldn't silently
     // suppress the bloat detector (an agent could dump a file full of
     // duplicate `///` lines and a small body, and we'd miss it).
-    let parsimony_info = parsimony::compute_parsimony(text, file_path, significant_lines);
+    let (parsimony_info, parsimony_recs) =
+        parsimony::compute_parsimony(text, file_path, significant_lines);
     let function_scores = compute_function_scores(text, file_path);
     if significant_lines < GENOME_MIN_SIGNIFICANT_LINES {
         return small_file_report(
             file_path,
             significant_lines,
             parsimony_info,
+            parsimony_recs,
             function_scores,
         );
     }
@@ -304,10 +359,11 @@ fn compute_genome_report_inner(text: &str, file_path: &Path, max_generations: u3
     let tier = compute_tier(&encoder_scores, parsimony_info.bloat_detected);
 
     let mut recommendations = generate_recommendations(text, file_path, &encoder_scores);
-    parsimony::generate_parsimony_recommendations(&parsimony_info, &mut recommendations);
+    recommendations.extend(parsimony_recs);
     surface_top_offender_recommendation(&function_scores, &mut recommendations);
 
     GenomeReport {
+        source_only: false,
         file_path: file_path.to_path_buf(),
         encoder_scores,
         cross_encoder_consistency,
@@ -320,6 +376,7 @@ fn compute_genome_report_inner(text: &str, file_path: &Path, max_generations: u3
     }
 }
 
+#[cfg(any(test, feature = "genome-study"))]
 fn count_significant_lines(text: &str, file_path: Option<&Path>) -> usize {
     // Prefer AST-derived row count when tree-sitter can parse — sprinkling
     // attributes / docs doesn't move this count, so the small-file
@@ -338,6 +395,7 @@ fn count_significant_lines(text: &str, file_path: Option<&Path>) -> usize {
         .count()
 }
 
+#[cfg(any(test, feature = "genome-study"))]
 fn run_encoders(
     text: &str,
     file_path: &Path,
@@ -369,14 +427,9 @@ fn run_encoders(
         .collect()
 }
 
-/// The "soft bottleneck" rule replaces the old pure-min approach. Pure min
-/// created extreme pressure on the weakest encoder, incentivising agents to
-/// over-engineer just to boost one lagging metric. The soft minimum gives a
-/// modest lift (capped at `SOFT_BOTTLENECK_MAX_LIFT`) proportional to the gap
-/// between the weakest and next-weakest encoder. This means one moderately
-/// weak encoder no longer traps the file at a low tier when the others are
-/// strong, while genuinely bad structure still scores poorly. The cap also
-/// means Replicator (2001+) still requires real quality across all encoders.
+/// Adjust the shortest AST simulation by a bounded fraction of the gap
+/// to the next shortest. This band summarizes simulated lifetimes only.
+#[cfg(any(test, feature = "genome-study"))]
 fn compute_tier(scores: &[EncoderScore], bloat_detected: bool) -> GenomeTier {
     let mut ast_gens: Vec<u32> = scores
         .iter()
@@ -400,38 +453,30 @@ fn compute_tier(scores: &[EncoderScore], bloat_detected: bool) -> GenomeTier {
     }
 }
 
+#[cfg(any(test, feature = "genome-study"))]
 fn small_file_report(
     file_path: &Path,
     significant_lines: usize,
     parsimony: ParsimonyInfo,
+    mut recommendations: Vec<GenomeRecommendation>,
     function_scores: Vec<FunctionScore>,
 ) -> GenomeReport {
-    // Bloat (e.g., duplicate doc comments) still caps the auto-pass tier
-    // even for small files — otherwise stuffing a 10-line file with
-    // duplicate `///` blocks would silently slip through.
-    let tier = if parsimony.bloat_detected {
-        GenomeTier::Methuselah
-    } else {
-        GenomeTier::Spaceship
-    };
-    let mut recommendations = vec![GenomeRecommendation {
+    // The tier IV cap applies to simulated results. It must never raise the
+    // small-file preset when a source-level check flags a problem.
+    recommendations.insert(0, GenomeRecommendation {
         metric: "file_size".into(),
         severity: RecommendationSeverity::Info,
         message: format!(
-            "Trivial file ({significant_lines} significant lines < {GENOME_MIN_SIGNIFICANT_LINES}): auto-pass. Do not pad small files to boost scores."
+            "Only {significant_lines} significant lines. Simulation requires {GENOME_MIN_SIGNIFICANT_LINES}. Keep small files minimal."
         ),
         location: None,
-    }];
-    // Surface parsimony-derived recommendations (duplicate comments,
-    // comment-bloat ratio, over-split functions). The encoder path won't
-    // run on small files, but the parsimony detector did — its findings
-    // should still reach the operator.
-    parsimony::generate_parsimony_recommendations(&parsimony, &mut recommendations);
+    });
     GenomeReport {
+        source_only: false,
         file_path: file_path.to_path_buf(),
         encoder_scores: Vec::new(),
         cross_encoder_consistency: 1.0,
-        tier,
+        tier: GenomeTier::Spaceship,
         recommendations,
         timestamp_ms: now_millis(),
         grid_size: 0,
@@ -451,7 +496,7 @@ pub fn compute_genome_diff(before: &GenomeReport, after: &GenomeReport) -> Genom
     let encoder_diffs = after
         .encoder_scores
         .iter()
-        .map(|after_score| diff_encoder(before, after_score))
+        .filter_map(|after_score| diff_encoder(before, after_score))
         .collect();
 
     GenomeDiff {
@@ -464,29 +509,20 @@ pub fn compute_genome_diff(before: &GenomeReport, after: &GenomeReport) -> Genom
     }
 }
 
-fn diff_encoder(before: &GenomeReport, after_score: &EncoderScore) -> EncoderDiff {
+// An absent baseline is not a measurement of zero. Only compare encoders
+// that ran on both revisions.
+fn diff_encoder(before: &GenomeReport, after_score: &EncoderScore) -> Option<EncoderDiff> {
     let before_score = before
         .encoder_scores
         .iter()
-        .find(|s| s.encoder == after_score.encoder);
-    let (density_delta, components_delta, generations_delta) = match before_score {
-        Some(bs) => (
-            after_score.density - bs.density,
-            after_score.components as i32 - bs.components as i32,
-            after_score.generations_survived as i32 - bs.generations_survived as i32,
-        ),
-        None => (
-            after_score.density,
-            after_score.components as i32,
-            after_score.generations_survived as i32,
-        ),
-    };
-    EncoderDiff {
+        .find(|s| s.encoder == after_score.encoder)?;
+    Some(EncoderDiff {
         encoder: after_score.encoder,
-        density_delta,
-        components_delta,
-        generations_delta,
-    }
+        density_delta: after_score.density - before_score.density,
+        components_delta: after_score.components as i32 - before_score.components as i32,
+        generations_delta: after_score.generations_survived as i32
+            - before_score.generations_survived as i32,
+    })
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use super::{cleanup, make_state, temp_workspace, write_file};
 fn hydrate_populates_state_from_disk_cache() {
     let root = temp_workspace();
     let file = write_file(&root, "src/lib.rs", "fn main() {}\n");
-    let report = nit_core::compute_genome_report("fn main() {}\n", &file);
+    let report = nit_core::genome_report::compute_source_report("fn main() {}\n", &file);
     nit_core::agent_bus::persist_genome_report(&root, &report);
 
     let mut state = make_state(root.clone());
@@ -26,11 +26,30 @@ fn hydrate_populates_state_from_disk_cache() {
 }
 
 #[test]
+fn hydration_ignores_old_non_source_reports_even_with_a_fresh_timestamp() {
+    let root = temp_workspace();
+    let text = "fn main() {}\n";
+    let old_path = write_file(&root, "src/legacy.rs", text);
+    // Legacy reports from small files can lack measurements too.
+    let mut legacy = nit_core::genome_report::compute_source_report(text, &old_path);
+    legacy.source_only = false;
+    legacy.timestamp_ms = u64::MAX;
+    nit_core::agent_bus::persist_genome_report(&root, &legacy);
+    let mut state = make_state(root.clone());
+    state.genome_reports.insert(old_path.clone(), legacy);
+    let mut scan = WorkspaceScanRuntime::new();
+    scan.hydrate(&mut state);
+    assert!(!state.genome_reports.contains_key(&old_path));
+    assert_eq!(scan.pending_count(), 1);
+    cleanup(&root);
+}
+
+#[test]
 fn stale_cache_triggers_re_eval() {
     let root = temp_workspace();
     let file = write_file(&root, "src/lib.rs", "fn main() {}\n");
 
-    let mut stale = nit_core::compute_genome_report("fn main() {}\n", &file);
+    let mut stale = nit_core::genome_report::compute_source_report("fn main() {}\n", &file);
     stale.timestamp_ms = 0;
     nit_core::agent_bus::persist_genome_report(&root, &stale);
 
@@ -46,7 +65,7 @@ fn stale_cache_triggers_re_eval() {
 fn purges_deleted_files_on_launch() {
     let root = temp_workspace();
     let deleted_path = root.join("src").join("gone.rs");
-    let phantom = nit_core::compute_genome_report("fn gone() {}\n", &deleted_path);
+    let phantom = nit_core::genome_report::compute_source_report("fn gone() {}\n", &deleted_path);
     nit_core::agent_bus::persist_genome_report(&root, &phantom);
 
     let mut state = make_state(root.clone());
@@ -152,7 +171,7 @@ fn empty_workspace_has_no_pending_work() {
 fn md_and_config_files_are_skipped_from_code_scan() {
     // The scan is code-only: md / toml / yaml / json / txt are tracked by
     // SOURCE_EXTENSIONS for buffer reloads but yield no tree-sitter signal
-    // worth simulating.
+    // for function review.
     let root = temp_workspace();
     write_file(&root, "src/lib.rs", "fn main() {}\n");
     write_file(&root, "README.md", "# hi\n");

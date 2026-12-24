@@ -1,7 +1,7 @@
 [package]
 name = "nit-tui"
 version = "0.1.0"
-description = "TUI application: event loop, widgets, agent runners, swarm orchestration, and game simulation UI"
+description = "Terminal editor, widgets, agent runners and swarm orchestration for Nit"
 edition = "2021"
 license = "MIT"
 rust-version.workspace = true
@@ -29,13 +29,12 @@ sysinfo = { workspace = true }
 
 # Internal crates
 nit-core = { path = "../nit-core" }
-nit-games = { path = "../nit-games" }
 nit-mcp = { path = "../nit-mcp" }
 nit-multiway = { path = "../nit-multiway" }
-nit-metal = { path = "../nit-metal" }
 nit-gol = { path = "../nit-gol" }
 nit-syntax = { path = "../nit-syntax" }
 nit-utils = { path = "../nit-utils" }
+nit-verify = { path = "../nit-verify" }
 
 # Platform / misc (kept outside workspace pins intentionally)
 arboard = "3.2"

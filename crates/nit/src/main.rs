@@ -3,26 +3,48 @@
 mod agents;
 mod bootstrap;
 mod cli;
-mod games;
-mod graph;
 mod logging;
 mod multipane_setup;
+mod quality;
 mod update;
+mod verify;
 mod workspace;
 
 use std::path::Path;
 use std::sync::mpsc;
 
 use clap::Parser;
-use nit_core::{AppKind, AppState, SubstrateState};
-use nit_tui::{run, Theme};
+use nit_core::{AppState, SubstrateState};
+use nit_tui::{run_with_proof, Theme};
 
 use crate::cli::{AgentsArg, Cli, Command};
 use crate::logging::{init_tracing, install_panic_hook, log_path_for_workspace};
-use crate::workspace::{find_theme, load_notes, open_target_games, open_target_gol};
+use crate::workspace::{find_theme, load_notes, open_target};
 
 fn main() -> anyhow::Result<()> {
-    let mut cli = Cli::parse_from(cli::normalize_lab_args(std::env::args()));
+    let cli = Cli::parse_from(cli::normalize_lab_args(std::env::args()));
+
+    let proof = if let Some(harness) = cli.require_proof.as_deref() {
+        anyhow::ensure!(
+            cli.command.is_none() && cli.lab.is_none(),
+            "--require-proof is only available in the single-pane editor"
+        );
+        Some(nit_verify::Plan::new(
+            harness,
+            &cli.proof_source,
+            cli.proof_unwind.unwrap_or(16),
+            60,
+        )?)
+    } else {
+        None
+    };
+    if let Some(Command::Quality(args)) = &cli.command {
+        return args.run(cli.path.as_deref());
+    }
+
+    if let Some(Command::Verify(args)) = &cli.command {
+        std::process::exit(args.run(cli.path.as_deref())?);
+    }
 
     if let Some(Command::Followups { id }) = &cli.command {
         let workspace = std::env::current_dir()?;
@@ -43,10 +65,6 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(Command::Update) = cli.command {
         return update::run_update();
-    }
-
-    if let Some(result) = try_dispatch_games(&mut cli.command) {
-        return result;
     }
 
     // Interactive update prompt before the TUI takes over. The
@@ -70,7 +88,8 @@ fn main() -> anyhow::Result<()> {
         bootstrap::build_runner_configs(&cli);
     let backend_selection = cli.agents;
 
-    let resolved = match cli.command {
+    let review_on_launch = cli.command.is_none() && cli.lab.is_none();
+    let target_path = match cli.command {
         Some(Command::Multipane(args)) => {
             return multipane_setup::run_multipane(
                 args,
@@ -79,56 +98,30 @@ fn main() -> anyhow::Result<()> {
                 claude_runner_config,
             );
         }
-        other => other,
+        Some(Command::Gol { path }) => path.or(cli.path),
+        _ => cli.path,
     };
+    let (app_state, theme, log_receiver) =
+        prepare_app_state(target_path.as_deref(), backend_selection, review_on_launch)?;
 
-    let review_on_launch = resolved.is_none() && cli.lab.is_none();
-    let (app_kind, target_path) =
-        bootstrap::resolve_app_target(resolved, cli.lab.unwrap_or(cli::LabArg::Gol), cli.path);
-    let (app_state, theme, log_receiver) = prepare_app_state(
-        app_kind,
-        target_path.as_deref(),
-        backend_selection,
-        review_on_launch,
-    )?;
-
-    run(
+    run_with_proof(
         app_state,
         theme,
         log_receiver,
         runtime_mode,
         codex_runner_config,
         claude_runner_config,
+        proof,
     )?;
     Ok(())
 }
 
-// take()/restore: if the games subcommand isn't present we put the value
-// back so the multipane / lab dispatcher downstream still sees it.
-fn try_dispatch_games(command: &mut Option<Command>) -> Option<anyhow::Result<()>> {
-    match command.take() {
-        Some(Command::Games {
-            command: Some(games_cmd),
-            ..
-        }) => Some(games::dispatch_subcommand(games_cmd)),
-        other => {
-            *command = other;
-            None
-        }
-    }
-}
-
 fn prepare_app_state(
-    app_kind: AppKind,
     target_path: Option<&Path>,
     agents: Option<AgentsArg>,
     review_on_launch: bool,
 ) -> anyhow::Result<(AppState, Theme, mpsc::Receiver<String>)> {
-    let (workspace_root, editor_buffer) = match app_kind {
-        AppKind::Gol => open_target_gol(target_path)?,
-        AppKind::Games => open_target_games(target_path)?,
-    };
-
+    let (workspace_root, editor_buffer) = open_target(target_path)?;
     let theme = Theme::load(find_theme().as_deref());
 
     // Tracing must be wired before any subprocess spawn or panic so the
@@ -141,11 +134,9 @@ fn prepare_app_state(
     let notes_buffer = load_notes(&workspace_root);
     let mut state = AppState::new(workspace_root, editor_buffer, notes_buffer);
     state.substrate = SubstrateState::load(&state.workspace_root);
-    bootstrap::configure_app_state(&mut state, agents, app_kind, target_path, review_on_launch);
+    bootstrap::configure_app_state(&mut state, agents, target_path, review_on_launch);
 
-    if app_kind == AppKind::Gol {
-        bootstrap::init_gol_rules(&mut state);
-    }
+    bootstrap::init_gol_rules(&mut state);
 
     Ok((state, theme, log_receiver))
 }

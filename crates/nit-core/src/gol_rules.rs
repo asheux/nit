@@ -1,10 +1,8 @@
 //! Thin forwarder to [`nit_gol::RuleCatalog::load_with_overlays`].
 //!
 //! All rule-evaluation math (B/S decoding, neighbor counting, generation
-//! step) lives in `nit-gol`. The [`RuleOverlay`] field-init order and the
-//! input `Vec` iteration order here are part of the determinism contract:
-//! changing them shifts GoL output and breaks every fast-eval / tournament
-//! test downstream — hands off.
+//! step) lives in `nit-gol`. Preserve the input order of rule overlays
+//! to keep GoL output deterministic.
 
 use crate::config::GolUserRule;
 

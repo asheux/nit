@@ -22,8 +22,8 @@
 //! Task set — each scenario is one labelled expansion tree plus a label→`Value`
 //! map; a label with no children entry is a leaf the search never expands:
 //!   * `trap` — a local-optimum trap (the `tests/trap.rs` fixture): a high
-//!     Methuselah branch whose children plateau, hiding the only path to the
-//!     Replicator. The case multiway is built for.
+//!     local branch whose children plateau, hiding the only path to the
+//!     goal. The case multiway is built for.
 //!   * `smooth` — a monotone ramp, no trap: the locally-best child is also
 //!     globally best, so greedy walks straight to the optimum; multiway's extra
 //!     forks are wasted budget.
@@ -34,7 +34,7 @@
 //! null result (linear ties or beats multiway) is the finding, not something to
 //! hide — `smooth` and `starved_trap` tie here, and the summary says so. The
 //! reproducible evidence columns are `turns`/`nodes` (the matched-budget cost) and
-//! `final_tier`/`final_score` (the outcome). `wall_us` is informational only on
+//! `final_score` (the outcome). `wall_us` is informational only on
 //! this stack: it is dominated by git plumbing and varies run to run, so it is NOT
 //! the multiway-vs-linear signal — real wall-clock waits on the real-agent arm.
 
@@ -46,7 +46,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
 
-use nit_core::GenomeTier;
 use nit_multiway::git_store::GitWorldStore;
 use nit_multiway::policy::{Budget, Mood, SearchPolicy};
 use nit_multiway::search::{Engine, StopReason};
@@ -56,9 +55,9 @@ use nit_multiway::Value;
 use serde::Serialize;
 
 // The `trap` landscape, mirroring `tests/trap.rs`: root forks into the tempting
-// `trunk` and a low `side`; `trunk` forks into the Methuselah local optimum `hi`
+// `trunk` and a low `side`; `trunk` forks into the local optimum `hi`
 // (whose children regress to a self-stamping 0.30 plateau) and the lower-now `lo`,
-// the sole path to the `lo_win` Replicator. Greedy commits to `hi` and never
+// the sole path to the `lo_win` goal. Greedy commits to `hi` and never
 // backtracks to `lo`; a wide frontier keeps `lo` alive and re-selects it.
 const TRAP_CHILDREN: &[(&str, &[&str])] = &[
     ("", &["trunk", "side"]),
@@ -67,37 +66,37 @@ const TRAP_CHILDREN: &[(&str, &[&str])] = &[
     ("hi_low", &["hi_low", "hi_low"]),
     ("lo", &["lo_win", "lo_meh"]),
 ];
-const TRAP_LABELS: &[(&str, f32, GenomeTier)] = &[
-    ("trunk", 0.70, GenomeTier::Spaceship),
-    ("side", 0.10, GenomeTier::StillLife),
-    ("hi", 0.80, GenomeTier::Methuselah),
-    ("lo", 0.40, GenomeTier::Spaceship),
-    ("hi_low", 0.30, GenomeTier::Spaceship),
-    ("lo_win", 0.95, GenomeTier::Replicator),
-    ("lo_meh", 0.30, GenomeTier::Spaceship),
+const TRAP_LABELS: &[(&str, f32, bool)] = &[
+    ("trunk", 0.70, false),
+    ("side", 0.10, false),
+    ("hi", 0.80, false),
+    ("lo", 0.40, false),
+    ("hi_low", 0.30, false),
+    ("lo_win", 0.95, true),
+    ("lo_meh", 0.30, false),
 ];
 
 // The `smooth` control: a monotone ramp where the first (locally-best) child is
-// always the globally-best path, so greedy reaches the Replicator `peak` directly.
+// always the globally-best path, so greedy reaches the goal `peak` directly.
 const SMOOTH_CHILDREN: &[(&str, &[&str])] = &[
     ("", &["up", "down"]),
     ("up", &["up2", "up_side"]),
     ("up2", &["peak", "up2_side"]),
 ];
-const SMOOTH_LABELS: &[(&str, f32, GenomeTier)] = &[
-    ("up", 0.50, GenomeTier::Spaceship),
-    ("down", 0.20, GenomeTier::StillLife),
-    ("up2", 0.70, GenomeTier::Methuselah),
-    ("up_side", 0.30, GenomeTier::Spaceship),
-    ("peak", 0.95, GenomeTier::Replicator),
-    ("up2_side", 0.40, GenomeTier::Spaceship),
+const SMOOTH_LABELS: &[(&str, f32, bool)] = &[
+    ("up", 0.50, false),
+    ("down", 0.20, false),
+    ("up2", 0.70, false),
+    ("up_side", 0.30, false),
+    ("peak", 0.95, true),
+    ("up2_side", 0.40, false),
 ];
 
 struct Scenario {
     name: &'static str,
     blurb: &'static str,
     children: &'static [(&'static str, &'static [&'static str])],
-    labels: &'static [(&'static str, f32, GenomeTier)],
+    labels: &'static [(&'static str, f32, bool)],
     multiway_k: usize,
     budget: Budget,
 }
@@ -145,11 +144,10 @@ fn scenarios() -> Vec<Scenario> {
     ]
 }
 
-/// Metrics from one arm of one scenario. `score`/`tier` are the best valued node
+/// Metrics from one arm of one scenario. `score` is the best valued node
 /// the search settled on; `turns`/`nodes` are the budget cost it paid to get there.
 struct ArmResult {
     reached_solution: bool,
-    tier: GenomeTier,
     score: f32,
     turns: usize,
     nodes: usize,
@@ -173,7 +171,6 @@ struct Row {
     scenario: &'static str,
     arm: &'static str,
     reached_solution: bool,
-    final_tier: GenomeTier,
     final_score: f64,
     turns: usize,
     nodes: usize,
@@ -272,12 +269,11 @@ fn run_arm(sc: &Scenario, arm: &str, mood: Mood, k: usize) -> Result<ArmResult, 
         .unwrap_or(Value {
             gated: true,
             score: 0.0,
-            tier: GenomeTier::StillLife,
+            terminal: false,
         });
 
     Ok(ArmResult {
         reached_solution: outcome.stop_reason == StopReason::Solution,
-        tier: value.tier,
         score: value.score,
         turns: outcome.turns_spent,
         nodes: outcome.nodes_expanded,
@@ -290,28 +286,28 @@ fn build_valuer(sc: &Scenario) -> FakeValuer {
     let mut valuer = FakeValuer::new(Value {
         gated: false,
         score: 0.0,
-        tier: GenomeTier::StillLife,
+        terminal: false,
     });
-    for &(label, score, tier) in sc.labels {
+    for &(label, score, terminal) in sc.labels {
         valuer = valuer.with_label(
             label,
             Value {
                 gated: false,
                 score,
-                tier,
+                terminal,
             },
         );
     }
     valuer
 }
 
-/// Multiway wins iff it ends on a strictly higher tier, or the same tier with a
+/// Multiway wins iff it ends on a declared solution, or breaks a tie with a
 /// higher score; equal on both is a tie. Scores compare via `total_cmp` (the
 /// engine's ordering), never `partial_cmp`.
 fn decide_winner(linear: &ArmResult, multiway: &ArmResult) -> &'static str {
     let order = multiway
-        .tier
-        .cmp(&linear.tier)
+        .reached_solution
+        .cmp(&linear.reached_solution)
         .then_with(|| multiway.score.total_cmp(&linear.score));
     match order {
         Ordering::Greater => "multiway",
@@ -340,7 +336,6 @@ fn row(
         scenario,
         arm,
         reached_solution: m.reached_solution,
-        final_tier: m.tier,
         // Round for display only: the scenario scores are deliberate round numbers,
         // and an f64 carries the shortest round-trip repr where a raw f32 prints noise.
         final_score: ((m.score as f64) * 1000.0).round() / 1000.0,
@@ -356,16 +351,15 @@ fn row(
 
 fn emit_csv(rows: &[Row]) -> String {
     let mut out = String::from(
-        "scenario,arm,reached_solution,final_tier,final_score,turns,nodes,stop_reason,budget_turns,budget_nodes,wall_us,winner\n",
+        "scenario,arm,reached_solution,final_score,turns,nodes,stop_reason,budget_turns,budget_nodes,wall_us,winner\n",
     );
     for r in rows {
         let _ = writeln!(
             out,
-            "{},{},{},{:?},{:.3},{},{},{:?},{},{},{},{}",
+            "{},{},{},{:.3},{},{},{:?},{},{},{},{}",
             r.scenario,
             r.arm,
             r.reached_solution,
-            r.final_tier,
             r.final_score,
             r.turns,
             r.nodes,
@@ -407,8 +401,8 @@ fn print_summary(results: &[ScenarioResult]) {
 
 fn print_arm(name: &str, m: &ArmResult) {
     println!(
-        "  {name}: tier={:?} score={:.3} turns={} nodes={} stop={:?} solved={} wall_us={}",
-        m.tier, m.score, m.turns, m.nodes, m.stop_reason, m.reached_solution, m.wall_us
+        "  {name}: score={:.3} turns={} nodes={} stop={:?} solved={} wall_us={}",
+        m.score, m.turns, m.nodes, m.stop_reason, m.reached_solution, m.wall_us
     );
 }
 

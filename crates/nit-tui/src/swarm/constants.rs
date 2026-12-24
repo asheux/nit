@@ -1,10 +1,6 @@
 pub(crate) const DEFAULT_SWARM_SIZE: usize = 4;
 
-// Sized so the worst case (every agent spawning a Codex/Claude subprocess
-// concurrently, each holding ~4 fds) fits under typical OS ulimits — ~250
-// agents on Linux's 1024-fd default. Beyond this, the FD ceiling is the
-// real limit; nit warns at `LARGE_SWARM_WARN_THRESHOLD`.
-pub(super) const MAX_SWARM_SIZE: usize = 256;
+pub(super) use super::capacity::MAX_SWARM_SIZE;
 
 // Bounded LLM repair attempts when the validator finds structural defects
 // in a parsed plan. Two retries = three planner calls worst case (1 initial
@@ -74,8 +70,6 @@ pub(super) const COMPUTATIONAL_RESEARCH_ROLE_LEGACY: &str = "computational resea
 
 // Role-contract clauses below keep three classes of rule single-source
 // across propose/integrate/judge/review/test contracts AND retry prompts.
-// Earlier drafts drifted (NO REVERT wording differed between gate-retry
-// and genome-retry; "don't pad small files" had three variants).
 
 // Verifier roles (test, review) inject this into their role contract so
 // they know that emitting structured `findings` in their swarm_artifacts

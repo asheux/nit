@@ -105,12 +105,7 @@ fn print_event(ev: &MultiwayEvent, started: Instant) {
             nodes,
             turns,
             frontier,
-            best_score,
-            best_tier,
-        } => eprintln!(
-            "[{t:>3}s] progress: nodes={nodes} turns={turns} frontier={frontier} \
-             best={best_score:.2} ({best_tier:?})"
-        ),
+        } => eprintln!("[{t:>3}s] progress: nodes={nodes} turns={turns} frontier={frontier}"),
         MultiwayEvent::Done(outcome) => eprintln!(
             "[{t:>3}s] DONE: stop={:?} expanded={} turns={} best={:?}",
             outcome.stop_reason, outcome.nodes_expanded, outcome.turns_spent, outcome.best

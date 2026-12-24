@@ -15,7 +15,7 @@ Move real functions and types into each planned file. Update imports and callers
 
 ## GENOME QUALITY OBLIGATION
 
-Nit evaluates saved edits automatically. Do not call `evaluate_genome`. Use baseline and post-edit reports to inspect the effect of structural changes. Aim for Tier III or better, with Tier V as an aspiration where appropriate. Compare source, tests and relevant benchmarks to assess whether the change delivers the requested improvement. A higher tier alone cannot establish correctness, maintainability or speed.
+Nit evaluates saved edits automatically. Do not call `evaluate_genome`. Inspect changed branches and their tests. Keep edits within the approved scope.
 
 ## Report the result
 

@@ -4,7 +4,7 @@
 //! breaks the build rather than silently passing.
 
 use nit_core::{
-    GenomeTier, MultiwayHeader, MultiwayNodeStatus, MultiwayNodeView, MultiwaySource, MultiwayView,
+    MultiwayHeader, MultiwayNodeStatus, MultiwayNodeView, MultiwaySource, MultiwayView,
     PendingMultiway,
 };
 
@@ -16,8 +16,6 @@ fn sample_view() -> MultiwayView {
         short_id: "root0000".to_string(),
         depth: 0,
         status: MultiwayNodeStatus::Expanded,
-        score: Some(0.42),
-        tier: Some(GenomeTier::Spaceship),
         summary: "seed commit".to_string(),
         changed: 0,
         parents: Vec::new(),
@@ -27,8 +25,6 @@ fn sample_view() -> MultiwayView {
         short_id: "c0ffee01".to_string(),
         depth: 1,
         status: MultiwayNodeStatus::Solution,
-        score: Some(0.97),
-        tier: Some(GenomeTier::Replicator),
         summary: "passes every gate".to_string(),
         changed: 3,
         parents: vec!["root0000".to_string()],
@@ -38,8 +34,6 @@ fn sample_view() -> MultiwayView {
         short_id: "merge999".to_string(),
         depth: 2,
         status: MultiwayNodeStatus::Held,
-        score: None,
-        tier: None,
         summary: "merge of two branches".to_string(),
         changed: 1,
         parents: vec!["root0000".to_string(), "c0ffee01".to_string()],
@@ -53,8 +47,6 @@ fn sample_view() -> MultiwayView {
             nodes: 3,
             max_nodes: 128,
             frontier: 1,
-            best_score: 0.97,
-            best_tier: GenomeTier::Replicator,
             stop_reason: Some("solution".to_string()),
         },
         nodes: vec![root, solution, merge],
@@ -71,14 +63,11 @@ fn multiway_view_round_trips_through_serde() {
 
     assert_eq!(back.nodes.len(), 3);
     assert_eq!(back.header.mood, "balanced");
-    assert_eq!(back.header.best_tier, GenomeTier::Replicator);
     assert_eq!(back.kept_path, view.kept_path);
     assert_eq!(back.in_flight.as_deref(), Some("c0ffee01"));
     assert_eq!(back.nodes[1].status, MultiwayNodeStatus::Solution);
-    assert_eq!(back.nodes[1].tier, Some(GenomeTier::Replicator));
     assert_eq!(back.nodes[2].status, MultiwayNodeStatus::Held);
     assert_eq!(back.nodes[2].parents.len(), 2);
-    assert_eq!(back.nodes[2].score, None);
 
     // Re-encoding the decoded value reproduces the bytes: the projection is lossless.
     assert_eq!(serde_json::to_string(&back).expect("re-serialize"), json);

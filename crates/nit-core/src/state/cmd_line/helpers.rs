@@ -2,7 +2,7 @@
 //! dispatcher in `cmd_line.rs`. These were inline in the dispatcher; pulling
 //! them out keeps the dispatcher focused on routing.
 
-use crate::{gol_rules::SelectedRule, lab::AppKind, rule_protocol::RuleMode, state::AppState};
+use crate::{gol_rules::SelectedRule, rule_protocol::RuleMode, state::AppState};
 
 /// True if `tokens` decodes to one of the recognised "help" forms:
 /// `help`, `commands`, `?`, or any combination separated by `-` / `/` / `|`
@@ -45,58 +45,6 @@ pub(crate) fn apply_rule_selection(state: &mut AppState, selected: SelectedRule,
         Err(err) => {
             state.status = Some(format!("GoL rule set to {label} (save failed: {err})"));
         }
-    }
-}
-
-pub(crate) fn normalize_path_token(value: &str) -> String {
-    let trimmed = value.trim();
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .or_else(|| {
-            trimmed
-                .strip_prefix('\'')
-                .and_then(|v| v.strip_suffix('\''))
-        })
-        .unwrap_or(trimmed);
-    unquoted.trim().to_string()
-}
-
-/// True if `id` resolves to an FSM strategy in the current run or workspace
-/// config, OR if its name follows the `fsm*` convention. Used by the games
-/// inspect dispatcher to disambiguate `<id> {tuple}` between FSM and TM.
-pub(crate) fn strategy_id_prefers_fsm(state: &AppState, id: &str) -> bool {
-    if let Some(run) = state.games.last_run.as_ref() {
-        if let Some(def) = run.strategies.iter().find(|def| def.id == id) {
-            return matches!(def.kind, nit_games::config::StrategySpecKind::Fsm { .. });
-        }
-    }
-
-    let config_text = state.editor_buffer().content_as_string();
-    if let Ok(config) = nit_games::config::GamesConfig::from_toml_with_root(
-        &config_text,
-        Some(&state.workspace_root),
-    ) {
-        if let Some(spec) = config.strategies.iter().find(|spec| spec.id == id) {
-            return matches!(spec.kind, nit_games::config::StrategySpecKind::Fsm { .. });
-        }
-    }
-
-    id.eq_ignore_ascii_case("fsm") || id.starts_with("fsm")
-}
-
-pub(crate) fn lab_from_tokens(tokens: &[&str]) -> Option<AppKind> {
-    tokens
-        .first()
-        .and_then(|token| lab_from_token(token))
-        .or_else(|| tokens.get(1).and_then(|token| lab_from_token(token)))
-}
-
-pub(crate) fn lab_from_token(token: &str) -> Option<AppKind> {
-    match token {
-        "gol" | "life" => Some(AppKind::Gol),
-        "games" => Some(AppKind::Games),
-        _ => None,
     }
 }
 

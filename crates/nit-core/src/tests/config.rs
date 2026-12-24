@@ -29,3 +29,13 @@ fn settings_tolerates_missing_optional_keys() {
     let parsed: Settings = toml::from_str(&serialized).expect("deserialize trimmed config");
     assert!(parsed.intake_enabled, "intake_enabled defaults to true");
 }
+
+#[test]
+fn obsolete_advisory_options_preserve_source_context_preference() {
+    let legacy =
+        "genome_context_enabled = false\ngenome_gate_enabled = true\n[genome_gate]\nmin_tier = 3";
+    let options: crate::AgentGenomeConfig = toml::from_str(legacy).unwrap();
+    assert!(!options.genome_context_enabled);
+    assert!(!toml::to_string(&options).unwrap().contains("genome_gate"));
+    assert!(crate::AgentGenomeConfig::default().genome_context_enabled);
+}

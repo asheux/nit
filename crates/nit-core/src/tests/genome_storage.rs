@@ -16,6 +16,7 @@ mod round_trip;
 
 pub(super) fn sample_report(file_path: &Path) -> GenomeReport {
     GenomeReport {
+        source_only: false,
         file_path: file_path.to_path_buf(),
         encoder_scores: Vec::new(),
         cross_encoder_consistency: 0.5,

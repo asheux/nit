@@ -21,18 +21,18 @@ fn catalog_playbooks_fit_the_viewport_and_preserve_inline_content() {
 }
 
 #[test]
-fn tier_table_retains_columns_on_wide_screens_and_labels_values_on_narrow_ones() {
+fn review_table_retains_columns_on_wide_screens_and_labels_values_on_narrow_ones() {
     let theme = Theme::default();
-    let body = nit_core::skills::read("genome-quality").unwrap();
+    let body = "# Review\n\n| Kind | Label | Example check |\n|---|---|---|\n| Operator | Comparison | Exercise the boundary |";
     let wide = lines(body, 110, &theme, theme.hl.r#type);
     assert!(wide.iter().any(|line| {
         let text = line.to_string();
-        text.contains("Replicator") && text.contains("2,001 or more")
+        text.contains("Comparison") && text.contains("Exercise the boundary")
     }));
     let narrow = lines(body, 30, &theme, theme.hl.r#type);
     assert!(narrow
         .iter()
-        .any(|line| line.to_string() == "Label · Replicator"));
+        .any(|line| line.to_string() == "Label · Comparison"));
 }
 
 #[test]

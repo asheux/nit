@@ -10,7 +10,7 @@ cargo build --locked -p nit -p nit-mcp
 ./target/debug/nit --agents local .
 ```
 
-Run the executable from `target/debug` to exercise this checkout. The repository pins its Rust toolchain in `rust-toolchain.toml`. Use a disposable workspace to test edits, agent runs or tournaments. [Hands-on checks](SMOKE_TEST.md)
+Run the executable from `target/debug` to exercise this checkout. The repository pins its Rust toolchain in `rust-toolchain.toml`. Use a disposable workspace to test edits and agent runs. [Hands-on checks](SMOKE_TEST.md)
 
 ## Check a change before sharing it
 

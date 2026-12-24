@@ -39,6 +39,5 @@ Open the **REPLY** card under **Artifacts**. Check that it names 401 and 403 in 
 | On Unix, save a private executable through a symlink | The link still points to the target, the target contains your edit and mode 0700 is preserved. |
 | Switch between the editor, inline terminal and F4 popup | Typing and pasting reach the focused pane. A shell command can continue while its popup is closed. |
 | Run a swarm with a custom test command in a disposable project | Inspect the command, exit result and final report in **Artifacts**. Compare with running the same command yourself. |
-| Open `nit games` in a practice directory and run its example tournament | Open a completed match and compare its rounds with the final score. |
 
-For help with any control, press F1. [Key reference](KEYBINDINGS.md) · [Verification commands](SWARM.md) · [Game tournaments](GAMES.md)
+For help with any control, press F1. [Key reference](KEYBINDINGS.md) · [Verification commands](SWARM.md)

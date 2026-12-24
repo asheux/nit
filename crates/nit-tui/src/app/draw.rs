@@ -4,8 +4,7 @@ use std::time::Instant;
 
 use crossterm::{cursor::SetCursorStyle, execute};
 use nit_core::{
-    AgentOpsTab, AppKind, AppState, Mode, PaneId, Prompt, SearchMode, TerminalSelectRegion,
-    UiSelectionPane,
+    AgentOpsTab, AppState, Mode, PaneId, Prompt, SearchMode, TerminalSelectRegion, UiSelectionPane,
 };
 use ratatui::{
     backend::CrosstermBackend,
@@ -17,7 +16,6 @@ use ratatui::{
 
 use crate::{
     fuzzy_preview_runner::PreviewModel,
-    games_petri_dish::GamesPetriDishRuntime,
     layout,
     petri_dish::PetriDishRuntime,
     seed_runtime::SeedRuntime,
@@ -28,9 +26,7 @@ use crate::{
     vitals::LabVitalsSnapshot,
     widgets::{
         agent_console_view, agent_ops_view, artifacts_history_popup, artifacts_popup, bottom_bar,
-        definition_popup, editor_view, file_tree_view, fuzzy_search_popup, games_analysis_popup,
-        games_ca_sim_popup, games_match_history_popup, games_replay_popup, games_run_browser_popup,
-        games_strategy_popup, games_tm_sim_popup, games_visualizer_view, gate_monitor_view,
+        definition_popup, editor_view, file_tree_view, fuzzy_search_popup, gate_monitor_view,
         help_overlay, multiway_popup, rule_picker, substrate_overlay, terminal_view, top_bar,
         visualizer_view,
     },
@@ -51,7 +47,6 @@ pub(super) fn draw(
     system_stats: &SystemStats,
     seed_runtime: &mut Option<SeedRuntime>,
     gol_petri: &mut Option<PetriDishRuntime>,
-    games_petri: &mut Option<GamesPetriDishRuntime>,
     fuzzy_preview: Option<&PreviewModel>,
     fuzzy_preview_scroll_delta: &mut i32,
     terminal_pane: Option<&crate::pty::PtySession>,
@@ -272,38 +267,20 @@ pub(super) fn draw(
             agent_ops_view::render(f, layout.job, state, swarm, panel_theme);
             None
         };
-        match state.app_kind {
-            AppKind::Gol if state.change_review_active() => {
-                crate::widgets::change_review_view::render(
-                    f,
-                    layout.visualizer,
-                    state,
-                    panel_theme,
-                );
-            }
-            AppKind::Gol => {
-                let viz_inner_width = layout.visualizer.width.saturating_sub(2) as usize;
-                let viz_inner_height = layout.visualizer.height.saturating_sub(2) as usize;
-                let viz_grid_rows = viz_inner_height.saturating_sub(1);
-                let (grid_w, grid_h) = crate::seed_render::grid_size_for_mode(
-                    viz_inner_width,
-                    viz_grid_rows,
-                    state.visualizer.seed_plate_mode,
-                );
-                if let Some(seed_runtime) = seed_runtime.as_mut() {
-                    seed_runtime.ensure_size(grid_w, grid_h, state);
-                    visualizer_view::render(f, layout.visualizer, state, theme, seed_runtime);
-                }
-            }
-            AppKind::Games => {
-                games_visualizer_view::render(
-                    f,
-                    layout.visualizer,
-                    state,
-                    theme,
-                    current_games_config_result(state),
-                    state.games.config_preview_pending,
-                );
+        if state.change_review_active() {
+            crate::widgets::change_review_view::render(f, layout.visualizer, state, panel_theme);
+        } else {
+            let viz_inner_width = layout.visualizer.width.saturating_sub(2) as usize;
+            let viz_inner_height = layout.visualizer.height.saturating_sub(2) as usize;
+            let viz_grid_rows = viz_inner_height.saturating_sub(1);
+            let (grid_w, grid_h) = crate::seed_render::grid_size_for_mode(
+                viz_inner_width,
+                viz_grid_rows,
+                state.visualizer.seed_plate_mode,
+            );
+            if let Some(seed_runtime) = seed_runtime.as_mut() {
+                seed_runtime.ensure_size(grid_w, grid_h, state);
+                visualizer_view::render(f, layout.visualizer, state, theme, seed_runtime);
             }
         }
         let syntax_status = syntax.status_label_for(editor_id, state.editor_buffer().version());
@@ -318,58 +295,12 @@ pub(super) fn draw(
         };
         state.syntax_status = syntax_status.clone();
         state.syntax_debug = Some(syntax_debug.clone());
-        let gate_theme = if state.app_kind == AppKind::Games {
-            theme
-        } else {
-            panel_theme
-        };
-        gate_monitor_view::render(f, layout.gate, state, workspace_scan, gate_theme);
+        gate_monitor_view::render(f, layout.gate, state, workspace_scan, panel_theme);
         bottom_bar::render(f, layout.bottom, state, panel_theme, system_stats);
 
-        match state.app_kind {
-            AppKind::Gol => {
-                if let (Some(petri), Some(seed_runtime)) =
-                    (gol_petri.as_mut(), seed_runtime.as_mut())
-                {
-                    petri.handle_pending_requests(state, seed_runtime, screen);
-                    petri.render(f, screen, state, theme);
-                }
-            }
-            AppKind::Games => {
-                if let Some(petri) = games_petri.as_mut() {
-                    petri.handle_pending_requests(state);
-                    petri.render(f, screen, state, theme);
-                }
-            }
-        }
-        if state.app_kind == AppKind::Games && state.games.analysis.open {
-            let area = dynamic_popup_rect(screen, games_analysis_popup::preferred_size(screen));
-            games_analysis_popup::render(f, area, state, popup_theme);
-        }
-        if state.app_kind == AppKind::Games && state.games.run_browser.open {
-            let area = dynamic_popup_rect(screen, games_run_browser_popup::preferred_size(screen));
-            games_run_browser_popup::render(f, area, state, popup_theme);
-        }
-        if state.app_kind == AppKind::Games && state.games.replay.open {
-            let area = dynamic_popup_rect(screen, games_replay_popup::preferred_size(screen));
-            games_replay_popup::render(f, area, state, popup_theme);
-        }
-        if state.app_kind == AppKind::Games && state.games.strategy_inspect.open {
-            let area = dynamic_popup_rect(screen, games_strategy_popup::preferred_size(screen));
-            games_strategy_popup::render(f, area, state, popup_theme);
-        }
-        if state.app_kind == AppKind::Games && state.games.tm_sim.open {
-            let area = dynamic_popup_rect(screen, games_tm_sim_popup::preferred_size(screen));
-            games_tm_sim_popup::render(f, area, state, popup_theme);
-        }
-        if state.app_kind == AppKind::Games && state.games.ca_sim.open {
-            let area = dynamic_popup_rect(screen, games_ca_sim_popup::preferred_size(screen));
-            games_ca_sim_popup::render(f, area, state, popup_theme);
-        }
-        if state.app_kind == AppKind::Games && state.games.match_history.open {
-            let area =
-                dynamic_popup_rect(screen, games_match_history_popup::preferred_size(screen));
-            games_match_history_popup::render(f, area, state, popup_theme);
+        if let (Some(petri), Some(seed_runtime)) = (gol_petri.as_mut(), seed_runtime.as_mut()) {
+            petri.handle_pending_requests(state, seed_runtime, screen);
+            petri.render(f, screen, state, theme);
         }
         if state.rule_picker.open {
             rule_picker::render(f, screen, state, popup_theme);
@@ -491,13 +422,7 @@ pub(super) fn draw(
         // Cursor: only set it when we actually want a visible caret. If we don't set a cursor,
         // ratatui will hide it; calling `set_cursor(0, 0)` makes it look like the cursor is
         // jumping to the top-left corner.
-        let petri_visible = match state.app_kind {
-            AppKind::Gol => gol_petri.as_ref().map(|p| p.is_visible()).unwrap_or(false),
-            AppKind::Games => games_petri
-                .as_ref()
-                .map(|p| p.is_visible())
-                .unwrap_or(false),
-        };
+        let petri_visible = gol_petri.as_ref().is_some_and(|p| p.is_visible());
         let cursor = if state.terminal_popup.visible {
             terminal_popup_cursor
         } else if let Some((x, y)) = command_cursor {
@@ -516,7 +441,6 @@ pub(super) fn draw(
         } else if petri_visible
             || state.rule_picker.open
             || state.agents.global_archive_open
-            || super::key_predicates::games_modal_popup_open(state)
             || state.tree_focused()
         {
             None

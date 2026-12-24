@@ -376,7 +376,7 @@ fn runtime_defaults_to_auto_and_preserves_explicit_mcp() {
 
 #[test]
 fn station_launch_shows_chat_for_directories_and_editor_for_files() {
-    use nit_core::{AppKind, AppState, Buffer, GateMonitorSubView, PaneId};
+    use nit_core::{AppState, Buffer, GateMonitorSubView, PaneId};
 
     let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let file = directory.join("Cargo.toml");
@@ -393,7 +393,6 @@ fn station_launch_shows_chat_for_directories_and_editor_for_files() {
             crate::bootstrap::configure_app_state(
                 &mut state,
                 Some(AgentsArg::Local),
-                AppKind::Gol,
                 target.map(PathBuf::as_path),
                 review,
             );
@@ -453,7 +452,7 @@ fn switching_between_changes_and_gol_preserves_selected_quality_tab() {
 
 #[test]
 fn station_expands_codex_once_and_respects_user_choice_during_model_refresh() {
-    use nit_core::{AgentLaneKind, AppKind, AppState, Buffer};
+    use nit_core::{AgentLaneKind, AppState, Buffer};
     let root = tempfile::tempdir().unwrap();
     let mut state = AppState::new(
         root.path().to_owned(),
@@ -463,7 +462,6 @@ fn station_expands_codex_once_and_respects_user_choice_during_model_refresh() {
     crate::bootstrap::configure_app_state(
         &mut state,
         Some(AgentsArg::Codex),
-        AppKind::Gol,
         Some(root.path()),
         true,
     );
@@ -506,7 +504,6 @@ fn station_expands_codex_once_and_respects_user_choice_during_model_refresh() {
     crate::bootstrap::configure_app_state(
         &mut state,
         Some(AgentsArg::Local),
-        AppKind::Gol,
         Some(root.path()),
         true,
     );
@@ -515,4 +512,25 @@ fn station_expands_codex_once_and_respects_user_choice_during_model_refresh() {
         state.agents.roster_selected_backend,
         Some(AgentLaneKind::Codex)
     );
+}
+
+#[test]
+fn former_tournament_name_is_a_normal_workspace_path() {
+    let args = Cli::try_parse_from(["nit", "games"]).unwrap();
+    assert!(args.command.is_none());
+    assert_eq!(args.path.as_deref(), Some(std::path::Path::new("games")));
+    assert!(Cli::try_parse_from(["nit", "games", "run"]).is_err());
+    assert!(Cli::try_parse_from(["nit", "--lab=games"]).is_err());
+}
+
+#[test]
+fn source_visualizer_stays_available_by_command_and_legacy_flag() {
+    let args = Cli::try_parse_from(["nit", "gol", "src"]).unwrap();
+    assert!(
+        matches!(args.command, Some(Command::Gol { path: Some(path) }) if path == std::path::Path::new("src"))
+    );
+    let argv = crate::cli::normalize_lab_args(["nit", "--lab", "gol", "src"].map(String::from));
+    let args = Cli::try_parse_from(argv).unwrap();
+    assert_eq!(args.lab.as_deref(), Some("gol"));
+    assert_eq!(args.path, Some(PathBuf::from("src")));
 }

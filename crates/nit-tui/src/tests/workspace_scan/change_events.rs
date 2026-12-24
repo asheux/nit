@@ -2,8 +2,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use nit_core::GenomeReport;
-
 use crate::genome_worker::GenomeWorker;
 use crate::workspace_scan::WorkspaceScanRuntime;
 
@@ -17,7 +15,7 @@ fn external_file_change_does_not_trigger_reeval() {
     // signal only.
     let root = temp_workspace();
     let file = write_file(&root, "src/lib.rs", "fn main() {}\n");
-    let mut report = nit_core::compute_genome_report("fn main() {}\n", &file);
+    let mut report = nit_core::genome_report::compute_source_report("fn main() {}\n", &file);
     report.timestamp_ms = 0;
     nit_core::agent_bus::persist_genome_report(&root, &report);
 
@@ -67,17 +65,7 @@ fn change_event_in_gitignored_dir_is_ignored() {
 fn delete_event_drops_cached_report_and_disk_file() {
     let root = temp_workspace();
     let file_path = root.join("src/lib.rs");
-    let mut report = GenomeReport {
-        file_path: file_path.clone(),
-        encoder_scores: Vec::new(),
-        cross_encoder_consistency: 0.0,
-        tier: nit_core::GenomeTier::StillLife,
-        recommendations: Vec::new(),
-        timestamp_ms: 0,
-        grid_size: 32,
-        parsimony: Default::default(),
-        function_scores: Vec::new(),
-    };
+    let mut report = nit_core::genome_report::compute_source_report("", &file_path);
     report.timestamp_ms = 1;
     nit_core::agent_bus::persist_genome_report(&root, &report);
 
@@ -102,17 +90,8 @@ fn external_change_leaves_cache_unchanged_regardless_of_mtime_skew() {
 
     {
         let mut state = make_state(root.clone());
-        let report = GenomeReport {
-            file_path: file.clone(),
-            encoder_scores: Vec::new(),
-            cross_encoder_consistency: 0.0,
-            tier: nit_core::GenomeTier::StillLife,
-            recommendations: Vec::new(),
-            timestamp_ms: u64::MAX,
-            grid_size: 32,
-            parsimony: Default::default(),
-            function_scores: Vec::new(),
-        };
+        let mut report = nit_core::genome_report::compute_source_report("", &file);
+        report.timestamp_ms = u64::MAX;
         state.genome_reports.insert(file.clone(), report);
 
         let mut scan = WorkspaceScanRuntime::new();
@@ -124,17 +103,8 @@ fn external_change_leaves_cache_unchanged_regardless_of_mtime_skew() {
 
     {
         let mut state = make_state(root.clone());
-        let report = GenomeReport {
-            file_path: file.clone(),
-            encoder_scores: Vec::new(),
-            cross_encoder_consistency: 0.0,
-            tier: nit_core::GenomeTier::StillLife,
-            recommendations: Vec::new(),
-            timestamp_ms: 0,
-            grid_size: 32,
-            parsimony: Default::default(),
-            function_scores: Vec::new(),
-        };
+        let mut report = nit_core::genome_report::compute_source_report("", &file);
+        report.timestamp_ms = 0;
         state.genome_reports.insert(file.clone(), report);
 
         let mut scan = WorkspaceScanRuntime::new();
@@ -235,12 +205,12 @@ fn external_edit_during_in_flight_eval_is_silent_no_op() {
 fn external_deletion_purges_cache_and_queue() {
     // A file that no longer exists on disk can't have a meaningful cached
     // report; the delete must purge state + cache so FILESCORES doesn't
-    // display a tier for a path that's gone.
+    // display a report for a path that's gone.
     let root = temp_workspace();
     let file = write_file(&root, "src/lib.rs", "fn main() {}\n");
 
     let mut state = make_state(root.clone());
-    let report = nit_core::compute_genome_report("fn main() {}\n", &file);
+    let report = nit_core::genome_report::compute_source_report("fn main() {}\n", &file);
     state.genome_reports.insert(file.clone(), report);
 
     let mut scan = WorkspaceScanRuntime::with_max_in_flight(1);

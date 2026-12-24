@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use nit_core::{GenomeTier, SubstrateState};
+use nit_core::SubstrateState;
 use nit_multiway::edge::{Edge, EdgeKind};
 use nit_multiway::graph::Graph;
 use nit_multiway::node::{CommitRef, Node, NodeId, NodeStatus};
@@ -30,7 +30,7 @@ fn sample_dag() -> Graph {
             Value {
                 gated: false,
                 score: 0.91,
-                tier: GenomeTier::Replicator,
+                terminal: true,
             },
             NodeStatus::Solution,
             root.clone(),
@@ -44,7 +44,7 @@ fn sample_dag() -> Graph {
             Value {
                 gated: true,
                 score: 0.10,
-                tier: GenomeTier::StillLife,
+                terminal: false,
             },
             NodeStatus::GateFailed,
             root.clone(),
@@ -83,7 +83,7 @@ fn deep_dag() -> Graph {
             Value {
                 gated: false,
                 score: 0.55,
-                tier: GenomeTier::Spaceship,
+                terminal: false,
             },
             NodeStatus::Expanded,
             root.clone(),
@@ -97,7 +97,7 @@ fn deep_dag() -> Graph {
             Value {
                 gated: false,
                 score: 0.95,
-                tier: GenomeTier::Replicator,
+                terminal: true,
             },
             NodeStatus::Solution,
             step.clone(),
@@ -111,7 +111,7 @@ fn deep_dag() -> Graph {
             Value {
                 gated: true,
                 score: 0.10,
-                tier: GenomeTier::StillLife,
+                terminal: false,
             },
             NodeStatus::GateFailed,
             root.clone(),

@@ -1,11 +1,11 @@
 use std::path::Path;
 
-use nit_core::{AppKind, AppState, LabId, Mode, PaneId};
+use nit_core::{AppState, Mode, PaneId};
 use nit_tui::claude_runner::ClaudeRunnerConfig;
 use nit_tui::codex_runner::{CodexRunnerConfig, CodexRuntimeMode};
 
 use crate::agents;
-use crate::cli::{self, AgentsArg, Cli, Command};
+use crate::cli::{AgentsArg, Cli};
 use crate::workspace::export_legacy_notes_snapshot;
 
 pub(crate) fn build_runner_configs(
@@ -26,32 +26,9 @@ pub(crate) fn build_runner_configs(
     (runtime_mode, codex, claude)
 }
 
-pub(crate) fn resolve_app_target(
-    command: Option<Command>,
-    lab: cli::LabArg,
-    fallback_path: Option<std::path::PathBuf>,
-) -> (AppKind, Option<std::path::PathBuf>) {
-    match command {
-        Some(Command::Gol { path }) => (AppKind::Gol, path),
-        Some(Command::Games { path, .. }) => (AppKind::Games, path),
-        // Multipane and Update short-circuit in `main.rs` before this
-        // resolver runs; the arms are here only to satisfy the
-        // compiler's exhaustiveness check. If either is reached the
-        // safe default is the lab fallback — same as the `None` case.
-        Some(
-            Command::Multipane(_)
-            | Command::Update
-            | Command::Skills { .. }
-            | Command::Followups { .. },
-        ) => (LabId::from(lab), fallback_path),
-        None => (LabId::from(lab), fallback_path),
-    }
-}
-
 pub(crate) fn configure_app_state(
     state: &mut AppState,
     agent_selection: Option<AgentsArg>,
-    requested_kind: AppKind,
     target_path: Option<&Path>,
     review_on_launch: bool,
 ) {
@@ -64,7 +41,6 @@ pub(crate) fn configure_app_state(
             .insert(nit_core::AgentLaneKind::Codex);
         state.agents.roster_selected_backend = Some(nit_core::AgentLaneKind::Codex);
     }
-    state.app_kind = requested_kind;
     state.mode = Mode::Normal;
     state.show_change_review = review_on_launch;
     if review_on_launch {

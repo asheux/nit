@@ -194,42 +194,6 @@ pub fn run_loop(
             state.agents.active_turns.len(),
         );
 
-        // Poll background genome work the same way the single-pane
-        // runner does (`app/runner.rs`). Without these, the per-pane
-        // swarm runs spawn their genome gate / review worker threads,
-        // the workers complete and post their result on an mpsc, and
-        // nobody ever reads the channel — so the breather sticks at
-        // "Verifying (genome gate) ..." forever and the verifier never
-        // dispatches.
-        for mut dispatch in swarm.poll_genome_gates(state) {
-            needs_redraw = true;
-            crate::app::augment_dispatch_prompt_with_landscape(state, &swarm, &mut dispatch);
-            crate::app::apply_swarm_task_role(state, &dispatch);
-            crate::app::dispatch_agent_prompt(
-                state,
-                &mut vitals,
-                Some(&codex),
-                Some(&claude),
-                dispatch.agent_id,
-                Some(dispatch.mission_id),
-                dispatch.prompt,
-            );
-        }
-        for mut dispatch in swarm.poll_genome_reviews(state) {
-            needs_redraw = true;
-            crate::app::augment_dispatch_prompt_with_landscape(state, &swarm, &mut dispatch);
-            crate::app::apply_swarm_task_role(state, &dispatch);
-            crate::app::dispatch_agent_prompt(
-                state,
-                &mut vitals,
-                Some(&codex),
-                Some(&claude),
-                dispatch.agent_id,
-                Some(dispatch.mission_id),
-                dispatch.prompt,
-            );
-        }
-
         if needs_redraw {
             capture_pane_mission_ids(state);
         }

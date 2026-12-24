@@ -15,7 +15,7 @@ pub(in crate::widgets::artifacts_popup) fn build_swarm_report_lines(
     theme: &Theme,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let status = view.report_status.as_deref().unwrap_or("FINAL");
+    let status = view.report_status.as_deref().unwrap_or("PENDING");
     let agent_id = view.report_agent_id.as_deref().unwrap_or("planner");
 
     let mut out = Vec::new();
@@ -55,23 +55,13 @@ pub(in crate::widgets::artifacts_popup) fn build_swarm_verify_lines(
     theme: &Theme,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let status = if let Some(report) = view.gate_report.as_ref() {
-        if report.overall_ok {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    } else if view.gate_bundle.is_some() {
-        "PENDING"
-    } else {
-        "--"
-    };
+    let status = view.verify_status();
 
     let mut out = Vec::new();
     out.push(popup_title_line(
         &format!(
             " VERIFY  {}  {status}",
-            view.gate_bundle.as_deref().unwrap_or("none")
+            view.gate_bundle.as_deref().unwrap_or("local")
         ),
         theme,
     ));
@@ -85,6 +75,25 @@ pub(in crate::widgets::artifacts_popup) fn build_swarm_verify_lines(
         theme,
         width,
     );
+    if let Some(proof) = &view.proof {
+        push_wrapped_detail_lines(
+            &mut out,
+            "Local proof",
+            &format!("{} [{}]", proof.command, proof.status),
+            theme,
+            width,
+        );
+        if let Some(notes) = &proof.notes {
+            push_wrapped_detail_lines(&mut out, "Result", notes, theme, width);
+            push_wrapped_detail_lines(
+                &mut out,
+                "Evidence",
+                &format!(".nit/swarm/{}/gates/proof.json", view.mission_id),
+                theme,
+                width,
+            );
+        }
+    }
     if view.gate_report.is_some() {
         push_wrapped_detail_lines(
             &mut out,
@@ -110,12 +119,7 @@ pub(in crate::widgets::artifacts_popup) fn build_swarm_verify_lines(
         for gate in report.gates.iter() {
             push_wrapped_bullet(
                 &mut out,
-                &format!(
-                    "{} [{}] {}",
-                    gate.name,
-                    if gate.ok { "PASS" } else { "FAIL" },
-                    gate.command
-                ),
+                &format!("{} [{}] {}", gate.name, gate.ui_status(), gate.command),
                 theme,
                 width,
             );
@@ -125,8 +129,11 @@ pub(in crate::widgets::artifacts_popup) fn build_swarm_verify_lines(
         }
     }
 
+    if view.proof.is_some() && view.gate_bundle.is_none() && view.gate_output.is_none() {
+        return out;
+    }
     out.push(Line::from(""));
-    out.push(popup_section_line(" Document", theme));
+    out.push(popup_section_line(" Agent report", theme));
     if let Some(output) = view.gate_output.as_deref() {
         out.push(Line::from(""));
         out.extend(render_markdown_document(output, theme, width));

@@ -6,7 +6,7 @@ The checklist gives the main agent candidate files to examine. A top-level listi
 
 ## Control the extra turn
 
-Intake is enabled by default. To disable it in your workspace, add this top-level setting to `.nit/config.toml`.
+Intake is enabled by default. [Task-based team selection](SWARM.md#start-from-one-prompt) runs first and has a separate control, `NIT_AUTO_SWARM=0`. To disable it in your workspace, add this top-level setting to `.nit/config.toml`.
 
 ```toml
 intake_enabled = false

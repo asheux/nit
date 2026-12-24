@@ -1,0 +1,133 @@
+use nit_verify::{Plan, Verdict};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+fn example(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/verification")
+        .join(name)
+}
+
+fn run(harness: &Path, files: &[PathBuf], expected: Verdict) -> nit_verify::Report {
+    let report = Plan::new(harness, files, 16, 60)
+        .unwrap()
+        .verify(&AtomicBool::new(false));
+    assert_eq!(report.verdict, expected, "{report:#?}");
+    report
+}
+
+#[test]
+#[ignore = "requires CBMC 6.x"]
+fn cbmc() {
+    let harness = example("reserve.c");
+    run(&harness, &[example("fits.c")], Verdict::Verified);
+    let report = run(&harness, &[example("overflow.c")], Verdict::Counterexample);
+    assert!(report.checks.iter().any(|c| !c.witness.is_empty()));
+    run(&example("index.cpp"), &[], Verdict::Verified);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("negative.c");
+    for body in [
+        "return 0;",
+        "__CPROVER_assume(0); __CPROVER_assert(0, \"dead\");",
+        "int i=0; while(i<64) i++; __CPROVER_assert(i==64, \"loop\");",
+        "bad syntax",
+    ] {
+        std::fs::write(&path, format!("int main(void){{{body}}}")).unwrap();
+        run(&path, &[], Verdict::Inconclusive);
+    }
+}
+
+#[test]
+#[ignore = "requires Kani 0.69"]
+fn kani() {
+    let production = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nit-tui/src/swarm/capacity.rs");
+    run(&example("swarm_size.rs"), &[production], Verdict::Verified);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("negative.rs");
+    for (body, expected) in [
+        (
+            "let x:u8=kani::any(); assert!(x < 255);",
+            Verdict::Counterexample,
+        ),
+        (
+            "let x:u8=kani::any(); kani::assume(x<2); kani::assume(x>3); assert!(x==0);",
+            Verdict::Inconclusive,
+        ),
+        ("", Verdict::Inconclusive),
+    ] {
+        std::fs::write(&file, format!("#[kani::proof] fn example(){{{body}}}")).unwrap();
+        run(&file, &[], expected);
+    }
+}
+
+#[test]
+fn cancels_before_spawning_a_checker() {
+    let report = Plan::new(&example("reserve.c"), &[], 1, 1)
+        .unwrap()
+        .verify(&AtomicBool::new(true));
+    assert_eq!(report.verdict, Verdict::Inconclusive);
+    assert!(report.reason.contains("cancelled"));
+}
+
+#[test]
+fn rejects_invalid_scope_bounds_and_ambiguous_inputs() {
+    let harness = example("reserve.c");
+    for (unwind, timeout) in [(0, 1), (1025, 3), (4, 0), (8, 601)] {
+        assert!(Plan::new(&harness, &[], unwind, timeout).is_err());
+    }
+    assert!(Plan::new(&harness, std::slice::from_ref(&harness), 16, 3).is_err());
+    assert!(Plan::new(&harness, &[example("swarm_size.rs")], 16, 3).is_err());
+    let plan = Plan::new(&harness, &[example("fits.c")], 16, 3).unwrap();
+    assert!(plan.within(&example("")));
+    assert!(!plan.within(tempfile::tempdir().unwrap().path()));
+}
+
+#[test]
+fn refuses_replaced_harness_without_running_the_checker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pinned.rs");
+    std::fs::write(&path, "reviewed harness").unwrap();
+    let plan = Plan::new(&path, &[], 16, 3).unwrap();
+    std::fs::write(&path, "weaker harness").unwrap();
+    let report = plan.verify(&AtomicBool::new(false));
+    assert_eq!(report.verdict, Verdict::Inconclusive);
+    assert!(report.reason.contains("harness changed"));
+}
+
+#[test]
+#[ignore = "requires CBMC 6.x"]
+fn late_change_invalidates_a_finished_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("implementation.c");
+    std::fs::copy(example("fits.c"), &source).unwrap();
+    let plan = Plan::new(&example("reserve.c"), std::slice::from_ref(&source), 16, 30).unwrap();
+    let mut report = plan.verify(&AtomicBool::new(false));
+    assert_eq!(report.verdict, Verdict::Verified);
+    std::fs::copy(example("overflow.c"), &source).unwrap();
+    plan.revalidate(&mut report);
+    assert_eq!(report.verdict, Verdict::Inconclusive);
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_parent_directory_invalidates_the_plan() {
+    use std::{fs, os::unix::fs::symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for version in ["v1", "v2"] {
+        fs::create_dir(dir.join(version)).unwrap();
+        fs::write(dir.join(version).join("impl.c"), version).unwrap();
+    }
+    let current = dir.join("current");
+    symlink("v1", &current).unwrap();
+    let harness = dir.join("harness.c");
+    fs::copy(example("reserve.c"), &harness).unwrap();
+    let plan = Plan::new(&harness, &[current.join("impl.c")], 16, 30).unwrap();
+    assert!(plan.within(dir));
+    fs::remove_file(&current).unwrap();
+    symlink("v2", current).unwrap();
+    assert!(!plan.within(dir));
+    let report = plan.verify(&AtomicBool::new(false));
+    assert_eq!(report.verdict, Verdict::Inconclusive);
+    assert!(report.reason.contains("redirected: impl.c"), "{report:?}");
+}

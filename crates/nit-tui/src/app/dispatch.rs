@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use nit_core::state::TurnSession;
 use nit_core::{AgentAlertSeverity, AgentBusEvent, AgentDiagnosticEvent, AgentStatus, AppState};
 
 use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
@@ -102,13 +103,76 @@ pub(super) fn clear_codex_thread_context_for_agent(
     });
 }
 
+/// The session policy belongs to a turn, not to the lane that happens
+/// to run it. Carry it unchanged through both providers' queues.
+pub(super) struct TurnPrompt {
+    text: String,
+    session: TurnSession,
+}
+
+impl From<String> for TurnPrompt {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            session: TurnSession::Resume,
+        }
+    }
+}
+
+impl From<&str> for TurnPrompt {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+fn session_for_lane(model: &str, requested: TurnSession) -> TurnSession {
+    // These two single-agent helpers are always advisory, including when
+    // dispatched through the ordinary chat queue.
+    if crate::shadow::parse_shadow_lane_id(model).is_some()
+        || crate::intake::parse_intake_lane_id(model).is_some()
+    {
+        TurnSession::FreshReadOnly
+    } else {
+        requested
+    }
+}
+
+pub(crate) fn dispatch_swarm_prompt(
+    state: &mut AppState,
+    vitals: &mut VitalsState,
+    codex: Option<&CodexRunner>,
+    claude: Option<&ClaudeRunner>,
+    dispatch: SwarmDispatch,
+) {
+    apply_swarm_task_role(state, &dispatch);
+    // A lane can go from planner to writer to reviewer. A resumed MCP
+    // thread inherits its previous sandbox and cannot change it on reply.
+    let session = if dispatch.read_only {
+        TurnSession::FreshReadOnly
+    } else {
+        TurnSession::Fresh
+    };
+    dispatch_turn(
+        state,
+        vitals,
+        codex,
+        claude,
+        dispatch.agent_id,
+        Some(dispatch.mission_id),
+        TurnPrompt {
+            text: dispatch.prompt,
+            session,
+        },
+    );
+}
+
 pub(super) fn dispatch_codex_prompt(
     state: &mut AppState,
     vitals: &mut VitalsState,
     codex: Option<&CodexRunner>,
     agent_id: String,
     mission_id: Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
 ) {
     if is_agent_busy(state, &agent_id) {
         enqueue_codex_turn(state, vitals, Some(agent_id), mission_id, prompt, None);
@@ -130,9 +194,13 @@ pub(super) fn enqueue_codex_turn(
     vitals: &mut VitalsState,
     model: Option<String>,
     mission_id: Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
     prompt_msg_idx: Option<usize>,
 ) {
+    let TurnPrompt {
+        text: prompt,
+        session,
+    } = prompt;
     // Same defensive guard as `dispatch_agent_prompt` — direct enqueue
     // callers (event_drain, swarm, intake resume) bypass the chokepoint
     // helper, so block here too rather than seating a no-op turn in the
@@ -176,6 +244,7 @@ pub(super) fn enqueue_codex_turn(
         .queued_codex_turns
         .push_back(nit_core::QueuedCodexTurn {
             operator_workspace,
+            session,
             agent_id: model,
             mission_id,
             prompt,
@@ -244,6 +313,7 @@ pub(super) fn maybe_dispatch_next_queued_codex_turn(
         // Restore the prompt -> response link from the queued turn so the
         // breather appears after the correct prompt in the chat view.
         if let Some(idx) = queued.prompt_msg_idx {
+            state.genome_retry_counts.remove(&model);
             state
                 .agents
                 .codex_turn_prompt_idx
@@ -256,7 +326,10 @@ pub(super) fn maybe_dispatch_next_queued_codex_turn(
             Some(codex),
             Some(model),
             mission_id,
-            queued.prompt,
+            TurnPrompt {
+                text: queued.prompt,
+                session: queued.session,
+            },
             false,
         );
     }
@@ -268,9 +341,13 @@ pub(super) fn maybe_dispatch_codex_turn(
     codex: Option<&CodexRunner>,
     model: Option<String>,
     mission_id: Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
     count_new_turn: bool,
 ) {
+    let TurnPrompt {
+        text: prompt,
+        session,
+    } = prompt;
     // Defense in depth: never spawn a Codex turn for an empty prompt.
     // Direct callers (artifacts popup, chat dispatch leaf) gate before
     // here, but the cost of a duplicated check is one trim + one bool.
@@ -309,7 +386,10 @@ pub(super) fn maybe_dispatch_codex_turn(
         None => prompt,
     };
 
-    let resume_thread_id = if let Some(mission_id) = mission_id.as_deref() {
+    let session = session_for_lane(&model, session);
+    let resume_thread_id = if session != TurnSession::Resume {
+        None
+    } else if let Some(mission_id) = mission_id.as_deref() {
         state
             .agents
             .codex_mission_thread_ids
@@ -319,8 +399,7 @@ pub(super) fn maybe_dispatch_codex_turn(
     } else {
         state.agents.codex_thread_ids.get(&model).cloned()
     };
-    // Always persist Codex sessions so non-mission chat can resume context across prompts.
-    let persist_session = true;
+    let read_only = session == TurnSession::FreshReadOnly;
 
     // Best-effort context remaining percentage for the breather row.
     if let Some(max_tokens) = state
@@ -450,22 +529,13 @@ pub(super) fn maybe_dispatch_codex_turn(
         })
         .unwrap_or_else(|| "medium".into());
 
-    // Intake lanes run a JSON-only classifier and must never write,
-    // exec, or edit files. Shadow lanes are advisory-only (see
-    // `shadow_readonly_clause`). Both contracts are wire-level and
-    // load-bearing — extending this predicate to a write-capable role
-    // requires a paired audit of the system prompt that gates the
-    // model's actual behavior. See `docs/INTAKE.md` for the read-only
-    // contract on intake lanes.
-    let read_only = crate::shadow::parse_shadow_lane_id(&model).is_some()
-        || crate::intake::parse_intake_lane_id(&model).is_some();
     let cwd = turn_workspace(state, &model, mission_id.as_deref());
     let ok = codex.send(CodexCommand::RunTurn {
         model: model.clone(),
         cwd,
         mission_id: mission_id.clone(),
         resume_thread_id,
-        persist_session,
+        persist_session: !read_only,
         reasoning_effort: Some(reasoning_effort),
         prompt,
         read_only,
@@ -531,7 +601,7 @@ pub(super) fn dispatch_claude_prompt(
     claude: Option<&ClaudeRunner>,
     agent_id: String,
     mission_id: Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
 ) {
     if is_agent_busy(state, &agent_id) {
         enqueue_claude_turn(state, vitals, Some(agent_id), mission_id, prompt, None);
@@ -553,9 +623,13 @@ pub(super) fn enqueue_claude_turn(
     vitals: &mut VitalsState,
     model: Option<String>,
     mission_id: Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
     prompt_msg_idx: Option<usize>,
 ) {
+    let TurnPrompt {
+        text: prompt,
+        session,
+    } = prompt;
     // Symmetric guard with `enqueue_codex_turn` — see comment there.
     if prompt.trim().is_empty() {
         return;
@@ -595,6 +669,7 @@ pub(super) fn enqueue_claude_turn(
         .queued_claude_turns
         .push_back(nit_core::QueuedClaudeTurn {
             operator_workspace,
+            session,
             agent_id: model,
             mission_id,
             prompt,
@@ -658,6 +733,7 @@ pub(super) fn maybe_dispatch_next_queued_claude_turn(
         }
 
         if let Some(idx) = queued.prompt_msg_idx {
+            state.genome_retry_counts.remove(&model);
             state
                 .agents
                 .claude_turn_prompt_idx
@@ -670,7 +746,10 @@ pub(super) fn maybe_dispatch_next_queued_claude_turn(
             Some(claude),
             Some(model),
             mission_id,
-            queued.prompt,
+            TurnPrompt {
+                text: queued.prompt,
+                session: queued.session,
+            },
             false,
         );
     }
@@ -709,9 +788,13 @@ pub(super) fn maybe_dispatch_claude_turn(
     claude: Option<&ClaudeRunner>,
     model: Option<String>,
     mission_id: Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
     count_new_turn: bool,
 ) {
+    let TurnPrompt {
+        text: prompt,
+        session,
+    } = prompt;
     // Symmetric guard with `maybe_dispatch_codex_turn` — see comment there.
     if prompt.trim().is_empty() {
         return;
@@ -746,7 +829,10 @@ pub(super) fn maybe_dispatch_claude_turn(
         None => prompt,
     };
 
-    let resume_session_id = if let Some(mission_id) = mission_id.as_deref() {
+    let session = session_for_lane(&model, session);
+    let resume_session_id = if session != TurnSession::Resume {
+        None
+    } else if let Some(mission_id) = mission_id.as_deref() {
         state
             .agents
             .claude_mission_session_ids
@@ -756,7 +842,7 @@ pub(super) fn maybe_dispatch_claude_turn(
     } else {
         state.agents.claude_session_ids.get(&model).cloned()
     };
-    let persist_session = true;
+    let read_only = session == TurnSession::FreshReadOnly;
 
     // Best-effort context remaining percentage for the breather row.
     if let Some(max_tokens) = state
@@ -871,15 +957,10 @@ pub(super) fn maybe_dispatch_claude_turn(
         .or_else(|| state.agents.claude_default_effort.get(&model).cloned())
         .unwrap_or_else(|| "high".into());
 
-    // See the codex dispatcher above for the rationale: intake lanes
-    // are JSON-only classifiers, shadow lanes are advisory; neither
-    // role legitimately writes, edits, or runs shell commands.
-    let read_only = crate::shadow::parse_shadow_lane_id(&model).is_some()
-        || crate::intake::parse_intake_lane_id(&model).is_some();
     // Role-aware turn budget:
     // - Integrators run real verify loops (clippy → test → fmt → fix → re-check)
     //   on top of the write work and need the largest envelope.
-    // - Every other swarm clone is read-only but still performs deep recon
+    // - Other swarm clones can perform deep recon
     //   across the scope — reads, greps, and evidence collection add up. The
     //   plain-chat default of 50 runs out mid-recon on non-trivial scopes
     //   (observed: proposer hitting error_max_turns after 51 turns while
@@ -926,7 +1007,7 @@ pub(super) fn maybe_dispatch_claude_turn(
         cwd,
         mission_id: mission_id.clone(),
         resume_session_id,
-        persist_session,
+        persist_session: !read_only,
         effort: Some(effort),
         prompt,
         read_only,
@@ -975,168 +1056,39 @@ pub(super) fn estimate_claude_context_tokens_for_mission(
     tokens
 }
 
-// Build a GENOME LANDSCAPE section for propose/integrate/judge roles so they
-// cite concrete numbers (tier, consistency, density) instead of trading
-// surface-level opinions. Returns `None` when no scope files have reports yet.
+// Prefer locations the agent can inspect over global scores. Reports may
+// predate the current edit, so these are leads to check against the source.
 pub(crate) fn build_propose_genome_landscape(
     state: &AppState,
     scope_files: &[String],
     role: Option<&str>,
 ) -> Option<String> {
-    use nit_core::GenomeTier;
-    let workspace = state.workspace_root.as_path();
-    let mut rows: Vec<(String, &nit_core::GenomeReport)> = Vec::new();
-    for rel in scope_files {
-        let abs = workspace.join(rel);
-        if let Some(report) = state.genome_reports.get(&abs) {
-            rows.push((rel.clone(), report));
-        }
+    if !state.settings.genome.genome_context_enabled {
+        return None;
     }
+    let rows: Vec<_> = scope_files
+        .iter()
+        .filter_map(|rel| {
+            let report = state.genome_reports.get(&state.workspace_root.join(rel))?;
+            Some((Path::new(rel), report))
+        })
+        .collect();
     if rows.is_empty() {
         return None;
     }
-    // Sort worst-first: lowest tier, then lowest consistency.
-    rows.sort_by(|a, b| {
-        let ta = a.1.tier as u8;
-        let tb = b.1.tier as u8;
-        ta.cmp(&tb).then(
-            a.1.cross_encoder_consistency
-                .partial_cmp(&b.1.cross_encoder_consistency)
-                .unwrap_or(std::cmp::Ordering::Equal),
-        )
+
+    let mut out = String::from("\n## GENOME LANDSCAPE (optional review context)\n");
+    out.push_str(match role {
+        Some("integrate") => "Check the current code before applying suggestions. Keep edits within scope and test the affected behavior.\n",
+        Some("judge") => "Compare proposals against the requested behavior, risks and test coverage.\n",
+        Some("review") => "Trace relevant paths in the current source. Cite concrete failures or risks and how to check them.\n",
+        _ => "Ground proposals in the requested behavior. Explain the issue and how to test any proposed change.\n",
     });
-
-    let mut out = String::new();
-    let (header, framing) = match role {
-        Some("integrate") => (
-            "\n## GENOME LANDSCAPE (current state — target these metrics with your edits)\n",
-            "Lower tier or consistency means worse structural quality. Cross-check proposer \
-             recommendations against these numbers. When you edit a file, target a concrete \
-             encoder move (e.g. raise structural density, unlock a parsimony-capped tier, \
-             eliminate a zero-entropy block). Report per-file before/after expectations in \
-             your final message so reviewers and the genome gate can verify direction.\n\n",
-        ),
-        Some("judge") => (
-            "\n## GENOME LANDSCAPE (current state — weigh proposals against this)\n",
-            "Lower tier or consistency means worse structural quality. Prefer proposals that \
-             target the worst-scoring files first and cite concrete metric moves. Reject \
-             proposals that recommend changes uncorrelated with the landscape (e.g. \
-             cosmetic renames on already-tier-IV files while tier-I/II files go untouched).\n\n",
-        ),
-        Some("review") => (
-            "\n## GENOME LANDSCAPE (current state — cite these metrics when flagging issues)\n",
-            "Lower tier or consistency means worse structural quality. Ground every critique \
-             in a specific encoder (complexity_field, ast_structure, structural, token_spectrum): \
-             `parse_config complexity 12, complexity_field target \u{2264}8` is a useful review \
-             note; \"this function is too complex\" isn't. Prefer flags tied to the lowest-tier, \
-             parsimony-bloated, or low-density files in the landscape below \u{2014} cosmetic \
-             nits on already-healthy files aren't useful at this stage. Low-consistency files \
-             (cross-encoder consistency < 0.30) usually indicate one encoder is dragging the \
-             overall tier down; call out which.\n\n",
-        ),
-        _ => (
-            "\n## GENOME LANDSCAPE (current state — use this to ground your proposal)\n",
-            "Lower tier or consistency means worse structural quality. Propose fixes that move \
-             lowest-scoring files up first; cite the metric (tier, consistency, parsimony) when \
-             you recommend a refactor so the integrator knows what the change is supposed to move.\n\n",
-        ),
-    };
-    out.push_str(header);
-    out.push_str(framing);
-    // THRESHOLDS BREACHED — files that the role contract requires an
-    // explicit structural recommendation for. Keeps proposers from silently
-    // skipping mega-files when the rest of the landscape looks healthy.
-    let workspace = state.workspace_root.as_path();
-    let mut breached: Vec<(String, &nit_core::GenomeReport, u64, Vec<&'static str>)> = Vec::new();
-    for (path, report) in &rows {
-        let abs = workspace.join(path);
-        let line_count = std::fs::read_to_string(&abs)
-            .map(|s| s.lines().count() as u64)
-            .unwrap_or(0);
-        let mut reasons: Vec<&'static str> = Vec::new();
-        if line_count > 2000 {
-            reasons.push(">2000 lines");
-        }
-        if report.tier <= GenomeTier::Oscillator {
-            reasons.push("tier I/II");
-        }
-        if report.parsimony.bloat_detected {
-            reasons.push("parsimony-bloat");
-        }
-        if report.cross_encoder_consistency < 0.30 {
-            reasons.push("low consistency");
-        }
-        if !reasons.is_empty() {
-            breached.push((path.clone(), *report, line_count, reasons));
-        }
-    }
-    if !breached.is_empty() {
-        out.push_str("\n## THRESHOLDS BREACHED (MANDATORY recommendations)\n");
-        out.push_str(
-            "Every file below MUST appear in your proposal with a concrete structural action \
-             (split into named submodules, consolidate bloat, replace zero-entropy block with \
-             a templated helper, etc.). Omitting a listed file is a proposal failure.\n",
-        );
-        for (path, report, lines, reasons) in &breached {
-            out.push_str(&format!(
-                "- {path}: {} lines, tier {}, consistency {:.2} — {}\n",
-                lines,
-                report.tier.numeral(),
-                report.cross_encoder_consistency,
-                reasons.join(" + "),
-            ));
-        }
-        out.push('\n');
-    }
-
-    out.push_str("Per-file (worst first):\n");
-    for (path, report) in &rows {
-        let gen_sum: u32 = report
-            .encoder_scores
-            .iter()
-            .map(|s| s.generations_survived)
-            .sum();
-        let bloat_tag = if report.parsimony.bloat_detected {
-            " [parsimony-bloat]"
-        } else {
-            ""
-        };
-        out.push_str(&format!(
-            "- {path}: tier {} ({}), consistency {:.2}, gen-sum {gen_sum}{bloat_tag}\n",
-            report.tier.numeral(),
-            report.tier,
-            report.cross_encoder_consistency,
-        ));
-    }
-
-    // Workspace-wide tier counts for context.
-    let counts = nit_core::tier_histogram(&state.genome_reports);
-    let total: u32 = counts.iter().sum();
-    if total > 0 {
-        out.push_str(&format!(
-            "\nWorkspace tier distribution ({total} files): I={} II={} III={} IV={} V={}\n",
-            counts[GenomeTier::StillLife as usize],
-            counts[GenomeTier::Oscillator as usize],
-            counts[GenomeTier::Spaceship as usize],
-            counts[GenomeTier::Methuselah as usize],
-            counts[GenomeTier::Replicator as usize],
-        ));
-    }
-
-    out.push_str(
-        "\nRECOMMENDATION FORMAT: when proposing a change, name the target metric and expected direction — \
-         e.g. \"split swarm.rs: structural density 0.13 → aim ≥0.25 by per-concern submodules\", \
-         \"inline vitals.rs trivial predicates: parsimony-bloat cap → tier IV unlock\".\n",
-    );
+    append_genome_observations(&mut out, rows);
     Some(out)
 }
 
-// Append the genome landscape to propose/integrate/judge/review dispatches.
-// Hangs off `task_role` so it applies to every template (parallel / lab /
-// bulk). Review is included because reviewer role contracts already require
-// citing encoders for each flagged issue — without landscape numbers the
-// reviewer can only gesture at the encoder names, not ground critiques in
-// real per-file targets.
+// The same section is used for all team templates.
 pub(crate) fn augment_dispatch_prompt_with_landscape(
     state: &AppState,
     swarm: &crate::swarm::SwarmRuntime,
@@ -1161,7 +1113,7 @@ pub(crate) fn augment_dispatch_prompt_with_landscape(
 
 // Mirror the swarm task role onto the clone's lane for the UI. Original roster
 // agents keep their display name — only clones get their role overwritten.
-pub(crate) fn apply_swarm_task_role(state: &mut AppState, dispatch: &SwarmDispatch) {
+fn apply_swarm_task_role(state: &mut AppState, dispatch: &SwarmDispatch) {
     let Some(role) = dispatch.task_role.as_deref() else {
         return;
     };
@@ -1194,187 +1146,81 @@ fn titlecase_role(role: &str) -> String {
     }
 }
 
-fn append_file_genome_context(
-    ctx: &mut String,
-    file_path: &std::path::Path,
-    report: &nit_core::GenomeReport,
-) {
-    ctx.push_str(&format!("\n--- {} ---\n", file_path.display()));
-    ctx.push_str(&format!(
-        "Tier: {} ({}), quality: {}, consistency: {:.2}\n",
-        report.tier.numeral(),
-        report.tier.name(),
-        report.quality_level(),
-        report.cross_encoder_consistency,
-    ));
+fn append_genome_observations(out: &mut String, mut rows: Vec<(&Path, &nit_core::GenomeReport)>) {
+    const MAX_RANGES: usize = 3;
+    const MAX_FILES: usize = 12;
+    // GenomeReport stores functions in descending nesting-weighted order.
+    // Keep a fixed number of ranges across the entire prompt section.
+    rows.sort_unstable_by_key(|(path, report)| {
+        let top = report.function_scores.first().map_or(0, |s| s.cognitive);
+        (std::cmp::Reverse(top), *path)
+    });
+    rows.dedup_by_key(|(path, _)| *path);
+    let mut ranges: Vec<_> = rows
+        .iter()
+        .flat_map(|(path, report)| {
+            report
+                .function_scores
+                .iter()
+                .take(MAX_RANGES)
+                .filter(|s| s.cognitive > 0)
+                .map(|score| (*path, score))
+        })
+        .collect();
+    ranges.sort_unstable_by_key(|(path, score)| {
+        (std::cmp::Reverse(score.cognitive), *path, score.start_line)
+    });
 
-    if report.parsimony.bloat_detected {
-        ctx.push_str(&format!(
-            "  ⚠ PARSIMONY BLOAT — tier capped at IV. {} fns, avg {:.1} lines, \
-             {:.0}% tiny (<=5 lines), {:.0}% comments. Consolidate over-split \
-             functions and remove unnecessary comments. Do NOT add more structure.\n",
-            report.parsimony.fn_count,
-            report.parsimony.avg_fn_body_lines,
-            report.parsimony.tiny_fn_fraction * 100.0,
-            report.parsimony.comment_ratio * 100.0,
+    out.push_str("Cached observations only. Check relevant paths against the current source. Use the changed lines and tests to check behavior before proposing edits.\n");
+    for (path, score) in ranges.iter().take(MAX_RANGES) {
+        out.push_str(&format!(
+            "- {path:?} lines {}-{}: {} control-flow nodes, nesting-weighted count {}\n",
+            score.start_line, score.end_line, score.cyclomatic, score.cognitive,
         ));
     }
-
-    // Show all encoder scores (reports only contain the 4 quality encoders).
-    ctx.push_str("  Encoders:\n");
-    let scores = &report.encoder_scores;
-    let mean_gen: f32 = if scores.is_empty() {
-        0.0
-    } else {
-        scores
-            .iter()
-            .map(|s| s.generations_survived as f32)
-            .sum::<f32>()
-            / scores.len() as f32
-    };
-    for score in scores {
-        let gen = score.generations_survived;
-        let outlier = if mean_gen > 0.0 && (gen as f32) < mean_gen * 0.5 {
-            " ← OUTLIER (dragging consistency down)"
+    for (path, report) in rows.iter().take(MAX_FILES) {
+        out.push_str(&format!("- {path:?}: "));
+        if report.is_source_only() && report.recommendations.is_empty() {
+            let count = report.function_scores.len();
+            out.push_str(&format!(
+                "{count} function{}",
+                if count == 1 { "" } else { "s" }
+            ));
         } else {
-            ""
-        };
-        ctx.push_str(&format!(
-            "    {}: density={:.2}, components={}, generations={}, growth={}{}\n",
-            score.encoder.label(),
-            score.density,
-            score.components,
-            gen,
-            score.growth_class.label(),
-            outlier,
-        ));
-    }
-
-    // Diagnose low consistency: tell the agent exactly what to focus on.
-    if report.cross_encoder_consistency < 0.50 && !scores.is_empty() {
-        let mut sorted: Vec<_> = scores
-            .iter()
-            .map(|s| (s.encoder.label(), s.generations_survived))
-            .collect();
-        sorted.sort_by_key(|(_, g)| std::cmp::Reverse(*g));
-        let best = sorted
-            .first()
-            .map(|(l, g)| format!("{l}={g}"))
-            .unwrap_or_default();
-        let worst = sorted
-            .last()
-            .map(|(l, g)| format!("{l}={g}"))
-            .unwrap_or_default();
-        ctx.push_str(&format!(
-            "  ⚠ Low consistency ({:.2}): encoders disagree. Best: {best}, Worst: {worst}.\n\
-             Focus improvements on the weakest encoder — that's the fastest path to better quality.\n",
-            report.cross_encoder_consistency,
-        ));
-    }
-
-    if !report.recommendations.is_empty() {
-        ctx.push_str("  Recommendations:\n");
-        for rec in &report.recommendations {
-            ctx.push_str(&format!("  - {}\n", rec.message));
+            out.push_str("source analysis unavailable");
         }
+        out.push('\n');
+    }
+    if rows.len() > MAX_FILES {
+        out.push_str(&format!("{} more files omitted.\n", rows.len() - MAX_FILES));
     }
 }
 
-// Build the genome context string prepended to a dispatched prompt. Scoped to
-// files this specific agent touched so agents don't see each other's turns.
+// Only include this agent's modified files and the current editor buffer.
+// Global shadow results and the last diff can belong to a different turn.
 fn build_genome_context(state: &AppState, agent_id: &str) -> Option<String> {
     if !state.settings.genome.genome_context_enabled {
         return None;
     }
-
-    let mut ctx = String::from("\n[genome context]\n");
-    let mut has_content = false;
-
-    // Include only files modified by THIS agent during its turn.
-    let agent_modified = state.genome_turn_modified.get(agent_id);
-    if let Some(modified) = agent_modified {
-        if !modified.is_empty() {
-            ctx.push_str(&format!("Files modified this turn: {}\n", modified.len()));
-        }
-        let mut sorted_paths: Vec<_> = modified.iter().collect();
-        sorted_paths.sort();
-        for file_path in &sorted_paths {
-            if let Some(report) = state.genome_reports.get(*file_path) {
-                let is_new = !state.genome_baselines.contains_key(*file_path);
-                if is_new {
-                    ctx.push_str("[NEW FILE] ");
-                }
-                append_file_genome_context(&mut ctx, file_path, report);
-                // Show delta against baseline if available.
-                if let Some(base) = state.genome_baselines.get(*file_path) {
-                    let gen_base: i32 = base
-                        .encoder_scores
-                        .iter()
-                        .map(|s| s.generations_survived as i32)
-                        .sum();
-                    let gen_now: i32 = report
-                        .encoder_scores
-                        .iter()
-                        .map(|s| s.generations_survived as i32)
-                        .sum();
-                    let label = if report.tier > base.tier || gen_now > gen_base {
-                        "IMPROVED"
-                    } else if report.tier < base.tier || gen_now < gen_base {
-                        "DEGRADED"
-                    } else {
-                        "UNCHANGED"
-                    };
-                    ctx.push_str(&format!(
-                        "  Delta: {label} ({:+} generations vs baseline)\n",
-                        gen_now - gen_base
-                    ));
-                }
-                has_content = true;
-            }
-        }
-    }
-
-    // Always include the editor buffer if this agent hasn't modified it.
-    let agent_modified_set = agent_modified.cloned().unwrap_or_default();
-    if let Some(file_path) = state.editor_buffer().path() {
-        if !agent_modified_set.contains(file_path) {
-            if let Some(report) = state.genome_reports.get(file_path) {
-                ctx.push_str("\n[active buffer]\n");
-                append_file_genome_context(&mut ctx, file_path, report);
-                has_content = true;
-            }
-        }
-    }
-
-    if !has_content {
+    let rows: Vec<_> = state
+        .genome_turn_modified
+        .get(agent_id)
+        .into_iter()
+        .flatten()
+        .chain(state.editor_buffer().path())
+        .filter_map(|path| {
+            let report = state.genome_reports.get(path)?;
+            let rel = path.strip_prefix(&state.workspace_root).unwrap_or(path);
+            Some((rel, report))
+        })
+        .collect();
+    if rows.is_empty() {
         return None;
     }
-
-    // Include real-time shadow evaluation summary if available.
-    if !state.genome_shadow_evals.is_empty() {
-        ctx.push_str("\n[shadow evaluator — real-time quality]\n");
-        let mut sorted: Vec<_> = state.genome_shadow_evals.iter().collect();
-        sorted.sort_by_key(|(p, _)| (*p).clone());
-        for (path, eval) in &sorted {
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-            let new_tag = if eval.is_new_file { " [NEW]" } else { "" };
-            ctx.push_str(&format!(
-                "  {file_name}{new_tag}: {} {} (tier {}, c={:.2})\n",
-                eval.quality,
-                eval.delta_label,
-                eval.tier.numeral(),
-                eval.consistency,
-            ));
-        }
-    }
-
-    if let Some(diff) = &state.last_genome_diff {
-        ctx.push_str(&format!("\n{diff}\n"));
-    }
-
+    let mut ctx = String::from("\n[genome context]\n");
+    append_genome_observations(&mut ctx, rows);
     ctx.push_str(nit_core::GENOME_AGENT_INSTRUCTIONS);
-    ctx.push('\n');
-    ctx.push_str("[/genome context]\n\n");
+    ctx.push_str("\n[/genome context]\n\n");
     Some(ctx)
 }
 
@@ -1387,6 +1233,26 @@ pub(crate) fn dispatch_agent_prompt(
     mission_id: Option<String>,
     prompt: String,
 ) {
+    dispatch_turn(
+        state,
+        vitals,
+        codex,
+        claude,
+        agent_id,
+        mission_id,
+        prompt.into(),
+    );
+}
+
+fn dispatch_turn(
+    state: &mut AppState,
+    vitals: &mut VitalsState,
+    codex: Option<&CodexRunner>,
+    claude: Option<&ClaudeRunner>,
+    agent_id: String,
+    mission_id: Option<String>,
+    prompt: TurnPrompt,
+) {
     // Defensive: every dispatch path (chat, swarm, shadow, intake resume,
     // genome retry, agent follow-ups) funnels through here, so a single
     // empty-prompt guard at the chokepoint catches every future caller
@@ -1394,7 +1260,7 @@ pub(crate) fn dispatch_agent_prompt(
     // diag rather than panicking — a stray empty prompt should never
     // hard-fail the loop, and the diag preserves enough breadcrumb to
     // hunt down the source.
-    if prompt.trim().is_empty() {
+    if prompt.text.trim().is_empty() {
         state.agents.diag_events.push(AgentDiagnosticEvent {
             severity: AgentAlertSeverity::Info,
             source: "dispatch".into(),

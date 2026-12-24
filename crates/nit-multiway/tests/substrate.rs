@@ -7,7 +7,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use nit_core::{Claim, ClaimKind, ClaimTarget, GenomeTier, SubstrateState};
+use nit_core::{Claim, ClaimKind, ClaimTarget, SubstrateState};
 use nit_multiway::node::{CommitRef, Node, NodeId, NodeStatus};
 use nit_multiway::policy::{Budget, Mood, SearchPolicy};
 use nit_multiway::testing::ScriptedTurn;
@@ -43,7 +43,7 @@ fn node_round_trips_with_its_substrate_snapshot() {
         Value {
             gated: false,
             score: 0.61,
-            tier: GenomeTier::Methuselah,
+            terminal: false,
         },
         NodeStatus::Open,
         NodeId::new("root"),

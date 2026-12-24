@@ -9,6 +9,7 @@ Choose what a session can access before sending it a repository question. Openin
 | Use the embedded terminal | A shell running with your account’s permissions. Commands you enter can change files and make network requests. |
 | Send a Codex or Claude turn | An external provider CLI using its configured credentials. The prompt, repository material read by that CLI and tool results may reach the provider. |
 | Run a swarm verification command | The project’s tests or commands specified in `.nit/config.toml`. Read custom commands before running a mission in an unfamiliar checkout. |
+| Run `nit verify` or opt into `--require-proof` | Local compiler and checker processes running with your OS account. Only use trusted inputs and tools. A swarm repair can send checker output to your provider. [Proof scope and limits](VERIFICATION.md) |
 | Start or update nit | The release check can contact `download.nit.tools`. Set `NIT_NO_VERSION_CHECK=1` to skip the startup check. Updating downloads release software. |
 
 ## Review a repository
@@ -21,6 +22,12 @@ nit --agents codex --codex-sandbox read-only .
 
 Codex uses its own sandbox configuration when you omit the flag. Nit defaults the Codex approval policy to `never` for noninteractive turns. The sandbox controls what commands may do, and the approval setting controls requests for escalation. Claude’s standard writing turns allow file editing, shell commands and web tools subject to the CLI and account configuration. File claims displayed by the station are advisory. Other processes can still write the same files. [Agent coordination](SUBSTRATE.md)
 
+## Understand swarm permissions
+
+Nit starts a fresh provider turn for each swarm assignment, including queued tasks. Planning, synthesis and tasks marked `writes=false` request the Codex read-only sandbox or restrict Claude to Read, Glob and Grep with configured MCP servers excluded. A read-only Claude task cannot run tests or fetch web sources. Look for the separate verification report to see which commands ran.
+
+Writing tasks and the command verifier use the provider permissions you configured. The plan controls which tasks may write. A file list in a task guides the agent and does not restrict filesystem access.
+
 ## Decide what to share
 
 | Location | What to inspect |
@@ -30,7 +37,7 @@ Codex uses its own sandbox configuration when you omit the flag. Nit defaults th
 | `.nit/chat/followups/` | Direct chat corrections, their recipient and delivery status |
 | `.nit/followup-drafts/` | Unsent follow-ups saved after a routing error, with their original text and source context |
 | nit’s application state or data directory | Workspace logs and saved sessions. `NIT_LOG_PATH` selects a path for the workspace log. |
-| `gol-snapshots/` and `runs/games/` | Simulation snapshots and tournament output when you use those labs |
+| `gol-snapshots/` | Snapshots from the source visualizer |
 
 Review generated files before committing them or attaching them to an issue. Provider sessions and credentials are also subject to the provider CLI’s storage settings. [Configuration](ENVIRONMENT.md)
 

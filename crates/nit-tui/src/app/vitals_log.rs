@@ -3,17 +3,14 @@ use std::time::Instant;
 use crate::swarm::SWARM_CLONE_INFIX;
 use crate::vitals::{AgentVitalsState, DiagSeverity, VitalsState};
 use nit_core::{
-    AgentAlertSeverity, AgentBusEvent, AgentDiagnosticEvent, AgentStatus, AppKind, AppState,
+    AgentAlertSeverity, AgentBusEvent, AgentDiagnosticEvent, AgentStatus, AppState,
     McpConnectionState, OPERATOR_CANCEL_TURN_MESSAGE,
 };
 
 use super::chat_cursor::timestamp_label;
 
 pub(super) fn is_lab_job_running(state: &AppState) -> bool {
-    match state.app_kind {
-        AppKind::Gol => state.visualizer.running && !state.visualizer.paused,
-        AppKind::Games => state.games.running && !state.games.paused,
-    }
+    state.visualizer.running && !state.visualizer.paused
 }
 
 pub(super) fn record_log_line_vitals(vitals: &mut VitalsState, now: Instant, line: &str) {
@@ -120,25 +117,6 @@ pub(super) fn tick_agent_turn_liveness(state: &mut AppState) {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         agent.heartbeat_age_secs = age;
-    }
-}
-
-pub(super) fn is_background_work_active(state: &AppState) -> bool {
-    match state.app_kind {
-        AppKind::Gol => false,
-        AppKind::Games => {
-            state.games.running
-                || state.games.pending_run
-                || state.games.family_building
-                || state.games.analysis.running
-                || state.games.run_browser.loading
-                || state.games.replay.loading
-                || state.games.config_preview_pending
-                || state.games.pending_analyze.is_some()
-                || state.games.pending_run_load.is_some()
-                || state.games.pending_replay.is_some()
-                || state.status.as_deref().is_some_and(status_looks_busy)
-        }
     }
 }
 

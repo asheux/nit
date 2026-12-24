@@ -1,19 +1,11 @@
 use super::*;
-use nit_core::GenomeTier;
 
-fn node(
-    short: &str,
-    depth: u16,
-    status: MultiwayNodeStatus,
-    score: Option<f32>,
-) -> MultiwayNodeView {
+fn node(short: &str, depth: u16, status: MultiwayNodeStatus) -> MultiwayNodeView {
     MultiwayNodeView {
         id: format!("commit-{short}"),
         short_id: short.to_string(),
         depth,
         status,
-        score,
-        tier: score.map(|_| GenomeTier::Spaceship),
         summary: format!("turn summary for {short}"),
         changed: 2,
         parents: vec![],
@@ -34,8 +26,6 @@ fn view_of(
             nodes: nodes.len(),
             max_nodes: 200,
             frontier: 2,
-            best_score: 0.8,
-            best_tier: GenomeTier::Methuselah,
             stop_reason: None,
         },
         nodes,
@@ -49,16 +39,6 @@ fn row_text(line: &Line) -> String {
 }
 
 #[test]
-fn value_colour_ramps_red_amber_green_and_clamps() {
-    let theme = Theme::default();
-    assert_eq!(value_color(0.0, &theme), theme.error);
-    assert_eq!(value_color(0.5, &theme), theme.warning);
-    assert_eq!(value_color(1.0, &theme), theme.success);
-    assert_eq!(value_color(-3.0, &theme), theme.error);
-    assert_eq!(value_color(9.0, &theme), theme.success);
-}
-
-#[test]
 fn status_glyphs_match_spec() {
     assert_eq!(status_glyph(MultiwayNodeStatus::Open), "●");
     assert_eq!(status_glyph(MultiwayNodeStatus::Held), "⊙");
@@ -69,32 +49,27 @@ fn status_glyphs_match_spec() {
 }
 
 #[test]
-fn node_row_carries_status_glyph_and_value_colour() {
+fn node_row_carries_status_glyph_and_status_colour() {
     let theme = Theme::default();
-    let v = view_of(
-        vec![node("a1", 0, MultiwayNodeStatus::Open, Some(1.0))],
-        vec![],
-        None,
-    );
+    let v = view_of(vec![node("a1", 0, MultiwayNodeStatus::Open)], vec![], None);
     let rows = tree_rows(&v, &theme, 120);
     assert_eq!(rows.len(), 1);
     let text = row_text(&rows[0]);
     assert!(text.contains('●'), "frontier glyph present: {text}");
     assert!(text.contains("a1"));
-    // A perfect score paints the id/score columns green (theme.success).
     let id_span = rows[0]
         .spans
         .iter()
         .find(|s| s.content.starts_with("a1"))
         .expect("short-id span");
-    assert_eq!(id_span.style.fg, Some(theme.success));
+    assert_eq!(id_span.style.fg, Some(theme.accent));
 }
 
 #[test]
 fn kept_path_row_is_gold_and_bold() {
     let theme = Theme::default();
     let v = view_of(
-        vec![node("k9", 0, MultiwayNodeStatus::Solution, Some(0.9))],
+        vec![node("k9", 0, MultiwayNodeStatus::Solution)],
         vec!["commit-k9".to_string()],
         None,
     );
@@ -112,7 +87,7 @@ fn kept_path_row_is_gold_and_bold() {
 fn in_flight_node_shows_spinner_and_next_tag() {
     let theme = Theme::default();
     let v = view_of(
-        vec![node("f2", 0, MultiwayNodeStatus::Open, Some(0.5))],
+        vec![node("f2", 0, MultiwayNodeStatus::Open)],
         vec![],
         Some("f2".to_string()),
     );
@@ -131,7 +106,7 @@ fn in_flight_node_shows_spinner_and_next_tag() {
 #[test]
 fn merge_node_shows_multi_parent_ref() {
     let theme = Theme::default();
-    let mut merge = node("m4", 0, MultiwayNodeStatus::Expanded, Some(0.6));
+    let mut merge = node("m4", 0, MultiwayNodeStatus::Expanded);
     merge.parents = vec!["commit-a".to_string(), "commit-b".to_string()];
     let rows = tree_rows(&view_of(vec![merge], vec![], None), &theme, 120);
     assert!(row_text(&rows[0]).contains("⇄2"), "{}", row_text(&rows[0]));
@@ -141,7 +116,7 @@ fn merge_node_shows_multi_parent_ref() {
 fn deep_subtree_collapses_into_a_single_marker() {
     let theme = Theme::default();
     let nodes: Vec<MultiwayNodeView> = (0u16..=9)
-        .map(|d| node(&format!("d{d}"), d, MultiwayNodeStatus::Expanded, Some(0.3)))
+        .map(|d| node(&format!("d{d}"), d, MultiwayNodeStatus::Expanded))
         .collect();
     let rows = tree_rows(&view_of(nodes, vec![], None), &theme, 120);
     // Depths 0..=6 render as seven rows; depths 7,8,9 fold into one marker.
@@ -172,7 +147,7 @@ fn header_shows_mood_budget_and_stop_reason() {
     assert!(top.contains("200"), "{top}");
     let bottom = row_text(&lines[1]);
     assert!(bottom.contains("budget exhausted"), "{bottom}");
-    assert!(bottom.contains("IV"), "best tier numeral: {bottom}");
+    assert!(bottom.contains("unranked"), "{bottom}");
 }
 
 #[test]
@@ -198,8 +173,8 @@ fn render_via_agents_state_draws_title_header_and_glyphs() {
     // The frozen seam reads the live view-model out of `&state.agents`.
     state.agents.multiway_view = Some(view_of(
         vec![
-            node("r0", 0, MultiwayNodeStatus::Solution, Some(0.95)),
-            node("c1", 1, MultiwayNodeStatus::Open, Some(0.4)),
+            node("r0", 0, MultiwayNodeStatus::Solution),
+            node("c1", 1, MultiwayNodeStatus::Open),
         ],
         vec!["commit-r0".to_string()],
         Some("c1".to_string()),
@@ -243,7 +218,7 @@ fn render_via_agents_state_draws_title_header_and_glyphs() {
 #[test]
 fn untrusted_summary_control_chars_are_neutralised() {
     let theme = Theme::default();
-    let mut n = node("u1", 0, MultiwayNodeStatus::Open, Some(0.5));
+    let mut n = node("u1", 0, MultiwayNodeStatus::Open);
     n.summary = "a\x1b[2Jb\tc\r".to_string();
     let rows = tree_rows(&view_of(vec![n], vec![], None), &theme, 120);
     let text = row_text(&rows[0]);
@@ -278,7 +253,7 @@ fn draw_gate_paints_popup_only_when_show_flag_set() {
     let mut state = AppState::new(root, Buffer::empty("x", None), Buffer::empty("n", None));
     let theme = Theme::default();
     state.agents.multiway_view = Some(view_of(
-        vec![node("g0", 0, MultiwayNodeStatus::Open, Some(0.7))],
+        vec![node("g0", 0, MultiwayNodeStatus::Open)],
         vec![],
         None,
     ));

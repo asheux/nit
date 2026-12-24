@@ -432,7 +432,7 @@ pub(super) fn spawn_mock_mission(state: &mut AppState) {
     mark_mission_provenance_dirty(state, &mission_id);
 }
 
-pub(super) fn mark_mission_provenance_dirty(state: &mut AppState, mission_id: &str) {
+pub(crate) fn mark_mission_provenance_dirty(state: &mut AppState, mission_id: &str) {
     if state
         .agents
         .pending_provenance_mission_ids

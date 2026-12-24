@@ -69,7 +69,7 @@ pub fn render(
     let app_label = if state.change_review_active() {
         "REVIEW"
     } else {
-        state.app_kind.label()
+        "GOL"
     };
     let home = host_home_dir();
     let workspace_root = state.workspace_root.as_path();
@@ -98,9 +98,7 @@ pub fn render(
     } else {
         minify_status_text(status_text_raw)
     };
-    let compact_status_mode =
-        matches!(state.app_kind, nit_core::AppKind::Games) && state.games.running;
-    let status_label = build_status_label(&status_text, compact_status_mode);
+    let status_label = build_status_label(&status_text);
 
     // Mood badge — living-system global modulator. Placed at top-left so it
     // is always visible; color-coded per mood state.
@@ -462,12 +460,12 @@ fn minify_status_text(status_text: &str) -> String {
     text.to_string()
 }
 
-fn build_status_label(status_text: &str, compact_mode: bool) -> String {
+fn build_status_label(status_text: &str) -> String {
     let text = status_text.trim();
     if text.is_empty() {
         return String::new();
     }
-    if !compact_mode && is_file_error(text) {
+    if is_file_error(text) {
         return format!("STATUS: {text}");
     }
     let lower = text.to_ascii_lowercase();
@@ -481,36 +479,6 @@ fn build_status_label(status_text: &str, compact_mode: bool) -> String {
         || lower.contains("crash")
     {
         return "STATUS: ERROR".into();
-    }
-    if compact_mode {
-        let compact = if lower.contains("queued") {
-            Some("QUEUED")
-        } else if lower.contains("running")
-            || lower.contains("loading")
-            || lower.contains("pending")
-            || lower.contains("preparing")
-            || lower.contains("started")
-        {
-            Some("BUSY")
-        } else if lower.contains("completed")
-            || lower.contains("complete")
-            || lower.contains("done")
-        {
-            Some("DONE")
-        } else if lower.contains("cancelled") || lower.contains("canceled") {
-            Some("CANCELED")
-        } else if lower.contains("stopping")
-            || lower.contains("stopped")
-            || lower.contains("closing")
-        {
-            Some("STOPPING")
-        } else {
-            Some("ACTIVE")
-        };
-        if let Some(label) = compact {
-            return format!("STATUS: {label}");
-        }
-        return String::new();
     }
     format!("STATUS: {text}")
 }

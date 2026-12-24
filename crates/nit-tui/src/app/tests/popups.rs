@@ -1,5 +1,5 @@
 //! Popup-rendering and key-routing tests: fuzzy / help / artifacts /
-//! replay / strategy / global_archive / swarm_artifacts.
+//! global_archive / swarm_artifacts.
 
 use super::*;
 
@@ -484,63 +484,6 @@ fn artifacts_popup_wheel_clamps_forward_at_max_and_allows_reverse() {
 }
 
 #[test]
-fn replay_popup_scroll_clamps_before_moving_back_up() {
-    let mut state = state_for_test();
-    state.app_kind = AppKind::Games;
-    state.games.replay.open = true;
-    state.games.replay.lines = (0..80).map(|idx| format!("replay-line-{idx}")).collect();
-
-    let theme = Theme::default();
-    let screen = ratatui::layout::Rect {
-        x: 0,
-        y: 0,
-        width: 120,
-        height: 36,
-    };
-    let max_scroll = games_replay_popup_max_scroll(&state, screen, &theme);
-    state.games.replay.scroll_offset = max_scroll.saturating_add(25);
-
-    assert!(handle_replay_popup_key(
-        &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
-        &mut state,
-        screen,
-        &theme,
-    ));
-    assert_eq!(
-        state.games.replay.scroll_offset,
-        max_scroll.saturating_sub(1)
-    );
-}
-
-#[test]
-fn strategy_popup_scroll_clamps_before_moving_back_up() {
-    let mut state = state_for_test();
-    state.app_kind = AppKind::Games;
-    state.games.strategy_inspect.open = true;
-    state.games.strategy_inspect.lines =
-        (0..80).map(|idx| format!("strategy-line-{idx}")).collect();
-
-    let screen = ratatui::layout::Rect {
-        x: 0,
-        y: 0,
-        width: 120,
-        height: 36,
-    };
-    let max_scroll = games_strategy_popup_max_scroll(&state, screen);
-    state.games.strategy_inspect.scroll_offset = max_scroll.saturating_add(25);
-
-    assert!(handle_strategy_popup_key(
-        &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
-        &mut state,
-        screen,
-    ));
-    assert_eq!(
-        state.games.strategy_inspect.scroll_offset,
-        max_scroll.saturating_sub(1)
-    );
-}
-
-#[test]
 fn swarm_artifacts_popup_follows_completed_clone_task() {
     let editor = nit_core::Buffer::from_str("editor", "", None);
     let notes = nit_core::Buffer::from_str("notes", "", None);
@@ -634,13 +577,17 @@ fn swarm_artifacts_popup_follows_completed_clone_task() {
 
 #[test]
 fn swarm_artifacts_popup_follows_final_report() {
+    let workspace = tempfile::tempdir().unwrap();
     let editor = nit_core::Buffer::from_str("editor", "", None);
     let notes = nit_core::Buffer::from_str("notes", "", None);
-    let mut state = AppState::new(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-        editor,
-        notes,
-    );
+    let mut state = AppState::new(workspace.path().to_path_buf(), editor, notes);
+    let config_dir = state.workspace_root.join(".nit");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[[swarm.gates.custom]]\nname = 'tests'\ncommand = 'cargo test'\n",
+    )
+    .unwrap();
     state.agents.messages.clear();
     state.agents.missions.clear();
     state.agents.agents.clear();
@@ -716,12 +663,14 @@ fn swarm_artifacts_popup_follows_final_report() {
         }) if mid == &mission_id && task_id == "t1"
     ));
 
+    assert_eq!(clone_outcome.dispatches.len(), 1);
+    assert_eq!(clone_outcome.dispatches[0].agent_id, clone_id);
     let verify_event = AgentBusEvent::TurnCompleted {
-        agent_id: clone_id,
+        agent_id: clone_id.clone(),
         mission_id: Some(mission_id.clone()),
         thread_id: Some("thr-verify".into()),
         token_count: None,
-        message: "verify output\n<SWARM_TASK_COMPLETE>".into(),
+        message: r#"{"overall_ok":true,"gates":[{"name":"tests","command":"cargo test","ok":true,"status":"pass"}]}"#.into(),
     };
     verify_event.apply(&mut state);
     let verify_outcome = swarm.handle_event_outcome(&mut state, &verify_event);
@@ -737,6 +686,7 @@ fn swarm_artifacts_popup_follows_final_report() {
     };
     report_event.apply(&mut state);
     let report_outcome = swarm.handle_event_outcome(&mut state, &report_event);
+    assert_eq!(swarm.completion_label(&mission_id), Some("Done"));
     maybe_follow_swarm_artifact_in_popup(
         &mut state,
         &swarm,

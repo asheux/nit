@@ -1,8 +1,8 @@
 //! Best-first search loop over the world DAG.
 //!
 //! [`Engine::run`] seeds the search by expanding the root once, then drives a
-//! frontier-ordered best-first loop: pop the highest-valued open node, stop early
-//! on a top-tier solution, otherwise fork it into `k` speculative turns, value and
+//! frontier-ordered best-first loop. Check each expansion for a viable goal
+//! before scheduling more work. Fork each open node into `k` speculative turns, value and
 //! commit each viable child, and admit the strongest of them back onto the
 //! frontier. `mood` decides how many siblings survive ([`frontier_admission`]);
 //! the rest are recorded as `Held`. Backtracking is emergent — when a branch's
@@ -31,6 +31,7 @@ use crate::policy::{frontier_admission, is_solution, Budget, SearchPolicy};
 use crate::traits::{
     MergeOracle, MergeOutcome, Task, TurnExecutor, TurnStatus, Valuer, WorktreeHandle, WorldStore,
 };
+use crate::value::Value;
 
 /// Commit message for an oracle-resolved (conflicting) merge, kept distinct from
 /// the store's clean-merge message so the two provenance paths stay legible in the
@@ -92,14 +93,14 @@ pub struct RunSnapshot {
 pub type Observer<'a> = dyn FnMut(&Graph, &Frontier, &RunSnapshot) + 'a;
 
 /// Tallies threaded through one [`Engine::run`]: the counters the outcome reports
-/// plus the best viable node seen so far. `best_score` starts at negative infinity
-/// so the first viable child always wins the [`f32::total_cmp`] comparison; ties
-/// keep the earlier observation.
+/// plus the best viable node seen so far. Explicit goals take precedence over
+/// scheduling priority. Equal priorities within each group use the smallest ID.
 struct RunStats {
     turns_spent: usize,
     nodes_expanded: usize,
     best: Option<NodeId>,
     best_score: f32,
+    has_goal: bool,
 }
 
 impl Default for RunStats {
@@ -109,15 +110,23 @@ impl Default for RunStats {
             nodes_expanded: 0,
             best: None,
             best_score: f32::NEG_INFINITY,
+            has_goal: false,
         }
     }
 }
 
 impl RunStats {
-    fn observe(&mut self, id: &NodeId, score: f32) {
-        if score.total_cmp(&self.best_score) == Ordering::Greater {
+    fn observe(&mut self, id: &NodeId, value: Value) {
+        let goal = is_solution(&value);
+        if self.best.as_ref().is_none_or(|best| {
+            goal.cmp(&self.has_goal)
+                .then_with(|| value.score.total_cmp(&self.best_score))
+                .then_with(|| best.cmp(id))
+                == Ordering::Greater
+        }) {
             self.best = Some(id.clone());
-            self.best_score = score;
+            self.best_score = value.score;
+            self.has_goal = goal;
         }
     }
 
@@ -220,13 +229,8 @@ where
         self.run_inner(root, policy, task, true, observer)
     }
 
-    /// Shared driver for both entry points. Seeds the frontier by expanding `root`
-    /// once outside the loop — it is unvalued, so it is never a frontier node — then
-    /// pops the best open node each iteration until a solution, the budget, or an
-    /// empty frontier stops it. The budget is re-checked at the top of every
-    /// iteration, so seeding alone can exhaust it. `merge` threads to every expand;
-    /// `observer` fires once after each expand (the seed plus every loop step), so a
-    /// run's observer-call count equals its `nodes_expanded`.
+    /// Expand the unvalued root first. Every expansion produces one snapshot,
+    /// including the final one. Budget exhaustion retains its precedence.
     fn run_inner(
         &mut self,
         root: NodeId,
@@ -236,21 +240,28 @@ where
         observer: &mut Observer<'_>,
     ) -> Result<SearchOutcome, EngineError> {
         let mut stats = RunStats::default();
-        self.expand(&root, policy, task, merge, &mut stats)?;
-        observer(&self.graph, &self.frontier, &stats.snapshot());
-
+        let mut parent = root;
         let stop_reason = loop {
-            if self.budget_exhausted(&policy.budget, &stats) {
+            self.expand(&parent, policy, task, merge, &mut stats)?;
+            let exhausted = self.budget_exhausted(&policy.budget, &stats);
+            if stats.has_goal && !exhausted {
+                // A goal may have fallen outside the mood's admission quota or
+                // come from a merge. Accept it independently of the next heap pick.
+                let goal = stats.best.as_ref().expect("observed goal");
+                self.graph.node_mut(goal).expect("committed goal").status = NodeStatus::Solution;
+                self.frontier.rebuild_from(&self.graph);
+            }
+            observer(&self.graph, &self.frontier, &stats.snapshot());
+            if exhausted {
                 break StopReason::BudgetExhausted;
+            }
+            if stats.has_goal {
+                break StopReason::Solution;
             }
             let Some(id) = self.frontier.pop_best() else {
                 break StopReason::FrontierEmpty;
             };
-            if self.accept_if_solution(&id) {
-                break StopReason::Solution;
-            }
-            self.expand(&id, policy, task, merge, &mut stats)?;
-            observer(&self.graph, &self.frontier, &stats.snapshot());
+            parent = id;
         };
 
         Ok(SearchOutcome {
@@ -263,20 +274,6 @@ where
 
     fn budget_exhausted(&self, budget: &Budget, stats: &RunStats) -> bool {
         stats.turns_spent >= budget.max_turns || self.graph.len() >= budget.max_nodes
-    }
-
-    /// Mark `id` `Solution` and report `true` when its value clears [`is_solution`];
-    /// otherwise leave it for the caller to expand.
-    fn accept_if_solution(&mut self, id: &NodeId) -> bool {
-        let Some(node) = self.graph.node_mut(id) else {
-            return false;
-        };
-        if node.value.is_some_and(|v| is_solution(&v)) {
-            node.status = NodeStatus::Solution;
-            true
-        } else {
-            false
-        }
     }
 
     /// Expand `parent`: fork `k` worktrees, run+value+commit a child in each, then
@@ -302,14 +299,14 @@ where
         let mut viable: Vec<(NodeId, f32)> = Vec::new();
         for worktree in worktrees {
             stats.turns_spent += 1;
-            if let Some(child) = self.commit_child(parent, worktree, task)? {
-                stats.observe(&child.0, child.1);
-                viable.push(child);
+            if let Some((id, value)) = self.commit_child(parent, worktree, task)? {
+                stats.observe(&id, value);
+                viable.push((id, value.score));
             }
         }
 
         viable.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        if merge {
+        if merge && !stats.has_goal {
             if let Some((a, b)) = crate::policy::merge_candidates(policy.mood, &viable) {
                 self.try_merge(parent, &a, &b, stats)?;
             }
@@ -331,7 +328,7 @@ where
     }
 
     /// Run one speculative turn in `worktree`, value the resulting tree, and commit
-    /// it as a child of `parent`. Returns the committed child and its score when the
+    /// it as a child of `parent`. Returns the committed child and its value when the
     /// turn edited the tree and passed its gates. A NoOp/Failed turn commits nothing
     /// — so two identical trees can never collide on one `NodeId` — and a gate-failed
     /// child is recorded for provenance but withheld from the frontier; both yield
@@ -341,7 +338,7 @@ where
         parent: &NodeId,
         worktree: W::Worktree,
         task: &Task,
-    ) -> Result<Option<(NodeId, f32)>, EngineError> {
+    ) -> Result<Option<(NodeId, Value)>, EngineError> {
         let tree = worktree.path().to_path_buf();
         let turn = self
             .executor
@@ -388,7 +385,7 @@ where
             kind: EdgeKind::Fork,
         });
 
-        Ok((!value.gated).then_some((child, value.score)))
+        Ok((!value.gated).then_some((child, value)))
     }
 
     /// Join two complementary siblings `a` and `b` — whose sole common ancestor is
@@ -495,8 +492,8 @@ where
             kind: EdgeKind::Merge,
         });
 
-        stats.observe(&merged_id, value.score);
         if !value.gated {
+            stats.observe(&merged_id, value);
             self.frontier.push(merged_id, value.score);
         }
         Ok(())

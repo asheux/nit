@@ -3,14 +3,6 @@
 //! These are kept char-safe (never byte-slicing) so titles, paths, and
 //! user-supplied strings containing multi-byte codepoints never panic.
 
-/// Truncate `text` to at most `max_width` chars without adding an ellipsis.
-pub(super) fn trim_to_width(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    text.chars().take(max_width).collect()
-}
-
 /// Truncate `text` to fit within `width` chars, appending `...` when it would
 /// overflow. Falls back to a bare char-cut when `width <= 3`.
 pub(super) fn truncate_text(text: &str, width: usize) -> String {

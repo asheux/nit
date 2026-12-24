@@ -42,7 +42,7 @@
 //! * `search_prompt.rs`    — `/` prompt smart-case + paste + incremental
 //!                           (T7 + T8).
 //! * `yank_register.rs`    — `yy`/`p`, `dd`/`p`, `D`/`p` round-trip (T6).
-//! * Plus games / rule-picker / quit suites unrelated to the vim cluster.
+//! * Plus rule-picker and quit suites unrelated to the vim cluster.
 //!
 //! Adding a new file
 //! -----------------

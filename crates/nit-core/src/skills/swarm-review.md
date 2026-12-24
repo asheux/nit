@@ -8,7 +8,7 @@ Follow changed values through their callers. For a command, check who can invoke
 
 ## Interpret genome changes
 
-When a genome report indicates a regression, cite the file, encoder and measured change. A `complexity_field` increase can identify a function worth inspecting. Explain which branch or repeated responsibility makes it harder to maintain and suggest a specific edit. The `genome-encoders` skill explains the four measurements.
+Use the file and function ranges to inspect the current source. State the affected inputs and a test that would distinguish the old and new behavior. The genome-encoders skill explains what the change detector can miss.
 
 ## Write a finding
 

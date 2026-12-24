@@ -138,45 +138,22 @@ pub(crate) fn parse_override_token(token: &str) -> Result<(String, usize), Strin
     Ok((canonical, resolved))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Stage3Diag {
-    pub(crate) orig_kb: usize,
-    pub(crate) new_kb: usize,
-    pub(crate) is_integrate: bool,
-}
-
 pub(crate) fn apply_prompt_budget(
     prompt: &mut String,
     budget: usize,
     task: &SwarmTask,
     effective_dep_count: usize,
-) -> Option<Stage3Diag> {
+) {
     if budget == usize::MAX || prompt.len() <= budget {
-        return None;
+        return;
     }
     halve_dep_payloads(prompt, task, effective_dep_count);
-    if prompt.len() <= budget {
-        return None;
+    for role in ["propose", "judge"] {
+        if prompt.len() <= budget {
+            return;
+        }
+        drop_dep_payloads_matching(prompt, budget, role);
     }
-    drop_dep_payloads_matching(prompt, budget, "propose");
-    if prompt.len() <= budget {
-        return None;
-    }
-    drop_dep_payloads_matching(prompt, budget, "judge");
-    if prompt.len() <= budget {
-        return None;
-    }
-    shrink_genome_landscape(prompt, task)
-}
-
-pub(crate) fn stage3_diag_message(diag: &Stage3Diag) -> Option<String> {
-    if !diag.is_integrate {
-        return None;
-    }
-    Some(format!(
-        "prompt budget tier integrate: landscape compressed (orig {} KB → {} KB)",
-        diag.orig_kb, diag.new_kb
-    ))
 }
 
 fn halve_dep_payloads(prompt: &mut String, task: &SwarmTask, effective_dep_count: usize) {
@@ -236,102 +213,6 @@ fn drop_dep_payloads_matching(prompt: &mut String, budget: usize, role_filter: &
         compact.push_str(&prompt[offset..]);
         *prompt = compact;
     }
-}
-
-const LANDSCAPE_HEADER_MARKER: &str = "## GENOME LANDSCAPE";
-
-fn shrink_genome_landscape(prompt: &mut String, task: &SwarmTask) -> Option<Stage3Diag> {
-    let header_start = prompt.find(LANDSCAPE_HEADER_MARKER)?;
-    let header_line_end = prompt[header_start..]
-        .find('\n')
-        .map(|i| header_start + i + 1)
-        .unwrap_or(prompt.len());
-    let block_end = find_next_top_level_section(prompt, header_line_end).unwrap_or(prompt.len());
-    let orig_block_len = block_end - header_start;
-    if orig_block_len == 0 {
-        return None;
-    }
-    let summary = summarize_genome_landscape(&prompt[header_start..block_end]);
-    if summary.len() >= orig_block_len {
-        return None;
-    }
-    let is_integrate = task
-        .role
-        .as_deref()
-        .and_then(normalize_role_label)
-        .as_deref()
-        == Some("integrate");
-    let diag = Stage3Diag {
-        orig_kb: orig_block_len / 1024,
-        new_kb: summary.len() / 1024,
-        is_integrate,
-    };
-    let mut new_prompt = String::with_capacity(prompt.len());
-    new_prompt.push_str(&prompt[..header_start]);
-    new_prompt.push_str(&summary);
-    new_prompt.push_str(&prompt[block_end..]);
-    *prompt = new_prompt;
-    Some(diag)
-}
-
-fn find_next_top_level_section(prompt: &str, after: usize) -> Option<usize> {
-    prompt[after..].find("\n## ").map(|rel| after + rel + 1)
-}
-
-fn summarize_genome_landscape(block: &str) -> String {
-    let header_end = block.find('\n').map(|i| i + 1).unwrap_or(block.len());
-    let mut out = String::with_capacity(256);
-    out.push_str(&block[..header_end]);
-    out.push_str(
-        "(landscape compressed under prompt budget — top-10 worst-tier files listed below; full landscape on disk under .nit/swarm/<mission>/landscape.txt)\n\n",
-    );
-    let rows = collect_landscape_rows(block);
-    if rows.is_empty() {
-        return out;
-    }
-    for (path, tier, consistency) in rows.iter().take(10) {
-        out.push_str(&format!(
-            "- {path}: tier {tier}, consistency {consistency}\n"
-        ));
-    }
-    out
-}
-
-fn collect_landscape_rows(block: &str) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    let mut lines = block.lines().peekable();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if !(trimmed.starts_with("---") && trimmed.ends_with("---")) {
-            continue;
-        }
-        let path = trimmed.trim_matches('-').trim().to_string();
-        if path.is_empty() {
-            continue;
-        }
-        let mut tier = String::from("?");
-        let mut consistency = String::from("?");
-        for _ in 0..4 {
-            let Some(next) = lines.peek() else { break };
-            let next_trimmed = next.trim();
-            if let Some(rest) = next_trimmed.strip_prefix("Tier:") {
-                let parts: Vec<&str> = rest.trim().splitn(2, ',').collect();
-                if let Some(first) = parts.first() {
-                    tier = first.trim().to_string();
-                }
-                for piece in rest.split(',').map(str::trim) {
-                    if let Some(rest) = piece.strip_prefix("consistency:") {
-                        consistency = rest.trim().to_string();
-                    }
-                }
-                let _ = lines.next();
-                break;
-            }
-            let _ = lines.next();
-        }
-        out.push((path, tier, consistency));
-    }
-    out
 }
 
 struct DepSection {

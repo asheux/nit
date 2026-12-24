@@ -946,7 +946,7 @@ pub(crate) fn handle_artifacts_popup_key(
                         claude,
                         Some(agent_id),
                         mission_id,
-                        prompt_text,
+                        prompt_text.into(),
                         true,
                     );
                 } else {
@@ -960,7 +960,7 @@ pub(crate) fn handle_artifacts_popup_key(
                         codex,
                         Some(agent_id),
                         mission_id,
-                        prompt_text,
+                        prompt_text.into(),
                         true,
                     );
                 }

@@ -1,10 +1,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::mpsc,
 };
-
-use nit_core::GenomeReport;
 
 use super::{normalize_role_label, read_workspace_gate_default, COMPUTATIONAL_RESEARCH_ROLE};
 
@@ -150,6 +147,8 @@ pub(crate) fn explicit_swarm_mission_kind_from_prompt(
 
 #[derive(Clone, Debug)]
 pub struct SwarmDispatch {
+    /// Taken from the finalized task, never inferred from prompt text or lane role.
+    pub read_only: bool,
     pub agent_id: String,
     pub mission_id: String,
     pub prompt: String,
@@ -174,6 +173,7 @@ pub(super) enum SwarmStage {
     Executing,
     Verifying,
     Synthesizing,
+    Proving,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +182,7 @@ pub(crate) enum GateBundle {
     Node,
     Python,
     Go,
+    /// Recognized for migration diagnostics only.
     Genome,
 }
 
@@ -261,8 +262,18 @@ impl GateBundle {
     /// shallower) so a stray ancestor `Cargo.toml` cannot impose Rust gates
     /// on an unrelated child project.
     pub(crate) fn detect(cwd: &Path) -> GateBundleSelection {
-        let config_default = read_workspace_gate_default(cwd);
-        if let Ok(Some(default)) = config_default.as_ref() {
+        let config_default = super::config::gate_config(cwd)
+            .and_then(|config| read_workspace_gate_default(config.as_ref()));
+        let mut detected =
+            Self::detect_with_default(cwd, config_default.as_ref().ok().and_then(|d| d.as_deref()));
+        if let Err(error) = config_default {
+            detected.source = format!("config-error:{error}|{}", detected.source);
+        }
+        detected
+    }
+
+    pub(super) fn detect_with_default(cwd: &Path, default: Option<&str>) -> GateBundleSelection {
+        if let Some(default) = default {
             if default.eq_ignore_ascii_case("none") {
                 return GateBundleSelection {
                     bundle: None,
@@ -317,21 +328,16 @@ impl GateBundle {
             cursor = path.parent();
         }
 
-        let parse_error = config_default
-            .err()
-            .map(|err| format!("config-error:{err}"));
         if let Some((bundle, marker)) = detected {
             return GateBundleSelection {
                 bundle: Some(bundle.clone()),
-                source: parse_error
-                    .map(|prefix| format!("{prefix}|auto:{}({marker})", bundle.label()))
-                    .unwrap_or_else(|| format!("auto:{}({marker})", bundle.label())),
+                source: format!("auto:{}({marker})", bundle.label()),
             };
         }
 
         GateBundleSelection {
             bundle: None,
-            source: parse_error.unwrap_or_else(|| "auto:none".into()),
+            source: "auto:none".into(),
         }
     }
 
@@ -422,11 +428,7 @@ impl GateBundle {
                     scoped_command: None,
                 },
             ],
-            GateBundle::Genome => vec![Gate {
-                name: "genome-quality".into(),
-                command: "(evaluated locally by nit)".into(),
-                scoped_command: None,
-            }],
+            GateBundle::Genome => Vec::new(),
         }
     }
 }
@@ -455,20 +457,21 @@ pub struct GateReportGate {
 }
 
 impl GateReportGate {
-    pub(super) fn ui_status(&self) -> &'static str {
+    pub(crate) fn ui_status(&self) -> &'static str {
         if let Some(status) = self.status.as_deref() {
             if status.eq_ignore_ascii_case("pass")
                 || status.eq_ignore_ascii_case("ok")
                 || status.eq_ignore_ascii_case("success")
             {
-                return "PASS";
+                return if self.ok { "PASS" } else { "ERROR" };
             }
             if status.eq_ignore_ascii_case("skip") || status.eq_ignore_ascii_case("skipped") {
-                return "SKIP";
+                return if self.ok { "ERROR" } else { "SKIP" };
             }
             if status.eq_ignore_ascii_case("fail") || status.eq_ignore_ascii_case("failed") {
-                return "FAIL";
+                return if self.ok { "ERROR" } else { "FAIL" };
             }
+            return "ERROR";
         }
         if self.ok {
             "PASS"
@@ -630,7 +633,7 @@ pub struct SwarmTaskDashboardRow {
     pub output_present: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct SwarmGateDashboardRow {
     pub name: String,
     pub command: String,
@@ -674,6 +677,7 @@ pub struct SwarmTaskPersistenceView {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SwarmPersistenceView {
+    pub proof: Option<SwarmGateDashboardRow>,
     pub workspace: std::path::PathBuf,
     pub mission_id: String,
     pub template: String,
@@ -686,6 +690,37 @@ pub struct SwarmPersistenceView {
     pub report_agent_id: Option<String>,
     pub report_output: Option<String>,
     pub tasks: Vec<SwarmTaskPersistenceView>,
+}
+
+impl SwarmPersistenceView {
+    pub(crate) fn has_verification(&self) -> bool {
+        self.proof.is_some()
+            || self.gate_bundle.is_some()
+            || self.gate_output.is_some()
+            || self.gate_report.is_some()
+    }
+
+    pub(crate) fn verify_status(&self) -> &'static str {
+        let command_status = match self.gate_report.as_ref() {
+            Some(report) if report.overall_ok => "PASS",
+            Some(_) => "FAIL",
+            None if self.gate_output.is_some() => "ERROR",
+            None if self.gate_bundle.is_some() => "PENDING",
+            None => "--",
+        };
+        if matches!(command_status, "FAIL" | "ERROR") {
+            return command_status;
+        }
+        match self.proof.as_ref().map(|proof| proof.status.as_str()) {
+            None => command_status,
+            Some("PASS") if command_status == "PENDING" => "PENDING",
+            Some("PASS") => "PASS",
+            Some("FAIL") => "FAIL",
+            Some("ERROR") => "ERROR",
+            Some("SKIP") => "SKIP",
+            _ => "PENDING",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -790,21 +825,6 @@ pub(super) struct FilePreState {
     pub(super) line_count: usize,
 }
 
-// `label` is the display string ("rust-ci", "custom", ...) used in system
-// messages; the actual gate list is read from the `SwarmRun`.
-pub(super) struct GenomeGatePending {
-    pub(super) rx: mpsc::Receiver<String>,
-    pub(super) label: String,
-    pub(super) verifier: String,
-}
-
-// Empty prompt = worker had nothing to evaluate; reviewer is silently
-// skipped in that case.
-pub(super) struct GenomeReviewPending {
-    pub(super) rx: mpsc::Receiver<String>,
-    pub(super) reviewer_id: String,
-}
-
 /// Captured the moment a completed run is re-activated for a follow-up so
 /// the new planner prompt can splice the prior synthesis, artifacts, gate
 /// report, and scope verbatim without consulting state that the wipe
@@ -877,6 +897,7 @@ pub(super) struct FollowupMessage {
 }
 
 pub(super) struct SwarmRun {
+    pub(super) launch: super::SwarmLaunch,
     pub(super) mission_id: String,
     pub(super) root_prompt: String,
     pub(super) template: SwarmTemplate,
@@ -903,20 +924,12 @@ pub(super) struct SwarmRun {
     pub(super) synthesis_prompt: Option<String>,
     pub(super) gate_output: Option<String>,
     pub(super) gate_report: Option<GateReport>,
-    pub(super) genome_gate_results: Option<String>,
-    pub(super) genome_gate_pending: Option<GenomeGatePending>,
-    pub(super) genome_review_pending: Option<GenomeReviewPending>,
     pub(super) report_status: Option<String>,
     pub(super) report_output: Option<String>,
     /// Files in the scope referenced by the operator prompt. Populated at
     /// run creation; injected into integrate task prompts so agents cannot
     /// skip files.
     pub(super) scope_files: Vec<String>,
-    /// Genome reports frozen at swarm start; the "before" side of the final
-    /// review. Per-turn `state.genome_baselines` is unsuitable here — it
-    /// gets cleared between agent turns and re-captured from post-edit
-    /// state on the next `TurnStarted`, making every review show `+0.00`.
-    pub(super) initial_genome_baselines: HashMap<PathBuf, GenomeReport>,
     /// Bumped per gate-FAIL retry; capped by `settings.swarm.gate_retry_limit`
     /// (default 3). Each increment dispatches a fix task to the integrator
     /// and re-enters `Verifying`.
@@ -960,4 +973,15 @@ pub(super) struct SwarmRun {
     /// for the same active mission gets no prelude — intentional, one
     /// follow-up = one prelude attempt.
     pub(super) prior_followup_snapshot: Option<FollowupContext>,
+}
+
+impl SwarmRun {
+    /// A diagnostic cannot grant write access to a read-only lane.
+    pub(super) fn retry_writer(&self) -> Option<String> {
+        let id = self.integrator_agent_id.as_ref()?;
+        self.tasks
+            .iter()
+            .any(|task| task.writes && &task.agent_id == id)
+            .then(|| id.clone())
+    }
 }

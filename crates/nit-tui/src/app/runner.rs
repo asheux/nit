@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
 use crossterm::event::{self, Event, KeyEventKind, KeyboardEnhancementFlags};
-use nit_core::{actions::Action, AgentBusEvent, AppKind, AppState, Mode, PaneId};
+use nit_core::{actions::Action, AgentBusEvent, AppState, Mode, PaneId};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -15,7 +15,6 @@ use crate::codex_runner::{CodexRunner, CodexRunnerConfig, CodexRuntimeMode};
 use crate::file_tree;
 use crate::file_tree_runner::{FileTreeEvent, FileTreeRunner};
 use crate::file_watcher::FileWatcher;
-use crate::games_petri_dish::GamesPetriDishRuntime;
 use crate::petri_dish::PetriDishRuntime;
 use crate::seed_runtime::SeedRuntime;
 use crate::swarm::SwarmRuntime;
@@ -37,8 +36,6 @@ pub(crate) const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 pub(super) const JOB_TICK: Duration = Duration::from_millis(120);
 
-pub(super) const BUSY_PULSE_INTERVAL: Duration = Duration::from_millis(550);
-
 pub(super) const CHORD_TIMEOUT: Duration = Duration::from_millis(300);
 
 pub(super) const INSPECTOR_JUMP_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -46,12 +43,32 @@ pub(super) const INSPECTOR_JUMP_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(super) const INITIAL_SIZE_SETTLE: Duration = Duration::from_millis(80);
 
 pub fn run(
+    state: AppState,
+    theme: Theme,
+    log_rx: Receiver<String>,
+    codex_runtime: CodexRuntimeMode,
+    codex_config: CodexRunnerConfig,
+    claude_config: ClaudeRunnerConfig,
+) -> io::Result<()> {
+    run_with_proof(
+        state,
+        theme,
+        log_rx,
+        codex_runtime,
+        codex_config,
+        claude_config,
+        None,
+    )
+}
+
+pub fn run_with_proof(
     mut state: AppState,
     theme: Theme,
     log_rx: Receiver<String>,
     codex_runtime: CodexRuntimeMode,
     codex_config: CodexRunnerConfig,
     claude_config: ClaudeRunnerConfig,
+    proof: Option<nit_verify::Plan>,
 ) -> io::Result<()> {
     let (guard, mut stdout) = TerminalGuard::activate()?;
     install_terminal_panic_hook(guard.weak_state());
@@ -112,6 +129,7 @@ pub fn run(
         codex_runtime,
         codex_config,
         claude_config,
+        proof,
     );
 
     terminal.show_cursor()?;
@@ -145,6 +163,7 @@ pub(super) fn run_loop(
     codex_runtime: CodexRuntimeMode,
     codex_config: CodexRunnerConfig,
     claude_config: ClaudeRunnerConfig,
+    proof: Option<nit_verify::Plan>,
 ) -> io::Result<()> {
     restore_followup_drafts(state);
     let popup_theme = theme.for_popup();
@@ -166,7 +185,6 @@ pub(super) fn run_loop(
     let mut last_job = Instant::now();
     let mut last_metabolism = Instant::now();
     let mut last_vitals_sample = Instant::now();
-    let mut last_busy_pulse = Instant::now();
     let app_start = Instant::now();
     let mut last_resize_event: Option<(Duration, u16, u16)> = None;
     let mut needs_redraw = true;
@@ -259,7 +277,7 @@ pub(super) fn run_loop(
     // Keep the MCP listener alive for the lifetime of the run loop.
     #[cfg(unix)]
     let _mcp_backchannel_keepalive = mcp_backchannel;
-    let mut swarm = SwarmRuntime::default();
+    let mut swarm = SwarmRuntime::with_proof(proof);
     let mut shadow = crate::shadow::ShadowRuntime::default();
     // Multiway best-first search (NIT_MULTIWAY): the flag is resolved once here
     // so a mid-session env change can't flip behaviour. The chat submit only
@@ -283,20 +301,12 @@ pub(super) fn run_loop(
     // so the popup title bar follows `cd` instead of staying pinned to the
     // spawn dir.
     let mut popup_cwd_probe = crate::shell_cwd::ShellCwdProbe::new();
-    let (mut seed_runtime, mut gol_petri, mut games_petri, mut games_config_preview) =
-        spawn_app_runtimes(state);
+    let (mut seed_runtime, mut gol_petri) = spawn_app_runtimes(state);
     let mut vitals = VitalsState::default();
     let mut last_gol_generation = state.visualizer.generation;
     let mut last_gol_running = state.visualizer.running;
     let mut last_gol_paused = state.visualizer.paused;
-    let mut last_games_status = state.games.status;
-    let mut last_games_running = state.games.running;
-    let mut last_games_paused = state.games.paused;
     let mut last_status_text = state.status.clone();
-    let mut last_games_activity_epoch = games_petri
-        .as_ref()
-        .map(|petri| petri.activity_epoch())
-        .unwrap_or(0);
     let mut last_agent_event_epoch = state.agents.event_epoch;
     let initial_size = settle_initial_terminal_size(terminal, INITIAL_SIZE_SETTLE)?;
     let mut last_screen_size = Some((initial_size.width, initial_size.height));
@@ -311,10 +321,6 @@ pub(super) fn run_loop(
     );
     loop {
         fuzzy_runtime.tick_open(state);
-        if let Some(runtime) = games_config_preview.as_mut() {
-            runtime.request_for_editor(state);
-            runtime.poll(state);
-        }
         if let Some(deferred) = input_state.take_deferred() {
             if let Some(action) = map_key_to_action(deferred, state, &mut input_state) {
                 prepare_clipboard_paste(state, &mut clipboard, &action);
@@ -405,17 +411,6 @@ pub(super) fn run_loop(
                         && key.code == crossterm::event::KeyCode::F(6)
                         && key.modifiers.is_empty();
                     if is_job_pause_key(&key) && !station_tab_switch {
-                        if state.app_kind == AppKind::Games
-                            && state.command_line.is_none()
-                            && state.prompt.is_none()
-                        {
-                            if let Some(petri) = games_petri.as_mut() {
-                                if petri.is_visible() && petri.handle_key(&key, state) {
-                                    needs_redraw = true;
-                                    continue;
-                                }
-                            }
-                        }
                         let outcome =
                             apply_action_with_syntax(state, syntax, Action::ToggleJobPause);
                         if outcome.should_exit {
@@ -423,20 +418,6 @@ pub(super) fn run_loop(
                         }
                         needs_redraw = needs_redraw || outcome.state_changed;
                         continue;
-                    }
-                    if state.app_kind == AppKind::Games
-                        && state.command_line.is_none()
-                        && state.prompt.is_none()
-                        && !state.show_help
-                        && !games_modal_popup_open(state)
-                        && is_games_petri_control_key(&key)
-                    {
-                        if let Some(petri) = games_petri.as_mut() {
-                            if petri.is_visible() && petri.handle_key(&key, state) {
-                                needs_redraw = true;
-                                continue;
-                            }
-                        }
                     }
                     if !state.fuzzy_search.open
                         && state.command_line.is_none()
@@ -563,85 +544,15 @@ pub(super) fn run_loop(
                         needs_redraw = true;
                         continue;
                     }
-                    if state.games.analysis.open {
-                        let screen = terminal.size().unwrap_or_default();
-                        if handle_analysis_popup_key(&key, state, screen, theme) {
-                            clamp_modal_scroll_offsets(state, screen, theme);
-                            needs_redraw = true;
-                            continue;
-                        }
-                    }
-                    if state.app_kind == AppKind::Games && state.games.run_browser.open {
-                        let screen = terminal.size().unwrap_or_default();
-                        if handle_run_browser_key(&key, state, screen) {
-                            clamp_modal_scroll_offsets(state, screen, theme);
-                            needs_redraw = true;
-                            continue;
-                        }
-                    }
-                    if state.app_kind == AppKind::Games && state.games.replay.open {
-                        let screen = terminal.size().unwrap_or_default();
-                        if handle_replay_popup_key(&key, state, screen, theme) {
-                            clamp_modal_scroll_offsets(state, screen, theme);
-                            needs_redraw = true;
-                            continue;
-                        }
-                    }
-                    if state.app_kind == AppKind::Games && state.games.strategy_inspect.open {
-                        let screen = terminal.size().unwrap_or_default();
-                        if handle_strategy_popup_key(&key, state, screen) {
-                            clamp_modal_scroll_offsets(state, screen, theme);
-                            needs_redraw = true;
-                            continue;
-                        }
-                    }
-                    if state.app_kind == AppKind::Games && state.games.tm_sim.open {
-                        let screen = terminal.size().unwrap_or_default();
-                        if handle_tm_sim_popup_key(&key, state, screen, theme) {
-                            clamp_modal_scroll_offsets(state, screen, theme);
-                            needs_redraw = true;
-                            continue;
-                        }
-                    }
-                    if state.app_kind == AppKind::Games && state.games.ca_sim.open {
-                        let screen = terminal.size().unwrap_or_default();
-                        if handle_ca_sim_popup_key(&key, state, screen, theme) {
-                            clamp_modal_scroll_offsets(state, screen, theme);
-                            needs_redraw = true;
-                            continue;
-                        }
-                    }
-                    if state.app_kind == AppKind::Games && state.games.match_history.open {
-                        let screen = terminal.size().unwrap_or_default();
-                        if handle_match_history_popup_key(&key, state, screen) {
-                            clamp_modal_scroll_offsets(state, screen, theme);
-                            needs_redraw = true;
-                            continue;
-                        }
-                    }
-                    let petri_visible = match state.app_kind {
-                        AppKind::Gol => gol_petri.as_ref().map(|p| p.is_visible()).unwrap_or(false),
-                        AppKind::Games => games_petri
-                            .as_ref()
-                            .map(|p| p.is_visible())
-                            .unwrap_or(false),
-                    };
+                    let petri_visible = gol_petri.as_ref().is_some_and(|p| p.is_visible());
                     if petri_visible && state.command_line.is_none() && state.prompt.is_none() {
                         let screen = terminal.size().unwrap_or_default();
-                        let handled = match state.app_kind {
-                            AppKind::Gol => {
-                                if let (Some(petri), Some(seed_runtime)) =
-                                    (gol_petri.as_mut(), seed_runtime.as_mut())
-                                {
-                                    petri.handle_key(&key, state, seed_runtime, screen)
-                                } else {
-                                    false
-                                }
-                            }
-                            AppKind::Games => games_petri
-                                .as_mut()
-                                .map(|petri| petri.handle_key(&key, state))
-                                .unwrap_or(false),
+                        let handled = if let (Some(petri), Some(seed_runtime)) =
+                            (gol_petri.as_mut(), seed_runtime.as_mut())
+                        {
+                            petri.handle_key(&key, state, seed_runtime, screen)
+                        } else {
+                            false
                         };
                         if handled {
                             needs_redraw = true;
@@ -772,7 +683,7 @@ pub(super) fn run_loop(
                             let _ = session.paste(&text);
                         }
                         needs_redraw = true;
-                    } else if change_followup::focused(state) && !games_modal_popup_open(state) {
+                    } else if change_followup::focused(state) {
                         if !text.is_empty() {
                             change_followup::draft(state, &swarm, Some(&text));
                         }
@@ -1171,7 +1082,7 @@ pub(super) fn run_loop(
             {
                 reset_ui_selection(state, &mut input_state);
             }
-        } else if state.app_kind == AppKind::Gol && seed_runtime.is_none() {
+        } else if seed_runtime.is_none() {
             seed_runtime = Some(SeedRuntime::new(state));
             gol_petri = Some(PetriDishRuntime::new(state));
         }
@@ -1181,17 +1092,8 @@ pub(super) fn run_loop(
                     seed_runtime.tick(state);
                 }
             }
-            match state.app_kind {
-                AppKind::Gol => {
-                    if let Some(petri) = gol_petri.as_mut() {
-                        petri.tick(state);
-                    }
-                }
-                AppKind::Games => {
-                    if let Some(petri) = games_petri.as_mut() {
-                        petri.tick(state);
-                    }
-                }
+            if let Some(petri) = gol_petri.as_mut() {
+                petri.tick(state);
             }
         }));
         if let Err(err) = tick_result {
@@ -1199,18 +1101,9 @@ pub(super) fn run_loop(
             let now = Instant::now();
             vitals.record_diag_event(now, DiagSeverity::Error);
             vitals.mark_fatal(now);
-            match state.app_kind {
-                AppKind::Gol => {
-                    state.visualizer.paused = true;
-                    state.visualizer.paused_by_attractor = false;
-                    state.status = Some("Petri dish paused (error)".into());
-                }
-                AppKind::Games => {
-                    state.games.paused = true;
-                    state.games.status = nit_core::GamesStatus::Error;
-                    state.status = Some("Games tournament paused (error)".into());
-                }
-            }
+            state.visualizer.paused = true;
+            state.visualizer.paused_by_attractor = false;
+            state.status = Some("Petri dish paused (error)".into());
         }
         let now = Instant::now();
         if state.status != last_status_text {
@@ -1222,52 +1115,16 @@ pub(super) fn run_loop(
             }
             last_status_text = state.status.clone();
         }
-        match state.app_kind {
-            AppKind::Gol => {
-                if state.visualizer.generation != last_gol_generation {
-                    last_gol_generation = state.visualizer.generation;
-                    vitals.record_job_event(now);
-                }
-                if state.visualizer.running != last_gol_running
-                    || state.visualizer.paused != last_gol_paused
-                {
-                    last_gol_running = state.visualizer.running;
-                    last_gol_paused = state.visualizer.paused;
-                    vitals.record_job_event(now);
-                }
-            }
-            AppKind::Games => {
-                if let Some(petri) = games_petri.as_ref() {
-                    let epoch = petri.activity_epoch();
-                    if epoch != last_games_activity_epoch {
-                        let pulses = epoch.saturating_sub(last_games_activity_epoch).min(8);
-                        for _ in 0..pulses {
-                            vitals.record_job_event(now);
-                        }
-                        last_games_activity_epoch = epoch;
-                    }
-                }
-                if state.games.status != last_games_status
-                    || state.games.running != last_games_running
-                    || state.games.paused != last_games_paused
-                {
-                    last_games_status = state.games.status;
-                    last_games_running = state.games.running;
-                    last_games_paused = state.games.paused;
-                    vitals.record_job_event(now);
-                }
-            }
+        if state.visualizer.generation != last_gol_generation {
+            last_gol_generation = state.visualizer.generation;
+            vitals.record_job_event(now);
         }
-        let busy = is_background_work_active(state);
-        if busy {
-            if !is_lab_job_running(state)
-                && now.saturating_duration_since(last_busy_pulse) >= BUSY_PULSE_INTERVAL
-            {
-                vitals.record_job_event(now);
-                last_busy_pulse = now;
-            }
-        } else {
-            last_busy_pulse = now;
+        if state.visualizer.running != last_gol_running
+            || state.visualizer.paused != last_gol_paused
+        {
+            last_gol_running = state.visualizer.running;
+            last_gol_paused = state.visualizer.paused;
+            vitals.record_job_event(now);
         }
         if let Some(message) = state.agents.pending_legacy_notes_alert.take() {
             state.agents.alerts.push(AgentAlert {
@@ -1297,6 +1154,20 @@ pub(super) fn run_loop(
             }
             last_agent_event_epoch = state.agents.event_epoch;
         }
+        for (mid, retry) in swarm.poll_proofs(state) {
+            mark_mission_provenance_dirty(state, &mid);
+            needs_redraw = true;
+            if let Some(dispatch) = retry {
+                dispatch_swarm_prompt(
+                    state,
+                    &mut vitals,
+                    Some(&codex_runner),
+                    Some(&claude_runner),
+                    dispatch,
+                );
+            }
+        }
+
         if flush_agent_run_provenance(state, &swarm).is_err() {
             let now = Instant::now();
             vitals.record_diag_event(now, DiagSeverity::Warn);
@@ -1367,14 +1238,7 @@ pub(super) fn run_loop(
             // that changed on disk and route every event through the
             // workspace-scan runtime for genome cache invalidation.
             drain_file_watcher(state, syntax, &file_watcher, &mut workspace_scan);
-            drain_genome_results(
-                state,
-                &genome_worker,
-                &mut workspace_scan,
-                &mut vitals,
-                &codex_runner,
-                &claude_runner,
-            );
+            drain_genome_results(state, &genome_worker, &mut workspace_scan);
             super::compile_gate::drain_compile_results(
                 state,
                 &compile_gate,
@@ -1436,39 +1300,6 @@ pub(super) fn run_loop(
             // Auto-compute genome report for the active editor buffer if missing.
             maybe_compute_genome_report(state, &genome_worker);
 
-            // Poll background genome gate evaluations — dispatches the
-            // verifier agent once results arrive (never blocks).
-            for mut dispatch in swarm.poll_genome_gates(state) {
-                augment_dispatch_prompt_with_landscape(state, &swarm, &mut dispatch);
-                apply_swarm_task_role(state, &dispatch);
-                dispatch_agent_prompt(
-                    state,
-                    &mut vitals,
-                    Some(&codex_runner),
-                    Some(&claude_runner),
-                    dispatch.agent_id,
-                    Some(dispatch.mission_id),
-                    dispatch.prompt,
-                );
-            }
-
-            // Poll background genome review prompt builds — dispatches the
-            // genome reviewer agent once the per-file genome reports finish
-            // computing (never blocks the main loop on the GoL sim).
-            for mut dispatch in swarm.poll_genome_reviews(state) {
-                augment_dispatch_prompt_with_landscape(state, &swarm, &mut dispatch);
-                apply_swarm_task_role(state, &dispatch);
-                dispatch_agent_prompt(
-                    state,
-                    &mut vitals,
-                    Some(&codex_runner),
-                    Some(&claude_runner),
-                    dispatch.agent_id,
-                    Some(dispatch.mission_id),
-                    dispatch.prompt,
-                );
-            }
-
             let popup_live_cwd = if state.terminal_popup.visible {
                 terminal_popup_session
                     .as_ref()
@@ -1489,7 +1320,6 @@ pub(super) fn run_loop(
                 &system_stats,
                 &mut seed_runtime,
                 &mut gol_petri,
-                &mut games_petri,
                 fuzzy_runtime.preview_model.as_ref(),
                 &mut fuzzy_runtime.preview_scroll_delta,
                 terminal_pane.as_ref(),
@@ -1513,9 +1343,6 @@ pub(super) fn run_loop(
     // The popup shell persists across hide; quitting nit kills it here.
     if let Some(mut session) = terminal_popup_session.take() {
         session.shutdown();
-    }
-    if let Some(runtime) = games_config_preview.as_mut() {
-        runtime.shutdown();
     }
     Ok(())
 }
@@ -1711,29 +1538,14 @@ pub(super) fn settle_initial_terminal_size(
     Ok(size)
 }
 
-fn spawn_app_runtimes(
-    state: &mut AppState,
-) -> (
-    Option<SeedRuntime>,
-    Option<PetriDishRuntime>,
-    Option<GamesPetriDishRuntime>,
-    Option<GamesConfigPreviewRuntime>,
-) {
-    match state.app_kind {
-        AppKind::Gol if state.change_review_active() => (None, None, None, None),
-        AppKind::Gol => (
-            Some(SeedRuntime::new(state)),
-            Some(PetriDishRuntime::new(state)),
-            None,
-            None,
-        ),
-        AppKind::Games => (
-            None,
-            None,
-            Some(GamesPetriDishRuntime::new(state)),
-            Some(GamesConfigPreviewRuntime::spawn()),
-        ),
+fn spawn_app_runtimes(state: &mut AppState) -> (Option<SeedRuntime>, Option<PetriDishRuntime>) {
+    if state.change_review_active() {
+        return (None, None);
     }
+    (
+        Some(SeedRuntime::new(state)),
+        Some(PetriDishRuntime::new(state)),
+    )
 }
 
 /// Per-tick multiway lifecycle: start a pending `@multiway` search, surface its
@@ -1932,11 +1744,7 @@ fn multiway_status_line(event: &crate::multiway::MultiwayEvent) -> String {
             nodes,
             turns,
             frontier,
-            best_score,
-            best_tier,
-        } => format!(
-            "multiway: {nodes} nodes · {turns} turns · frontier {frontier} · best {best_score:.3} ({best_tier:?})"
-        ),
+        } => format!("multiway: {nodes} nodes · {turns} turns · frontier {frontier}"),
         // No node survived its gates (`best` is None): surface the NIT_MULTIWAY_GATES
         // steer instead of the empty-handed node/turn summary.
         crate::multiway::MultiwayEvent::Done(outcome) => {

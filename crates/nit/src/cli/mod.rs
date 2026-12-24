@@ -4,16 +4,9 @@ use clap::{Args, Parser, Subcommand};
 
 mod agents;
 mod codex;
-mod games;
-mod labs;
 
 pub(crate) use agents::AgentsArg;
 pub(crate) use codex::{CodexApprovalPolicyArg, CodexRuntimeArg, CodexSandboxArg};
-pub(crate) use games::{
-    EnumerateCommand, GamesCommand, GraphArgs, InspectArgs, OutputFormat, RunArgs, SweepArgs,
-};
-pub(crate) use labs::LabArg;
-
 #[derive(Parser, Debug)]
 #[command(
     name = "nit",
@@ -25,9 +18,9 @@ pub(crate) struct Cli {
     /// File or directory to open
     pub path: Option<PathBuf>,
 
-    /// Start in the specified lab (gol or games)
-    #[arg(long, value_enum)]
-    pub lab: Option<LabArg>,
+    /// Legacy alias for the source visualizer
+    #[arg(long, value_parser = ["gol"], hide = true)]
+    pub lab: Option<String>,
 
     /// Agent station backend selection (defaults to all available backends)
     #[arg(long, value_enum)]
@@ -61,28 +54,36 @@ pub(crate) struct Cli {
     )]
     pub codex_max_parallel_turns: u8,
 
+    /// Require a local C/C++ or Rust proof harness before a single-pane swarm can finish
+    #[arg(long, requires = "proof_source", value_name = "HARNESS")]
+    pub require_proof: Option<PathBuf>,
+
+    /// Implementation file for the swarm proof, repeat for each source
+    #[arg(long, requires = "require_proof", value_name = "FILE")]
+    pub proof_source: Vec<PathBuf>,
+
+    /// Unwind bound for the swarm proof (default 16)
+    #[arg(long, requires = "require_proof")]
+    pub proof_unwind: Option<u32>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
 
 #[derive(Subcommand, Debug)]
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum Command {
+    /// Check a trusted proof harness with CBMC or Kani without starting the editor
+    Verify(crate::verify::Verify),
+    /// Prioritize functions for review in the working tree or named files
+    Quality(crate::quality::Quality),
     /// List saved swarm follow-ups in this workspace, or read one by receipt ID
     Followups { id: Option<String> },
     /// Browse built-in NitSkills or read one by name
     Skills { name: Option<String> },
-    /// Open the GoL visualizer
+    /// Visualize source code as a cellular automaton
     Gol {
         /// File or directory to open
         path: Option<PathBuf>,
-    },
-    /// Games mode (games between programs)
-    Games {
-        /// File or directory to open
-        path: Option<PathBuf>,
-        #[command(subcommand)]
-        command: Option<GamesCommand>,
     },
     /// Multipane mode: a grid of independent chat panes, one cwd each.
     Multipane(MultipaneArgs),
@@ -118,43 +119,23 @@ pub(crate) struct MultipaneArgs {
     pub terminal_commands: Vec<String>,
 }
 
-// Fuse `--lab <value>` into `--lab=<value>` so clap's subcommand_precedence_over_arg
-// doesn't swallow the lab value as a subcommand when it matches a known name.
-pub(crate) fn normalize_lab_args<I>(argv: I) -> Vec<String>
-where
-    I: IntoIterator<Item = String>,
-{
-    let mut input = argv.into_iter();
-    let mut output: Vec<String> = Vec::new();
-    if let Some(binary_name) = input.next() {
-        output.push(binary_name);
+// Keep the legacy spelling without reserving any more positional paths.
+// Clap otherwise interprets the value in `--lab gol` as a subcommand.
+pub(crate) fn normalize_lab_args(argv: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut args = argv.into_iter().peekable();
+    let mut normalized = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            normalized.push(arg);
+            normalized.extend(args);
+            break;
+        }
+        if arg == "--lab" && args.peek().is_some_and(|v| v == "gol") {
+            args.next();
+            normalized.push("--lab=gol".into());
+        } else {
+            normalized.push(arg);
+        }
     }
-    while let Some(flag) = input.next() {
-        emit_normalized(&mut output, flag, &mut input);
-    }
-    output
-}
-
-fn emit_normalized<I>(out: &mut Vec<String>, flag: String, rest: &mut I)
-where
-    I: Iterator<Item = String>,
-{
-    if flag != "--lab" {
-        out.push(flag);
-        return;
-    }
-    let Some(operand) = rest.next() else {
-        out.push(flag);
-        return;
-    };
-    if is_lab_name(&operand) {
-        out.push(format!("--lab={operand}"));
-        return;
-    }
-    out.push(flag);
-    out.push(operand);
-}
-
-fn is_lab_name(value: &str) -> bool {
-    value.eq_ignore_ascii_case("gol") || value.eq_ignore_ascii_case("games")
+    normalized
 }

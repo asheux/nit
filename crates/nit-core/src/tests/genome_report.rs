@@ -131,6 +131,66 @@ fn genome_report_empty_file() {
 }
 
 #[test]
+fn small_file_parsimony_never_raises_the_preset() {
+    let path = Path::new("small.rs");
+    let plain = compute_genome_report_fast("fn f() {}", path);
+    let padded = compute_genome_report_fast("// note\n// note\nfn f() {}", path);
+    assert!(padded.parsimony.bloat_detected);
+    assert_eq!(padded.parsimony.duplicate_comment_lines, 1);
+    assert_eq!(padded.tier, plain.tier);
+    assert_eq!(padded.tier, GenomeTier::Spaceship);
+    assert!(!padded.has_measurements());
+    assert_eq!(padded.quality_level(), "Unmeasured");
+    assert!(padded
+        .recommendations
+        .iter()
+        .any(|r| r.metric == "duplicate_comments"));
+    assert!(!padded
+        .recommendations
+        .iter()
+        .any(|r| r.metric == "comment_padding"));
+}
+
+#[test]
+fn cached_small_file_reports_cannot_imply_measurements_or_deltas() {
+    let path = Path::new("small.rs");
+    let mut old = compute_genome_report_fast("// note\n// note\nfn f() {}", path);
+    old.tier = GenomeTier::Methuselah;
+    old.cross_encoder_consistency = 1.0;
+    old.recommendations[0].message = "Tier capped at IV. Small file auto-pass.".into();
+    let json = serde_json::to_string(&old).unwrap();
+    let cached: GenomeReport = serde_json::from_str(&json).unwrap();
+    assert!(!cached.has_measurements());
+    assert_eq!(cached.quality_level(), "Unmeasured");
+    let formatted = format_genome_report(&cached);
+    assert!(formatted.contains("Simulation skipped"));
+    assert!(formatted.contains("duplicate comment lines: 1"));
+    for stale in [
+        "Excellent",
+        "1.00",
+        "grid 0x0",
+        "Encoder scores",
+        "Tier capped",
+        "auto-pass",
+    ] {
+        assert!(!formatted.contains(stale), "{formatted}");
+    }
+    let measured = compute_genome_report_fast(WELL_STRUCTURED_RUST, path);
+    assert!(measured.has_measurements());
+    for (before, after) in [
+        (&cached, &measured),
+        (&measured, &cached),
+        (&cached, &cached),
+    ] {
+        let diff = compute_genome_diff(before, after);
+        assert!(diff.encoder_diffs.is_empty());
+        let formatted = format_genome_diff(&diff);
+        assert!(formatted.contains("No comparable simulation measurements"));
+        assert!(!formatted.contains("1.00"));
+    }
+}
+
+#[test]
 fn genome_tier_ordering() {
     assert!(GenomeTier::StillLife < GenomeTier::Oscillator);
     assert!(GenomeTier::Oscillator < GenomeTier::Spaceship);
@@ -142,6 +202,7 @@ fn genome_tier_ordering() {
 fn genome_diff_detects_improvement() {
     let path = Path::new("test.rs");
     let before = GenomeReport {
+        source_only: false,
         file_path: path.to_path_buf(),
         encoder_scores: vec![EncoderScore {
             encoder: SeedEncoderId::TokenSpectrum,
@@ -161,6 +222,7 @@ fn genome_diff_detects_improvement() {
         function_scores: Vec::new(),
     };
     let after = GenomeReport {
+        source_only: false,
         file_path: path.to_path_buf(),
         encoder_scores: vec![EncoderScore {
             encoder: SeedEncoderId::TokenSpectrum,
@@ -196,6 +258,7 @@ fn genome_diff_detects_improvement() {
 fn genome_diff_detects_regression() {
     let path = Path::new("test.rs");
     let before = GenomeReport {
+        source_only: false,
         file_path: path.to_path_buf(),
         encoder_scores: vec![EncoderScore {
             encoder: SeedEncoderId::AstStructure,
@@ -215,6 +278,7 @@ fn genome_diff_detects_regression() {
         function_scores: Vec::new(),
     };
     let after = GenomeReport {
+        source_only: false,
         file_path: path.to_path_buf(),
         encoder_scores: vec![EncoderScore {
             encoder: SeedEncoderId::AstStructure,
@@ -765,6 +829,41 @@ fn parsimony_comment_padding_small_file_no_flag() {
         !report.parsimony.bloat_detected,
         "Small file with high comment ratio should not trigger bloat",
     );
+    assert!(!report
+        .recommendations
+        .iter()
+        .any(|r| r.metric == "comment_padding"));
+}
+
+#[test]
+fn comment_warnings_follow_the_nonblank_line_floor_and_ratio_boundary() {
+    let path = Path::new("threshold.rs");
+    for (lines, comments, severity) in [
+        (39, 15, None),
+        (40, 14, Some(RecommendationSeverity::Info)),
+        (40, 15, Some(RecommendationSeverity::Warning)),
+    ] {
+        let mut source = String::new();
+        for i in 0..comments {
+            source.push_str(&format!("// note {i}\n\n"));
+        }
+        for i in comments..lines {
+            source.push_str(&format!("const X{i}: i32 = {i};\n"));
+        }
+        let report = compute_genome_report_fast(&source, path);
+        let hint = report
+            .recommendations
+            .iter()
+            .find(|r| r.metric == "comment_padding");
+        assert_eq!(hint.map(|r| r.severity), severity);
+        assert_eq!(
+            report.parsimony.bloat_detected,
+            severity == Some(RecommendationSeverity::Warning)
+        );
+        if let Some(rec) = hint {
+            assert!(rec.message.contains("35%"), "{}", rec.message);
+        }
+    }
 }
 
 #[test]
@@ -1081,4 +1180,28 @@ struct Empty;
         report.function_scores.is_empty(),
         "data-only file should produce empty function_scores"
     );
+}
+
+#[test]
+fn source_only_has_no_synthetic_measurements() {
+    let path = Path::new("example.rs");
+    let report = compute_source_report(WELL_STRUCTURED_RUST, path);
+    assert!(report.is_source_only());
+    assert!(!report.has_measurements());
+    assert_eq!(report.grid_size, 0);
+    assert!(!report.function_scores.is_empty());
+    let text = format_genome_report(&report);
+    assert!(text.contains("weighted flow"));
+    assert!(!text.contains("Tier"));
+    assert!(!text.contains("consistency"));
+    let mut old = serde_json::to_value(&report).unwrap();
+    old.as_object_mut().unwrap().remove("source_only");
+    assert!(!serde_json::from_value::<GenomeReport>(old)
+        .unwrap()
+        .is_source_only());
+    let invalid = compute_source_report("fn f( {", path);
+    assert!(invalid.function_scores.is_empty());
+    assert!(format_genome_report(&invalid).contains("syntax error"));
+    let empty = compute_source_report("const LIMIT: usize = 42;", path);
+    assert!(format_genome_report(&empty).contains("No recognized functions"));
 }

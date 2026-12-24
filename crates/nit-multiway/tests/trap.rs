@@ -3,11 +3,11 @@
 //! Greedy (`Exploit`) and multiway (`Explore`) run the SAME fixture at the SAME
 //! budget; only the mood differs. Greedy admits one child per expansion, so it
 //! commits to the locally-best branch, holds the globally-correct one off the
-//! frontier, and spends its whole budget stuck at a Methuselah local optimum.
+//! frontier, and spends its whole budget stuck at a local optimum.
 //! Multiway admits every viable child, so once the greedy branch's children
 //! regress below it, `Frontier::pop_best` re-selects the held-back branch —
-//! emergent backtracking — and reaches the Replicator global optimum. The asserted
-//! tier/score/stop-reason gap fails if backtracking ever regresses to greedy
+//! emergent backtracking — and reaches the scripted goal. The asserted
+//! terminal/score/stop-reason gap fails if backtracking ever regresses to greedy
 //! behaviour, and the single shared `Budget` makes a rigged, unequal budget
 //! impossible to slip in.
 //!
@@ -16,7 +16,6 @@
 
 mod common;
 
-use nit_core::GenomeTier;
 use nit_multiway::policy::{Budget, Mood, SearchPolicy};
 use nit_multiway::search::{SearchOutcome, StopReason};
 use nit_multiway::testing::FakeValuer;
@@ -31,9 +30,9 @@ fn run_trap(mood: Mood, budget: Budget) -> (SearchOutcome, Value) {
     let wt = ScratchDir::new("trap_wt");
 
     // Root forks into `trunk` (the tempting line) and a low `side`. `trunk` forks
-    // into `hi` — a Methuselah local optimum whose children regress to a 0.30
+    // into `hi` — a local optimum whose children regress to a 0.30
     // plateau — and `lo`, which scores lower now but is the only path to the
-    // `lo_win` Replicator. The plateau re-stamps itself, so greedy never runs out
+    // `lo_win` goal. The plateau re-stamps itself, so greedy never runs out
     // of locally-best moves to make.
     let children: &[(&str, &[&str])] = &[
         ("", &["trunk", "side"]),
@@ -42,14 +41,14 @@ fn run_trap(mood: Mood, budget: Budget) -> (SearchOutcome, Value) {
         ("hi_low", &["hi_low", "hi_low"]),
         ("lo", &["lo_win", "lo_meh"]),
     ];
-    let valuer = FakeValuer::new(viable(0.0, GenomeTier::StillLife))
-        .with_label("trunk", viable(0.70, GenomeTier::Spaceship))
-        .with_label("side", viable(0.10, GenomeTier::StillLife))
-        .with_label("hi", viable(0.80, GenomeTier::Methuselah))
-        .with_label("lo", viable(0.40, GenomeTier::Spaceship))
-        .with_label("hi_low", viable(0.30, GenomeTier::Spaceship))
-        .with_label("lo_win", viable(0.95, GenomeTier::Replicator))
-        .with_label("lo_meh", viable(0.30, GenomeTier::Spaceship));
+    let valuer = FakeValuer::new(viable(0.0, false))
+        .with_label("trunk", viable(0.70, false))
+        .with_label("side", viable(0.10, false))
+        .with_label("hi", viable(0.80, false))
+        .with_label("lo", viable(0.40, false))
+        .with_label("hi_low", viable(0.30, false))
+        .with_label("lo_win", viable(0.95, true))
+        .with_label("lo_meh", viable(0.30, false));
 
     let mut engine = build_engine(&op, &wt, "trap", children, valuer);
     let policy = SearchPolicy { mood, k: 2, budget };
@@ -85,9 +84,9 @@ fn greedy_traps_locally_while_multiway_reaches_the_global_solution() {
 
     // Greedy spends every turn and is still stuck at the local optimum: it admitted
     // only the locally-best child each step, so `lo` stayed off the frontier and the
-    // Replicator branch beyond it was never reached.
+    // goal branch beyond it was never reached.
     assert_eq!(exploit.stop_reason, StopReason::BudgetExhausted);
-    assert_eq!(exploit_best.tier, GenomeTier::Methuselah);
+    assert!(!exploit_best.terminal);
     assert!(
         exploit.turns_spent >= budget.max_turns,
         "greedy must exhaust the budget, not stop early ({} turns)",
@@ -95,10 +94,10 @@ fn greedy_traps_locally_while_multiway_reaches_the_global_solution() {
     );
 
     // Multiway, at the identical budget, kept `lo` alive, backtracked to it once
-    // `hi`'s children regressed, and accepted the Replicator global optimum with
+    // `hi`'s children regressed, and accepted the scripted goal with
     // budget to spare.
     assert_eq!(explore.stop_reason, StopReason::Solution);
-    assert_eq!(explore_best.tier, GenomeTier::Replicator);
+    assert!(explore_best.terminal);
     assert!(
         explore.turns_spent < budget.max_turns,
         "multiway must solve within the same budget greedy exhausted ({} turns)",
@@ -107,12 +106,7 @@ fn greedy_traps_locally_while_multiway_reaches_the_global_solution() {
 
     // The gap, asserted exactly: any regression that collapses Explore into Exploit
     // (or the reverse) breaks one of these.
-    assert!(
-        explore_best.tier > exploit_best.tier,
-        "multiway must out-tier greedy: {:?} !> {:?}",
-        explore_best.tier,
-        exploit_best.tier
-    );
+
     assert!(
         explore_best.score > exploit_best.score,
         "multiway must out-score greedy: {} !> {}",

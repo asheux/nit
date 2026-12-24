@@ -1,27 +1,13 @@
 //! Background `cargo check` runner that fires after writer turns finish.
 //!
-//! Closes the operator-reported parallel-swarm gap where one integrator
-//! adds a call-site change (e.g. a 6-arg call to a 5-arg function)
-//! while a different integrator owns the callee and never updates the
-//! signature. Pre-gate, the diff lands in `genome_turn_modified` /
-//! `genome_mission_modified` and the genome eval batch finalises with
-//! no compile attempt — the error only surfaces when the operator runs
-//! `cargo run` after the swarm reports DONE.
+//! One `CompileCheckResult` is returned per check. The main loop routes
+//! diagnostics to the writer using per-turn attribution and file claims.
+//! Repair attempts are capped by `COMPILE_GATE_RETRY_LIMIT`.
 //!
-//! Shape mirrors `genome_worker.rs`: short-lived threads, one
-//! `CompileCheckResult` per check, returned via mpsc. The main loop
-//! drains results in `app::runner`, attributes errors per file to the
-//! agent that wrote that file (via `genome_turn_modified` /
-//! `genome_mission_modified` / substrate claims — same lookup the
-//! genome retry path uses), and dispatches a retry continuation to
-//! that agent with a budget capped by `COMPILE_GATE_RETRY_LIMIT`.
-//!
-//! Best-effort: a cargo invocation that itself fails (missing binary,
-//! sandbox restrictions) is reported as a `spawn_error` and the caller
-//! treats the gate as skipped. The genome retry path remains the
-//! quality-side safety net.
+//! A check passes only on a successful exit. Failures without source
+//! locations are surfaced to the operator instead of guessing a writer.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -41,25 +27,29 @@ pub struct CompileError {
 
 #[derive(Debug)]
 pub struct CompileCheckResult {
+    pub(crate) retry_epoch: u64,
     /// Crate(s) `cargo check` was invoked with. Used by the drain
     /// loop to debounce repeat checks for the same crate set.
     pub crates: Vec<String>,
-    pub errors: Vec<CompileError>,
+    pub outcome: CompileOutcome,
     /// Agent whose `TurnCompleted` triggered this check. Used as the
-    /// fallback retry target when no file-owner can be resolved for an
-    /// error (e.g. a workspace-level error with no file annotation).
+    /// fallback retry target when no file-owner can be resolved.
     pub triggering_agent_id: String,
     pub mission_id: Option<String>,
-    /// Set when the cargo invocation itself failed (binary missing,
-    /// permission denied, etc.). The drain loop treats this as a
-    /// silent skip — the gate degrades to no-op rather than blocking
-    /// dispatch.
-    pub spawn_error: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum CompileOutcome {
+    Passed,
+    Diagnostics(Vec<CompileError>),
+    /// Cargo could not start, or failed without a usable source span.
+    CheckFailed(String),
 }
 
 pub struct CompileGateWorker {
     tx: Sender<CompileCheckResult>,
     pub rx: Receiver<CompileCheckResult>,
+    pub(crate) cancellations: crate::app::RetryCancellations,
 }
 
 impl Default for CompileGateWorker {
@@ -71,7 +61,11 @@ impl Default for CompileGateWorker {
 impl CompileGateWorker {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx }
+        Self {
+            tx,
+            rx,
+            cancellations: Default::default(),
+        }
     }
 
     /// Spawn a one-shot thread that runs `cargo check -p <crate>...`
@@ -86,11 +80,17 @@ impl CompileGateWorker {
         mission_id: Option<String>,
     ) -> bool {
         let tx = self.tx.clone();
+        let retry_epoch = self.cancellations.epoch();
         std::thread::Builder::new()
             .name("compile-gate".into())
             .spawn(move || {
-                let result =
-                    run_cargo_check(workspace_root, crates, triggering_agent_id, mission_id);
+                let result = run_cargo_check(
+                    workspace_root,
+                    crates,
+                    triggering_agent_id,
+                    mission_id,
+                    retry_epoch,
+                );
                 let _ = tx.send(result);
             })
             .is_ok()
@@ -102,6 +102,7 @@ fn run_cargo_check(
     crates: Vec<String>,
     triggering_agent_id: String,
     mission_id: Option<String>,
+    retry_epoch: u64,
 ) -> CompileCheckResult {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&workspace_root);
@@ -116,33 +117,43 @@ fn run_cargo_check(
     // user's env. Don't set CARGO_TARGET_DIR here — we want to reuse
     // the workspace's warm cache so the check completes in seconds,
     // not minutes.
-    match cmd.output() {
-        Ok(output) if output.status.success() => CompileCheckResult {
-            crates,
-            errors: Vec::new(),
-            triggering_agent_id,
-            mission_id,
-            spawn_error: None,
-        },
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let errors = parse_cargo_short_errors(&stderr, &workspace_root);
-            CompileCheckResult {
-                crates,
-                errors,
-                triggering_agent_id,
-                mission_id,
-                spawn_error: None,
-            }
-        }
-        Err(e) => CompileCheckResult {
-            crates,
-            errors: Vec::new(),
-            triggering_agent_id,
-            mission_id,
-            spawn_error: Some(format!("spawn cargo check: {e}")),
-        },
+    let outcome = match cmd.output() {
+        Ok(output) if output.status.success() => CompileOutcome::Passed,
+        Ok(output) => failed_check(
+            &workspace_root,
+            output.status,
+            &String::from_utf8_lossy(&output.stderr),
+        ),
+        Err(e) => CompileOutcome::CheckFailed(format!("could not start cargo check: {e}")),
+    };
+    CompileCheckResult {
+        retry_epoch,
+        crates,
+        outcome,
+        triggering_agent_id,
+        mission_id,
     }
+}
+
+fn failed_check(
+    workspace: &Path,
+    status: std::process::ExitStatus,
+    stderr: &str,
+) -> CompileOutcome {
+    let errors = parse_cargo_short_errors(stderr, workspace);
+    if !errors.is_empty() {
+        return CompileOutcome::Diagnostics(errors);
+    }
+    let detail: String = stderr
+        .lines()
+        .find(|line| line.starts_with("error"))
+        .or_else(|| stderr.lines().find(|line| !line.trim().is_empty()))
+        .unwrap_or("no diagnostic")
+        .chars()
+        .take(240)
+        .filter(|c| !c.is_control())
+        .collect();
+    CompileOutcome::CheckFailed(format!("cargo check failed ({status}): {detail}"))
 }
 
 /// Parse `cargo check --message-format=short` output.
@@ -169,10 +180,12 @@ fn parse_cargo_short_errors(stderr: &str, workspace_root: &std::path::Path) -> V
         // Look for `<path>:<line>:<col>: error: <msg>` or
         // `<path>:<line>:<col>: error[Exxxx]: <msg>`. Skip warnings
         // and notes — only errors block the retry.
-        let Some((annotated, rest)) = split_first_colon_after_path(line) else {
+        // Split at the severity, then parse the numeric fields from the
+        // right so drive letters and colons in paths remain intact.
+        let Some((annotated, rest)) = line.split_once(": error") else {
             continue;
         };
-        if !rest.starts_with(" error") {
+        if !rest.starts_with([':', '[']) {
             continue;
         }
         let Some((path_str, line_col)) = annotated.rsplit_once(':') else {
@@ -192,30 +205,10 @@ fn parse_cargo_short_errors(stderr: &str, workspace_root: &std::path::Path) -> V
             rel_path: rel,
             line: line_num,
             col: col_num,
-            message: rest.trim_start().to_string(),
+            message: format!("error{rest}"),
         });
     }
     out
-}
-
-/// Splits at the third colon — after `path:LINE:COL`. Returns
-/// `(path:LINE:COL, " error: ...")`. Needed because path components
-/// can contain colons on some hosts; `rsplit_once` from the back
-/// hits the `error:` colon, not the `LINE:COL` one.
-fn split_first_colon_after_path(line: &str) -> Option<(&str, &str)> {
-    let mut count = 0usize;
-    let mut idx = None;
-    for (i, c) in line.char_indices() {
-        if c == ':' {
-            count += 1;
-            if count == 3 {
-                idx = Some(i);
-                break;
-            }
-        }
-    }
-    let i = idx?;
-    Some((&line[..i], &line[i + 1..]))
 }
 
 fn strip_workspace_prefix(path: &str, workspace_root: &std::path::Path) -> String {
@@ -230,6 +223,39 @@ fn strip_workspace_prefix(path: &str, workspace_root: &std::path::Path) -> Strin
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn malformed_manifest_is_a_failed_check_without_source_spans() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("Cargo.toml"), "[package").unwrap();
+        let result = run_cargo_check(
+            workspace.path().to_path_buf(),
+            vec!["fixture".into()],
+            "writer".into(),
+            None,
+            0,
+        );
+        let CompileOutcome::CheckFailed(detail) = result.outcome else {
+            panic!(
+                "expected a workspace-level failure, got {:?}",
+                result.outcome
+            );
+        };
+        assert!(detail.starts_with("cargo check failed ("), "{detail}");
+        assert!(detail.contains("error"), "{detail}");
+    }
+
+    #[test]
+    fn drive_letter_and_message_colons_survive_parsing() {
+        let errors = parse_cargo_short_errors(
+            r"C:\repo\lib.rs:12:34: error[E0308]: expected: usize",
+            Path::new("/other"),
+        );
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].rel_path, r"C:\repo\lib.rs");
+        assert_eq!((errors[0].line, errors[0].col), (12, 34));
+        assert_eq!(errors[0].message, "error[E0308]: expected: usize");
+    }
 
     #[test]
     fn parses_file_line_col_from_short_format() {

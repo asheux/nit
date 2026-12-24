@@ -14,7 +14,6 @@ pub mod genome_report_cache;
 pub mod genome_storage;
 pub mod gol_rules;
 pub mod io;
-pub mod lab;
 pub mod languages;
 pub mod metabolism;
 pub mod mission_memory;
@@ -49,20 +48,21 @@ pub use buffer::{
     LineDiffStatus, JUMPLIST_CAPACITY,
 };
 pub use config::{
-    AgentGenomeConfig, EditorConfig, GenomeGateConfig, GolConfig, GolRuleConfig, GolRulesConfig,
-    GolSearchConfig, GolSearchIntensity, GolSeedSource, GolSnapshotsConfig, GolUserRule,
-    HighlightConfig, HighlightEngine, Settings, SnapshotPrunePolicy,
+    AgentGenomeConfig, EditorConfig, GolConfig, GolRuleConfig, GolRulesConfig, GolSearchConfig,
+    GolSearchIntensity, GolSeedSource, GolSnapshotsConfig, GolUserRule, HighlightConfig,
+    HighlightEngine, Settings, SnapshotPrunePolicy,
 };
 pub use cursor::Cursor;
+#[cfg(any(test, feature = "genome-study"))]
+pub use genome_report::compute_genome_report;
 pub use genome_report::{
-    compute_genome_diff, compute_genome_report, format_genome_diff, format_genome_report,
+    compute_genome_diff, compute_source_report, format_genome_diff, format_genome_report,
     EncoderDiff, EncoderScore, GenomeDiff, GenomeRecommendation, GenomeReport, GenomeTier,
     GrowthClass, ParsimonyInfo, RecommendationSeverity, GENOME_AGENT_INSTRUCTIONS,
 };
 pub use genome_report_cache::{count_at_or_above, tier_histogram, GenomeReportMap};
 pub use gol_rules::{load_rule_catalog, NamedRule, RuleCatalog, RuleSelectError, SelectedRule};
 pub use io::{load_to_string, save_buffer};
-pub use lab::{AppKind, LabId, LabSpec};
 pub use metabolism::{MetabolicTickOutcome, METABOLIC_TICK_INTERVAL};
 pub use mission_memory::{IndexedMission, MissionHit, MissionMemoryIndex};
 pub use mode::Mode;
@@ -85,17 +85,11 @@ pub use state::jumplist::{
     step_forward as jumplist_step_forward, JumpDirection, JumpStepOutcome,
 };
 pub use state::{
-    apply_action, apply_family_run_runtime_overrides, build_family_run_override_for_request,
-    build_family_run_override_for_request_with_timings, build_family_run_override_from_base_config,
-    build_family_run_override_from_base_config_with_timings, AgentAlert, AgentAlertSeverity,
-    AgentChannel, AgentConsoleRow, AgentConsoleRowKind, AgentConsoleRowsCache,
-    AgentConsoleRowsCacheKey, AgentConsoleTab, AgentDiagnosticEvent, AgentLane, AgentLaneKind,
-    AgentMessage, AgentOpsTab, AgentStatus, AgentTurnState, AgentsState, AppState,
-    ClaimRetryRequest, DirEntryModel, DirSearchState, EvidenceItem, FamilyRunBuildTimings,
-    FileTreeKind, FileTreeRow, FileTreeState, GamesAnalysisRequest, GamesAnalysisState,
-    GamesCaSimState, GamesConfigPreview, GamesFamilyRunRequest, GamesReplayRequest,
-    GamesReplayState, GamesRunBrowserState, GamesRunEntry, GamesRunOverride, GamesState,
-    GamesStatus, GamesStrategyInspectState, GateMonitorSubView, GenomeEvalBatch, GenomeShadowEval,
+    apply_action, AgentAlert, AgentAlertSeverity, AgentChannel, AgentConsoleRow,
+    AgentConsoleRowKind, AgentConsoleRowsCache, AgentConsoleRowsCacheKey, AgentConsoleTab,
+    AgentDiagnosticEvent, AgentLane, AgentLaneKind, AgentMessage, AgentOpsTab, AgentStatus,
+    AgentTurnState, AgentsState, AppState, ClaimRetryRequest, DirEntryModel, DirSearchState,
+    EvidenceItem, FileTreeKind, FileTreeRow, FileTreeState, GateMonitorSubView, GenomeEvalBatch,
     GlobalArchiveEntry, GlobalArchiveSourceKind, GolRenderMode, Intervention, JobState, LogBuffer,
     McpConnectionState, McpStatus, Metrics, MissionPhase, MissionRecord, MultipaneState,
     MultiwayHeader, MultiwayNodeStatus, MultiwayNodeView, MultiwaySearchMood, MultiwaySource,

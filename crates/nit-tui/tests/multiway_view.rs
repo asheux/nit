@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use nit_core::{GenomeTier, MultiwayNodeStatus, MultiwayNodeView, MultiwayView, SubstrateState};
+use nit_core::{MultiwayNodeStatus, MultiwayNodeView, MultiwayView, SubstrateState};
 use nit_multiway::edge::{Edge, EdgeKind};
 use nit_multiway::frontier::Frontier;
 use nit_multiway::graph::Graph;
@@ -68,7 +68,7 @@ fn forked_dag() -> Graph {
         Value {
             gated: false,
             score: 0.91,
-            tier: GenomeTier::Replicator,
+            terminal: true,
         },
         NodeStatus::Solution,
         root.clone(),
@@ -85,7 +85,7 @@ fn forked_dag() -> Graph {
             Value {
                 gated: true,
                 score: 0.10,
-                tier: GenomeTier::StillLife,
+                terminal: false,
             },
             NodeStatus::GateFailed,
             root.clone(),
@@ -99,7 +99,7 @@ fn forked_dag() -> Graph {
             Value {
                 gated: false,
                 score: 0.40,
-                tier: GenomeTier::Spaceship,
+                terminal: false,
             },
             NodeStatus::Held,
             root.clone(),
@@ -113,7 +113,7 @@ fn forked_dag() -> Graph {
             Value {
                 gated: false,
                 score: 0.55,
-                tier: GenomeTier::Methuselah,
+                terminal: false,
             },
             NodeStatus::Open,
             root.clone(),
@@ -166,11 +166,6 @@ fn fixture_dag_maps_statuses_kept_path_and_next_pick() {
     let root = node(&view, ROOT);
     assert_eq!(root.status, MultiwayNodeStatus::Expanded);
     assert_eq!(root.depth, 0);
-    assert!(
-        root.score.is_none(),
-        "an unvalued root has no score or tier"
-    );
-    assert!(root.tier.is_none());
     assert!(root.parents.is_empty());
 
     let win = node(&view, WIN);
@@ -178,8 +173,6 @@ fn fixture_dag_maps_statuses_kept_path_and_next_pick() {
     assert_eq!(win.short_id, short(WIN), "and truncated to the row label");
     assert_eq!(win.status, MultiwayNodeStatus::Solution);
     assert_eq!(win.depth, 1);
-    assert_eq!(win.score, Some(0.91));
-    assert_eq!(win.tier, Some(GenomeTier::Replicator));
     assert_eq!(win.summary, "land the solution");
     assert_eq!(win.changed, 2, "changed paths surface as a count");
     assert_eq!(win.parents, vec![short(ROOT)]);
@@ -222,8 +215,6 @@ fn header_carries_policy_budget_and_stop_reason() {
     assert_eq!(header.nodes, 5);
     assert_eq!(header.max_nodes, 64);
     assert_eq!(header.frontier, 1);
-    assert_eq!(header.best_score, 0.91);
-    assert_eq!(header.best_tier, GenomeTier::Replicator);
     assert_eq!(header.stop_reason.as_deref(), Some("budget"));
 }
 
@@ -245,7 +236,6 @@ fn empty_and_root_only_graphs_never_panic() {
     assert!(empty.kept_path.is_empty());
     assert!(empty.in_flight.is_none());
     assert_eq!(empty.header.nodes, 0);
-    assert_eq!(empty.header.best_tier, GenomeTier::StillLife);
     assert!(empty.header.stop_reason.is_none());
 
     let mut graph = Graph::default();
@@ -285,7 +275,7 @@ fn merge_node_projects_both_parents() {
             Value {
                 gated: false,
                 score: 0.70,
-                tier: GenomeTier::Methuselah,
+                terminal: false,
             },
             NodeStatus::Open,
             [left.clone(), right.clone()],

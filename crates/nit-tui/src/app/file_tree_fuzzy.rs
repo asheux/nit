@@ -296,10 +296,7 @@ pub(super) fn handle_file_tree_key(
     if ctrl_nav_dir(key).is_some() {
         return false;
     }
-    if is_command_prompt_open_key(key)
-        || is_help_toggle_key(key)
-        || is_games_history_open_key(key, state)
-    {
+    if is_command_prompt_open_key(key) || is_help_toggle_key(key) {
         return false;
     }
 

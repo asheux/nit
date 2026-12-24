@@ -86,8 +86,8 @@ fn count_numbered_items(prompt: &str) -> usize {
                 return false;
             }
             let rest = &trimmed[digits.len()..];
-            rest.starts_with('.')
-                || rest.starts_with(')') && rest[1..].starts_with(char::is_whitespace)
+            rest.strip_prefix(['.', ')'])
+                .is_some_and(|tail| tail.starts_with(char::is_whitespace))
         })
         .count()
 }
@@ -246,6 +246,14 @@ Files:
         let prompt = "run with --verbose --foo --bar";
         let intent = detect_intent(prompt);
         assert_eq!(intent.ticket_count, None);
+    }
+
+    #[test]
+    fn decimal_values_are_not_numbered_tickets() {
+        let prompt = "1.21 ms
+2.10 ms
+3.14 ms";
+        assert_eq!(detect_intent(prompt), OperatorIntent::default());
     }
 
     #[test]

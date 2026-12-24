@@ -498,27 +498,22 @@ pub struct AgentTurnState {
     pub stage: Option<String>,
 }
 
-/// Real-time shadow evaluation result for a single file during an agent turn.
-#[derive(Clone, Debug)]
-pub struct GenomeShadowEval {
-    pub tier: crate::genome_report::GenomeTier,
-    pub quality: &'static str,
-    pub consistency: f32,
-    /// "improved", "degraded", "unchanged", or "new".
-    pub delta_label: &'static str,
-    pub is_new_file: bool,
-    pub at: Instant,
-}
-
-/// In-flight authoritative genome evaluation batch for a single agent's
-/// TurnCompleted. Holds the worker thread count, the worst delta seen so
-/// far, and the mission the turn belonged to. One batch per agent keeps
-/// parallel swarm turns from clobbering each other.
+/// Per-agent worker counts and attribution for completed turns.
 #[derive(Clone, Debug, Default)]
 pub struct GenomeEvalBatch {
+    pub submission_epoch: u64,
     pub pending: usize,
-    pub worst_delta: i32,
     pub mission_id: Option<String>,
+}
+
+/// Session policy travels with each turn, including while it is queued.
+/// Swarm workers can switch permissions on the same lane between tasks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TurnSession {
+    #[default]
+    Resume,
+    Fresh,
+    FreshReadOnly,
 }
 
 /// Codex turn queued behind an in-flight Codex turn for the same agent.
@@ -526,6 +521,7 @@ pub struct GenomeEvalBatch {
 /// preserved so the eventual reply can be linked back in the chat log.
 #[derive(Clone, Debug)]
 pub struct QueuedCodexTurn {
+    pub session: TurnSession,
     pub agent_id: String,
     pub mission_id: Option<String>,
     pub prompt: String,
@@ -537,6 +533,7 @@ pub struct QueuedCodexTurn {
 /// Claude analogue of [`QueuedCodexTurn`] — see that struct for semantics.
 #[derive(Clone, Debug)]
 pub struct QueuedClaudeTurn {
+    pub session: TurnSession,
     pub agent_id: String,
     pub mission_id: Option<String>,
     pub prompt: String,

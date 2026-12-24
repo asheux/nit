@@ -1,4 +1,5 @@
 use arboard::Clipboard;
+mod auto_swarm;
 mod receipts;
 mod recipient;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -20,14 +21,14 @@ use crate::swarm::{
     explicit_swarm_mission_kind_from_prompt, is_agent_busy, is_agent_family_busy,
     is_chat_clone_agent_id, is_light_planner, large_swarm_warn_threshold, parse_swarm_command,
     parse_swarm_mission_kind, push_system_alert_to_mission, select_swarm_agents,
-    swarm_intended_size, SwarmCommand, SwarmMissionKind, SwarmRuntime, SwarmSize,
+    swarm_intended_size, SwarmCommand, SwarmLaunch, SwarmMissionKind, SwarmRuntime, SwarmSize,
     BULK_PRACTICAL_MAX, DEFAULT_SWARM_SIZE, LARGE_SWARM_WARN_THRESHOLD,
     LIGHT_PLANNER_SWARM_THRESHOLD,
 };
 use crate::vitals::VitalsState;
 
 use super::dispatch::{
-    apply_swarm_task_role, dispatch_agent_prompt, enqueue_claude_turn, enqueue_codex_turn,
+    dispatch_agent_prompt, dispatch_swarm_prompt, enqueue_claude_turn, enqueue_codex_turn,
     estimate_codex_context_tokens, maybe_dispatch_claude_turn, maybe_dispatch_codex_turn,
     maybe_dispatch_next_queued_claude_turn, maybe_dispatch_next_queued_codex_turn,
 };
@@ -52,7 +53,8 @@ fn try_dispatch_swarm_command(
     codex: Option<&CodexRunner>,
     claude: Option<&ClaudeRunner>,
     swarm: &mut SwarmRuntime,
-    cmd: &mut SwarmCommand,
+    mut cmd: SwarmCommand,
+    launch: SwarmLaunch,
     raw: &str,
 ) -> bool {
     let planner = state
@@ -84,26 +86,29 @@ fn try_dispatch_swarm_command(
         } else {
             None
         };
-        let agents = select_swarm_agents(state, &planner, cmd.size, cmd.template.as_deref());
+        // A plain request is addressed to the selected model only. Do not
+        // bring a different provider into the conversation via priority marks.
+        let agents = match launch {
+            SwarmLaunch::Inferred(_) => vec![planner.clone()],
+            SwarmLaunch::Requested => {
+                select_swarm_agents(state, &planner, cmd.size, cmd.template.as_deref())
+            }
+        };
         let agent_count = agents.len();
         let intended_count = swarm_intended_size(state, original_size);
-        if let Some((mission_id, dispatches)) = swarm.start(
-            state,
-            planner.clone(),
-            agents,
-            cmd.size,
-            cmd.template.clone(),
-            cmd.mission_kind,
-            cmd.prompt.clone(),
-        ) {
+        let size = cmd.size;
+        let prompt = cmd.prompt.clone();
+        if let Some((mission_id, dispatches)) =
+            swarm.start_command(state, planner.clone(), agents, cmd, launch)
+        {
             chat_history_remember(state, raw);
-            state.agents.chat_input = cmd.prompt.clone();
+            state.agents.chat_input = prompt;
             sync_cursor_to_input_end(state);
             let _ = push_chat_message(state);
             let warn_threshold = large_swarm_warn_threshold();
             let ceiling = effective_max_swarm_size();
             let fd_limit = current_fd_soft_limit();
-            let final_size = match cmd.size {
+            let final_size = match size {
                 SwarmSize::Default => DEFAULT_SWARM_SIZE.min(ceiling).max(1),
                 SwarmSize::All => agent_count,
                 SwarmSize::Count(n) => n.clamp(1, ceiling),
@@ -172,26 +177,14 @@ fn try_dispatch_swarm_command(
                 );
             }
             for dispatch in dispatches {
-                apply_swarm_task_role(state, &dispatch);
-                dispatch_agent_prompt(
-                    state,
-                    vitals,
-                    codex,
-                    claude,
-                    dispatch.agent_id,
-                    Some(dispatch.mission_id),
-                    dispatch.prompt,
-                );
+                dispatch_swarm_prompt(state, vitals, codex, claude, dispatch);
             }
             maybe_dispatch_next_queued_codex_turn(state, vitals, codex);
             maybe_dispatch_next_queued_claude_turn(state, vitals, claude);
-            true
-        } else if raw.split_whitespace().next() == Some("@swarm") {
-            // A failed team launch leaves the original command available for retry.
-            true
-        } else {
-            false
         }
+        // Keep the draft for retry on failure. Never downgrade a failed
+        // mission launch to an unchecked chat turn.
+        true
     } else {
         super::choose_chat_recipient(state);
         false
@@ -358,7 +351,7 @@ fn dispatch_to_selected_targets(
                     vitals,
                     Some(base_model),
                     mission_id.clone(),
-                    target_prompt,
+                    target_prompt.into(),
                     Some(prompt_msg_idx),
                 );
             } else {
@@ -367,7 +360,7 @@ fn dispatch_to_selected_targets(
                     vitals,
                     Some(base_model),
                     mission_id.clone(),
-                    target_prompt,
+                    target_prompt.into(),
                     Some(prompt_msg_idx),
                 );
             }
@@ -378,7 +371,7 @@ fn dispatch_to_selected_targets(
                     vitals,
                     Some(base_model),
                     mission_id.clone(),
-                    target_prompt,
+                    target_prompt.into(),
                     Some(prompt_msg_idx),
                 );
             } else {
@@ -387,7 +380,7 @@ fn dispatch_to_selected_targets(
                     vitals,
                     Some(base_model),
                     mission_id.clone(),
-                    target_prompt,
+                    target_prompt.into(),
                     Some(prompt_msg_idx),
                 );
             }
@@ -431,6 +424,8 @@ fn dispatch_agent_turn_for_model_kind(
     force_new: bool,
     is_claude: bool,
 ) {
+    // This is a fresh user request. Internal corrections bypass this path.
+    state.genome_retry_counts.remove(agent_id);
     if force_new {
         if is_claude {
             state
@@ -443,7 +438,7 @@ fn dispatch_agent_turn_for_model_kind(
                 claude,
                 Some(agent_id.to_string()),
                 mission_id.clone(),
-                prompt,
+                prompt.into(),
                 true,
             );
         } else {
@@ -457,7 +452,7 @@ fn dispatch_agent_turn_for_model_kind(
                 codex,
                 Some(agent_id.to_string()),
                 mission_id.clone(),
-                prompt,
+                prompt.into(),
                 true,
             );
         }
@@ -472,7 +467,7 @@ fn dispatch_agent_turn_for_model_kind(
             claude,
             Some(agent_id.to_string()),
             mission_id.clone(),
-            prompt,
+            prompt.into(),
             true,
         );
     } else {
@@ -486,7 +481,7 @@ fn dispatch_agent_turn_for_model_kind(
             codex,
             Some(agent_id.to_string()),
             mission_id.clone(),
-            prompt,
+            prompt.into(),
             true,
         );
     }
@@ -1390,14 +1385,18 @@ fn dispatch_swarm_followup(
             .codex_turn_prompt_idx
             .insert(planner.clone(), prompt_msg_idx);
     }
-    dispatch_agent_prompt(
+    dispatch_swarm_prompt(
         state,
         vitals,
         codex,
         claude,
-        planner,
-        mission_id.clone(),
-        plan_prompt,
+        crate::swarm::SwarmDispatch {
+            read_only: true,
+            agent_id: planner,
+            mission_id: mid.to_string(),
+            task_role: None,
+            prompt: plan_prompt,
+        },
     );
     maybe_dispatch_next_queued_codex_turn(state, vitals, codex);
     maybe_dispatch_next_queued_claude_turn(state, vitals, claude);
@@ -1460,6 +1459,18 @@ pub(crate) fn submit_chat_input_and_dispatch(
         reset_chat_input_and_history_nav(state);
         return aborted;
     }
+    // Multiway cannot run the required local proof. Reject conflicts before
+    // an active mission can consume a leading mode token as a follow-up.
+    if state.agents.multiway_enabled
+        && swarm.requires_proof()
+        && (parse_multiway_command(&raw).is_some()
+            || multiway_dispatch::extract_mode_multiway(&raw).0)
+    {
+        state.status = Some(
+            "Draft kept. Multiway cannot run the required local proof. Use @swarm without mode=multiway.".into(),
+        );
+        return false;
+    }
     let direct_address = raw.split_whitespace().next() == Some("@agent")
         && super::followup_mission(state, swarm).is_none()
         && state
@@ -1492,7 +1503,6 @@ pub(crate) fn submit_chat_input_and_dispatch(
             reset_chat_input_and_history_nav(state);
             return true;
         }
-        // Canonical `@multiway <task>` — the explicit form, behaviour unchanged.
         if parse_multiway_command(&raw).is_some() {
             state.agents.pending_multiway = Some(nit_core::PendingMultiway {
                 source: nit_core::MultiwaySource::Explicit,
@@ -1526,7 +1536,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
         // engine with the roster's default mood. `classify` returning `None` (empty
         // or a body-less prefix) falls through to the normal parsers below rather
         // than hijacking them.
-        if state.agents.multiway_default_mode_on {
+        if state.agents.multiway_default_mode_on && !swarm.requires_proof() {
             if let Some(source) = multiway_dispatch::classify(&raw) {
                 state.agents.pending_multiway = Some(nit_core::PendingMultiway {
                     source,
@@ -1544,7 +1554,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
     let mut swarm_handled = false;
     // When `@shadow` was given explicitly, do NOT also try to interpret the
     // prompt as `@swarm` — the user picked shadows on purpose.
-    let mut cmd = if shadow_explicit {
+    let cmd = if shadow_explicit {
         None
     } else {
         parse_swarm_command(&raw)
@@ -1561,9 +1571,20 @@ pub(crate) fn submit_chat_input_and_dispatch(
                     .filter(|id| !direct_address && !is_agent_busy(state, id))
                     .and_then(|_| detect_implicit_swarm_command(state, &raw))
             })
+            .map(|cmd| (cmd, SwarmLaunch::Requested))
+            .or_else(|| {
+                let selected = chat_recipient(state)?;
+                if shadow.has_run_for(selected)
+                    || !recipient::runner_available(state, selected, codex, claude)
+                {
+                    return None;
+                }
+                auto_swarm::infer(state, &raw, swarm.requires_proof())
+            })
     };
-    if let Some(cmd) = cmd.as_mut() {
-        swarm_handled = try_dispatch_swarm_command(state, vitals, codex, claude, swarm, cmd, &raw);
+    if let Some((cmd, launch)) = cmd {
+        swarm_handled =
+            try_dispatch_swarm_command(state, vitals, codex, claude, swarm, cmd, launch, &raw);
         if !swarm_handled
             && (raw.split_whitespace().next() == Some("@swarm")
                 || state.agents.chat_needs_recipient)
@@ -1584,6 +1605,19 @@ pub(crate) fn submit_chat_input_and_dispatch(
         let legacy_queue = prefix_isolated("@queue") || prefix_isolated("@q");
 
         let mission_id = state.agents.selected_context_mission().map(str::to_owned);
+        // Task follow-ups and new missions were routed above. A direct turn
+        // (e.g. @all, @new or @shadow) would run outside the task graph and
+        // could still be writing when the local proof finishes.
+        if swarm.requires_proof()
+            && mission_id
+                .as_deref()
+                .is_some_and(|mid| swarm.is_active_mission(mid))
+        {
+            state.status = Some(
+                "Draft kept. Direct turns are disabled during a proof-gated mission. Send a task follow-up during execution or start another @swarm.".into(),
+            );
+            return false;
+        }
         let team = mission_id
             .as_deref()
             .filter(|mid| swarm.mission_is_complete(mid))
@@ -1652,6 +1686,13 @@ pub(crate) fn submit_chat_input_and_dispatch(
         }
         if direct_address {
             state.agents.selected_agent = selected_agent.clone();
+        }
+        if !completed_team && swarm.requires_proof() && auto_swarm::may_request_edits(&text) {
+            crate::swarm::push_system_alert(
+                state,
+                mission_id.as_deref(),
+                "This chat runs without the proof gate. Use @swarm to require a proof.".into(),
+            );
         }
         if !completed_team
             && !force_new

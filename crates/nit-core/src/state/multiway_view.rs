@@ -13,8 +13,6 @@
 //! is the plain-data projection of the live search the popup widget renders,
 //! rebuilt each UI tick from the engine so the widget can own no state.
 
-use crate::genome_report::GenomeTier;
-
 /// Which dispatch front-end routed into the multiway engine.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MultiwaySource {
@@ -62,7 +60,7 @@ pub struct MultiwayView {
 }
 
 /// Search-wide metrics for the popup header: mood·k, turns/nodes against budget,
-/// the best score/tier so far, and the live stop reason.
+/// and the live stop reason.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MultiwayHeader {
     pub mood: String,
@@ -72,8 +70,6 @@ pub struct MultiwayHeader {
     pub nodes: usize,
     pub max_nodes: usize,
     pub frontier: usize,
-    pub best_score: f32,
-    pub best_tier: GenomeTier,
     pub stop_reason: Option<String>,
 }
 
@@ -84,8 +80,6 @@ pub struct MultiwayNodeView {
     pub short_id: String,
     pub depth: u16,
     pub status: MultiwayNodeStatus,
-    pub score: Option<f32>,
-    pub tier: Option<GenomeTier>,
     pub summary: String,
     /// Files the turn changed, rendered as `(N files)`.
     pub changed: usize,

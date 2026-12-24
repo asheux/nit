@@ -34,6 +34,7 @@ When a Codex MCP timeout fires, nit restarts the shared MCP server. **All turns 
 
 | Variable | Default | Effect |
 |---|---|---|
+| `NIT_AUTO_SWARM` | Enabled | Set to `0`, `false`, `no` or `off` to disable task-based team selection in single-pane chat. Explicit commands and roster choices still apply. |
 | `NIT_INTAKE_DISABLED` | Unset | Set to `1` or `true` to send prompts without the preliminary file-checklist step. The config equivalent is `intake_enabled = false`. See [Prompt intake](INTAKE.md). |
 | `NIT_SCOPE_WALK_TIMEOUT_MS` | 200 ms | Set how long a dispatch waits to identify source files mentioned by directory in the prompt. `0` proceeds immediately. |
 | `NIT_PROMPT_TIERS` | Enabled | Set to `0`, `false`, `no`, or `off` to disable role-specific prompt size limits. |
@@ -62,6 +63,5 @@ For example, `NIT_MULTIWAY_GATES="uv run pytest -q"` runs that command inside ea
 | `NIT_SNAPSHOT_DEBUG` | Unset | Set to `1` for diagnostic snapshot output. |
 | `NIT_GOL_STACK_MB` | 256 MiB | Game of Life worker thread stack size, with a minimum of 32 MiB. |
 | `NIT_GOL_IO_STACK_MB` | Uses `NIT_GOL_STACK_MB`, otherwise 256 MiB | Override the I/O thread stack for the snapshot stress utility. |
-| `NIT_GAMES_DISABLE_METAL` | Unset | Set to `1` to disable Metal acceleration. Games with CPU support can use their CPU implementation. See [Games](GAMES.md). |
 
 nit supplies `NIT_MCP_AGENT_ID` and the connection address (`NIT_MCP_BACKCHANNEL_SOCKET` or `NIT_MCP_BACKCHANNEL_PORT`) to its MCP subprocesses automatically.

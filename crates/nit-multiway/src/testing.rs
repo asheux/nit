@@ -14,8 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use nit_core::GenomeTier;
-
 use crate::traits::{
     Conflicts, MergeOracle, ResolvedState, Task, TurnExecutor, TurnResult, TurnStatus, Valuer,
 };
@@ -25,7 +23,7 @@ pub const FAKE_LABEL_FILE: &str = ".nit-multiway-fake-label";
 
 /// File the [`LabelKeyedExecutor`] rewrites every turn so two same-label sibling
 /// commits never hash to one git SHA: distinct content keeps them distinct
-/// `NodeId`s even when their scripted genome value is identical.
+/// `NodeId`s even when their scripted priority is identical.
 pub const FAKE_SEQ_FILE: &str = ".nit-multiway-fake-seq";
 
 #[derive(Debug, thiserror::Error)]
@@ -233,7 +231,7 @@ impl MergeOracle for FakeMergeOracle {
 /// branch adding `a.rs`, the other `b.rs` — to out-value either parent, which a
 /// label-keyed [`FakeValuer`] cannot express: the merged tree carries no single
 /// parent's [`FAKE_LABEL_FILE`]. Counting source files lets a 2-file merge
-/// naturally out-tier its 1-file parents; nothing is ever gated.
+/// naturally outscore its 1-file parents; nothing is ever gated.
 #[derive(Default)]
 pub struct FileCountValuer;
 
@@ -247,15 +245,15 @@ impl Valuer for FileCountValuer {
     type Error = FakeError;
 
     fn value(&self, tree: &Path) -> Result<Value, Self::Error> {
-        let (tier, score) = match count_rust_files(tree) {
-            0 => (GenomeTier::StillLife, 0.0),
-            1 => (GenomeTier::Spaceship, 0.5),
-            _ => (GenomeTier::Replicator, 0.9),
+        let (terminal, score) = match count_rust_files(tree) {
+            0 => (false, 0.0),
+            1 => (false, 0.5),
+            _ => (true, 0.9),
         };
         Ok(Value {
             gated: false,
             score,
-            tier,
+            terminal,
         })
     }
 }

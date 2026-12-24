@@ -708,25 +708,6 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
             state.visualizer.pending_close = true;
             state.status = Some("Petri dish closing".into());
         }
-        Action::GamesRun => {
-            state.games.pending_run = true;
-            state.status = Some("Games tournament queued".into());
-        }
-        Action::GamesStop => {
-            state.games.pending_close = true;
-            state.status = Some("Games tournament closing".into());
-        }
-        Action::GamesHide => {
-            state.games.pending_hide = true;
-            state.status = Some("Games tournament hiding".into());
-        }
-        Action::GamesShow => {
-            state.games.pending_show = true;
-            state.status = Some("Games tournament showing".into());
-        }
-        Action::GamesHistoryOpen => {
-            open_games_history_popup(state);
-        }
         Action::PetriShow => {
             state.visualizer.pending_show = true;
             state.status = Some("Petri dish showing".into());

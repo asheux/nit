@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::swarm::{chat_clone_base_id, GateReport, GateReportGate, SwarmRuntime};
+use crate::swarm::{chat_clone_base_id, GateReport, SwarmGateDashboardRow, SwarmRuntime};
+use nit_core::followups::ensure_directory;
 use nit_core::{io as core_io, AgentChannel, AppState};
 
 use super::chat_cursor::timestamp_label;
@@ -262,13 +263,31 @@ pub(super) fn write_swarm_run_provenance(
         return Ok(());
     };
 
-    let run_dir = view.workspace.join(".nit").join("swarm").join(mission_id);
-    let tasks_dir = run_dir.join("tasks");
-    let gates_dir = run_dir.join("gates");
-    let report_dir = run_dir.join("report");
-    fs::create_dir_all(&tasks_dir)?;
-    fs::create_dir_all(&gates_dir)?;
-    fs::create_dir_all(&report_dir)?;
+    let run_dir = ensure_directory(&view.workspace, &[".nit", "swarm", mission_id])?;
+    let tasks_dir = ensure_directory(&run_dir, &["tasks"])?;
+    let gates_dir = ensure_directory(&run_dir, &["gates"])?;
+    let report_dir = ensure_directory(&run_dir, &["report"])?;
+    let final_report = view.report_output.as_deref().filter(|_| {
+        matches!(
+            view.report_status.as_deref(),
+            Some("DONE" | "FAILED" | "ERROR")
+        )
+    });
+    let proof = swarm.proof_reports.get(mission_id);
+    let verify_present = view.has_verification();
+    // Each retry and follow-up shares its predecessor's directory. Remove
+    // obsolete conclusions before writing or indexing the current attempt.
+    for (path, present) in [
+        (report_dir.join("final.md"), final_report.is_some()),
+        (gates_dir.join("proof.json"), proof.is_some()),
+        (gates_dir.join("report.json"), view.gate_report.is_some()),
+        (gates_dir.join("output.txt"), view.gate_output.is_some()),
+        (gates_dir.join("verify.md"), verify_present),
+    ] {
+        if !present {
+            remove_if_present(&path)?;
+        }
+    }
 
     let run_payload = serde_json::json!({
         "id": mission.id,
@@ -280,9 +299,11 @@ pub(super) fn write_swarm_run_provenance(
         "updated_at": mission.updated_at,
         "gate_bundle": view.gate_bundle,
         "gate_selection": view.gate_selection,
+        "proof_required": swarm.requires_proof(),
+        "proof_verdict": proof.map(|r| r.verdict),
         "report_status": view.report_status,
-        "report_agent_id": view.report_agent_id,
-        "report_present": view.report_output.is_some(),
+        "report_agent_id": final_report.and(view.report_agent_id.as_ref()),
+        "report_present": final_report.is_some(),
         "task_count": view.tasks.len(),
         "tasks": view.tasks.iter().map(|task| {
             serde_json::json!({
@@ -302,12 +323,9 @@ pub(super) fn write_swarm_run_provenance(
     });
     let run_json = serde_json::to_vec_pretty(&run_payload)
         .map_err(|err| io::Error::other(format!("serde swarm run.json: {err}")))?;
-    write_file_atomic(&run_dir.join("run.json"), &run_json)?;
-
     let mut summary_entries = Vec::new();
     for task in view.tasks.iter() {
-        let task_dir = tasks_dir.join(sanitize_for_filename(&task.id));
-        fs::create_dir_all(&task_dir)?;
+        let task_dir = ensure_directory(&tasks_dir, &[&sanitize_for_filename(&task.id)])?;
 
         if let Some(artifacts) = task.artifacts.as_ref() {
             let artifacts_json = serde_json::to_vec_pretty(artifacts)
@@ -335,12 +353,14 @@ pub(super) fn write_swarm_run_provenance(
         }))
         .map_err(|err| io::Error::other(format!("serde summary.json: {err}")))?;
         write_file_atomic(&run_dir.join("summary.json"), &summary_json)?;
+    } else {
+        remove_if_present(&run_dir.join("summary.json"))?;
     }
 
-    // Phase 8: index this mission for cross-mission retrieval. Best-effort —
-    // provenance writes must not be broken by memory-index failures.
-    let _ = nit_core::mission_memory::upsert_mission(state.workspace_root.as_path(), mission_id);
-
+    if let Some(proof) = proof {
+        let json = serde_json::to_vec_pretty(proof).map_err(io::Error::other)?;
+        write_file_atomic(&gates_dir.join("proof.json"), &json)?;
+    }
     if let Some(report) = view.gate_report.as_ref() {
         let report_json = serde_json::to_vec_pretty(report)
             .map_err(|err| io::Error::other(format!("serde gate report: {err}")))?;
@@ -349,21 +369,33 @@ pub(super) fn write_swarm_run_provenance(
     if let Some(output) = view.gate_output.as_deref() {
         write_file_atomic(&gates_dir.join("output.txt"), output.as_bytes())?;
     }
-    if view.gate_bundle.is_some() || view.gate_report.is_some() || view.gate_output.is_some() {
+    if verify_present {
         let verify_md = render_verify_markdown(
             mission_id,
             view.gate_bundle.as_deref(),
             view.gate_selection.as_str(),
             view.gate_report.as_ref(),
             view.gate_output.as_deref(),
+            view.proof.as_ref(),
+            proof.is_some(),
         );
         write_file_atomic(&gates_dir.join("verify.md"), verify_md.as_bytes())?;
     }
-    if let Some(report_output) = view.report_output.as_deref() {
+    if let Some(report_output) = final_report {
         write_file_atomic(&report_dir.join("final.md"), report_output.as_bytes())?;
     }
 
+    // Publish the status only after its evidence, then refresh the index.
+    write_file_atomic(&run_dir.join("run.json"), &run_json)?;
+    let _ = nit_core::mission_memory::upsert_mission(&view.workspace, mission_id);
     Ok(())
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 pub(super) const MAX_SAVED_RUN_HISTORY_PER_CONTEXT: usize = 200;
@@ -443,28 +475,6 @@ pub(super) fn archive_saved_run_snapshot(run_dir: &Path) -> io::Result<Option<Pa
     Ok(Some(archive_dir))
 }
 
-pub(super) fn verify_gate_status_label(gate: &GateReportGate) -> &'static str {
-    if let Some(status) = gate.status.as_deref() {
-        if status.eq_ignore_ascii_case("pass")
-            || status.eq_ignore_ascii_case("ok")
-            || status.eq_ignore_ascii_case("success")
-        {
-            return "PASS";
-        }
-        if status.eq_ignore_ascii_case("skip") || status.eq_ignore_ascii_case("skipped") {
-            return "SKIP";
-        }
-        if status.eq_ignore_ascii_case("fail") || status.eq_ignore_ascii_case("failed") {
-            return "FAIL";
-        }
-    }
-    if gate.ok {
-        "PASS"
-    } else {
-        "FAIL"
-    }
-}
-
 pub(super) fn truncate_for_markdown(text: &str, max_chars: usize) -> String {
     let total = text.chars().count();
     if total <= max_chars {
@@ -474,16 +484,60 @@ pub(super) fn truncate_for_markdown(text: &str, max_chars: usize) -> String {
     format!("{truncated}\n\n... [truncated {} chars]", total - max_chars)
 }
 
+// Checker and agent output may contain Markdown headings or closing
+// fences. Keep it literal so it cannot introduce another proof section.
+fn append_diagnostic(out: &mut String, text: &str) {
+    for line in text.lines() {
+        out.push_str(&format!("    {line}\n"));
+    }
+    out.push('\n');
+}
+
+fn inline_code(text: &str) -> String {
+    let text = text.replace(['\r', '\n'], " ");
+    if !text.contains('`') {
+        return format!("`{text}`");
+    }
+    let fence = "`".repeat(text.matches('`').count() + 1);
+    format!("{fence} {text} {fence}")
+}
+
 pub(super) fn render_verify_markdown(
     mission_id: &str,
     gate_bundle: Option<&str>,
     gate_selection: &str,
     report: Option<&GateReport>,
     output: Option<&str>,
+    proof: Option<&SwarmGateDashboardRow>,
+    proof_saved: bool,
 ) -> String {
     let mut out = String::new();
     out.push_str("# Verify\n\n");
     out.push_str(&format!("Mission: `{mission_id}`\n\n"));
+    if let Some(proof) = proof {
+        out.push_str("## Local proof\n\n");
+        out.push_str(&format!(
+            "Status: `{}`\n\nInputs: `{}`\n\n",
+            proof.status, proof.command
+        ));
+        if proof_saved {
+            out.push_str("[Local checker report](proof.json)\n\n");
+        }
+        if let Some(notes) = &proof.notes {
+            append_diagnostic(&mut out, notes);
+        }
+        if gate_bundle.is_none() && report.is_none() && output.is_none() {
+            return out;
+        }
+    }
+    // Only the built-in genome bundle runs entirely locally. A custom
+    // command may also be called "genome", so use the bundle label.
+    let local_genome = gate_bundle == Some("genome");
+    out.push_str(if local_genome {
+        "## Local genome check\n\n"
+    } else {
+        "## Agent-reported checks\n\n"
+    });
     out.push_str(&format!("Bundle: `{}`\n\n", gate_bundle.unwrap_or("none")));
     out.push_str(&format!("Selection: `{}`\n\n", gate_selection.trim()));
 
@@ -493,6 +547,8 @@ pub(super) fn render_verify_markdown(
         } else {
             "FAIL"
         }
+    } else if output.is_some() {
+        "ERROR"
     } else if gate_bundle.is_some() {
         "PENDING"
     } else {
@@ -501,21 +557,21 @@ pub(super) fn render_verify_markdown(
     out.push_str(&format!("Status: `{status}`\n\n"));
 
     if let Some(report) = report {
-        out.push_str("## Gates\n\n");
+        out.push_str("### Gates\n\n");
         for gate in report.gates.iter() {
             out.push_str(&format!(
-                "- `{}`: `{}`\n",
-                gate.name,
-                verify_gate_status_label(gate)
+                "- {}: `{}`\n",
+                inline_code(&gate.name),
+                gate.ui_status()
             ));
-            out.push_str(&format!("  - Command: `{}`\n", gate.command));
+            out.push_str(&format!("  - Command: {}\n", inline_code(&gate.command)));
             if let Some(notes) = gate
                 .notes
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                out.push_str(&format!("  - Notes: {notes}\n"));
+                out.push_str(&format!("  - Notes: {}\n", inline_code(notes)));
             }
         }
         out.push('\n');
@@ -534,25 +590,27 @@ pub(super) fn render_verify_markdown(
     out.push('\n');
 
     if let Some(output) = output.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str("## Output Excerpt\n\n```text\n");
-        out.push_str(&truncate_for_markdown(output, VERIFY_OUTPUT_MD_MAX_CHARS));
-        out.push_str("\n```\n");
+        out.push_str(if local_genome {
+            "## Local genome output excerpt\n\n"
+        } else {
+            "## Agent output excerpt\n\n"
+        });
+        append_diagnostic(
+            &mut out,
+            &truncate_for_markdown(output, VERIFY_OUTPUT_MD_MAX_CHARS),
+        );
     }
 
     out
 }
 
 pub(super) fn write_file_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "data".into());
-    let tmp = path.with_file_name(format!(".{file_name}.nit.tmp"));
-    fs::write(&tmp, contents)?;
-    fs::rename(tmp, path)?;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    // Exclusive creation avoids following a pre-existing temporary symlink.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(contents)?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 

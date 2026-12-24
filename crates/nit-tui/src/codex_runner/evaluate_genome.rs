@@ -17,6 +17,6 @@ pub fn handle_evaluate_genome_request(workspace_root: &Path, message: &str) -> O
         workspace_root.join(raw_path)
     };
     let text = std::fs::read_to_string(&file_path).ok()?;
-    let report = nit_core::compute_genome_report(&text, &file_path);
+    let report = nit_core::compute_source_report(&text, &file_path);
     Some(nit_core::format_genome_report(&report))
 }

@@ -36,7 +36,7 @@ pub(super) fn try_dispatch_verifier_findings_retry(
     if run.verifier_retry_budget == 0 {
         return None;
     }
-    let integrator = run.integrator_agent_id.clone()?;
+    let integrator = run.retry_writer()?;
 
     // Pull the just-completed task; only verifier roles trigger this loop.
     let task = run.tasks.iter().find(|t| t.id == completed_task_id)?;
@@ -113,6 +113,7 @@ pub(super) fn try_dispatch_verifier_findings_retry(
         return None;
     }
     Some(SwarmDispatch {
+        read_only: false,
         agent_id: integrator,
         mission_id: run.mission_id.clone(),
         prompt,
@@ -167,7 +168,7 @@ fn build_verifier_retry_prompt(
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "Verifier '{source_task_id}' reported {} actionable finding(s) on the previous turn(s). This is an automatic fix dispatch (retry {attempt}). Address each finding below, then stop — the verifier will re-run automatically.\n\n",
+        "Verifier '{source_task_id}' reported {} actionable finding(s) on the previous turn(s). This is an automatic fix dispatch (retry {attempt}). Evaluate each finding against the current request and authorized scope.\n\n",
         findings.len(),
     ));
     out.push_str("Rules:\n");
@@ -203,5 +204,9 @@ fn build_verifier_retry_prompt(
     out.push_str(
         "\nWhen done, reply briefly describing the edits you made — do not include a swarm_artifacts JSON block (this is a fix turn, not a verification turn).\n",
     );
+    out.push_str(&format!(
+        "End your reply with {}.\n",
+        super::prompts::TASK_COMPLETE_SENTINEL
+    ));
     out
 }

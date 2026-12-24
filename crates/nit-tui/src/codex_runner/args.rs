@@ -41,7 +41,9 @@ pub(super) fn build_codex_mcp_tool_call(
     resume_thread_id: Option<&str>,
     read_only: bool,
 ) -> (&'static str, serde_json::Value) {
-    if let Some(thread_id) = resume_thread_id {
+    // codex-reply cannot supply a sandbox. A restricted turn must start
+    // its own thread even if a caller passes an existing session id.
+    if let Some(thread_id) = resume_thread_id.filter(|_| !read_only) {
         return (
             "codex-reply",
             serde_json::json!({ "threadId": thread_id, "prompt": prompt }),

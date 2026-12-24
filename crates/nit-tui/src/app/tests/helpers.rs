@@ -35,5 +35,5 @@ fn seeded_genome_report_default_grid_size() {
         nit_core::GenomeTier::Spaceship,
     );
     assert_eq!(report.grid_size, 32);
-    assert!(report.encoder_scores.is_empty());
+    assert!(report.has_measurements());
 }

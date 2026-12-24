@@ -1,5 +1,5 @@
 //! App-loop integration tests. Sub-modules are organised by feature area:
-//! agent_chat / chat / codex / dispatch / editor / genome_retry / helpers /
+//! agent_chat / chat / codex / dispatch / editor / source_review / helpers /
 //! keymap / misc / mission / missions / mouse / multipane / popups / roster
 //! / swarm. Shared helpers live here so each sub-module can scaffold an
 //! `AppState` or fire a `KeyEvent` without duplicating the call-site.
@@ -24,8 +24,6 @@ mod codex;
 mod dispatch;
 #[path = "tests/editor.rs"]
 mod editor;
-#[path = "tests/genome_retry.rs"]
-mod genome_retry;
 #[path = "tests/helpers.rs"]
 mod helpers;
 #[path = "tests/keymap.rs"]
@@ -48,6 +46,8 @@ mod multiway_roster_click;
 mod popups;
 #[path = "tests/roster.rs"]
 mod roster;
+#[path = "tests/source_review.rs"]
+mod source_review;
 #[path = "tests/swarm.rs"]
 mod swarm;
 
@@ -163,13 +163,38 @@ fn state_for_test_in_workspace(label: &str) -> AppState {
     AppState::new(workspace, editor, notes)
 }
 
+pub(super) fn verifying_swarm() -> nit_core::MissionRecord {
+    nit_core::MissionRecord {
+        id: "mis-001".into(),
+        title: "Implement a parser".into(),
+        phase: nit_core::MissionPhase::Verify,
+        swarm: true,
+        assigned_agents: vec!["worker".into()],
+        status: "VERIFY".into(),
+        updated_at: String::new(),
+    }
+}
+
+fn seeded_encoder_scores() -> Vec<nit_core::genome_report::EncoderScore> {
+    vec![nit_core::genome_report::EncoderScore {
+        encoder: nit_core::SeedEncoderId::AstStructure,
+        density: 0.2,
+        components: 4,
+        generations_survived: 321,
+        peak_population: 24,
+        cycle_period: None,
+        growth_class: nit_core::genome_report::GrowthClass::Stable,
+    }]
+}
+
 fn seeded_genome_report(
     path: std::path::PathBuf,
     tier: nit_core::GenomeTier,
 ) -> nit_core::GenomeReport {
     nit_core::GenomeReport {
+        source_only: false,
         file_path: path,
-        encoder_scores: Vec::new(),
+        encoder_scores: seeded_encoder_scores(),
         cross_encoder_consistency: 0.42,
         tier,
         recommendations: Vec::new(),

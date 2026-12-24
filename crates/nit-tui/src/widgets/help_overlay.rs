@@ -66,7 +66,7 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
                 ("Ctrl+Q", " quit (confirm if dirty)"),
                 ("Ctrl+S", " save"),
                 ("Ctrl+T", " focus NITTree or return to center (lab: toggle tree)"),
-                ("F6", " switch Chat / Editor in station; pause / resume in GoL or Games"),
+                ("F6", " switch Chat / Editor in station, pause / resume in GoL"),
                 ("Ctrl+P", " fuzzy file search"),
                 ("Ctrl+F", " content search"),
                 ("F4 / Ctrl+Shift+T", " open / close terminal popup"),
@@ -81,7 +81,7 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
                     " focus panes (left/down/up/right; not in Visualizer)",
                 ),
                 ("Ctrl+B", " toggle debug mode (non-Visualizer focus)"),
-                ("Ctrl+Enter", " run Petri Dish (active app)"),
+                ("Ctrl+Enter", " run GoL Petri Dish"),
                 ("Ctrl+^ / Ctrl+6", " show hidden Petri Dish"),
                 (":", " command prompt (Normal mode)"),
             ],
@@ -122,7 +122,7 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
                 (":e / :edit <path>", " open file at path (workspace-relative)"),
                 (":<N>", " jump to line N (e.g. `:56` jumps to line 56)"),
                 (":help / :commands", " open this help overlay"),
-                (":run", " run active app"),
+                (":run", " run GoL Petri Dish"),
                 (":tree / :nittree / :explore", " focus NITTree or return to center (lab: toggle tree)"),
                 (":find / :ff", " open fuzzy file search"),
                 (":grep / :rg / :search", " open content search"),
@@ -140,73 +140,6 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
                     ":gol seed | :gol encoder",
                     " cycle seed view/encoder (aliases: :seed view|encoder)",
                 ),
-                (":games run|hide|show|stop|status|export", " games controls"),
-                (
-                    ":games run [force] <fsm|ca|tm> {…} [tm_steps]",
-                    " run family tournament; use force to bypass speed caps",
-                ),
-                (":games runs", " browse saved runs"),
-                (
-                    ":games replay",
-                    " open replay selector (requires loaded run)",
-                ),
-                (
-                    ":games history | :history",
-                    " open match history plot popup",
-                ),
-                (
-                    ":games strategy [run]",
-                    " open strategy inspector for loaded run",
-                ),
-                (
-                    ":games strategies all|config",
-                    " open strategy inspector from config",
-                ),
-                (":games inspect <id>", " introspect a strategy by id"),
-                (
-                    ":games inspect <fsm_index>",
-                    " inspect FSM notebook index (defaults to {index,2,2})",
-                ),
-                (
-                    ":games inspect <id> {rule,states,symbols}",
-                    " inspect TM tuple; use id=fsm for FSM {index,states,k}",
-                ),
-                (
-                    ":games inspect {rule,states,symbols}",
-                    " inspect a one-sided TM rule tuple",
-                ),
-                (
-                    ":games tm [run|config] <input> [steps] [id]",
-                    " simulate one-sided TM on integer input",
-                ),
-                (
-                    ":games tm {rule,states,symbols} <input> [steps]",
-                    " simulate a rule-code TM without config",
-                ),
-                (
-                    ":games ca [run|config] <input> [steps] [id]",
-                    " simulate shrinking CA on integer input",
-                ),
-                (
-                    ":games ca {n,k,r} <input> [steps]",
-                    " simulate a CA rule tuple (t defaults to 10)",
-                ),
-                (
-                    ":games analyze[se] [path] [tail=N] [samples=N]",
-                    " analyze last/specified history log",
-                ),
-            ],
-        ),
-        (
-            "GAMES PETRI DISH (POPUP)",
-            &[
-                ("Esc", " close tournament"),
-                ("Space", " pause / resume"),
-                ("Enter", " step (when paused)"),
-                ("+ / -", " speed up / down"),
-                ("Tab", " toggle tournament / inspector"),
-                ("← / →", " adjust inspector window"),
-                ("H", " hide (continues running)"),
             ],
         ),
         (
@@ -385,10 +318,7 @@ mod tests {
             .map(|line| line.to_string())
             .collect();
         for (key, words) in [
-            (
-                "F6",
-                &["Chat / Editor", "pause / resume", "GoL or Games"][..],
-            ),
+            ("F6", &["Chat / Editor", "pause / resume", "GoL"][..]),
             ("Ctrl+T", &["focus NITTree", "return to center"][..]),
             ("Enter / click", &["open a file", "directory"][..]),
             ("R", &["refresh tree"][..]),

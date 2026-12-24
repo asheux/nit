@@ -38,20 +38,6 @@ Click **SEED** to cycle symmetry. Click **SEARCH** to try variations in density,
 
 The defaults use centered placement, one cell of padding, mirror-X symmetry, target density 0.31 and jitter 0.04. The target sets a threshold. Mirroring and the encoder’s value distribution also affect how many cells actually start alive. [Simulation rules](RULES.md) · [Visualizer controls](KEYBINDINGS.md)
 
-## Read a file’s structural quality report
+## Scope
 
-Open **Code Structural Quality → STATS** for the current file. The report runs four encodings under Conway’s rule, with a limit of 3,000 generations. For each encoding, the reported count ends when the board empties, a previous arrangement repeats or the limit is reached. A repeating pattern can continue indefinitely after the count stops.
-
-The file tier draws on the three syntax encoders listed first above. Take the lowest generation count and add 15% of its gap to the second-lowest, up to a 200-generation increase. The structural encoder contributes to the comparison across encoders.
-
-| Tier | Adjusted generations |
-| --- | ---: |
-| I · Still Life | 0–50 |
-| II · Oscillator | 51–200 |
-| III · Spaceship | 201–500 |
-| IV · Methuselah | 501–2,000 |
-| V · Replicator | 2,001+ |
-
-**Consistency** measures how closely the encoders’ generation counts agree. **Parsimony** flags patterns such as many very small functions or repeated comment lines. A flag caps a simulated tier at IV. Files below 20 significant lines skip simulation, so a small-file auto-pass has no measured generation counts.
-
-Use the tier to compare how code structure maps into this simulation. To judge a program’s behavior or speed, run its tests or benchmark the relevant workload. Enter `:skills` to browse the encoder and scoring references.
+This stand-alone visualizer has no effect on coding decisions. Nit retired the simulation tier from the editor, swarm gates and Multiway search. See [Source review](QUALITY.md) for the replacement and the evidence behind that decision.

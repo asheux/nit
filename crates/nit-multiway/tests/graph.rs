@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use nit_core::{GenomeTier, SubstrateState};
+use nit_core::SubstrateState;
 use nit_multiway::edge::{Edge, EdgeKind};
 use nit_multiway::graph::Graph;
 use nit_multiway::node::{CommitRef, Node, NodeId, NodeStatus};
@@ -129,7 +129,7 @@ fn save_then_load_preserves_node_values_through_a_file() {
             value: Some(Value {
                 gated: false,
                 score: 0.42,
-                tier: GenomeTier::Spaceship,
+                terminal: false,
             }),
             status: NodeStatus::Expanded,
             parents: vec![],
@@ -145,7 +145,7 @@ fn save_then_load_preserves_node_values_through_a_file() {
             value: Some(Value {
                 gated: false,
                 score: 0.87,
-                tier: GenomeTier::Replicator,
+                terminal: true,
             }),
             status: NodeStatus::Open,
             parents: vec![seed.clone()],
@@ -177,10 +177,7 @@ fn save_then_load_preserves_node_values_through_a_file() {
         serde_json::to_string(&restored).expect("encode restored"),
     );
     let child = restored.node(&improved).expect("child present after load");
-    assert_eq!(
-        child.value.expect("child kept its value").tier,
-        GenomeTier::Replicator
-    );
+    assert!(child.value.expect("child kept its value").terminal);
     assert_eq!(restored.len(), 2);
 
     let _ = std::fs::remove_dir_all(&scratch);
@@ -235,7 +232,7 @@ fn to_dot_labels_values_and_marks_the_kept_path() {
             value: Some(Value {
                 gated: false,
                 score: 0.40,
-                tier: GenomeTier::Spaceship,
+                terminal: false,
             }),
             status: NodeStatus::Expanded,
             parents: vec![],
@@ -251,7 +248,7 @@ fn to_dot_labels_values_and_marks_the_kept_path() {
             value: Some(Value {
                 gated: false,
                 score: 0.95,
-                tier: GenomeTier::Replicator,
+                terminal: true,
             }),
             status: NodeStatus::Solution,
             parents: vec![root.clone()],
@@ -268,15 +265,11 @@ fn to_dot_labels_values_and_marks_the_kept_path() {
 
     let dot = graph.to_dot();
 
-    // The label carries the tier numeral, the score, the first summary line, and the
-    // changed-file count that renders S1's `changed_paths`.
-    assert!(
-        dot.contains("· V · 0.95"),
-        "missing tier/score label:\n{dot}"
-    );
+    assert!(dot.contains("· Solution"));
+    assert!(!dot.contains("0.95"));
     assert!(dot.contains("land the fix"));
     assert!(dot.contains("(2 files)"));
-    // Tier ramp colours the fill; the Replicator winner is green.
+    // A declared solution is green.
     assert!(dot.contains("fillcolor=\"#2ea043\""));
     // The best-score lineage (win → root) is the kept path, gold-bordered on both
     // the nodes and the edge between them.
