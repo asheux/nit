@@ -8,6 +8,7 @@ mod graph;
 mod logging;
 mod multipane_setup;
 mod update;
+mod verify;
 mod workspace;
 
 use std::path::Path;
@@ -15,7 +16,7 @@ use std::sync::mpsc;
 
 use clap::Parser;
 use nit_core::{AppKind, AppState, SubstrateState};
-use nit_tui::{run, Theme};
+use nit_tui::{run_with_proof, Theme};
 
 use crate::cli::{AgentsArg, Cli, Command};
 use crate::logging::{init_tracing, install_panic_hook, log_path_for_workspace};
@@ -23,6 +24,24 @@ use crate::workspace::{find_theme, load_notes, open_target_games, open_target_go
 
 fn main() -> anyhow::Result<()> {
     let mut cli = Cli::parse_from(cli::normalize_lab_args(std::env::args()));
+
+    let proof = if let Some(harness) = cli.require_proof.as_deref() {
+        anyhow::ensure!(
+            cli.command.is_none() && cli.lab.is_none(),
+            "--require-proof is only available in the single-pane editor"
+        );
+        Some(nit_verify::Plan::new(
+            harness,
+            &cli.proof_source,
+            cli.proof_unwind.unwrap_or(16),
+            60,
+        )?)
+    } else {
+        None
+    };
+    if let Some(Command::Verify(args)) = &cli.command {
+        std::process::exit(args.run(cli.path.as_deref())?);
+    }
 
     if let Some(Command::Followups { id }) = &cli.command {
         let workspace = std::env::current_dir()?;
@@ -92,13 +111,14 @@ fn main() -> anyhow::Result<()> {
         review_on_launch,
     )?;
 
-    run(
+    run_with_proof(
         app_state,
         theme,
         log_receiver,
         runtime_mode,
         codex_runner_config,
         claude_runner_config,
+        proof,
     )?;
     Ok(())
 }

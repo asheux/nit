@@ -34,6 +34,7 @@ When a Codex MCP timeout fires, nit restarts the shared MCP server. **All turns 
 
 | Variable | Default | Effect |
 |---|---|---|
+| `NIT_AUTO_SWARM` | Enabled | Set to `0`, `false`, `no` or `off` to disable task-based team selection in single-pane chat. Explicit commands and roster choices still apply. |
 | `NIT_INTAKE_DISABLED` | Unset | Set to `1` or `true` to send prompts without the preliminary file-checklist step. The config equivalent is `intake_enabled = false`. See [Prompt intake](INTAKE.md). |
 | `NIT_SCOPE_WALK_TIMEOUT_MS` | 200 ms | Set how long a dispatch waits to identify source files mentioned by directory in the prompt. `0` proceeds immediately. |
 | `NIT_PROMPT_TIERS` | Enabled | Set to `0`, `false`, `no`, or `off` to disable role-specific prompt size limits. |

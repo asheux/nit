@@ -521,11 +521,22 @@ pub struct GenomeEvalBatch {
     pub mission_id: Option<String>,
 }
 
+/// Session policy travels with each turn, including while it is queued.
+/// Swarm workers can switch permissions on the same lane between tasks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TurnSession {
+    #[default]
+    Resume,
+    Fresh,
+    FreshReadOnly,
+}
+
 /// Codex turn queued behind an in-flight Codex turn for the same agent.
 /// `prompt_msg_idx` is the index of the user message that triggered it,
 /// preserved so the eventual reply can be linked back in the chat log.
 #[derive(Clone, Debug)]
 pub struct QueuedCodexTurn {
+    pub session: TurnSession,
     pub agent_id: String,
     pub mission_id: Option<String>,
     pub prompt: String,
@@ -537,6 +548,7 @@ pub struct QueuedCodexTurn {
 /// Claude analogue of [`QueuedCodexTurn`] — see that struct for semantics.
 #[derive(Clone, Debug)]
 pub struct QueuedClaudeTurn {
+    pub session: TurnSession,
     pub agent_id: String,
     pub mission_id: Option<String>,
     pub prompt: String,

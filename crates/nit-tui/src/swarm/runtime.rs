@@ -15,6 +15,7 @@ use super::{
     SwarmRuntime, SwarmSessionConfig, SwarmSize, SwarmStage, SwarmTaskDashboardRow,
     SwarmTaskPersistenceView, SwarmTaskState, SwarmTemplate, SYSTEM_ALERT_KIND,
 };
+use super::{SwarmCommand, SwarmLaunch};
 
 impl SwarmRuntime {
     /// Used by the dispatch layer to inject role-specific context (e.g.
@@ -54,6 +55,7 @@ impl SwarmRuntime {
                         ),
                     );
                     dispatches.push(SwarmDispatch {
+                        read_only: false,
                         agent_id: pending.verifier,
                         mission_id: run.mission_id.clone(),
                         prompt: build_verify_prompt(state, run),
@@ -75,6 +77,7 @@ impl SwarmRuntime {
                         ),
                     );
                     dispatches.push(SwarmDispatch {
+                        read_only: false,
                         agent_id: pending.verifier,
                         mission_id: run.mission_id.clone(),
                         prompt: build_verify_prompt(state, run),
@@ -107,6 +110,7 @@ impl SwarmRuntime {
                         format!("Dispatching genome review to {}", pending.reviewer_id),
                     );
                     dispatches.push(SwarmDispatch {
+                        read_only: true,
                         agent_id: pending.reviewer_id,
                         mission_id: run.mission_id.clone(),
                         prompt,
@@ -147,6 +151,16 @@ impl SwarmRuntime {
             .is_some_and(|run| run.report_status.as_deref() == Some("ABORTED"))
     }
 
+    pub(crate) fn completion_label(&self, mission_id: &str) -> Option<&'static str> {
+        let run = self.completed_runs.get(mission_id)?;
+        Some(match run.report_status.as_deref() {
+            Some("ABORTED") => "Aborted",
+            Some("ERROR") => "Error",
+            Some("DONE") => "Done",
+            _ => "Failed",
+        })
+    }
+
     pub fn swarm_stage_label(&self, mission_id: &str) -> Option<&'static str> {
         self.run_for_mission(mission_id).map(stage_label)
     }
@@ -157,6 +171,9 @@ impl SwarmRuntime {
     /// agent activity.
     pub fn swarm_stage_hint(&self, mission_id: &str) -> Option<&'static str> {
         let run = self.run_for_mission(mission_id)?;
+        if self.proofs_pending.contains_key(mission_id) {
+            return Some("local proof");
+        }
         if run.genome_gate_pending.is_some() {
             return Some("genome gate");
         }
@@ -196,7 +213,7 @@ impl SwarmRuntime {
         let spawn_cwd = run.spawn_cwd.clone();
         let memory_hits = load_memory_hits(spawn_cwd.as_path(), user_prompt, &[mission_id]);
         let prior_context = run.prior_followup_snapshot.take();
-        Some(build_planner_prompt(
+        let mut prompt = build_planner_prompt(
             user_prompt,
             run.template,
             run.mission_kind,
@@ -209,7 +226,11 @@ impl SwarmRuntime {
             &memory_hits,
             prior_context.as_ref(),
             &recent_messages,
-        ))
+        );
+        if let Some(plan) = &self.proof {
+            prompt.push_str(&format!("\n\n{}", super::proof::guidance(plan)));
+        }
+        Some(prompt)
     }
 
     /// Re-activates a completed swarm so the planner can produce a new
@@ -264,11 +285,16 @@ impl SwarmRuntime {
             ),
         );
 
+        if let Some(prompt) = user_prompt {
+            run.root_prompt = prompt.to_owned();
+        }
+        self.proof_reports.remove(mission_id);
         run.stage = SwarmStage::Planning;
         run.tasks.clear();
         run.synthesis_prompt = None;
         run.gate_output = None;
         run.gate_report = None;
+        run.genome_gate_results = None;
         run.report_status = None;
         run.report_output = None;
         run.gate_retry_count = 0;
@@ -310,6 +336,12 @@ impl SwarmRuntime {
 
         let counts = TaskStateCounts::from_tasks(&run.tasks);
 
+        let mut gates = dashboard_gate_rows(state, run);
+        let mut bundle = run_gates_label(run);
+        if let Some(proof) = &self.proof {
+            bundle.get_or_insert_with(|| "local proof".into());
+            gates.push(self.proof_row(mission_id, proof));
+        }
         Some(SwarmDashboardView {
             mission_id: run.mission_id.clone(),
             template: run.template.label().into(),
@@ -321,8 +353,8 @@ impl SwarmRuntime {
             queued: counts.queued,
             pending: counts.pending,
             tasks,
-            gate_bundle: run_gates_label(run),
-            gates: dashboard_gate_rows(state, run),
+            gate_bundle: bundle,
+            gates,
         })
     }
 
@@ -348,7 +380,12 @@ impl SwarmRuntime {
                 artifacts: task.parsed_artifacts.clone(),
             })
             .collect::<Vec<_>>();
+        let output = run
+            .report_output
+            .as_ref()
+            .filter(|_| run.report_status.is_some());
         Some(SwarmPersistenceView {
+            proof: self.proof.as_ref().map(|p| self.proof_row(mission_id, p)),
             workspace: run.spawn_cwd.clone(),
             mission_id: run.mission_id.clone(),
             template: run.template.label().into(),
@@ -358,11 +395,8 @@ impl SwarmRuntime {
             gate_report: run.gate_report.clone(),
             gate_output: run.gate_output.clone(),
             report_status: run.report_status.clone(),
-            report_agent_id: run
-                .report_output
-                .as_ref()
-                .map(|_| run.planner_agent_id.clone()),
-            report_output: run.report_output.clone(),
+            report_agent_id: output.map(|_| run.planner_agent_id.clone()),
+            report_output: output.cloned(),
             tasks,
         })
     }
@@ -402,11 +436,64 @@ impl SwarmRuntime {
         root_prompt: String,
         prompt_budgets: std::collections::HashMap<String, usize>,
     ) -> Option<(String, Vec<SwarmDispatch>)> {
+        self.start_command(
+            state,
+            planner_agent_id,
+            agent_ids,
+            SwarmCommand {
+                size,
+                template,
+                mission_kind,
+                prompt: root_prompt,
+                prompt_budgets,
+            },
+            SwarmLaunch::Requested,
+        )
+    }
+
+    pub(crate) fn start_command(
+        &mut self,
+        state: &mut AppState,
+        planner_agent_id: String,
+        agent_ids: Vec<String>,
+        command: SwarmCommand,
+        launch: SwarmLaunch,
+    ) -> Option<(String, Vec<SwarmDispatch>)> {
+        let SwarmCommand {
+            size,
+            template,
+            mission_kind,
+            prompt: root_prompt,
+            prompt_budgets,
+        } = command;
         let mut agents = filter_dispatchable_agents(state, &planner_agent_id, agent_ids);
 
         let template_kind = super::parse_swarm_template(template.as_deref());
         let mission_kind = classify_swarm_mission_kind(&root_prompt, mission_kind);
         let spawn_cwd = crate::app::resolve_dispatch_cwd(state, &planner_agent_id);
+        if self.proof.as_ref().is_some_and(|p| !p.within(&spawn_cwd)) {
+            state.status =
+                Some("Cannot start swarm. All proof files must belong to this workspace.".into());
+            return None;
+        }
+        // Reject an invalid gate policy before reserving a mission or cloning
+        // lanes. A typo must not silently switch off a project's checks.
+        let gate_setup = match launch {
+            SwarmLaunch::Requested => match resolve_gates(&spawn_cwd) {
+                Ok(setup) => setup,
+                Err(error) => {
+                    state.status = Some(format!(
+                        "Cannot start swarm, invalid gate configuration. {error}"
+                    ));
+                    return None;
+                }
+            },
+            SwarmLaunch::Inferred(_) => GateSetup {
+                bundle: None,
+                custom: None,
+                selection_source: "disabled:auto-swarm".into(),
+            },
+        };
         let mission_id = match next_mission_id(state, &spawn_cwd) {
             Ok(id) => id,
             Err(error) => {
@@ -473,7 +560,7 @@ impl SwarmRuntime {
         let memory_hits =
             load_memory_hits(spawn_cwd.as_path(), &root_prompt, &[mission_id.as_str()]);
 
-        let plan_prompt = build_planner_prompt(
+        let mut plan_prompt = build_planner_prompt(
             &root_prompt,
             template_kind,
             mission_kind,
@@ -488,8 +575,24 @@ impl SwarmRuntime {
             &[],
         );
 
+        if let Some(proof) = &self.proof {
+            let notice = super::proof::guidance(proof);
+            super::push_system_alert_to_mission(state, &mission_id, notice.clone());
+            plan_prompt.push_str(&format!(
+                "\n\n{notice} Include these constraints in the writing and review tasks."
+            ));
+        }
         let scope_files = enumerate_scope_files(spawn_cwd.as_path(), &root_prompt);
-        let gate_setup = resolve_gates(spawn_cwd.as_path());
+        if let SwarmLaunch::Inferred(reason) = launch {
+            super::push_system_alert_to_mission(
+                    state,
+                    &mission_id,
+                    format!(
+                        "Auto swarm chose {} with {} agents for {reason}. Command gates are off. Use /abort to stop.",
+                        template_kind.label(), agents.len()
+                    ),
+                );
+        }
         let verifier_agent_id = select_verifier(
             state,
             &planner_agent_id,
@@ -516,6 +619,7 @@ impl SwarmRuntime {
         self.runs.insert(
             mission_id.clone(),
             SwarmRun {
+                launch,
                 mission_id: mission_id.clone(),
                 root_prompt,
                 template: template_kind,
@@ -555,12 +659,18 @@ impl SwarmRuntime {
         Some((
             mission_id.clone(),
             vec![SwarmDispatch {
+                read_only: true,
                 agent_id: planner_agent_id,
                 mission_id,
                 prompt: plan_prompt,
                 task_role: None,
             }],
         ))
+    }
+
+    pub(crate) fn is_inferred_mission(&self, mission_id: &str) -> bool {
+        self.run_for_mission(mission_id)
+            .is_some_and(|run| matches!(run.launch, SwarmLaunch::Inferred(_)))
     }
 
     pub(super) fn run_for_mission(&self, mission_id: &str) -> Option<&SwarmRun> {
@@ -590,6 +700,14 @@ impl SwarmRuntime {
         let Some(mut run) = self.runs.remove(mission_id) else {
             return Vec::new();
         };
+        if self.proofs_pending.remove(mission_id).is_some() {
+            run.report_output = None;
+        }
+        crate::app::mark_mission_provenance_dirty(state, mission_id);
+        // A follow-up may reuse this mission ID. Drop the old channels
+        // before parking the run so no stale result can dispatch a turn.
+        run.genome_gate_pending = None;
+        run.genome_review_pending = None;
         let agent_ids: Vec<String> = run.agent_ids.clone();
         run.report_status = Some("ABORTED".into());
         for task in run.tasks.iter_mut() {
@@ -1033,24 +1151,20 @@ fn is_substantive_followup_message(m: &AgentMessage) -> bool {
     true
 }
 
-fn resolve_gates(spawn_cwd: &std::path::Path) -> GateSetup {
-    let custom_gates_result = read_workspace_custom_gates(spawn_cwd);
-    let custom = match custom_gates_result.as_ref() {
-        Ok(gates) => gates.clone(),
-        Err(_) => None,
+fn resolve_gates(spawn_cwd: &std::path::Path) -> Result<GateSetup, String> {
+    let config = super::config::gate_config(spawn_cwd)?;
+    let custom = read_workspace_custom_gates(config.as_ref())?;
+    let default = super::read_workspace_gate_default(config.as_ref())?;
+    let gate_selection = GateBundle::detect_with_default(spawn_cwd, default.as_deref());
+    let selection_source = match custom.as_ref() {
+        Some(gates) => format!("custom({} gates)|{}", gates.len(), gate_selection.source),
+        None => gate_selection.source,
     };
-    let gate_selection = GateBundle::detect(spawn_cwd);
-    let bundle = gate_selection.bundle.clone();
-    let selection_source = match (custom_gates_result.as_ref(), custom.as_ref()) {
-        (Err(err), _) => format!("config-error:{err}|{}", gate_selection.source),
-        (_, Some(gates)) => format!("custom({} gates)|{}", gates.len(), gate_selection.source),
-        _ => gate_selection.source.clone(),
-    };
-    GateSetup {
-        bundle,
+    Ok(GateSetup {
+        bundle: gate_selection.bundle,
         custom,
         selection_source,
-    }
+    })
 }
 
 fn select_verifier(

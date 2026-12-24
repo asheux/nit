@@ -32,6 +32,7 @@ fn empty_run() -> SwarmRun {
         integrator_locked: false,
         verifier_agent_id: None,
         gate_bundle: None,
+        launch: crate::swarm::SwarmLaunch::Requested,
         gate_custom: None,
         gate_selection: "auto:none".into(),
         agent_ids: vec!["planner".into(), "w".into()],

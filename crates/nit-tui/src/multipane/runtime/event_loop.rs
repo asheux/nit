@@ -204,29 +204,23 @@ pub fn run_loop(
         for mut dispatch in swarm.poll_genome_gates(state) {
             needs_redraw = true;
             crate::app::augment_dispatch_prompt_with_landscape(state, &swarm, &mut dispatch);
-            crate::app::apply_swarm_task_role(state, &dispatch);
-            crate::app::dispatch_agent_prompt(
+            crate::app::dispatch_swarm_prompt(
                 state,
                 &mut vitals,
                 Some(&codex),
                 Some(&claude),
-                dispatch.agent_id,
-                Some(dispatch.mission_id),
-                dispatch.prompt,
+                dispatch,
             );
         }
         for mut dispatch in swarm.poll_genome_reviews(state) {
             needs_redraw = true;
             crate::app::augment_dispatch_prompt_with_landscape(state, &swarm, &mut dispatch);
-            crate::app::apply_swarm_task_role(state, &dispatch);
-            crate::app::dispatch_agent_prompt(
+            crate::app::dispatch_swarm_prompt(
                 state,
                 &mut vitals,
                 Some(&codex),
                 Some(&claude),
-                dispatch.agent_id,
-                Some(dispatch.mission_id),
-                dispatch.prompt,
+                dispatch,
             );
         }
 

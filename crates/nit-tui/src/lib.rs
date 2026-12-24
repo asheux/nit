@@ -52,5 +52,5 @@ pub mod workspace_scan;
 #[cfg(unix)]
 pub mod mcp_backchannel;
 
-pub use app::run;
+pub use app::{run, run_with_proof};
 pub use theme::Theme;

@@ -3,6 +3,15 @@ use std::collections::HashMap;
 use super::budgets::parse_override_token;
 use super::{parse_swarm_mission_kind, SwarmMissionKind, SwarmSize};
 
+/// Preserve how a team was launched through completion and follow-ups.
+/// An inferred team may use the selected runner, but cannot opt into
+/// repository-supplied verification commands or Nit-hosted builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwarmLaunch {
+    Requested,
+    Inferred(&'static str),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwarmCommand {
     pub size: SwarmSize,

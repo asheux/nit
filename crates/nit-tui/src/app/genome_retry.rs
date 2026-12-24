@@ -184,6 +184,21 @@ pub(super) fn push_genome_retry_message(
     state.agents.note_event();
 }
 
+/// Only the swarm scheduler can authorize a new writer for a mission.
+/// An asynchronous result may arrive after a lane has changed assignments,
+/// so check both the original mission and the current destination.
+pub(super) fn swarm_owns_retry(state: &AppState, agent_id: &str, origin: Option<&str>) -> bool {
+    let current = state
+        .agents
+        .agents_get(agent_id)
+        .and_then(|lane| lane.current_mission.as_deref());
+    state
+        .agents
+        .missions
+        .iter()
+        .any(|m| m.swarm && (origin == Some(m.id.as_str()) || current == Some(m.id.as_str())))
+}
+
 /// Drain pending claim-violation retries queued by `agent_bus` on FileWrite
 /// conflict. Each request becomes a corrective prompt for the violating
 /// agent, dispatched through the same pipe as genome retries. Shares
@@ -195,6 +210,28 @@ pub(super) fn drain_pending_claim_retries(
     claude: &ClaudeRunner,
 ) {
     while let Some(req) = state.pending_claim_retries.pop() {
+        // The substrate already recorded the conflict. Keep it advisory
+        // on swarm lanes instead of queuing an untracked writing turn.
+        if swarm_owns_retry(state, &req.agent_id, None) {
+            state
+                .agents
+                .diag_events
+                .push(nit_core::AgentDiagnosticEvent {
+                    severity: nit_core::AgentAlertSeverity::Warn,
+                    source: "substrate".into(),
+                    message: format!(
+                        "[{}] wrote {} under {}'s {} claim. {}",
+                        compact_agent_id_for_log(&req.agent_id),
+                        req.path.display(),
+                        compact_agent_id_for_log(&req.conflicting_holder),
+                        req.conflicting_kind,
+                        req.conflicting_rationale,
+                    ),
+                    at: timestamp_label(state),
+                });
+            state.agents.note_event();
+            continue;
+        }
         // Per-agent budget: only the violating agent's counter is checked
         // and incremented. Another agent's exhausted budget must not block
         // this agent's retry (the bug that made parallel swarms appear to
@@ -279,6 +316,20 @@ pub(super) fn drain_pending_interventions(
         let Some(agent_id) = recipient else {
             continue;
         };
+        // The intervention signal remains visible to the team.
+        if swarm_owns_retry(state, &agent_id, None) {
+            state
+                .agents
+                .diag_events
+                .push(nit_core::AgentDiagnosticEvent {
+                    severity: nit_core::AgentAlertSeverity::Warn,
+                    source: "arbiter".into(),
+                    message: format!("[{}] {}", compact_agent_id_for_log(&agent_id), iv.rationale,),
+                    at: timestamp_label(state),
+                });
+            state.agents.note_event();
+            continue;
+        }
         // Per-agent budget (parallel-safe): skip only this recipient's
         // overflowing intervention, not every pending intervention.
         let count = state
@@ -777,7 +828,7 @@ pub(super) fn dispatch_shadow_outcome(
                 vitals,
                 Some(dispatch.agent_id),
                 dispatch.mission_id,
-                dispatch.prompt,
+                dispatch.prompt.into(),
                 dispatch.prompt_msg_idx,
             );
         } else {
@@ -786,7 +837,7 @@ pub(super) fn dispatch_shadow_outcome(
                 vitals,
                 Some(dispatch.agent_id),
                 dispatch.mission_id,
-                dispatch.prompt,
+                dispatch.prompt.into(),
                 dispatch.prompt_msg_idx,
             );
         }
@@ -877,7 +928,12 @@ pub(super) fn dispatch_turn_genome_evals(
     // either via its own `genome_turn_modified` entry or via a live
     // `ExclusiveWrite` claim — otherwise this agent inherits another
     // writer's files and the retry routes to the wrong agent.
-    if modified.is_empty() && !state.genome_shadow_evals.is_empty() {
+    // Unowned file-watcher activity cannot establish who edited a file.
+    // Never attribute it to a swarm reviewer or trigger a build from it.
+    if modified.is_empty()
+        && !state.genome_shadow_evals.is_empty()
+        && !swarm_owns_retry(state, agent_id, mission_id.as_deref())
+    {
         let excluded = paths_attributed_to_other_agents(state, agent_id);
         modified = state
             .genome_shadow_evals
@@ -915,7 +971,7 @@ pub(super) fn dispatch_turn_genome_evals(
     for file_path in modified {
         // File read + genome computation happen on the worker thread —
         // no blocking I/O on the main thread.
-        if !genome.evaluate_from_disk(file_path, agent_id.to_string()) {
+        if !genome.evaluate_turn_from_disk(file_path, agent_id.to_string(), mission_id.clone()) {
             if let Some(b) = state.genome_eval_batches.get_mut(agent_id) {
                 b.pending = b.pending.saturating_sub(1);
             }
@@ -982,6 +1038,19 @@ pub(super) fn drain_genome_results(
         let path = result.path;
         let result_agent_id = result.agent_id.clone();
         let is_workspace_scan = result.workspace_scan;
+        // A late result may fill a missing cache entry, but must never
+        // complete a different mission's batch or initiate its retries.
+        if result_agent_id.as_ref().is_some_and(|id| {
+            state
+                .genome_eval_batches
+                .get(id)
+                .is_none_or(|batch| batch.mission_id != result.mission_id)
+        }) {
+            if let Some(report) = result.report {
+                state.genome_reports.entry(path).or_insert(report);
+            }
+            continue;
+        }
         let report = match result.report {
             Some(r) => r,
             None => {
@@ -1314,10 +1383,18 @@ pub(super) fn drain_genome_results(
                 Some(all_diffs)
             };
 
-            // Auto-retry on genome quality degradation. Each agent's batch
-            // finalizes independently, so parallel agents each get their own
-            // targeted retry — not one aggregated retry sent to whichever
-            // agent happened to finalize last.
+            // Swarm tasks have their own structured retries. Keep the
+            // measurements and diff above without entering a second loop.
+            if swarm_owns_retry(state, &agent_id, mission_id.as_deref()) {
+                if state
+                    .agents
+                    .agents_get(&agent_id)
+                    .is_some_and(|lane| lane.current_mission == mission_id)
+                {
+                    clear_baselines_for_agent(state, &agent_id);
+                }
+                continue;
+            }
             if let Some((prompt, degraded_files)) = build_genome_retry_prompt(state, &agent_id) {
                 let attempt = state
                     .genome_retry_counts

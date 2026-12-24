@@ -12,6 +12,8 @@
 //! via the chat console when they request a roster size approaching the
 //! ceiling.
 
+pub(crate) use super::capacity::compute_effective_max_swarm_size;
+use super::capacity::{FDS_PER_AGENT, NIT_BASELINE_FDS};
 use super::constants::{LARGE_SWARM_WARN_THRESHOLD, MAX_SWARM_SIZE};
 
 // Past this swarm size, lightweight planner models start producing shallow /
@@ -25,17 +27,6 @@ pub(crate) const LIGHT_PLANNER_SWARM_THRESHOLD: usize = 20;
 // 12k, at 50 only 4.8k. Hard-cap at 12 with an advisory rather than silently
 // degrading proposal quality.
 pub(crate) const BULK_PRACTICAL_MAX: usize = 12;
-
-// Per-agent file-descriptor cost. Each Codex/Claude exec turn opens 4 fds
-// from nit's side (stdin/stdout/stderr pipes + the tmp out_file). MCP-mode
-// is cheaper (one shared connection per backend) but we budget for the
-// worst case so the ceiling is safe under any backend mix.
-const FDS_PER_AGENT: usize = 4;
-
-// Headroom reserved for nit itself: terminal IO, log file, MCP backchannel
-// socket, file watcher, and miscellaneous internal channels. Sized
-// generously — actual baseline is closer to ~10–15 fds.
-pub(super) const NIT_BASELINE_FDS: usize = 32;
 
 // Token-segment match against the agent id, split on `-` / `.` / `_` / `/`.
 // Bare substring search misfires (e.g. "geMINI" contains "mini"), so the
@@ -89,14 +80,6 @@ pub(crate) fn current_fd_soft_limit() -> usize {
 // see CLAUDE.md "Swarm size limits".
 pub fn effective_max_swarm_size() -> usize {
     compute_effective_max_swarm_size(current_fd_soft_limit())
-}
-
-// Pure helper split out for unit testing. Saturates at `MAX_SWARM_SIZE` and
-// clamps to ≥ 1 even when `fd_limit < NIT_BASELINE_FDS` so a degenerate
-// limit doesn't deadlock the runtime.
-pub(crate) fn compute_effective_max_swarm_size(fd_limit: usize) -> usize {
-    let budget = fd_limit.saturating_sub(NIT_BASELINE_FDS) / FDS_PER_AGENT;
-    budget.clamp(1, MAX_SWARM_SIZE)
 }
 
 pub fn default_claude_pool_size() -> usize {

@@ -243,7 +243,7 @@ impl SwarmRuntime {
         )?;
         match run.stage {
             SwarmStage::Planning => return Err("The mission is planning. Keep the draft and choose a task when its DAG appears.".into()),
-            SwarmStage::Verifying | SwarmStage::Synthesizing => return Err("The mission is verifying or reporting. Its tasks are closed. Keep the draft for a new mission.".into()),
+            SwarmStage::Proving | SwarmStage::Verifying | SwarmStage::Synthesizing => return Err("The mission is verifying or reporting. Its tasks are closed. Keep the draft for a new mission.".into()),
             SwarmStage::Executing => {}
         }
         if text.trim().is_empty() {
@@ -467,6 +467,7 @@ impl SwarmRuntime {
         prompt.push_str("\n\nContinue this same task with the operator follow-up. Preserve prior work and return the required final handoff. Previous turn output:\n");
         prompt.push_str(&super::truncate_chars(message, 8000));
         let dispatch = SwarmDispatch {
+            read_only: !task.writes,
             mission_id: mid.into(),
             agent_id: agent.into(),
             task_role: task.role.clone(),

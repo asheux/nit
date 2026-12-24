@@ -23,13 +23,15 @@ pub struct GenomeEvalResult {
     /// parallel swarm turns finalize independently. `None` for shadow/save/
     /// editor-opened evals.
     pub agent_id: Option<String>,
+    /// The originating turn's mission, even if the lane has since moved on.
+    pub mission_id: Option<String>,
 }
 
 enum DiskEval {
     Save,
     Shadow,
     Workspace,
-    Turn(String),
+    Turn(String, Option<String>),
 }
 
 pub struct GenomeWorker {
@@ -67,6 +69,7 @@ impl GenomeWorker {
                     editor_open: true,
                     workspace_scan: false,
                     agent_id: None,
+                    mission_id: None,
                 });
             })
             .is_ok()
@@ -81,7 +84,16 @@ impl GenomeWorker {
     /// the thread could not be spawned; the caller must then decrement
     /// pending counters manually.
     pub fn evaluate_from_disk(&self, path: PathBuf, agent_id: String) -> bool {
-        self.evaluate_from_disk_inner(path, DiskEval::Turn(agent_id))
+        self.evaluate_turn_from_disk(path, agent_id, None)
+    }
+
+    pub(crate) fn evaluate_turn_from_disk(
+        &self,
+        path: PathBuf,
+        agent_id: String,
+        mission_id: Option<String>,
+    ) -> bool {
+        self.evaluate_from_disk_inner(path, DiskEval::Turn(agent_id, mission_id))
     }
 
     pub fn evaluate_from_disk_shadow(&self, path: PathBuf) -> bool {
@@ -110,8 +122,12 @@ impl GenomeWorker {
                     shadow: matches!(kind, DiskEval::Shadow),
                     save_eval: matches!(kind, DiskEval::Save),
                     workspace_scan: matches!(kind, DiskEval::Workspace),
+                    mission_id: match &kind {
+                        DiskEval::Turn(_, mid) => mid.clone(),
+                        _ => None,
+                    },
                     agent_id: match kind {
-                        DiskEval::Turn(id) => Some(id),
+                        DiskEval::Turn(id, _) => Some(id),
                         _ => None,
                     },
                 });

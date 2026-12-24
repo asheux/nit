@@ -45,3 +45,167 @@ fn status_transitions_back_to_idle() {
     lane.status = nit_core::AgentStatus::Idle;
     assert_eq!(lane.status, nit_core::AgentStatus::Idle);
 }
+
+#[test]
+fn swarm_conflicts_and_interventions_warn_without_dispatching_writers() {
+    let mut state = state_for_test();
+    let mut lane = fresh_lane("worker", nit_core::AgentLaneKind::Codex);
+    lane.current_mission = Some("mis-001".into());
+    state.agents.agents.push(lane);
+    state.agents.missions.push(verifying_swarm());
+    state
+        .pending_claim_retries
+        .push(nit_core::ClaimRetryRequest {
+            agent_id: "worker".into(),
+            path: "parser.rs".into(),
+            conflicting_holder: "other".into(),
+            conflicting_kind: "ExclusiveWrite".into(),
+            conflicting_rationale: "owns parser".into(),
+        });
+    state.pending_interventions.push(nit_core::Intervention {
+        arbiter_name: "test",
+        kind: nit_core::InterventionKind::RedispatchWithEscalatedPrompt {
+            prompt: "fix".into(),
+        },
+        target: nit_core::InterventionTarget::Agent {
+            agent_id: "worker".into(),
+        },
+        rationale: "duplicate work".into(),
+        payload: serde_json::Value::Null,
+        decided_at_gen: 0,
+    });
+    let mut vitals = VitalsState::default();
+    let (codex, codex_commands) = CodexRunner::test_channel();
+    let (claude, claude_commands) = ClaudeRunner::test_channel();
+    drain_pending_claim_retries(&mut state, &mut vitals, &codex, &claude);
+    drain_pending_interventions(&mut state, &mut vitals, &codex, &claude);
+    let diagnostics = &state.agents.diag_events;
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.message.contains("owns parser")));
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.message.contains("duplicate work")));
+    assert!(state.genome_retry_counts.is_empty());
+    assert!(codex_commands.try_recv().is_err());
+    assert!(claude_commands.try_recv().is_err());
+    state
+        .agents
+        .agents_get_mut("worker")
+        .unwrap()
+        .current_mission = None;
+    assert!(!swarm_owns_retry(&state, "worker", None));
+}
+
+#[test]
+fn late_swarm_genome_measurements_do_not_launch_a_new_writer() {
+    let mut state = state_for_test_in_workspace("swarm-genome-late");
+    let mut lane = fresh_lane("worker", nit_core::AgentLaneKind::Codex);
+    lane.current_mission = Some("mis-001".into());
+    state.agents.agents.push(lane);
+    state.agents.missions.push(verifying_swarm());
+    state.settings.genome.genome_context_enabled = true;
+    let path = state.workspace_root.join("parser.rs");
+    fs::write(&path, "fn main() {}").unwrap();
+    state.genome_baselines.insert(
+        path.clone(),
+        seeded_genome_report(path.clone(), nit_core::GenomeTier::Replicator),
+    );
+    state
+        .genome_turn_modified
+        .insert("worker".into(), [path.clone()].into_iter().collect());
+    let mut vitals = VitalsState::default();
+    let (codex, codex_commands) = CodexRunner::test_channel();
+    let (claude, claude_commands) = ClaudeRunner::test_channel();
+    let mut scan = crate::workspace_scan::WorkspaceScanRuntime::new();
+    let genome = crate::genome_worker::GenomeWorker::new();
+    dispatch_turn_genome_evals(&mut state, &genome, "worker", &Some("mis-001".into()));
+    state
+        .agents
+        .agents_get_mut("worker")
+        .unwrap()
+        .current_mission = None;
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while state.genome_eval_batches.contains_key("worker") {
+        assert!(Instant::now() < deadline);
+        drain_genome_results(&mut state, &genome, &mut scan, &mut vitals, &codex, &claude);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(state.genome_reports.contains_key(&path));
+    assert_eq!(state.genome_quality_deltas["worker"], -1);
+    assert!(state.last_genome_diff.is_some());
+    assert!(state.genome_retry_counts.is_empty());
+    assert!(codex_commands.try_recv().is_err());
+    assert!(claude_commands.try_recv().is_err());
+}
+
+#[test]
+fn swarm_dispatch_keeps_per_task_permissions_when_a_lane_is_reused() {
+    use crate::claude_runner::ClaudeCommand;
+    use crate::codex_runner::CodexCommand;
+    use crate::swarm::SwarmDispatch;
+    use nit_core::AgentLaneKind::{Claude, Codex};
+
+    for kind in [Codex, Claude] {
+        let mut state = state_for_test();
+        let mut vitals = VitalsState::default();
+        let (codex, codex_rx) = CodexRunner::test_channel();
+        let (claude, claude_rx) = ClaudeRunner::test_channel();
+        state.agents.agents.push(fresh_lane("worker", kind));
+        for map in [
+            &mut state.agents.codex_mission_thread_ids,
+            &mut state.agents.claude_mission_session_ids,
+        ] {
+            map.entry("mission".into())
+                .or_default()
+                .insert("worker".into(), "prior-writer-session".into());
+        }
+        // The first task dispatches immediately. The next two share a
+        // queue but require opposite permissions on the same roster lane.
+        for read_only in [true, false, true] {
+            dispatch_swarm_prompt(
+                &mut state,
+                &mut vitals,
+                Some(&codex),
+                Some(&claude),
+                SwarmDispatch {
+                    read_only,
+                    agent_id: "worker".into(),
+                    mission_id: "mission".into(),
+                    task_role: None,
+                    prompt: "same text".into(),
+                },
+            );
+        }
+        for expected in [true, false, true] {
+            let (restricted, resume) = if kind == Codex {
+                let CodexCommand::RunTurn {
+                    read_only,
+                    resume_thread_id,
+                    ..
+                } = codex_rx.try_recv().unwrap()
+                else {
+                    panic!("expected Codex turn")
+                };
+                (read_only, resume_thread_id)
+            } else {
+                let ClaudeCommand::RunTurn {
+                    read_only,
+                    resume_session_id,
+                    ..
+                } = claude_rx.try_recv().unwrap()
+                else {
+                    panic!("expected Claude turn")
+                };
+                (read_only, resume_session_id)
+            };
+            assert_eq!(restricted, expected);
+            assert!(resume.is_none());
+            state.agents.active_turns.remove("worker");
+            maybe_dispatch_next_queued_codex_turn(&mut state, &mut vitals, Some(&codex));
+            maybe_dispatch_next_queued_claude_turn(&mut state, &mut vitals, Some(&claude));
+        }
+        assert!(state.agents.queued_codex_turns.is_empty());
+        assert!(state.agents.queued_claude_turns.is_empty());
+    }
+}

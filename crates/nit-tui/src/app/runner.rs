@@ -46,12 +46,32 @@ pub(super) const INSPECTOR_JUMP_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(super) const INITIAL_SIZE_SETTLE: Duration = Duration::from_millis(80);
 
 pub fn run(
+    state: AppState,
+    theme: Theme,
+    log_rx: Receiver<String>,
+    codex_runtime: CodexRuntimeMode,
+    codex_config: CodexRunnerConfig,
+    claude_config: ClaudeRunnerConfig,
+) -> io::Result<()> {
+    run_with_proof(
+        state,
+        theme,
+        log_rx,
+        codex_runtime,
+        codex_config,
+        claude_config,
+        None,
+    )
+}
+
+pub fn run_with_proof(
     mut state: AppState,
     theme: Theme,
     log_rx: Receiver<String>,
     codex_runtime: CodexRuntimeMode,
     codex_config: CodexRunnerConfig,
     claude_config: ClaudeRunnerConfig,
+    proof: Option<nit_verify::Plan>,
 ) -> io::Result<()> {
     let (guard, mut stdout) = TerminalGuard::activate()?;
     install_terminal_panic_hook(guard.weak_state());
@@ -112,6 +132,7 @@ pub fn run(
         codex_runtime,
         codex_config,
         claude_config,
+        proof,
     );
 
     terminal.show_cursor()?;
@@ -145,6 +166,7 @@ pub(super) fn run_loop(
     codex_runtime: CodexRuntimeMode,
     codex_config: CodexRunnerConfig,
     claude_config: ClaudeRunnerConfig,
+    proof: Option<nit_verify::Plan>,
 ) -> io::Result<()> {
     restore_followup_drafts(state);
     let popup_theme = theme.for_popup();
@@ -259,7 +281,7 @@ pub(super) fn run_loop(
     // Keep the MCP listener alive for the lifetime of the run loop.
     #[cfg(unix)]
     let _mcp_backchannel_keepalive = mcp_backchannel;
-    let mut swarm = SwarmRuntime::default();
+    let mut swarm = SwarmRuntime::with_proof(proof);
     let mut shadow = crate::shadow::ShadowRuntime::default();
     // Multiway best-first search (NIT_MULTIWAY): the flag is resolved once here
     // so a mid-session env change can't flip behaviour. The chat submit only
@@ -1297,6 +1319,20 @@ pub(super) fn run_loop(
             }
             last_agent_event_epoch = state.agents.event_epoch;
         }
+        for (mid, retry) in swarm.poll_proofs(state) {
+            mark_mission_provenance_dirty(state, &mid);
+            needs_redraw = true;
+            if let Some(dispatch) = retry {
+                dispatch_swarm_prompt(
+                    state,
+                    &mut vitals,
+                    Some(&codex_runner),
+                    Some(&claude_runner),
+                    dispatch,
+                );
+            }
+        }
+
         if flush_agent_run_provenance(state, &swarm).is_err() {
             let now = Instant::now();
             vitals.record_diag_event(now, DiagSeverity::Warn);
@@ -1440,15 +1476,12 @@ pub(super) fn run_loop(
             // verifier agent once results arrive (never blocks).
             for mut dispatch in swarm.poll_genome_gates(state) {
                 augment_dispatch_prompt_with_landscape(state, &swarm, &mut dispatch);
-                apply_swarm_task_role(state, &dispatch);
-                dispatch_agent_prompt(
+                dispatch_swarm_prompt(
                     state,
                     &mut vitals,
                     Some(&codex_runner),
                     Some(&claude_runner),
-                    dispatch.agent_id,
-                    Some(dispatch.mission_id),
-                    dispatch.prompt,
+                    dispatch,
                 );
             }
 
@@ -1457,15 +1490,12 @@ pub(super) fn run_loop(
             // computing (never blocks the main loop on the GoL sim).
             for mut dispatch in swarm.poll_genome_reviews(state) {
                 augment_dispatch_prompt_with_landscape(state, &swarm, &mut dispatch);
-                apply_swarm_task_role(state, &dispatch);
-                dispatch_agent_prompt(
+                dispatch_swarm_prompt(
                     state,
                     &mut vitals,
                     Some(&codex_runner),
                     Some(&claude_runner),
-                    dispatch.agent_id,
-                    Some(dispatch.mission_id),
-                    dispatch.prompt,
+                    dispatch,
                 );
             }
 

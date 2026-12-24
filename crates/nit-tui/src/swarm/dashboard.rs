@@ -59,8 +59,15 @@ pub(super) fn derive_cargo_packages(scope_files: &[String], spawn_cwd: &Path) ->
         let Some(pkg) = rest.split('/').next() else {
             continue;
         };
-        if pkg.is_empty() {
-            continue;
+        // A directory name is untrusted. Only emit a single plain package
+        // token into commands, falling back to the unscoped gate otherwise.
+        if pkg.is_empty()
+            || pkg.starts_with('-')
+            || !pkg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Vec::new();
         }
         let pkg = pkg.to_string();
         if !packages.contains(&pkg) {
@@ -98,6 +105,7 @@ pub(super) fn stage_label(run: &SwarmRun) -> &'static str {
     match run.stage {
         SwarmStage::Planning => "PLAN",
         SwarmStage::Executing => "EXEC",
+        SwarmStage::Proving => "PROOF",
         SwarmStage::Verifying => "VERIFY",
         SwarmStage::Synthesizing => "SYNTH",
     }
@@ -149,7 +157,11 @@ pub(super) fn dashboard_gate_rows(state: &AppState, run: &SwarmRun) -> Vec<Swarm
         .map(|gate| SwarmGateDashboardRow {
             name: gate.name,
             command: gate.command,
-            status: "PENDING".into(),
+            status: if run.gate_report.is_none() && run.gate_output.is_some() {
+                "ERROR".into()
+            } else {
+                "PENDING".into()
+            },
             notes: None,
         })
         .collect();

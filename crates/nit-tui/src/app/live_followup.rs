@@ -176,7 +176,7 @@ impl Followup {
             vitals,
             Some(self.note.agent_id.clone()),
             self.mission(),
-            self.note.text.clone(),
+            self.note.text.clone().into(),
             Some(self.prompt),
         );
     }

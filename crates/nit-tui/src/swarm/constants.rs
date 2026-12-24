@@ -1,10 +1,6 @@
 pub(crate) const DEFAULT_SWARM_SIZE: usize = 4;
 
-// Sized so the worst case (every agent spawning a Codex/Claude subprocess
-// concurrently, each holding ~4 fds) fits under typical OS ulimits — ~250
-// agents on Linux's 1024-fd default. Beyond this, the FD ceiling is the
-// real limit; nit warns at `LARGE_SWARM_WARN_THRESHOLD`.
-pub(super) const MAX_SWARM_SIZE: usize = 256;
+pub(super) use super::capacity::MAX_SWARM_SIZE;
 
 // Bounded LLM repair attempts when the validator finds structural defects
 // in a parsed plan. Two retries = three planner calls worst case (1 initial

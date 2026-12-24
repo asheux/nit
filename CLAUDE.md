@@ -27,6 +27,7 @@ just run -- <args>  # cargo run -- <args>
 | `nit-gol` | Game of Life engine |
 | `nit-metal` | Metal GPU acceleration (macOS) |
 | `nit-syntax` | Tree-sitter highlighting (30 grammars; the language table is `nit-core::languages::LANGUAGES`) |
+| `nit-verify` | Local CBMC and Kani verification, pinned harness inputs and structured checker results |
 | `nit-utils` | Shared filesystem, hashing, and path helpers |
 
 ## Key source files
@@ -80,6 +81,7 @@ the quick version; keep the two in sync.
 | `NIT_MULTIWAY_GATES` | unset | Unset: auto-detect the gate bundle per worktree. Set: `;`-separated commands that replace it (argv-split, no shell, all must pass). Empty: no gates, genome-only. |
 | `NIT_MCP_TURN_TIMEOUT_SECS` | none | Hard timeout for a Codex MCP turn. `0` or unset means no limit. |
 | `NIT_MCP_TURN_IDLE_TIMEOUT_SECS` | disabled | Idle timeout for a Codex MCP turn, for example `600`. |
+| `NIT_AUTO_SWARM` | enabled | Set to `0`, `false`, `no` or `off` to disable task-based team selection in single-pane chat. Explicit commands and roster choices still apply. |
 | `NIT_INTAKE_DISABLED` | unset | `1` turns the intake agent off. Read on every dispatch. |
 | `NIT_SNAPSHOT_QUEUE` | `64` | Snapshot writer channel capacity. |
 | `NIT_SNAPSHOT_DEBUG` | unset | Verbose snapshot logging to stderr. |
@@ -92,9 +94,9 @@ the quick version; keep the two in sync.
 
 The user-facing ceiling table is in `docs/SWARM.md` under "Static and effective ceilings".
 
-- Static cap: `MAX_SWARM_SIZE = 256` (`crates/nit-tui/src/swarm/constants.rs`).
+- Static cap: `MAX_SWARM_SIZE = 256` (`crates/nit-tui/src/swarm/capacity.rs`).
 - Effective cap: `min(MAX_SWARM_SIZE, max(1, (fd_limit - 32) / 4))`, from
-  `compute_effective_max_swarm_size` in `crates/nit-tui/src/swarm/limits.rs`. Each
+  `compute_effective_max_swarm_size` in `crates/nit-tui/src/swarm/capacity.rs`. Each
   in-flight turn opens 4 fds. The macOS default `ulimit -n 256` gives 56 agents; run
   `ulimit -n 4096` and restart to lift it.
 - `NIT_CLAUDE_POOL=1` parks `default_claude_pool_size()` workers at 4 fds each, so the

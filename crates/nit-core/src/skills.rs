@@ -79,6 +79,12 @@ pub fn definitions() -> &'static [Skill] {
         ),
         skill!(
             "Swarm workflow",
+            "formal-verification",
+            "Check a formal specification",
+            "Draft a proof harness, review its assumptions and interpret a local counterexample."
+        ),
+        skill!(
+            "Swarm workflow",
             "swarm-handoff",
             "Hand off evidence",
             "Package changed paths, commands and findings for the next agent."

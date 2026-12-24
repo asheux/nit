@@ -1,11 +1,13 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use nit_core::{AppState, GenomeReportMap};
 
-use super::{GenomeReviewPending, SwarmRun};
+use super::{GateReportGate, GenomeReviewPending, SwarmRun};
 
 struct GenomeReviewInput {
+    root: PathBuf,
     files_to_eval: Vec<std::path::PathBuf>,
     /// Baselines captured at turn start, keyed by file path. Used as the
     /// "before" side of the genome diff so the reviewer sees real change.
@@ -20,21 +22,17 @@ pub(super) fn maybe_spawn_genome_review(run: &mut SwarmRun, state: &AppState) {
         return;
     };
     run.genome_review_pending = Some(GenomeReviewPending {
-        rx: spawn_genome_review_prompt(state, &run.mission_id, &run.initial_genome_baselines),
+        rx: spawn_genome_review_prompt(state, run),
         reviewer_id,
     });
 }
 
 // Empty channel value = worker had nothing to evaluate (no modified files).
 // The poller skips dispatching the reviewer in that case.
-fn spawn_genome_review_prompt(
-    state: &AppState,
-    mission_id: &str,
-    mission_baselines: &GenomeReportMap,
-) -> mpsc::Receiver<String> {
+fn spawn_genome_review_prompt(state: &AppState, run: &SwarmRun) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
 
-    let files_to_eval = collect_files_to_eval(state, mission_id);
+    let files_to_eval = collect_files_to_eval(state, &run.mission_id);
 
     // Use the mission-scoped snapshot (frozen at swarm start) as "before".
     // `state.genome_baselines` is per-turn and gets cleared/re-captured
@@ -42,10 +40,15 @@ fn spawn_genome_review_prompt(
     // state and `compute_genome_diff` returns +0.00 for every encoder.
     let baselines: GenomeReportMap = files_to_eval
         .iter()
-        .filter_map(|p| mission_baselines.get(p).map(|r| (p.clone(), r.clone())))
+        .filter_map(|p| {
+            run.initial_genome_baselines
+                .get(p)
+                .map(|r| (p.clone(), r.clone()))
+        })
         .collect();
 
     let input = GenomeReviewInput {
+        root: run.spawn_cwd.clone(),
         files_to_eval,
         baselines,
     };
@@ -61,29 +64,28 @@ fn spawn_genome_review_prompt(
     rx
 }
 
-// Prefer the mission-scoped accumulator over per-turn `genome_turn_modified`
-// so files from earlier turns of the same mission aren't lost when an agent
-// runs multiple sequential tasks (each TurnStarted clears
-// `genome_turn_modified[agent]`). Fall back to unioning `genome_turn_modified`
-// for defence-in-depth if the mission key is somehow empty.
-fn collect_files_to_eval(state: &AppState, mission_id: &str) -> Vec<std::path::PathBuf> {
-    let mut files: Vec<std::path::PathBuf> = match state.genome_mission_modified.get(mission_id) {
-        Some(set) if !set.is_empty() => set.iter().cloned().collect(),
-        _ => state
-            .genome_turn_modified
-            .values()
-            .flat_map(|s| s.iter().cloned())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect(),
-    };
-    if let Some(editor_path) = state.editor_buffer().path().cloned() {
-        if !files.contains(&editor_path) {
-            files.push(editor_path);
-        }
-    }
+// The editor buffer and other agents' current turns may belong to unrelated
+// missions. An empty write set must yield SKIP, never somebody else's PASS.
+fn collect_files_to_eval(state: &AppState, mission_id: &str) -> Vec<PathBuf> {
+    let mut files: Vec<_> = state
+        .genome_mission_modified
+        .get(mission_id)
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
     files.sort();
     files
+}
+
+fn read_mission_file(root: &Path, path: &Path) -> std::io::Result<String> {
+    let path = root.join(path);
+    if !nit_utils::paths::path_within(root, &path) || !path.symlink_metadata()?.is_file() {
+        return Err(std::io::Error::other(
+            "expected a regular file in this workspace",
+        ));
+    }
+    std::fs::read_to_string(path)
 }
 
 // Reads each modified file and computes a full genome report — expensive
@@ -100,7 +102,7 @@ fn build_genome_review_prompt_bg(input: &GenomeReviewInput) -> String {
 
     let mut has_content = false;
     for file_path in &input.files_to_eval {
-        let Ok(text) = std::fs::read_to_string(file_path) else {
+        let Ok(text) = read_mission_file(&input.root, file_path) else {
             continue;
         };
         let report = nit_core::compute_genome_report(&text, file_path);
@@ -142,20 +144,25 @@ fn build_genome_review_prompt_bg(input: &GenomeReviewInput) -> String {
 }
 
 struct GenomeGateInput {
+    root: PathBuf,
     config: nit_core::config::GenomeGateConfig,
     files_to_eval: Vec<std::path::PathBuf>,
     /// Previous genome reports for regression checks (file → tier).
     prev_tiers: HashMap<std::path::PathBuf, nit_core::GenomeTier>,
 }
 
+pub(super) struct GenomeGateResult {
+    pub(super) output: String,
+    pub(super) row: GateReportGate,
+}
+
 pub(super) fn spawn_genome_gate_eval(
     state: &AppState,
-    mission_id: &str,
-    mission_baselines: &GenomeReportMap,
-) -> mpsc::Receiver<String> {
+    run: &SwarmRun,
+) -> mpsc::Receiver<GenomeGateResult> {
     let (tx, rx) = mpsc::channel();
 
-    let files_to_eval = collect_files_to_eval(state, mission_id);
+    let files_to_eval = collect_files_to_eval(state, &run.mission_id);
 
     // Fall back to current state when the mission snapshot is missing the
     // file (created during the swarm) — "new file not regressed" is the
@@ -163,7 +170,7 @@ pub(super) fn spawn_genome_gate_eval(
     let prev_tiers: HashMap<std::path::PathBuf, nit_core::GenomeTier> = files_to_eval
         .iter()
         .filter_map(|p| {
-            mission_baselines
+            run.initial_genome_baselines
                 .get(p)
                 .or_else(|| state.genome_reports.get(p))
                 .map(|r| (p.clone(), r.tier))
@@ -171,6 +178,7 @@ pub(super) fn spawn_genome_gate_eval(
         .collect();
 
     let input = GenomeGateInput {
+        root: run.spawn_cwd.clone(),
         config: state.settings.genome.genome_gate.clone(),
         files_to_eval,
         prev_tiers,
@@ -290,21 +298,36 @@ fn collect_file_failures(
     failures
 }
 
-fn append_summary(out: &mut String, file_count: u32, pass_count: u32, failure_count: usize) {
-    if file_count == 0 {
-        out.push_str("Genome gate: SKIP (no files to evaluate)\n");
+pub(super) fn genome_result(
+    mut output: String,
+    file_count: u32,
+    pass_count: u32,
+    failure_count: usize,
+) -> GenomeGateResult {
+    let (status, notes) = if file_count == 0 {
+        ("SKIP", "no files to evaluate".to_owned())
     } else if failure_count == 0 {
-        out.push_str(&format!(
-            "Genome gate: PASS ({pass_count}/{file_count} files passed)\n"
-        ));
+        ("PASS", format!("{pass_count}/{file_count} files passed"))
     } else {
-        out.push_str(&format!(
-            "Genome gate: FAIL ({pass_count}/{file_count} files passed, {failure_count} failures)\n"
-        ));
+        (
+            "FAIL",
+            format!("{pass_count}/{file_count} files passed, {failure_count} failures"),
+        )
+    };
+    output.push_str(&format!("Genome gate: {status} ({notes})\n"));
+    GenomeGateResult {
+        output,
+        row: GateReportGate {
+            name: "genome-quality".into(),
+            command: super::types::LOCAL_GENOME_COMMAND.into(),
+            ok: status == "PASS",
+            status: Some(status.to_ascii_lowercase()),
+            notes: Some(notes),
+        },
     }
 }
 
-fn evaluate_genome_gate_bg(input: &GenomeGateInput) -> String {
+fn evaluate_genome_gate_bg(input: &GenomeGateInput) -> GenomeGateResult {
     let min_tier = min_tier_from_config(&input.config);
     let mut out = String::new();
     let mut total_failures = 0usize;
@@ -312,11 +335,19 @@ fn evaluate_genome_gate_bg(input: &GenomeGateInput) -> String {
     let mut pass_count = 0u32;
 
     for file_path in &input.files_to_eval {
-        let Ok(text) = std::fs::read_to_string(file_path) else {
-            continue;
+        file_count += 1;
+        let text = match read_mission_file(&input.root, file_path) {
+            Ok(text) => text,
+            Err(error) => {
+                total_failures += 1;
+                out.push_str(&format!(
+                    "Cannot evaluate {}: {error}\n",
+                    file_path.display()
+                ));
+                continue;
+            }
         };
         let report = nit_core::compute_genome_report(&text, file_path);
-        file_count += 1;
 
         let prev_tier = input.prev_tiers.get(file_path);
         let failures =
@@ -337,6 +368,5 @@ fn evaluate_genome_gate_bg(input: &GenomeGateInput) -> String {
         }
     }
 
-    append_summary(&mut out, file_count, pass_count, total_failures);
-    out
+    genome_result(out, file_count, pass_count, total_failures)
 }

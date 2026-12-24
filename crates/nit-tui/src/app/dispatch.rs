@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use nit_core::state::TurnSession;
 use nit_core::{AgentAlertSeverity, AgentBusEvent, AgentDiagnosticEvent, AgentStatus, AppState};
 
 use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
@@ -102,13 +103,76 @@ pub(super) fn clear_codex_thread_context_for_agent(
     });
 }
 
+/// The session policy belongs to a turn, not to the lane that happens
+/// to run it. Carry it unchanged through both providers' queues.
+pub(super) struct TurnPrompt {
+    text: String,
+    session: TurnSession,
+}
+
+impl From<String> for TurnPrompt {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            session: TurnSession::Resume,
+        }
+    }
+}
+
+impl From<&str> for TurnPrompt {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+fn session_for_lane(model: &str, requested: TurnSession) -> TurnSession {
+    // These two single-agent helpers are always advisory, including when
+    // dispatched through the ordinary chat queue.
+    if crate::shadow::parse_shadow_lane_id(model).is_some()
+        || crate::intake::parse_intake_lane_id(model).is_some()
+    {
+        TurnSession::FreshReadOnly
+    } else {
+        requested
+    }
+}
+
+pub(crate) fn dispatch_swarm_prompt(
+    state: &mut AppState,
+    vitals: &mut VitalsState,
+    codex: Option<&CodexRunner>,
+    claude: Option<&ClaudeRunner>,
+    dispatch: SwarmDispatch,
+) {
+    apply_swarm_task_role(state, &dispatch);
+    // A lane can go from planner to writer to reviewer. A resumed MCP
+    // thread inherits its previous sandbox and cannot change it on reply.
+    let session = if dispatch.read_only {
+        TurnSession::FreshReadOnly
+    } else {
+        TurnSession::Fresh
+    };
+    dispatch_turn(
+        state,
+        vitals,
+        codex,
+        claude,
+        dispatch.agent_id,
+        Some(dispatch.mission_id),
+        TurnPrompt {
+            text: dispatch.prompt,
+            session,
+        },
+    );
+}
+
 pub(super) fn dispatch_codex_prompt(
     state: &mut AppState,
     vitals: &mut VitalsState,
     codex: Option<&CodexRunner>,
     agent_id: String,
     mission_id: Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
 ) {
     if is_agent_busy(state, &agent_id) {
         enqueue_codex_turn(state, vitals, Some(agent_id), mission_id, prompt, None);
@@ -130,9 +194,13 @@ pub(super) fn enqueue_codex_turn(
     vitals: &mut VitalsState,
     model: Option<String>,
     mission_id: Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
     prompt_msg_idx: Option<usize>,
 ) {
+    let TurnPrompt {
+        text: prompt,
+        session,
+    } = prompt;
     // Same defensive guard as `dispatch_agent_prompt` — direct enqueue
     // callers (event_drain, swarm, intake resume) bypass the chokepoint
     // helper, so block here too rather than seating a no-op turn in the
@@ -176,6 +244,7 @@ pub(super) fn enqueue_codex_turn(
         .queued_codex_turns
         .push_back(nit_core::QueuedCodexTurn {
             operator_workspace,
+            session,
             agent_id: model,
             mission_id,
             prompt,
@@ -256,7 +325,10 @@ pub(super) fn maybe_dispatch_next_queued_codex_turn(
             Some(codex),
             Some(model),
             mission_id,
-            queued.prompt,
+            TurnPrompt {
+                text: queued.prompt,
+                session: queued.session,
+            },
             false,
         );
     }
@@ -268,9 +340,13 @@ pub(super) fn maybe_dispatch_codex_turn(
     codex: Option<&CodexRunner>,
     model: Option<String>,
     mission_id: Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
     count_new_turn: bool,
 ) {
+    let TurnPrompt {
+        text: prompt,
+        session,
+    } = prompt;
     // Defense in depth: never spawn a Codex turn for an empty prompt.
     // Direct callers (artifacts popup, chat dispatch leaf) gate before
     // here, but the cost of a duplicated check is one trim + one bool.
@@ -309,7 +385,10 @@ pub(super) fn maybe_dispatch_codex_turn(
         None => prompt,
     };
 
-    let resume_thread_id = if let Some(mission_id) = mission_id.as_deref() {
+    let session = session_for_lane(&model, session);
+    let resume_thread_id = if session != TurnSession::Resume {
+        None
+    } else if let Some(mission_id) = mission_id.as_deref() {
         state
             .agents
             .codex_mission_thread_ids
@@ -319,8 +398,7 @@ pub(super) fn maybe_dispatch_codex_turn(
     } else {
         state.agents.codex_thread_ids.get(&model).cloned()
     };
-    // Always persist Codex sessions so non-mission chat can resume context across prompts.
-    let persist_session = true;
+    let read_only = session == TurnSession::FreshReadOnly;
 
     // Best-effort context remaining percentage for the breather row.
     if let Some(max_tokens) = state
@@ -450,22 +528,13 @@ pub(super) fn maybe_dispatch_codex_turn(
         })
         .unwrap_or_else(|| "medium".into());
 
-    // Intake lanes run a JSON-only classifier and must never write,
-    // exec, or edit files. Shadow lanes are advisory-only (see
-    // `shadow_readonly_clause`). Both contracts are wire-level and
-    // load-bearing — extending this predicate to a write-capable role
-    // requires a paired audit of the system prompt that gates the
-    // model's actual behavior. See `docs/INTAKE.md` for the read-only
-    // contract on intake lanes.
-    let read_only = crate::shadow::parse_shadow_lane_id(&model).is_some()
-        || crate::intake::parse_intake_lane_id(&model).is_some();
     let cwd = turn_workspace(state, &model, mission_id.as_deref());
     let ok = codex.send(CodexCommand::RunTurn {
         model: model.clone(),
         cwd,
         mission_id: mission_id.clone(),
         resume_thread_id,
-        persist_session,
+        persist_session: !read_only,
         reasoning_effort: Some(reasoning_effort),
         prompt,
         read_only,
@@ -531,7 +600,7 @@ pub(super) fn dispatch_claude_prompt(
     claude: Option<&ClaudeRunner>,
     agent_id: String,
     mission_id: Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
 ) {
     if is_agent_busy(state, &agent_id) {
         enqueue_claude_turn(state, vitals, Some(agent_id), mission_id, prompt, None);
@@ -553,9 +622,13 @@ pub(super) fn enqueue_claude_turn(
     vitals: &mut VitalsState,
     model: Option<String>,
     mission_id: Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
     prompt_msg_idx: Option<usize>,
 ) {
+    let TurnPrompt {
+        text: prompt,
+        session,
+    } = prompt;
     // Symmetric guard with `enqueue_codex_turn` — see comment there.
     if prompt.trim().is_empty() {
         return;
@@ -595,6 +668,7 @@ pub(super) fn enqueue_claude_turn(
         .queued_claude_turns
         .push_back(nit_core::QueuedClaudeTurn {
             operator_workspace,
+            session,
             agent_id: model,
             mission_id,
             prompt,
@@ -670,7 +744,10 @@ pub(super) fn maybe_dispatch_next_queued_claude_turn(
             Some(claude),
             Some(model),
             mission_id,
-            queued.prompt,
+            TurnPrompt {
+                text: queued.prompt,
+                session: queued.session,
+            },
             false,
         );
     }
@@ -709,9 +786,13 @@ pub(super) fn maybe_dispatch_claude_turn(
     claude: Option<&ClaudeRunner>,
     model: Option<String>,
     mission_id: Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
     count_new_turn: bool,
 ) {
+    let TurnPrompt {
+        text: prompt,
+        session,
+    } = prompt;
     // Symmetric guard with `maybe_dispatch_codex_turn` — see comment there.
     if prompt.trim().is_empty() {
         return;
@@ -746,7 +827,10 @@ pub(super) fn maybe_dispatch_claude_turn(
         None => prompt,
     };
 
-    let resume_session_id = if let Some(mission_id) = mission_id.as_deref() {
+    let session = session_for_lane(&model, session);
+    let resume_session_id = if session != TurnSession::Resume {
+        None
+    } else if let Some(mission_id) = mission_id.as_deref() {
         state
             .agents
             .claude_mission_session_ids
@@ -756,7 +840,7 @@ pub(super) fn maybe_dispatch_claude_turn(
     } else {
         state.agents.claude_session_ids.get(&model).cloned()
     };
-    let persist_session = true;
+    let read_only = session == TurnSession::FreshReadOnly;
 
     // Best-effort context remaining percentage for the breather row.
     if let Some(max_tokens) = state
@@ -871,15 +955,10 @@ pub(super) fn maybe_dispatch_claude_turn(
         .or_else(|| state.agents.claude_default_effort.get(&model).cloned())
         .unwrap_or_else(|| "high".into());
 
-    // See the codex dispatcher above for the rationale: intake lanes
-    // are JSON-only classifiers, shadow lanes are advisory; neither
-    // role legitimately writes, edits, or runs shell commands.
-    let read_only = crate::shadow::parse_shadow_lane_id(&model).is_some()
-        || crate::intake::parse_intake_lane_id(&model).is_some();
     // Role-aware turn budget:
     // - Integrators run real verify loops (clippy → test → fmt → fix → re-check)
     //   on top of the write work and need the largest envelope.
-    // - Every other swarm clone is read-only but still performs deep recon
+    // - Other swarm clones can perform deep recon
     //   across the scope — reads, greps, and evidence collection add up. The
     //   plain-chat default of 50 runs out mid-recon on non-trivial scopes
     //   (observed: proposer hitting error_max_turns after 51 turns while
@@ -926,7 +1005,7 @@ pub(super) fn maybe_dispatch_claude_turn(
         cwd,
         mission_id: mission_id.clone(),
         resume_session_id,
-        persist_session,
+        persist_session: !read_only,
         effort: Some(effort),
         prompt,
         read_only,
@@ -1161,7 +1240,7 @@ pub(crate) fn augment_dispatch_prompt_with_landscape(
 
 // Mirror the swarm task role onto the clone's lane for the UI. Original roster
 // agents keep their display name — only clones get their role overwritten.
-pub(crate) fn apply_swarm_task_role(state: &mut AppState, dispatch: &SwarmDispatch) {
+fn apply_swarm_task_role(state: &mut AppState, dispatch: &SwarmDispatch) {
     let Some(role) = dispatch.task_role.as_deref() else {
         return;
     };
@@ -1387,6 +1466,26 @@ pub(crate) fn dispatch_agent_prompt(
     mission_id: Option<String>,
     prompt: String,
 ) {
+    dispatch_turn(
+        state,
+        vitals,
+        codex,
+        claude,
+        agent_id,
+        mission_id,
+        prompt.into(),
+    );
+}
+
+fn dispatch_turn(
+    state: &mut AppState,
+    vitals: &mut VitalsState,
+    codex: Option<&CodexRunner>,
+    claude: Option<&ClaudeRunner>,
+    agent_id: String,
+    mission_id: Option<String>,
+    prompt: TurnPrompt,
+) {
     // Defensive: every dispatch path (chat, swarm, shadow, intake resume,
     // genome retry, agent follow-ups) funnels through here, so a single
     // empty-prompt guard at the chokepoint catches every future caller
@@ -1394,7 +1493,7 @@ pub(crate) fn dispatch_agent_prompt(
     // diag rather than panicking — a stray empty prompt should never
     // hard-fail the loop, and the diag preserves enough breadcrumb to
     // hunt down the source.
-    if prompt.trim().is_empty() {
+    if prompt.text.trim().is_empty() {
         state.agents.diag_events.push(AgentDiagnosticEvent {
             severity: AgentAlertSeverity::Info,
             source: "dispatch".into(),

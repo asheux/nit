@@ -4,11 +4,26 @@ A swarm splits a request into named tasks, waits for prerequisites, and collects
 
 In Agent Ops → Roster, select a Codex or Claude model and press Enter. That model plans the work and writes the final summary. Give it a concrete issue and a way to check the outcome.
 
+## Start from one prompt
+
+In a fresh single-pane chat with the default **lab** template, try an implementation request with several deliverables.
+
 ```text
-@swarm 3 template=bulk Fix the parser's incorrect offset on truncated input. Compare a decoder change with a caller-side fix. Preserve offsets for valid input and add a regression test.
+Fix the parser's offset on truncated input, add regression tests for empty and partial records, and update the documentation.
 ```
 
-Open **Agent Ops → DAG** to see the task IDs, owners, dependencies and blocked work. **Agent Chat** shows active and queued turns. After completion, open **Agent Ops → Artifacts** for the selected mission and inspect the diff, task outputs and verification report.
+Nit checks the prompt locally before sending it. An English request starting with an action such as “Fix” or “Implement” can start a team when it includes three or more listed items, several kinds of checks or documentation, or changes across multiple components with a check. A request to compare two approaches and implement one can select **bulk**. The chat shows the reason, template and team size. Use `/abort` to stop the mission.
+
+- Nit uses the selected model and clones of that model. It normally selects three to six agents including the planner, capped by the runner's parallel turn limit and available file descriptors. The planner can assign several tasks to each agent, so a mission can cost more turns than its team size.
+- The team can investigate alternatives concurrently. One integrator owns edits. Use `@swarm 4 template=parallel` followed by your request to allow multiple writers with separate file scopes.
+- Questions and smaller requests keep the existing chat, [shadow](SHADOWS.md) or [intake](INTAKE.md) behavior. Existing mission follow-ups, busy agents and multipane chats keep their own routing. The classifier is a heuristic and can miss or misread a request.
+- To bypass automatic routing for one fresh turn, use `@queue MESSAGE`. To turn off task-based team selection for the session, run `NIT_AUTO_SWARM=0 nit .`. Explicit commands and roster choices still apply.
+
+**Automatically selected teams skip command gates and Nit's background Cargo check**, including on their follow-ups. Workers retain their usual provider permissions for assigned work. Review the commands in a project before using an explicit swarm to run them.
+
+When you launch Nit with `--require-proof HARNESS --proof-source FILE`, even a small implementation request can start a **lab** mission with two or three agents. The local proof gate applies to swarm missions, including automatically selected ones. A plain chat is outside that gate. If coverage matters, use an explicit `@swarm` and check the reported proof result for the expected files and properties.
+
+Open **Agent Ops → DAG** to see task IDs, owners, dependencies and blocked work. **Agent Chat** shows active and queued turns. After completion, open **Agent Ops → Artifacts** for the selected mission and inspect the diff, task outputs and verification report.
 
 ## Follow up on a change
 
@@ -34,7 +49,11 @@ The chat syntax is `@swarm [all|N] [template=...] [mission=...] [budget=ROLE:N] 
 
 In Roster, press **1**, **2** or **3** to select lab, parallel or bulk. Mark preferred models for parallel or bulk with Space. Nit can clone a marked model when more workers are requested. With no priority marks it can clone the selected model. Expanding a model exposes role preferences. A preferred role guides the planner. Bulk also lets you designate the integrator.
 
-A plain request containing a `Template: ...` line can start a swarm. Selecting parallel or bulk in Roster can also route ordinary prompts to a swarm when the roster meets the implicit-launch conditions. Switch back to lab for ordinary single-agent chat.
+A plain request containing a `Template: ...` line can start a swarm. Selecting parallel or bulk in Roster can also route ordinary prompts to a swarm when the roster includes at least two Codex lanes. These selections take precedence over task-based routing and use the configured command gates. For example, you can choose the template and team size directly in chat.
+
+```text
+@swarm 3 template=bulk Fix the parser's incorrect offset on truncated input. Compare a decoder change with a caller-side fix. Preserve offsets for valid input and add a regression test.
+```
 
 ## Research missions
 
@@ -48,7 +67,7 @@ A parallel research plan can assign separate topic files to research workers, ha
 
 ## Plan and task dependencies
 
-The planner supplies a directed acyclic graph. The validator can ask for bounded repairs. Execution starts when tasks have valid prerequisites. A judge typically depends on proposals or research, an integrator on the judge, and review and testing on integration. Tasks assigned to one agent run in sequence.
+The planner supplies a directed acyclic graph. The validator can ask for bounded repairs. Execution starts when tasks have valid prerequisites. A judge typically depends on proposals or research, an integrator on the judge, and review and testing on integration. Tasks assigned to one agent run in sequence. Nit requests fresh read-only sessions for planning, tasks marked `writes=false` and final synthesis. A writing task uses the provider permissions for that session. [Agent permissions](SECURITY.md)
 
 Strict dependency validation rejects missing IDs and cycles. To allow Nit to drop invalid dependencies with a warning, configure the workspace explicitly. The optional role mapping below changes the inferred order.
 
@@ -67,7 +86,11 @@ Place these settings in `.nit/config.toml`. A warning about a dropped dependency
 
 ## Verification gates
 
-A verifier runs the configured checks and reports their outcomes. Open **DAG** for gate status and **Artifacts** for details. A mission can finish with no gates configured. Check which commands ran and whether they cover the requested behavior before accepting the change.
+Use [a local proof harness](VERIFICATION.md) to require CBMC or Kani evidence after the last agent turn.
+
+In an explicit swarm, the verifier agent runs the configured commands and reports their outcomes. Nit rejects malformed gate configuration at launch. The verifier's JSON must include exactly one result for each required gate, matching its name, command and status fields. A failed or skipped required gate prevents a pass. Missing or malformed reports produce an error.
+
+Open **DAG** for gate status and **Artifacts** for details. These command results come from the agent. Nit checks the report's consistency and separately runs any requested local proof. A mission can finish with no gates configured. Check what ran and whether it covered the requested behavior before accepting the change.
 
 Nit detects built-in bundles from workspace markers. Rust uses formatting, Clippy and tests. Node uses npm scripts and tests. Python uses Ruff, mypy and pytest. Go uses gofmt, vet and tests. Each command depends on the corresponding tool being available in the verifier's working environment.
 
@@ -89,6 +112,8 @@ scoped_command = "cargo test {cargo_packages}"
 
 When the prompt identifies paths under `crates/<pkg>/`, a scoped Rust gate can restrict the check to those packages. `{cargo_packages}` expands to Cargo's `-p <pkg>` arguments. `{packages}` expands to package names. A root-level or otherwise unmapped scope uses the full command. A scoped pass covers only those packages.
 
+During a swarm, file conflicts, coordination warnings, genome measurements and background compiler diagnostics remain available for inspection. They cannot independently start another writing turn. The swarm scheduler controls repair tasks, including retries during verification.
+
 The optional `genome-quality` check reports structural and simulation-derived metrics for touched files. Its thresholds can flag a file for closer inspection. They do not establish functional correctness or performance. Inspect the source change and the tests or benchmarks that exercise it. [Code encoders and scores](SEEDS.md)
 
 ## Find the evidence
@@ -98,6 +123,7 @@ The optional `genome-quality` check reports structural and simulation-derived me
 | `.nit/swarm/<mission-id>/summary.json` | Mission summary |
 | `tasks/<task-id>/output.md` under the mission directory | Task response |
 | `tasks/<task-id>/artifacts.json` | Parsed files, commands, risks and notes supplied by the task |
+| `gates/proof.json` | Local checker verdict, input hashes and property results when a proof ran |
 | `gates/report.json` | Per-gate results and overall verification status |
 | `gates/output.txt` and `gates/verify.md` | Captured verifier output and readable summary |
 

@@ -8,6 +8,7 @@ Start with the task in front of you. The labels in bold match what you will see 
 | Give one agent a task and inspect its reply | [Agent station, files and results](ARCHITECTURE.md) |
 | Compare independent conversations and working directories | [Multipane](MULTIPANE.md) |
 | Divide a change into tasks, coordinate edits and check the result | [Swarm missions](SWARM.md) · [Coordination during a mission](LIVING_SYSTEM.md) |
+| Prove a specific C, C++ or Rust property and inspect counterexamples | [Local verification](VERIFICATION.md) |
 | Get several opinions on one request or see how Claude interprets it | [Shadow review](SHADOWS.md) · [Request intake](INTAKE.md) |
 | Check who is working on a file or what an agent assumed | [Shared workspace information](SUBSTRATE.md) · [Try the coordination tools](SUBSTRATE_TESTING.md) |
 | Compare candidate changes in separate Git worktrees | [Multiway runs](MULTIWAY.md) |

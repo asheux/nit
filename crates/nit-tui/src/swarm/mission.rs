@@ -121,6 +121,7 @@ pub(super) fn update_mission_status(
     let status_text = match run.stage {
         SwarmStage::Planning => "PLAN".into(),
         SwarmStage::Executing => format!("EXEC {done}/{total}"),
+        SwarmStage::Proving => "PROOF".into(),
         SwarmStage::Verifying => "VERIFY".into(),
         SwarmStage::Synthesizing => "SYNTH".into(),
     };
@@ -301,11 +302,15 @@ pub const SYSTEM_ALERT_KIND: &str = "system-alert";
 
 // Reserved for alerts the operator MUST see (clamp warnings, ulimit advice).
 pub fn push_system_alert_to_mission(state: &mut AppState, mission_id: &str, text: String) {
+    push_system_alert(state, Some(mission_id), text);
+}
+
+pub(crate) fn push_system_alert(state: &mut AppState, mission_id: Option<&str>, text: String) {
     state.agents.messages.push(AgentMessage {
         at: timestamp_label(state),
         channel: nit_core::AgentChannel::Broadcast,
         agent_id: Some("swarm".into()),
-        mission_id: Some(mission_id.to_string()),
+        mission_id: mission_id.map(str::to_owned),
         text,
         prompt_msg_idx: None,
         turn: None,

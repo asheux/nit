@@ -12,7 +12,7 @@ The chat status moves through **Proposing**, **Judging**, **Reviewing** and **Fi
 
 ## When it starts automatically
 
-For an eligible single-agent prompt, Nit also considers shadows when the prompt exceeds 500 characters or contains `refactor`, `migrate`, `rewrite`, `implement`, `overhaul` or `restructure`. Broadcasts, active swarm follow-ups and explicit routing such as `@new` or `@queue` take their own paths. Each selected agent can have one shadow run in progress. Further work for that agent can queue.
+After [team selection](SWARM.md#start-from-one-prompt), Nit considers shadows for an eligible single-agent prompt when the prompt exceeds 500 characters or contains `refactor`, `migrate`, `rewrite`, `implement`, `overhaul` or `restructure`. Broadcasts, active swarm follow-ups and explicit routing such as `@new` or `@queue` take their own paths. Each selected agent can have one shadow run in progress. Further work for that agent can queue.
 
 If an advisory turn fails, Nit can send the original request directly to the main agent. A final reply alone therefore does not establish that all four advisory stages completed. Review the stage messages when that distinction matters.
 

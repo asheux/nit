@@ -36,6 +36,7 @@ nit-metal = { path = "../nit-metal" }
 nit-gol = { path = "../nit-gol" }
 nit-syntax = { path = "../nit-syntax" }
 nit-utils = { path = "../nit-utils" }
+nit-verify = { path = "../nit-verify" }
 
 # Platform / misc (kept outside workspace pins intentionally)
 arboard = "3.2"

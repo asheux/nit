@@ -463,13 +463,8 @@ pub(super) fn breather_rows_for_user_prompt(
                 })
         }
     });
-    // Distinguish a normal completion ("Done") from an operator abort
-    // ("Aborted") so the breather doesn't lie about the run's outcome.
-    let swarm_was_aborted =
-        swarm_mission_id.is_some_and(|mid| swarm.is_some_and(|s| s.mission_was_aborted(mid)));
-    // Whether the swarm run has been moved to `completed_runs`.
-    let swarm_mission_complete =
-        swarm_mission_id.is_some_and(|mid| swarm.is_some_and(|s| s.mission_is_complete(mid)));
+    let completion = swarm_mission_id.and_then(|mid| swarm.and_then(|s| s.completion_label(mid)));
+    let swarm_mission_complete = completion.is_some();
     let working = any_active || any_queued;
     let swarm_phase = swarm_mission_id.and_then(|mid| swarm.and_then(|s| s.swarm_stage_label(mid)));
     let swarm_hint = swarm_mission_id.and_then(|mid| swarm.and_then(|s| s.swarm_stage_hint(mid)));
@@ -480,14 +475,14 @@ pub(super) fn breather_rows_for_user_prompt(
     // subprocesses and emit TurnFailed; during that window the
     // active_turns / queued_*_turns vectors aren't fully drained, so
     // `any_active || any_queued` would otherwise mask the abort.
-    let base_label: std::borrow::Cow<'_, str> = if is_swarm && swarm_was_aborted {
-        "Aborted".into()
+    let base_label: std::borrow::Cow<'_, str> = if let Some(done) = completion {
+        done.into()
     } else if !is_swarm && shadow_stage.is_some() {
         format!("{} ...", shadow_stage.unwrap()).into()
     } else if any_active || any_queued {
         match swarm_phase {
             Some("PLAN") => "Planning ...".into(),
-            Some("VERIFY") => "Verifying ...".into(),
+            Some("VERIFY" | "PROOF") => "Verifying ...".into(),
             Some("SYNTH") => "Synthesizing ...".into(),
             Some("EXEC") => swarm_exec_label(state, &ordered_ids, swarm).into(),
             _ if is_swarm && any_active => swarm_exec_label(state, &ordered_ids, swarm).into(),
@@ -496,7 +491,7 @@ pub(super) fn breather_rows_for_user_prompt(
         }
     } else if is_swarm && swarm_hint.is_some() {
         match swarm_phase {
-            Some("VERIFY") => "Verifying ...".into(),
+            Some("VERIFY" | "PROOF") => "Verifying ...".into(),
             Some("SYNTH") => "Synthesizing ...".into(),
             _ => "Waiting ...".into(),
         }
@@ -534,7 +529,7 @@ pub(super) fn breather_rows_for_user_prompt(
         .or_else(|| secondary_ids.first())
         .or_else(|| ordered_ids.first())
         .map(String::as_str);
-    let animating = !matches!(label.as_ref(), "Done" | "Aborted");
+    let animating = !matches!(label.as_ref(), "Done" | "Aborted" | "Failed" | "Error");
     let ecg = ecg_indicator(state.metrics.frame_count, seed_id, pulse_on, animating);
 
     let mut rows = Vec::new();

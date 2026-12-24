@@ -40,6 +40,7 @@ pub(crate) fn resolve_app_target(
         // safe default is the lab fallback — same as the `None` case.
         Some(
             Command::Multipane(_)
+            | Command::Verify(_)
             | Command::Update
             | Command::Skills { .. }
             | Command::Followups { .. },

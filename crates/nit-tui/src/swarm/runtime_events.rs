@@ -143,7 +143,7 @@ impl SwarmRuntime {
                 handle_completed_verifying(state, outcome, &mut run, agent_id, message)
             }
             SwarmStage::Synthesizing if agent_id == run.planner_agent_id => {
-                handle_completed_synthesizing(state, outcome, &mut run, agent_id, message)
+                handle_completed_synthesizing(self, state, outcome, &mut run, agent_id, message)
             }
             SwarmStage::Synthesizing if run.verifier_agent_id.as_deref() == Some(agent_id) => {
                 handle_genome_review_terminal(state, &mut run, agent_id, message, false)
@@ -254,6 +254,7 @@ fn handle_completed_planning(
         }
         RepairDecision::DispatchRepair(prompt) => {
             outcome.dispatches.push(SwarmDispatch {
+                read_only: true,
                 agent_id: run.planner_agent_id.clone(),
                 mission_id: run.mission_id.clone(),
                 prompt,
@@ -686,7 +687,7 @@ fn apply_post_plan_integrator_and_verifier(
     if parsed.integrator_agent_id.is_some() {
         run.integrator_agent_id = parsed.integrator_agent_id.clone();
     }
-    if run.gate_bundle.is_some() {
+    if run_gates_label(run).is_some() {
         run.verifier_agent_id = pick_verifier_after_plan(run);
     }
     if prev_integrator != run.integrator_agent_id || prev_verifier != run.verifier_agent_id {
@@ -991,8 +992,21 @@ fn handle_completed_verifying(
     if run.verifier_agent_id.as_deref() != Some(agent_id) {
         return RunFate::Active;
     }
-    run.gate_output = Some(message.to_string());
-    run.gate_report = parse_gate_report(message);
+    let result = parse_gate_report(message)
+        .ok_or_else(|| "expected a single JSON report".to_owned())
+        .and_then(|report| super::gate_retry::validate_gate_report(state, run, report));
+    run.gate_report = match result {
+        Ok(report) => {
+            run.gate_output = Some(message.to_string());
+            Some(report)
+        }
+        Err(reason) => {
+            let error = format!("VERIFY result: ERROR ({reason})");
+            run.gate_output = Some(format!("{error}\n\nRejected verifier output:\n{message}"));
+            super::push_system_alert_to_mission(state, &run.mission_id, error);
+            None
+        }
+    };
     if let Some(report) = run.gate_report.as_ref() {
         let label = if report.overall_ok { "PASS" } else { "FAIL" };
         push_system_message_to_mission(state, &run.mission_id, format!("VERIFY result: {label}"));
@@ -1009,12 +1023,6 @@ fn handle_completed_verifying(
                 format!("Swarm gates: {gate_summary}"),
             );
         }
-    } else {
-        push_system_message_to_mission(
-            state,
-            &run.mission_id,
-            "VERIFY result: ERROR (no parseable JSON report)".into(),
-        );
     }
 
     if let Some(retry_dispatch) = try_dispatch_gate_retry(run, state) {
@@ -1028,6 +1036,7 @@ fn handle_completed_verifying(
     update_mission_phase(state, &run.mission_id, MissionPhase::Report);
     update_mission_status(state, run, Some(tasks_terminal_count(&run.tasks)));
     outcome.dispatches.push(SwarmDispatch {
+        read_only: true,
         agent_id: run.planner_agent_id.clone(),
         mission_id: run.mission_id.clone(),
         prompt: build_synthesis_prompt(state, run),
@@ -1037,13 +1046,13 @@ fn handle_completed_verifying(
 }
 
 fn handle_completed_synthesizing(
+    runtime: &mut SwarmRuntime,
     state: &mut AppState,
     outcome: &mut SwarmEventOutcome,
     run: &mut SwarmRun,
     agent_id: &str,
     message: &str,
 ) -> RunFate {
-    run.report_status = Some("DONE".into());
     run.report_output = Some(message.to_string());
     tag_last_agent_message_kind(state, agent_id, &run.mission_id, "synth");
     outcome.artifact_focus = Some(SwarmArtifactFocus::Report {
@@ -1056,23 +1065,23 @@ fn handle_completed_synthesizing(
         .tasks
         .iter()
         .all(|task| matches!(task.state, SwarmTaskState::Done));
-    let verify_ok = run.gate_bundle.is_none()
-        || run
-            .gate_report
-            .as_ref()
-            .is_some_and(|report| report.overall_ok);
-    let verify_error = run.gate_bundle.is_some() && run.gate_report.is_none();
-    let final_status = if verify_error {
-        "ERROR"
-    } else if !tasks_ok {
-        "FAILED"
-    } else if verify_ok {
-        "DONE"
-    } else {
-        "FAILED"
+    let final_status = match run.gate_report.as_ref() {
+        None if run_gates_label(run).is_some() => "ERROR",
+        Some(report) if !report.overall_ok => "FAILED",
+        _ if !tasks_ok => "FAILED",
+        _ => "DONE",
     };
-    update_mission_final(state, &run.mission_id, final_status);
     drop_pending_genome_review_at_synth_terminal(state, run);
+    if final_status == "DONE" && runtime.requires_proof() {
+        if runtime.begin_proof(state, run) {
+            return RunFate::Active;
+        }
+        run.report_status = Some("ERROR".into());
+        update_mission_final(state, &run.mission_id, "ERROR");
+    } else {
+        run.report_status = Some(final_status.into());
+        update_mission_final(state, &run.mission_id, final_status);
+    }
     cleanup_swarm_clones_for_mission(state, &run.mission_id);
     RunFate::Completed
 }
@@ -1218,6 +1227,7 @@ fn handle_failed_verifying(
     update_mission_phase(state, &run.mission_id, MissionPhase::Report);
     update_mission_status(state, run, Some(tasks_terminal_count(&run.tasks)));
     outcome.dispatches.push(SwarmDispatch {
+        read_only: true,
         agent_id: run.planner_agent_id.clone(),
         mission_id: run.mission_id.clone(),
         prompt: build_synthesis_prompt(state, run),
@@ -1301,7 +1311,7 @@ fn transition_after_tasks(
             // Verifier dispatch happens once the background gate result
             // arrives (poll_genome_gates).
             run.genome_gate_pending = Some(GenomeGatePending {
-                rx: spawn_genome_gate_eval(state, &run.mission_id, &run.initial_genome_baselines),
+                rx: spawn_genome_gate_eval(state, run),
                 label: label.clone(),
                 verifier: verifier.clone(),
             });
@@ -1319,6 +1329,7 @@ fn transition_after_tasks(
                 format!("Starting VERIFY ({label}) on agent {verifier}"),
             );
             outcome.dispatches.push(SwarmDispatch {
+                read_only: false,
                 agent_id: verifier,
                 mission_id: run.mission_id.clone(),
                 prompt: build_verify_prompt(state, run),
@@ -1330,6 +1341,7 @@ fn transition_after_tasks(
         update_mission_phase(state, &run.mission_id, MissionPhase::Report);
         update_mission_status(state, run, Some(done));
         outcome.dispatches.push(SwarmDispatch {
+            read_only: true,
             agent_id: run.planner_agent_id.clone(),
             mission_id: run.mission_id.clone(),
             prompt: build_synthesis_prompt(state, run),

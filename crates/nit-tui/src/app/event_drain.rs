@@ -12,9 +12,9 @@
 use nit_core::{AgentBusEvent, AgentChannel, AppState};
 
 use super::dispatch::{
-    apply_claude_event, apply_swarm_task_role, augment_dispatch_prompt_with_landscape,
-    claude_session_context_not_found, clear_claude_session_context_for_agent,
-    clear_codex_thread_context_for_agent, codex_thread_context_not_found, dispatch_agent_prompt,
+    apply_claude_event, augment_dispatch_prompt_with_landscape, claude_session_context_not_found,
+    clear_claude_session_context_for_agent, clear_codex_thread_context_for_agent,
+    codex_thread_context_not_found, dispatch_agent_prompt, dispatch_swarm_prompt,
     enqueue_claude_turn, enqueue_codex_turn, maybe_dispatch_next_queued_claude_turn,
     maybe_dispatch_next_queued_codex_turn,
 };
@@ -139,16 +139,7 @@ fn drain_event_inner(
     maybe_follow_swarm_artifact_in_popup(state, swarm, swarm_outcome.artifact_focus.as_ref());
     for mut dispatch in swarm_outcome.dispatches {
         augment_dispatch_prompt_with_landscape(state, swarm, &mut dispatch);
-        apply_swarm_task_role(state, &dispatch);
-        dispatch_agent_prompt(
-            state,
-            vitals,
-            Some(codex),
-            Some(claude),
-            dispatch.agent_id,
-            Some(dispatch.mission_id),
-            dispatch.prompt,
-        );
+        dispatch_swarm_prompt(state, vitals, Some(codex), Some(claude), dispatch);
     }
 
     drain_intake_outcome(state, vitals, codex, claude, &event);
@@ -162,7 +153,7 @@ fn drain_event_inner(
             maybe_dispatch_genome_evals(state, genome, &event);
         }
         if let Some(gate) = compile_gate {
-            maybe_dispatch_compile_check_on_event(state, gate, &event);
+            maybe_dispatch_compile_check_on_event(state, swarm, gate, &event);
         }
     }
 
@@ -310,7 +301,7 @@ fn resume_intake_dispatch(
                 vitals,
                 Some(base_id),
                 resume.mission_id,
-                resume.prompt,
+                resume.prompt.into(),
                 Some(resume.prompt_msg_idx),
             );
         } else {
@@ -319,7 +310,7 @@ fn resume_intake_dispatch(
                 vitals,
                 Some(base_id),
                 resume.mission_id,
-                resume.prompt,
+                resume.prompt.into(),
                 Some(resume.prompt_msg_idx),
             );
         }
@@ -396,6 +387,7 @@ fn maybe_dispatch_genome_evals(state: &mut AppState, genome: &GenomeWorker, even
 // still left a half-applied diff that needs to compile.
 fn maybe_dispatch_compile_check_on_event(
     state: &AppState,
+    swarm: &SwarmRuntime,
     gate: &CompileGateWorker,
     event: &AgentBusEvent,
 ) {
@@ -418,5 +410,12 @@ fn maybe_dispatch_compile_check_on_event(
         }
         _ => return,
     };
+    // cargo check can run a repository build script outside the provider sandbox.
+    if mission_id
+        .as_deref()
+        .is_some_and(|mid| swarm.is_inferred_mission(mid))
+    {
+        return;
+    }
     super::compile_gate::maybe_dispatch_compile_check(state, gate, agent_id, mission_id);
 }

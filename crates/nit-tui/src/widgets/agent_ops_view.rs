@@ -19,8 +19,8 @@ use time::OffsetDateTime;
 
 use crate::swarm::{
     chat_clone_base_id, is_chat_clone_agent_id, normalize_role_label, per_dep_budget,
-    task_uses_full_output_budget, GateReportGate, SwarmDashboardView, SwarmPersistenceView,
-    SwarmRuntime, SwarmTaskArtifacts, DEP_BUDGET_PER_DEP_CEILING, SWARM_CLONE_INFIX,
+    task_uses_full_output_budget, SwarmDashboardView, SwarmPersistenceView, SwarmRuntime,
+    SwarmTaskArtifacts, DEP_BUDGET_PER_DEP_CEILING, SWARM_CLONE_INFIX,
 };
 use crate::theme::{dim_bg_towards, Theme};
 use crate::widgets::text_selection::apply_ui_selection;
@@ -2459,28 +2459,6 @@ fn summarize_items(items: Vec<String>, limit: usize) -> String {
     }
 }
 
-fn gate_report_status_label(gate: &GateReportGate) -> &'static str {
-    if let Some(status) = gate.status.as_deref() {
-        if status.eq_ignore_ascii_case("pass")
-            || status.eq_ignore_ascii_case("ok")
-            || status.eq_ignore_ascii_case("success")
-        {
-            return "PASS";
-        }
-        if status.eq_ignore_ascii_case("skip") || status.eq_ignore_ascii_case("skipped") {
-            return "SKIP";
-        }
-        if status.eq_ignore_ascii_case("fail") || status.eq_ignore_ascii_case("failed") {
-            return "FAIL";
-        }
-    }
-    if gate.ok {
-        "PASS"
-    } else {
-        "FAIL"
-    }
-}
-
 fn push_wrapped_detail(out: &mut Vec<String>, label: &str, value: &str, width: usize) {
     let value = value.trim();
     if value.is_empty() {
@@ -4182,17 +4160,27 @@ fn build_persisted_ad_hoc_cards(
     cards
 }
 
-fn swarm_verify_status(view: &SwarmPersistenceView) -> &'static str {
-    if let Some(report) = view.gate_report.as_ref() {
-        if report.overall_ok {
-            "PASS"
-        } else {
-            "FAIL"
+fn swarm_verify_preview(view: &SwarmPersistenceView) -> String {
+    if let Some(proof) = &view.proof {
+        return format!("Local proof {} · {}", proof.status, proof.command);
+    }
+    match view.gate_report.as_ref() {
+        Some(report) if report.overall_ok => "gate bundle passed".into(),
+        Some(report) => {
+            let failed = report
+                .gates
+                .iter()
+                .filter(|gate| gate.ui_status() == "FAIL")
+                .count();
+            let skipped = report
+                .gates
+                .iter()
+                .filter(|gate| gate.ui_status() == "SKIP")
+                .count();
+            format!("verification failed ({failed} failed, {skipped} skipped)")
         }
-    } else if view.gate_bundle.is_some() {
-        "PENDING"
-    } else {
-        "--"
+        None if view.gate_output.is_some() => "verification error, see output".into(),
+        None => "gate bundle selected, report pending".into(),
     }
 }
 
@@ -4228,7 +4216,7 @@ fn append_swarm_summary_lines(out: &mut Vec<String>, view: &SwarmPersistenceView
                 .unwrap_or(0)
         })
         .sum::<usize>();
-    let verify_status = swarm_verify_status(view);
+    let verify_status = view.verify_status();
 
     out.extend(dag_kv_block_lines(
         &[
@@ -4287,24 +4275,9 @@ fn _build_swarm_cards(view: &SwarmPersistenceView, preview_chars: usize) -> Vec<
             },
         });
     }
-    if view.gate_bundle.is_some() || view.gate_report.is_some() || view.gate_output.is_some() {
-        let status = swarm_verify_status(view);
-        let preview = if let Some(report) = view.gate_report.as_ref() {
-            let failures = report
-                .gates
-                .iter()
-                .filter(|gate| gate_report_status_label(gate).eq_ignore_ascii_case("FAIL"))
-                .count();
-            if failures > 0 {
-                format!("{failures} failing gate(s)")
-            } else {
-                "all gates passed".into()
-            }
-        } else if view.gate_bundle.is_some() {
-            "gate bundle selected; report pending".into()
-        } else {
-            String::new()
-        };
+    if view.has_verification() {
+        let status = view.verify_status();
+        let preview = swarm_verify_preview(view);
         cards.push(ArtifactCard {
             kind: "VERIFY",
             at: status.into(),
@@ -4592,7 +4565,7 @@ fn append_swarm_verify_detail_lines(
     view: &SwarmPersistenceView,
     width: usize,
 ) {
-    let status = swarm_verify_status(view);
+    let status = view.verify_status();
     out.extend(dag_kv_block_lines(
         &[
             (
@@ -4607,17 +4580,23 @@ fn append_swarm_verify_detail_lines(
         ],
         width,
     ));
+    if let Some(proof) = &view.proof {
+        push_wrapped_detail(
+            out,
+            "Local proof",
+            &format!("{} [{}]", proof.command, proof.status),
+            width,
+        );
+        if let Some(notes) = &proof.notes {
+            push_wrapped_detail(out, "Result", notes, width);
+        }
+    }
     if let Some(report) = view.gate_report.as_ref() {
         for gate in report.gates.iter() {
             push_wrapped_detail(
                 out,
                 "gate",
-                &format!(
-                    "{} [{}] {}",
-                    gate.name,
-                    gate_report_status_label(gate),
-                    gate.command
-                ),
+                &format!("{} [{}] {}", gate.name, gate.ui_status(), gate.command),
                 width,
             );
             if let Some(notes) = gate.notes.as_deref() {
@@ -5248,27 +5227,9 @@ pub fn artifact_cards_for_context(
                     },
                 });
             }
-            if view.gate_bundle.is_some()
-                || view.gate_report.is_some()
-                || view.gate_output.is_some()
-            {
-                let status = swarm_verify_status(&view);
-                let preview = if let Some(report) = view.gate_report.as_ref() {
-                    let failures = report
-                        .gates
-                        .iter()
-                        .filter(|gate| gate_report_status_label(gate).eq_ignore_ascii_case("FAIL"))
-                        .count();
-                    if failures > 0 {
-                        format!("{failures} failing gate(s)")
-                    } else {
-                        "all gates passed".into()
-                    }
-                } else if view.gate_bundle.is_some() {
-                    "gate bundle selected; report pending".into()
-                } else {
-                    String::new()
-                };
+            if view.has_verification() {
+                let status = view.verify_status();
+                let preview = swarm_verify_preview(&view);
                 cards.insert(
                     0,
                     ArtifactCard {

@@ -498,6 +498,8 @@ fn roster_enter_toggles_selected_backend() {
 #[test]
 fn write_swarm_run_provenance_persists_final_report_markdown() {
     let mut state = state_for_test_in_workspace("swarm-final-report");
+    fs::write(state.workspace_root.join("Cargo.toml"), "[workspace]\n").unwrap();
+    state.settings.genome.genome_gate_enabled = false;
     state.agents.messages.clear();
     state.agents.missions.clear();
     state.agents.agents.clear();
@@ -582,7 +584,20 @@ fn write_swarm_run_provenance_persists_final_report_markdown() {
     report_event.apply(&mut state);
     let _ = swarm.handle_event_outcome(&mut state, &report_event);
 
+    // Simulate a previous attempt in this mission. The malformed reply
+    // above must not leave behind a passing machine-readable report.
+    let gates = state
+        .workspace_root
+        .join(".nit/swarm")
+        .join(&mission_id)
+        .join("gates");
+    fs::create_dir_all(&gates).unwrap();
+    fs::write(gates.join("report.json"), r#"{"overall_ok":true}"#).unwrap();
     write_swarm_run_provenance(&state, &swarm, &mission_id).expect("write swarm provenance");
+    assert!(!gates.join("report.json").exists());
+    assert!(fs::read_to_string(gates.join("verify.md"))
+        .unwrap()
+        .contains("Status: `ERROR`"));
 
     let report_path = state
         .workspace_root
@@ -591,9 +606,23 @@ fn write_swarm_run_provenance_persists_final_report_markdown() {
         .join(&mission_id)
         .join("report")
         .join("final.md");
-    let saved = fs::read_to_string(report_path).expect("saved final report");
+    let saved = fs::read_to_string(&report_path).expect("saved final report");
     assert!(saved.contains("# Final Report"));
     assert!(saved.contains("Ship it."));
+
+    let run = gates.parent().unwrap();
+    fs::write(gates.join("proof.json"), r#"{"verdict":"verified"}"#).unwrap();
+    fs::write(run.join("summary.json"), r#"{"summaries":[]}"#).unwrap();
+    assert!(swarm.reactivate_for_followup(&mut state, &mission_id, Some("Revise the change")));
+    write_swarm_run_provenance(&state, &swarm, &mission_id).unwrap();
+    assert!(!report_path.exists());
+    assert!(!gates.join("proof.json").exists());
+    assert!(!run.join("summary.json").exists());
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+    assert_eq!(metadata["report_present"], false);
+    assert!(metadata["report_status"].is_null());
+    assert!(metadata["proof_verdict"].is_null());
 }
 
 #[test]

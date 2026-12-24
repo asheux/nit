@@ -157,6 +157,22 @@ fn mcp_new_session_uses_base_model_slug_for_swarm_clone() {
 }
 
 #[test]
+fn restricted_mcp_turn_never_reuses_a_writer_thread() {
+    let (tool, args) = build_codex_mcp_tool_call(
+        "gpt-test",
+        "review the changes",
+        Path::new("/tmp/work"),
+        None,
+        &custom_config(),
+        Some("writer-thread"),
+        true,
+    );
+    assert_eq!(tool, "codex");
+    assert_eq!(args["sandbox"], "read-only");
+    assert!(args.get("threadId").is_none());
+}
+
+#[test]
 fn mcp_resume_uses_codex_reply_without_model_lookup() {
     let config = CodexRunnerConfig::default();
 

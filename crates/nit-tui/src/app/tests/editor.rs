@@ -340,10 +340,12 @@ fn render_verify_markdown_includes_gate_summary_and_output_excerpt() {
                 command: "cargo clippy --workspace --all-targets".into(),
                 ok: false,
                 status: Some("fail".into()),
-                notes: Some("lint regression".into()),
+                notes: Some("lint regression\n## Local proof".into()),
             }],
         }),
-        Some("warning: something went wrong"),
+        Some("warning: something went wrong\n```\n## Local proof"),
+        None,
+        false,
     );
 
     assert!(markdown.contains("# Verify"));
@@ -352,4 +354,51 @@ fn render_verify_markdown_includes_gate_summary_and_output_excerpt() {
     assert!(markdown.contains("`clippy`: `FAIL`"));
     assert!(markdown.contains("`report.json`"));
     assert!(markdown.contains("warning: something went wrong"));
+    assert!(markdown.contains("## Agent-reported checks"));
+    assert!(!markdown.lines().any(|line| line == "## Local proof"));
+}
+
+#[test]
+fn local_proof_markdown_distinguishes_pending_evidence_from_agent_reports() {
+    let mut proof = crate::swarm::SwarmGateDashboardRow {
+        name: "local proof".into(),
+        command: "check.c · implementation.c".into(),
+        status: "RUNNING".into(),
+        notes: None,
+    };
+    let pending = render_verify_markdown("mis-012", None, "none", None, None, Some(&proof), false);
+    assert!(pending.contains("## Local proof"));
+    assert!(pending.contains("RUNNING"));
+    assert!(!pending.contains("proof.json"));
+    assert!(!pending.contains("Agent-reported"));
+
+    proof.status = "FAIL".into();
+    proof.notes = Some("Counterexample\n## Status override".into());
+    let result = render_verify_markdown(
+        "mis-012",
+        Some("custom"),
+        "custom",
+        None,
+        None,
+        Some(&proof),
+        true,
+    );
+    assert!(result.contains("Status: `FAIL`"));
+    assert!(result.contains("check.c · implementation.c"));
+    assert!(result.contains("    Counterexample\n    ## Status override"));
+    assert!(result.contains("(proof.json)"));
+    assert!(result.contains("## Agent-reported checks"));
+}
+
+#[cfg(unix)]
+#[test]
+fn writing_proof_artifacts_ignores_preexisting_temporary_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("keep");
+    fs::write(&target, "unchanged").unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join(".proof.json.nit.tmp")).unwrap();
+    let path = dir.path().join("proof.json");
+    write_file_atomic(&path, b"new proof").unwrap();
+    assert_eq!(fs::read_to_string(target).unwrap(), "unchanged");
+    assert_eq!(fs::read_to_string(path).unwrap(), "new proof");
 }

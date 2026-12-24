@@ -481,12 +481,8 @@ fn append_late_task_output(task: &mut SwarmTask, message: String) {
     }
 }
 
-// Reporting-failure rescue: if the subprocess exited non-zero but the task
-// is a write-role task AND FileWrite events fired for this agent, the work
-// likely landed on disk and the crash was in the agent's final summary step
-// (classic end-of-turn context overflow). Downgrade to Done so the swarm
-// doesn't discard a completed refactor; keep the original failure message in
-// `output` for inspection.
+// A write can be partial. Preserve the file evidence for inspection
+// without promoting a failed turn to a successful task.
 fn finalize_task(
     task: &mut SwarmTask,
     message: String,
@@ -494,19 +490,13 @@ fn finalize_task(
     agent_has_file_writes: bool,
     expected_artifacts_missing: bool,
 ) {
-    let reporting_failure_rescue = failed && task.writes && agent_has_file_writes;
-    let effective_failed = failed && !reporting_failure_rescue;
-    task.output = Some(if reporting_failure_rescue {
-        format!(
-            "(rescue) subprocess reported failure but FileWrite events fired for this agent — \
-treating as success. Inspect on-disk artifacts to confirm.\n\n\
-original failure message:\n{message}"
-        )
+    task.output = Some(if failed && task.writes && agent_has_file_writes {
+        format!("Writer failed after modifying files. Inspect the partial edits.\n\n{message}")
     } else {
         message
     });
-    task.failed = effective_failed;
-    task.state = if effective_failed {
+    task.failed = failed;
+    task.state = if failed {
         SwarmTaskState::Failed
     } else {
         SwarmTaskState::Done
@@ -644,6 +634,7 @@ pub(super) fn dispatch_ready_tasks(run: &mut SwarmRun) -> Vec<SwarmDispatch> {
         }
         run.tasks[idx].state = SwarmTaskState::Dispatched;
         dispatches.push(SwarmDispatch {
+            read_only: !run.tasks[idx].writes,
             agent_id,
             mission_id: run.mission_id.clone(),
             prompt,

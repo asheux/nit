@@ -41,6 +41,7 @@ pub use agent_types::{
     GlobalArchiveSourceKind, McpConnectionState, McpStatus, MissionPhase, MissionRecord,
     PatchProposal, PatchStatus, PendingIntake, QueuedClaudeTurn, QueuedCodexTurn, RosterTreeBranch,
     RosterTreeSelection, SavedRunHistoryFilter, SavedRunHistoryPendingAction, TurnOutcome,
+    TurnSession,
 };
 pub use agents_state::{AgentsState, SwarmDraftTarget};
 pub use family_run::{

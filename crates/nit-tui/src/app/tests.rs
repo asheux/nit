@@ -163,6 +163,18 @@ fn state_for_test_in_workspace(label: &str) -> AppState {
     AppState::new(workspace, editor, notes)
 }
 
+pub(super) fn verifying_swarm() -> nit_core::MissionRecord {
+    nit_core::MissionRecord {
+        id: "mis-001".into(),
+        title: "Implement a parser".into(),
+        phase: nit_core::MissionPhase::Verify,
+        swarm: true,
+        assigned_agents: vec!["worker".into()],
+        status: "VERIFY".into(),
+        updated_at: String::new(),
+    }
+}
+
 fn seeded_genome_report(
     path: std::path::PathBuf,
     tier: nit_core::GenomeTier,

@@ -585,6 +585,7 @@ fn swarm_dispatch_augment_gates_non_landscape_roles() {
     let swarm = crate::swarm::SwarmRuntime::default();
     for role in ["research", "test", "planner", "computational-research"] {
         let mut dispatch = crate::swarm::SwarmDispatch {
+            read_only: true,
             agent_id: format!("clone-{role}"),
             mission_id: "mission-xyz".into(),
             prompt: format!("{role} prompt"),
@@ -643,6 +644,7 @@ fn lab_and_parallel_templates_produce_equivalent_propose_prompts() {
     lab_runtime.set_scope_files_for_test("mission-lab", vec![rel.clone()]);
 
     let make_dispatch = |mission: &str| SwarmDispatch {
+        read_only: true,
         agent_id: "clone-1".into(),
         mission_id: mission.into(),
         prompt: "propose task body".into(),
@@ -717,6 +719,7 @@ fn lab_template_augments_all_landscape_roles() {
         rt.set_scope_files_for_test(&format!("mission-{role}"), vec![rel.clone()]);
 
         let mut dispatch = crate::swarm::SwarmDispatch {
+            read_only: true,
             agent_id: "clone-1".into(),
             mission_id: format!("mission-{role}"),
             prompt: format!("{role} task body"),
@@ -787,6 +790,7 @@ fn swarm_review_role_receives_genome_landscape() {
     runtime.set_scope_files_for_test("mission-review", vec![rel.clone()]);
 
     let mut dispatch = crate::swarm::SwarmDispatch {
+        read_only: true,
         agent_id: "clone-1".into(),
         mission_id: "mission-review".into(),
         prompt: "review task body".into(),

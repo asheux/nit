@@ -185,6 +185,7 @@ fn make_run(spawn_cwd: &Path, gate_bundle: Option<GateBundle>, scope: Vec<String
         integrator_locked: false,
         verifier_agent_id: Some("a2".into()),
         gate_bundle,
+        launch: crate::swarm::SwarmLaunch::Requested,
         gate_custom: None,
         gate_selection: "test".into(),
         agent_ids: vec!["planner".into(), "a1".into(), "a2".into()],

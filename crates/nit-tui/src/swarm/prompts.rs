@@ -1428,9 +1428,9 @@ pub(super) fn build_synthesis_prompt(state: &AppState, run: &SwarmRun) -> String
         append_synthesis_agent_output(&mut out, run, task);
     }
     append_synthesis_gates(&mut out, state, run);
-    if let Some(genome_results) = run.genome_gate_results.as_deref() {
+    if let Some(genome_results) = run.genome_gate_results.as_ref() {
         out.push_str("\n\nGenome quality review:\n");
-        out.push_str(genome_results);
+        out.push_str(&genome_results.output);
         out.push('\n');
     }
     if let Some(extra) = run.synthesis_prompt.as_deref() {

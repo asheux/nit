@@ -1,32 +1,51 @@
 use std::fs;
 use std::path::Path;
 
-use super::{Gate, SwarmDagValidationMode};
+use super::{Gate, GateBundle, SwarmDagValidationMode};
 
 fn load_workspace_toml(workspace_root: &Path) -> Result<Option<toml::Value>, String> {
     let path = workspace_root.join(".nit").join("config.toml");
-    if !path.exists() {
-        return Ok(None);
-    }
-    let contents = fs::read_to_string(&path)
-        .map_err(|err| format!("failed reading {}: {err}", path.display()))?;
+    let contents = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("failed reading {}: {err}", path.display())),
+    };
     let value = toml::from_str::<toml::Value>(&contents)
         .map_err(|err| format!("failed parsing {}: {err}", path.display()))?;
     Ok(Some(value))
 }
 
-pub(super) fn read_workspace_gate_default(workspace_root: &Path) -> Result<Option<String>, String> {
-    let Some(value) = load_workspace_toml(workspace_root)? else {
+pub(super) fn gate_config(workspace_root: &Path) -> Result<Option<toml::Value>, String> {
+    let mut value = load_workspace_toml(workspace_root)?;
+    let Some(gates) = value
+        .as_mut()
+        .and_then(|v| v.get_mut("swarm"))
+        .and_then(|v| v.as_table_mut())
+        .and_then(|table| table.remove("gates"))
+    else {
         return Ok(None);
     };
-    Ok(value
-        .get("swarm")
-        .and_then(|value| value.get("gates"))
-        .and_then(|value| value.get("default"))
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_ascii_lowercase()))
+    if !gates.is_table() {
+        return Err("swarm.gates must be a table".into());
+    }
+    Ok(Some(gates))
+}
+
+pub(super) fn read_workspace_gate_default(
+    config: Option<&toml::Value>,
+) -> Result<Option<String>, String> {
+    let Some(default) = config.and_then(|g| g.get("default")) else {
+        return Ok(None);
+    };
+    let default = default
+        .as_str()
+        .ok_or("swarm.gates.default must be a string")?
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(default.as_str(), "none" | "auto") && GateBundle::from_label(&default).is_none() {
+        return Err(format!("unknown swarm.gates.default '{default}'"));
+    }
+    Ok(Some(default))
 }
 
 /// Read project-specific custom gate definitions from `.nit/config.toml`.
@@ -49,23 +68,19 @@ pub(super) fn read_workspace_gate_default(workspace_root: &Path) -> Result<Optio
 /// custom gates are returned, they fully replace the auto-detected language
 /// bundle — the project owner is asserting "these are my gates".
 pub(super) fn read_workspace_custom_gates(
-    workspace_root: &Path,
+    config: Option<&toml::Value>,
 ) -> Result<Option<Vec<Gate>>, String> {
-    let Some(value) = load_workspace_toml(workspace_root)? else {
+    let Some(custom) = config.and_then(|g| g.get("custom")) else {
         return Ok(None);
     };
-    let Some(array) = value
-        .get("swarm")
-        .and_then(|value| value.get("gates"))
-        .and_then(|value| value.get("custom"))
-        .and_then(|value| value.as_array())
-    else {
-        return Ok(None);
-    };
+    let array = custom
+        .as_array()
+        .ok_or("swarm.gates.custom must be an array of tables")?;
     if array.is_empty() {
         return Ok(None);
     }
     let mut gates = Vec::with_capacity(array.len());
+    let mut names = std::collections::HashSet::new();
     for (idx, entry) in array.iter().enumerate() {
         let table = entry
             .as_table()
@@ -75,8 +90,10 @@ pub(super) fn read_workspace_custom_gates(
             .and_then(|value| value.as_str())
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| format!("swarm.gates.custom[{idx}].name is required"))?
-            .to_string();
+            .ok_or_else(|| format!("swarm.gates.custom[{idx}].name is required"))?;
+        if !names.insert(name) {
+            return Err(format!("duplicate custom gate '{name}'"));
+        }
         let command = table
             .get("command")
             .and_then(|value| value.as_str())
@@ -86,12 +103,17 @@ pub(super) fn read_workspace_custom_gates(
             .to_string();
         let scoped_command = table
             .get("scoped_command")
-            .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.to_string());
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("invalid swarm.gates.custom[{idx}].scoped_command"))
+            })
+            .transpose()?;
         gates.push(Gate {
-            name,
+            name: name.into(),
             command,
             scoped_command,
         });

@@ -107,7 +107,7 @@ mod ui_selection;
 mod vitals_log;
 
 pub(crate) use runner::frame_interval;
-pub use runner::run;
+pub use runner::{run, run_with_proof};
 
 pub(crate) use artifacts_popup_handler::*;
 pub(crate) use chat_input::*;

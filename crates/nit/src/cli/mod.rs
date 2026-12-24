@@ -61,6 +61,18 @@ pub(crate) struct Cli {
     )]
     pub codex_max_parallel_turns: u8,
 
+    /// Require a local C/C++ or Rust proof harness before a single-pane swarm can finish
+    #[arg(long, requires = "proof_source", value_name = "HARNESS")]
+    pub require_proof: Option<PathBuf>,
+
+    /// Implementation file for the swarm proof, repeat for each source
+    #[arg(long, requires = "require_proof", value_name = "FILE")]
+    pub proof_source: Vec<PathBuf>,
+
+    /// Unwind bound for the swarm proof (default 16)
+    #[arg(long, requires = "require_proof")]
+    pub proof_unwind: Option<u32>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -68,6 +80,8 @@ pub(crate) struct Cli {
 #[derive(Subcommand, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Command {
+    /// Check a trusted proof harness with CBMC or Kani without starting the editor
+    Verify(crate::verify::Verify),
     /// List saved swarm follow-ups in this workspace, or read one by receipt ID
     Followups { id: Option<String> },
     /// Browse built-in NitSkills or read one by name
