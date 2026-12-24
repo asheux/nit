@@ -101,7 +101,7 @@ To select a bundle, add the following to `.nit/config.toml`.
 default = "rust-ci"
 ```
 
-Other values are `auto`, `node-ci`, `python-ci`, `go-ci` and `none`. Custom gates take precedence and replace the built-in list.
+Other values are `auto`, `node-ci`, `python-ci`, `go-ci`, `genome` and `none`. Selecting `genome` explicitly requires local genome evidence even when optional background checks are disabled. Custom gates take precedence and replace the built-in list.
 
 ```toml
 [[swarm.gates.custom]]

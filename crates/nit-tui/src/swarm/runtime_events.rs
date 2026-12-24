@@ -139,7 +139,7 @@ impl SwarmRuntime {
                     .get(mid)
                     .map_or(&[], |inbox| inbox.deferred_writers.as_slice()),
             ),
-            SwarmStage::Verifying => {
+            SwarmStage::Verifying if run.genome_gate_pending.is_none() && !run.genome_only() => {
                 handle_completed_verifying(state, outcome, &mut run, agent_id, message)
             }
             SwarmStage::Synthesizing if agent_id == run.planner_agent_id => {
@@ -171,7 +171,7 @@ impl SwarmRuntime {
             SwarmStage::Executing => {
                 handle_failed_executing(state, outcome, &mut run, agent_id, message)
             }
-            SwarmStage::Verifying => {
+            SwarmStage::Verifying if run.genome_gate_pending.is_none() && !run.genome_only() => {
                 handle_failed_verifying(state, outcome, &mut run, agent_id, message)
             }
             SwarmStage::Synthesizing if agent_id == run.planner_agent_id => {
@@ -212,6 +212,14 @@ fn event_agent_id(event: &AgentBusEvent) -> Option<&str> {
     }
 }
 
+// Inferred teams have one writer regardless of scope. Enforce that at
+// parse time, including when repair is exhausted or the legacy planner
+// bypasses validation. Explicit Parallel runs may shard even small scopes.
+fn allows_multiple_integrators(run: &SwarmRun) -> bool {
+    matches!(run.launch, super::SwarmLaunch::Requested)
+        && (run.scope_files.len() > 15 || matches!(run.template, super::SwarmTemplate::Parallel))
+}
+
 fn handle_completed_planning(
     state: &mut AppState,
     outcome: &mut SwarmEventOutcome,
@@ -222,17 +230,7 @@ fn handle_completed_planning(
 ) -> RunFate {
     tag_last_agent_message_kind(state, agent_id, &run.mission_id, "plan");
     let available = non_planner_agents(run);
-    // Parallel template is multi-writer by design — every ticket gets
-    // its own integrate task (`INV-17 parallel_min_integrators`). For
-    // lab/bulk we keep the heuristic: large-scope runs ( > 15 files )
-    // get sharded, small-scope runs stay singleton-integrator. Without
-    // the explicit `Parallel` branch here, a parallel run on a small
-    // file set would silently have every non-primary integrator's role
-    // cleared by `validate_explicit_roles` (which checks
-    // `!multi_integrator && agent != integrator → clear role to
-    // None`), breaking the display AND the per-clone scoping.
-    let multi_integrator =
-        run.scope_files.len() > 15 || matches!(run.template, super::types::SwarmTemplate::Parallel);
+    let multi_integrator = allows_multiple_integrators(run);
     let parsed = parse_plan_from_planner(
         message,
         run.template,
@@ -240,7 +238,7 @@ fn handle_completed_planning(
         &run.root_prompt,
         &available,
         run.integrator_agent_id.as_deref(),
-        run.integrator_locked,
+        run.integrator_locked || matches!(run.launch, super::SwarmLaunch::Inferred(_)),
         multi_integrator,
     );
 
@@ -457,17 +455,7 @@ fn handle_failed_planning(
 ) -> RunFate {
     tag_last_agent_message_kind(state, agent_id, &run.mission_id, "plan");
     let available = non_planner_agents(run);
-    // Parallel template is multi-writer by design — every ticket gets
-    // its own integrate task (`INV-17 parallel_min_integrators`). For
-    // lab/bulk we keep the heuristic: large-scope runs ( > 15 files )
-    // get sharded, small-scope runs stay singleton-integrator. Without
-    // the explicit `Parallel` branch here, a parallel run on a small
-    // file set would silently have every non-primary integrator's role
-    // cleared by `validate_explicit_roles` (which checks
-    // `!multi_integrator && agent != integrator → clear role to
-    // None`), breaking the display AND the per-clone scoping.
-    let multi_integrator =
-        run.scope_files.len() > 15 || matches!(run.template, super::types::SwarmTemplate::Parallel);
+    let multi_integrator = allows_multiple_integrators(run);
     let parsed = fallback_tasks(
         run.template,
         run.mission_kind,
@@ -1007,6 +995,27 @@ fn handle_completed_verifying(
             None
         }
     };
+    outcome.dispatches.push(advance_after_gates(state, run));
+    RunFate::Active
+}
+
+pub(super) fn finish_genome_gate(state: &mut AppState, run: &mut SwarmRun) -> SwarmDispatch {
+    if let Some(result) = run.genome_gate_results.as_ref() {
+        run.gate_output = Some(result.output.clone());
+        run.gate_report = Some(super::GateReport {
+            overall_ok: result.row.ui_status() == "PASS",
+            gates: vec![result.row.clone()],
+        });
+    } else {
+        let error = "VERIFY result: ERROR (local Genome evaluation unavailable)";
+        run.gate_output = Some(error.into());
+        run.gate_report = None;
+        super::push_system_alert_to_mission(state, &run.mission_id, error.into());
+    }
+    advance_after_gates(state, run)
+}
+
+fn advance_after_gates(state: &mut AppState, run: &mut SwarmRun) -> SwarmDispatch {
     if let Some(report) = run.gate_report.as_ref() {
         let label = if report.overall_ok { "PASS" } else { "FAIL" };
         push_system_message_to_mission(state, &run.mission_id, format!("VERIFY result: {label}"));
@@ -1026,23 +1035,19 @@ fn handle_completed_verifying(
     }
 
     if let Some(retry_dispatch) = try_dispatch_gate_retry(run, state) {
-        outcome.dispatches.push(retry_dispatch);
-        return RunFate::Active;
+        return retry_dispatch;
     }
-
     maybe_spawn_genome_review(run, state);
-
     run.stage = SwarmStage::Synthesizing;
     update_mission_phase(state, &run.mission_id, MissionPhase::Report);
     update_mission_status(state, run, Some(tasks_terminal_count(&run.tasks)));
-    outcome.dispatches.push(SwarmDispatch {
+    SwarmDispatch {
         read_only: true,
         agent_id: run.planner_agent_id.clone(),
         mission_id: run.mission_id.clone(),
         prompt: build_synthesis_prompt(state, run),
         task_role: None,
-    });
-    RunFate::Active
+    }
 }
 
 fn handle_completed_synthesizing(
@@ -1221,18 +1226,7 @@ fn handle_failed_verifying(
         format!("VERIFY result: ERROR ({message})"),
     );
 
-    maybe_spawn_genome_review(run, state);
-
-    run.stage = SwarmStage::Synthesizing;
-    update_mission_phase(state, &run.mission_id, MissionPhase::Report);
-    update_mission_status(state, run, Some(tasks_terminal_count(&run.tasks)));
-    outcome.dispatches.push(SwarmDispatch {
-        read_only: true,
-        agent_id: run.planner_agent_id.clone(),
-        mission_id: run.mission_id.clone(),
-        prompt: build_synthesis_prompt(state, run),
-        task_role: None,
-    });
+    outcome.dispatches.push(advance_after_gates(state, run));
     RunFate::Active
 }
 
@@ -1307,21 +1301,20 @@ fn transition_after_tasks(
         run.stage = SwarmStage::Verifying;
         update_mission_phase(state, &run.mission_id, MissionPhase::Verify);
         update_mission_status(state, run, Some(done));
-        if state.settings.genome.genome_gate_enabled {
-            // Verifier dispatch happens once the background gate result
-            // arrives (poll_genome_gates).
+        // The setting controls advisory checks. An explicitly selected
+        // Genome bundle always needs local evidence.
+        if run.genome_only() || state.settings.genome.genome_gate_enabled {
+            let message = if run.genome_only() {
+                "Evaluating the local Genome gate.".into()
+            } else {
+                format!("Evaluating Genome before VERIFY ({label}) on agent {verifier}")
+            };
             run.genome_gate_pending = Some(GenomeGatePending {
                 rx: spawn_genome_gate_eval(state, run),
-                label: label.clone(),
-                verifier: verifier.clone(),
+                label,
+                verifier,
             });
-            push_system_message_to_mission(
-                state,
-                &run.mission_id,
-                format!(
-                    "Genome gate evaluating\u{2026} VERIFY ({label}) will start on agent {verifier} when complete",
-                ),
-            );
+            push_system_message_to_mission(state, &run.mission_id, message);
         } else {
             push_system_message_to_mission(
                 state,

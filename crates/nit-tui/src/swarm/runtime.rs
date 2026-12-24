@@ -43,48 +43,42 @@ impl SwarmRuntime {
             let Some(pending) = run.genome_gate_pending.take() else {
                 continue;
             };
-            match pending.rx.try_recv() {
-                Ok(result) => {
-                    run.genome_gate_results = Some(result);
-                    push_system_message_to_mission(
-                        state,
-                        &run.mission_id,
-                        format!(
-                            "Starting VERIFY ({}) on agent {}",
-                            pending.label, pending.verifier,
-                        ),
-                    );
-                    dispatches.push(SwarmDispatch {
-                        read_only: false,
-                        agent_id: pending.verifier,
-                        mission_id: run.mission_id.clone(),
-                        prompt: build_verify_prompt(state, run),
-                        task_role: None,
-                    });
-                }
+            run.genome_gate_results = match pending.rx.try_recv() {
+                Ok(result) => Some(result),
                 Err(mpsc::TryRecvError::Empty) => {
                     run.genome_gate_pending = Some(pending);
+                    continue;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    // Worker dropped — dispatch verifier without genome
-                    // results so the swarm doesn't stall.
-                    push_system_message_to_mission(
-                        state,
-                        &run.mission_id,
-                        format!(
-                            "Genome gate evaluation failed; starting VERIFY ({}) on agent {}",
-                            pending.label, pending.verifier,
-                        ),
-                    );
-                    dispatches.push(SwarmDispatch {
-                        read_only: false,
-                        agent_id: pending.verifier,
-                        mission_id: run.mission_id.clone(),
-                        prompt: build_verify_prompt(state, run),
-                        task_role: None,
-                    });
-                }
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            };
+            if run.genome_only() {
+                // No project commands. Consume the evidence directly without
+                // giving a verifier a writable session to transcribe it.
+                dispatches.push(super::runtime_events::finish_genome_gate(state, run));
+                continue;
             }
+            if run.genome_gate_results.is_none() {
+                push_system_message_to_mission(
+                    state,
+                    &run.mission_id,
+                    "Advisory Genome gate evaluation failed.".into(),
+                );
+            }
+            push_system_message_to_mission(
+                state,
+                &run.mission_id,
+                format!(
+                    "Starting VERIFY ({}) on agent {}",
+                    pending.label, pending.verifier
+                ),
+            );
+            dispatches.push(SwarmDispatch {
+                read_only: false,
+                agent_id: pending.verifier,
+                mission_id: run.mission_id.clone(),
+                prompt: build_verify_prompt(state, run),
+                task_role: None,
+            });
         }
         dispatches
     }
@@ -287,6 +281,9 @@ impl SwarmRuntime {
 
         if let Some(prompt) = user_prompt {
             run.root_prompt = prompt.to_owned();
+            // The prior snapshot keeps the old checklist. This attempt's
+            // tasks and scoped gates must use the new request.
+            run.scope_files = enumerate_scope_files(&run.spawn_cwd, prompt);
         }
         self.proof_reports.remove(mission_id);
         run.stage = SwarmStage::Planning;

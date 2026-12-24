@@ -58,6 +58,8 @@ Nit can automatically start a team on this request. [Routing rules and overrides
 3. A counterexample can go back to the existing writer, using the remaining gate retry budget up to three attempts in total. Nit repeats the gates and proof after repair. A read-only plan gets no new writer. Missing evidence, a changed input or insufficient bounds block completion. Use `/abort` to cancel.
 4. Inspect **DAG** and **Artifacts → VERIFY**. The mission directory under `.nit/swarm/<id>/` contains `gates/proof.json` for local evidence, `gates/report.json` for any command report and `gates/verify.md` for the summary. Review the actual diff and rerun the proof if the files have changed. These local records have no signature.
 
+While that mission is active, Nit keeps direct commands such as `@all`, `@new` and `@shadow` in the draft so they cannot start an untracked writer on the mission. Send a task follow-up during execution instead. Other missions and programs can still edit the same files. Nit checks both the requested paths and file contents again before accepting a result.
+
 ## Interpret a result
 
 | CLI exit | JSON verdict | Meaning |

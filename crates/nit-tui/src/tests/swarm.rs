@@ -959,6 +959,45 @@ Plan:
 }
 
 #[test]
+fn inferred_large_plan_keeps_one_writer_after_repair_exhaustion() {
+    let mut state = make_state_for_retry();
+    let mut run = make_verifying_run_with_fail_report();
+    run.stage = SwarmStage::Planning;
+    run.launch = SwarmLaunch::Inferred("multi-part request");
+    run.gate_custom = None;
+    run.verifier_agent_id = None;
+    run.scope_files = (0..16).map(|i| format!("file{i}.rs")).collect();
+    run.repair_round = REPAIR_RETRY_LIMIT;
+    let mut runtime = SwarmRuntime {
+        legacy_planner: false,
+        ..Default::default()
+    };
+    runtime.runs.insert("mis-retry".into(), run);
+    let plan = r#"```json
+    {"version":2,"integrator_agent_id":"verify","tasks":[
+      {"id":"survey","agent_id":"verify","role":"propose","title":"Survey","prompt":"survey"},
+      {"id":"extra","agent_id":"verify","role":"integrate","title":"Extra","prompt":"edit","writes":true},
+      {"id":"main","agent_id":"integ","role":"integrate","title":"Main","prompt":"edit","writes":true}
+    ]}
+    ```"#;
+    runtime.handle_event(
+        &mut state,
+        &AgentBusEvent::TurnCompleted {
+            agent_id: "planner".into(),
+            mission_id: Some("mis-retry".into()),
+            thread_id: None,
+            token_count: None,
+            message: plan.into(),
+        },
+    );
+    let run = &runtime.runs["mis-retry"];
+    assert_eq!(run.integrator_agent_id.as_deref(), Some("integ"));
+    assert!(run.tasks.iter().any(|t| t.id == "extra" && !t.writes));
+    assert!(run.tasks.iter().any(|t| t.id == "main" && t.writes));
+    assert!(run.tasks.iter().all(|t| !t.writes || t.agent_id == "integ"));
+}
+
+#[test]
 fn plan_v2_enforces_single_writer_integrator() {
     let planner_message = r#"
 Plan:
@@ -4762,11 +4801,91 @@ fn verifier_cannot_turn_a_local_metric_skip_into_a_pass() {
         overall_ok: true,
         gates: vec![row],
     };
-    let actual = super::gate_retry::validate_gate_report(&state, &run, claimed.clone()).unwrap();
-    assert_eq!(actual.gates[0].ui_status(), "SKIP");
-    assert!(!actual.overall_ok);
-    run.genome_gate_results = None;
     assert!(super::gate_retry::validate_gate_report(&state, &run, claimed).is_err());
+}
+
+#[test]
+fn explicit_genome_runs_locally_even_when_advisory_checks_are_off() {
+    let mut state = make_state_for_retry();
+    state.settings.genome.genome_gate_enabled = false;
+    let mut run = make_verifying_run_with_fail_report();
+    run.gate_bundle = Some(GateBundle::Genome);
+    run.gate_custom = None;
+    run.stage = SwarmStage::Executing;
+    run.tasks[0].state = SwarmTaskState::Running;
+    let mut runtime = SwarmRuntime::default();
+    runtime.runs.insert("mis-retry".into(), run);
+    let event = |id: &str| AgentBusEvent::TurnCompleted {
+        agent_id: id.into(),
+        mission_id: Some("mis-retry".into()),
+        thread_id: None,
+        token_count: None,
+        message: super::prompts::TASK_COMPLETE_SENTINEL.into(),
+    };
+    assert!(runtime.handle_event(&mut state, &event("integ")).is_empty());
+    assert!(runtime.runs["mis-retry"].genome_gate_pending.is_some());
+    assert!(runtime
+        .handle_event(&mut state, &event("verify"))
+        .is_empty());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let next = runtime.poll_genome_gates(&mut state);
+        if !next.is_empty() {
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].agent_id, "planner");
+            assert!(next[0].read_only);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let report = runtime.runs["mis-retry"].gate_report.as_ref().unwrap();
+    assert_eq!(report.gates[0].ui_status(), "SKIP");
+    assert!(!report.overall_ok);
+    runtime.handle_event(&mut state, &event("planner"));
+    assert_eq!(runtime.completion_label("mis-retry"), Some("Failed"));
+}
+
+#[test]
+fn genome_worker_disconnect_clears_stale_pass_and_custom_names_still_need_commands() {
+    for custom in [false, true] {
+        let mut state = make_state_for_retry();
+        let mut run = make_verifying_run_with_fail_report();
+        run.gate_bundle = Some(GateBundle::Genome);
+        if custom {
+            run.gate_custom.as_mut().unwrap()[0].name = "genome-quality".into();
+        } else {
+            run.gate_custom = None;
+        }
+        run.genome_gate_results = Some(super::workers::genome_result("stale".into(), 1, 1, 0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        run.genome_gate_pending = Some(GenomeGatePending {
+            rx,
+            label: run_gates_label(&run).unwrap(),
+            verifier: "verify".into(),
+        });
+        if custom {
+            tx.send(super::workers::genome_result("ok".into(), 1, 1, 0))
+                .unwrap();
+        }
+        drop(tx);
+        let mut runtime = SwarmRuntime::default();
+        runtime.runs.insert("mis-retry".into(), run);
+        let next = runtime.poll_genome_gates(&mut state);
+        assert_eq!(next.len(), 1);
+        let run = &runtime.runs["mis-retry"];
+        assert!(run.gate_report.is_none());
+        if custom {
+            assert_eq!(next[0].agent_id, "verify");
+            assert!(!next[0].read_only);
+            assert!(next[0].prompt.contains("cargo fmt -- --check"));
+        } else {
+            assert_eq!(next[0].agent_id, "planner");
+            assert!(next[0].read_only);
+            assert!(run.genome_gate_results.is_none());
+            assert!(run.gate_output.as_deref().unwrap().contains("ERROR"));
+        }
+    }
 }
 
 #[test]
@@ -8182,6 +8301,71 @@ mod local_proof_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("no local result")
+    }
+
+    #[test]
+    fn direct_turns_cannot_race_a_proof_but_independent_missions_can_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut runtime, mut state) = setup(dir.path(), true);
+        state.agents.selected_mission = Some(ID.into());
+        state.agents.selected_agent = Some("planner".into());
+        state.agents.codex_cli_available = true;
+        let (runner, commands) = crate::codex_runner::CodexRunner::test_channel();
+        let submit = |state: &mut AppState, runtime: &mut SwarmRuntime| {
+            crate::app::submit_chat_input_and_dispatch(
+                state,
+                &mut crate::vitals::VitalsState::default(),
+                Some(&runner),
+                None,
+                runtime,
+                &mut crate::shadow::ShadowRuntime::default(),
+            )
+        };
+        // A turn started during synthesis could outlive it. Cover both
+        // phases without relying on a checker installation or timing.
+        for stage in [SwarmStage::Synthesizing, SwarmStage::Proving] {
+            runtime.runs.get_mut(ID).unwrap().stage = stage;
+            for prefix in ["@all", "@new", "@shadow"] {
+                let prompt = format!("{prefix} Fix implementation.c");
+                state.agents.chat_input = prompt.clone();
+                assert!(!submit(&mut state, &mut runtime));
+                assert_eq!(state.agents.chat_input, prompt);
+                assert!(state.status.as_deref().unwrap().contains("Draft kept"));
+                assert!(commands.try_recv().is_err());
+            }
+        }
+        state.agents.chat_input = "@swarm 2 Review the parser".into();
+        assert!(submit(&mut state, &mut runtime));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(crate::codex_runner::CodexCommand::RunTurn {
+                mission_id: Some(mid), read_only: true, ..
+            }) if mid != ID
+        ));
+        assert_eq!(runtime.swarm_stage_label(ID), Some("PROOF"));
+    }
+
+    #[test]
+    fn followup_refreshes_the_task_and_gate_scope_after_switching_crates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut runtime, mut state) = setup(dir.path(), true);
+        let new_dir = dir.path().join("crates/second/src");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::write(new_dir.join("lib.rs"), "pub fn parser() {}").unwrap();
+        runtime.runs.get_mut(ID).unwrap().scope_files = vec!["crates/first/src/lib.rs".into()];
+        runtime.abort_mission(&mut state, ID);
+        assert!(runtime.reactivate_for_followup(
+            &mut state,
+            ID,
+            Some("Now fix crates/second/src/"),
+        ));
+        let run = &runtime.runs[ID];
+        assert_eq!(run.scope_files.len(), 1);
+        assert_eq!(
+            std::path::Path::new(&run.scope_files[0]),
+            std::path::Path::new("crates/second/src/lib.rs")
+        );
+        assert_eq!(effective_scope_files(&state, run), run.scope_files);
     }
 
     #[test]

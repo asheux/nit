@@ -530,7 +530,14 @@ pub(super) fn render_verify_markdown(
             return out;
         }
     }
-    out.push_str("## Agent-reported checks\n\n");
+    // Only the built-in genome bundle runs entirely locally. A custom
+    // command may also be called "genome", so use the bundle label.
+    let local_genome = gate_bundle == Some("genome");
+    out.push_str(if local_genome {
+        "## Local genome check\n\n"
+    } else {
+        "## Agent-reported checks\n\n"
+    });
     out.push_str(&format!("Bundle: `{}`\n\n", gate_bundle.unwrap_or("none")));
     out.push_str(&format!("Selection: `{}`\n\n", gate_selection.trim()));
 
@@ -583,7 +590,11 @@ pub(super) fn render_verify_markdown(
     out.push('\n');
 
     if let Some(output) = output.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str("## Agent output excerpt\n\n");
+        out.push_str(if local_genome {
+            "## Local genome output excerpt\n\n"
+        } else {
+            "## Agent output excerpt\n\n"
+        });
         append_diagnostic(
             &mut out,
             &truncate_for_markdown(output, VERIFY_OUTPUT_MD_MAX_CHARS),

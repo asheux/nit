@@ -1592,6 +1592,19 @@ pub(crate) fn submit_chat_input_and_dispatch(
         let legacy_queue = prefix_isolated("@queue") || prefix_isolated("@q");
 
         let mission_id = state.agents.selected_context_mission().map(str::to_owned);
+        // Task follow-ups and new missions were routed above. A direct turn
+        // (e.g. @all, @new or @shadow) would run outside the task graph and
+        // could still be writing when the local proof finishes.
+        if swarm.requires_proof()
+            && mission_id
+                .as_deref()
+                .is_some_and(|mid| swarm.is_active_mission(mid))
+        {
+            state.status = Some(
+                "Draft kept. Direct turns are disabled during a proof-gated mission. Send a task follow-up during execution or start another @swarm.".into(),
+            );
+            return false;
+        }
         let team = mission_id
             .as_deref()
             .filter(|mid| swarm.mission_is_complete(mid))

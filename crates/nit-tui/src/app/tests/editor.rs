@@ -328,6 +328,23 @@ fn scratchpad_tab_cycles_ops_tabs_without_escaping_insert_mode() {
 }
 
 #[test]
+fn verify_markdown_distinguishes_local_genome_evidence_from_command_results() {
+    let markdown = render_verify_markdown(
+        "mis-013",
+        Some("genome"),
+        "workspace",
+        None,
+        Some("local evaluation unavailable"),
+        None,
+        false,
+    );
+    assert!(markdown.contains("## Local genome check"));
+    assert!(markdown.contains("## Local genome output excerpt"));
+    assert!(markdown.contains("Status: `ERROR`"));
+    assert!(!markdown.contains("Agent"));
+}
+
+#[test]
 fn render_verify_markdown_includes_gate_summary_and_output_excerpt() {
     let markdown = render_verify_markdown(
         "mis-012",

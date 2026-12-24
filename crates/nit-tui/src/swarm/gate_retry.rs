@@ -8,6 +8,12 @@ use super::{
     NO_REVERT_CLAUSE,
 };
 
+impl SwarmRun {
+    pub(super) fn genome_only(&self) -> bool {
+        self.gate_custom.is_none() && self.gate_bundle == Some(GateBundle::Genome)
+    }
+}
+
 pub(super) fn build_verify_prompt(state: &AppState, run: &SwarmRun) -> String {
     let effective = run_effective_gates(state, run);
     let scope = effective_scope_files(state, run);
@@ -118,21 +124,8 @@ pub(super) fn validate_gate_report(
     if expected.is_empty() {
         return Err("no gates selected".into());
     }
-    let local_only = run.gate_custom.is_none() && run.gate_bundle == Some(GateBundle::Genome);
-    if local_only {
-        let result = run
-            .genome_gate_results
-            .as_ref()
-            .ok_or("local genome evaluation unavailable")?;
-        // This explicit bundle has no external commands. A verifier's
-        // transcription cannot turn a local SKIP or FAIL into a pass.
-        if report.gates.len() != 1
-            || report.gates[0].name != result.row.name
-            || report.gates[0].command != result.row.command
-        {
-            return Err("expected the local genome gate only".into());
-        }
-        report.gates[0] = result.row.clone();
+    if run.genome_only() {
+        return Err("only Nit can report the local Genome gate".into());
     }
     let mut rows = std::collections::HashMap::new();
     for row in &report.gates {
