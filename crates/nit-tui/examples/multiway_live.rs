@@ -61,7 +61,7 @@ fn main() {
     // acceptEdits/bypassPermissions/… — NOT the stale "dangerously-skip-permissions".)
     let config = ClaudeRunnerConfig {
         max_parallel_turns: 1,
-        permission_mode: None,
+        ..ClaudeRunnerConfig::default()
     };
     let runner = ClaudeRunner::spawn(config);
 

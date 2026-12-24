@@ -13,6 +13,14 @@ Choose what a session can access before sending it a repository question. Openin
 | Run `nit verify`, use `--require-proof` or reopen a workspace with a saved proof | Local compiler and checker processes running with your OS account. Only use trusted inputs and tools. A swarm repair can send checker output to your provider. [Proof scope and limits](VERIFICATION.md) |
 | Start or update nit | The release check can contact `download.nit.tools`. Set `NIT_NO_VERSION_CHECK=1` to skip the startup check. Updating downloads release software. |
 
+## Model discovery
+
+Nit can run the installed provider CLIs to populate the roster. Use trusted executables and interpreters. `nit --agents local .` skips provider discovery subprocesses.
+
+For Claude Code, Nit sends a single initialization request with no chat message. It runs the CLI with `--bare`, tools disabled, a temporary working directory and home, and a restricted environment. Nit reads the model catalog and effort levels from the response. On older versions, Nit can use aliases from `--help` or labeled entries in small legacy executables. These fallback results last for one session. A completely failed probe leaves the default Claude entry usable. The account, organization or provider used for a real turn can restrict model access further.
+
+Nit caches successful catalogs for up to 24 hours under its user cache directory, separately in `claude_models.json` and `gemini_models.json`. The cache records the CLI path, size and modification time, model IDs and model settings. It stores no raw initialization response. Updating the executable triggers discovery on the next launch. To force a refresh after changing providers, quit Nit and remove that provider's cache file.
+
 ## Automatic proof checks
 
 Use `--remember-proof` only when you trust the workspace, tools on your PATH and future changes to the selected files. Nit pins the harness and records the implementation paths in your local state outside the workspace. Opening the same directory after a branch switch or replacing a checkout there can run the checker on new implementation bytes. A checker can read other files or start subprocesses. This feature provides no OS sandbox. Before working with untrusted changes, quit the editor and run `nit --forget-proof DIR`. This removes the saved configuration without running the checker. [Set up a proof](VERIFICATION.md#check-saved-inputs-on-launch)

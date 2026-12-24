@@ -467,8 +467,23 @@ fn apply_backend_models_loaded(
         if let Some(&index) = roster.agents_index.get(selected) {
             roster.roster_selected = index;
         } else {
-            roster.roster_selected = 0;
-            roster.selected_agent = roster.agents.first().map(|lane| lane.id.clone());
+            // A replaced placeholder should stay on its backend, even when
+            // Local is first or a retained clone precedes the new models.
+            let replacement = if selected.eq_ignore_ascii_case(display_name)
+                || previous_models.contains(selected)
+            {
+                models
+                    .iter()
+                    .filter_map(|id| roster.agents_index.get(id).copied())
+                    .find(|&index| roster.agents[index].kind == kind)
+            } else {
+                None
+            };
+            roster.roster_selected = replacement.unwrap_or(0);
+            roster.selected_agent = roster
+                .agents
+                .get(roster.roster_selected)
+                .map(|lane| lane.id.clone());
         }
     }
 }

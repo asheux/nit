@@ -25,6 +25,10 @@ const POOL_CHECKOUT_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub struct ClaudeRunnerConfig {
+    /// Absolute path found during discovery, including installations outside PATH.
+    pub executable: Option<PathBuf>,
+    /// Use the same interpreter search path that succeeded during discovery.
+    pub search_path: Option<std::ffi::OsString>,
     pub max_parallel_turns: usize,
     /// Claude CLI `--permission-mode` value (e.g. `"dangerously-skip-permissions"` for headless).
     pub permission_mode: Option<String>,
@@ -33,9 +37,25 @@ pub struct ClaudeRunnerConfig {
 impl Default for ClaudeRunnerConfig {
     fn default() -> Self {
         Self {
+            executable: None,
+            search_path: None,
             max_parallel_turns: usize::MAX,
             permission_mode: None,
         }
+    }
+}
+
+impl ClaudeRunnerConfig {
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(
+            self.executable
+                .as_deref()
+                .unwrap_or_else(|| Path::new("claude")),
+        );
+        if let Some(path) = &self.search_path {
+            cmd.env("PATH", path);
+        }
+        cmd
     }
 }
 
@@ -1009,20 +1029,18 @@ fn run_cold_process(
 }
 
 fn claude_endpoint_label(agent_id: &str, resume_session_id: Option<&str>) -> String {
-    let model_slug = claude_model_slug_for_agent_id(agent_id);
-    let suffix = if model_slug == agent_id {
-        String::new()
-    } else {
-        format!(" (agent {agent_id})")
+    let mut label = match resume_session_id {
+        Some(id) => format!("claude -p resume {}", shorten_id(id)),
+        None => "claude -p".to_string(),
     };
-    if let Some(session_id) = resume_session_id {
-        format!(
-            "claude -p resume {} --model {model_slug}{suffix}",
-            shorten_id(session_id),
-        )
-    } else {
-        format!("claude -p --model {model_slug}{suffix}")
+    if let Some(model) = explicit_claude_model(agent_id) {
+        label.push_str(" --model ");
+        label.push_str(model);
     }
+    if claude_model_slug_for_agent_id(agent_id) != agent_id {
+        label.push_str(&format!(" (agent {agent_id})"));
+    }
+    label
 }
 
 pub fn claude_model_slug_for_agent_id(agent_id: &str) -> &str {
@@ -1037,6 +1055,13 @@ pub fn claude_model_slug_for_agent_id(agent_id: &str) -> &str {
         Some((base, _)) if !base.trim().is_empty() => base,
         _ => agent_id,
     }
+}
+
+// The generic lane keeps its identity for routing and pool reuse. Omit the
+// model override so Claude can use the operator's configured default.
+fn explicit_claude_model(agent_id: &str) -> Option<&str> {
+    let slug = claude_model_slug_for_agent_id(agent_id);
+    (slug != "claude").then_some(slug)
 }
 
 /// Build the `claude` subprocess `Command` with both the argv list AND the
@@ -1056,7 +1081,7 @@ fn prepare_claude_command(
     max_turns: Option<u32>,
     config: &ClaudeRunnerConfig,
 ) -> Command {
-    let mut cmd = Command::new("claude");
+    let mut cmd = config.command();
     cmd.current_dir(cwd).args(build_claude_args(
         agent_id,
         cwd,
@@ -1114,15 +1139,15 @@ fn build_claude_args(
     max_turns: Option<u32>,
     config: &ClaudeRunnerConfig,
 ) -> Vec<String> {
-    let model_slug = claude_model_slug_for_agent_id(agent_id);
     let mut args = vec![
         "-p".into(),
         "--verbose".into(),
         "--output-format".into(),
         "stream-json".into(),
-        "--model".into(),
-        model_slug.to_string(),
     ];
+    if let Some(model) = explicit_claude_model(agent_id) {
+        args.extend(["--model".into(), model.into()]);
+    }
 
     add_skill_references(&mut args);
 
@@ -1416,13 +1441,24 @@ impl ClaudeCliSpawner {
             replay_supported: Default::default(),
         }
     }
+
+    fn worker_command(&self, key: &WorkerKey) -> Command {
+        let mut cmd = self.config.command();
+        cmd.current_dir(&key.cwd)
+            .args(build_pool_worker_args(key, &self.config))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
 }
 
 impl WorkerSpawn for ClaudeCliSpawner {
     fn spawn(&self, key: &WorkerKey, _agent_id: &str) -> std::io::Result<SpawnedChild> {
         if key.session.is_some()
             && !self.replay_supported.get_or_init(|| {
-                Command::new("claude")
+                self.config
+                    .command()
                     .arg("--help")
                     .stdin(Stdio::null())
                     .output()
@@ -1438,13 +1474,7 @@ impl WorkerSpawn for ClaudeCliSpawner {
                 "Claude lacks stream-json replay",
             ));
         }
-        let mut cmd = Command::new("claude");
-        cmd.current_dir(&key.cwd)
-            .args(build_pool_worker_args(key, &self.config))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
+        let mut child = self.worker_command(key).spawn()?;
         let stdin = child
             .stdin
             .take()
@@ -1474,11 +1504,11 @@ fn build_pool_worker_args(key: &WorkerKey, config: &ClaudeRunnerConfig) -> Vec<S
         "stream-json".into(),
         "--output-format".into(),
         "stream-json".into(),
-        "--model".into(),
-        key.model_slug.clone(),
-        "--add-dir".into(),
-        key.cwd.to_string_lossy().to_string(),
     ];
+    if let Some(model) = explicit_claude_model(&key.model_slug) {
+        args.extend(["--model".into(), model.into()]);
+    }
+    args.extend(["--add-dir".into(), key.cwd.to_string_lossy().to_string()]);
     if let Some(session) = &key.session {
         if let Some(effort) = session.effort.as_deref().filter(|s| !s.trim().is_empty()) {
             args.extend(["--effort".into(), effort.into()]);

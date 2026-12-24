@@ -15,6 +15,8 @@ From a Git checkout, run `nit .`. Agent Chat opens in the center, with NITTree o
 
 Install and sign in to the Codex or Claude CLI you want to use. Launch `nit --agents codex .` or `nit --agents claude .`, select a model in **Agent Ops** and press Enter to open **Agent Chat**. Give the agent a bounded question, such as “Read the permission check in this file. Which test covers a denied request? Cite the file and line.” Include the actual filename in your prompt. When the turn finishes, click **Artifacts** in its activity panel to read the reply. Follow the cited code and run the test yourself.
 
+Expand **Claude** in the **Agent Ops** roster to select a model. Nit reads model IDs and supported effort levels from the installed Claude CLI without sending a chat prompt. **CLI default only** means discovery failed. You can still use your configured Claude default, and Nit will retry on the next launch. The CLI catalog does not guarantee account access. [How discovery works](docs/SECURITY.md#model-discovery)
+
 For independent reviews, `nit multipane --panes 4` opens four conversations. For a change with dependencies, a swarm can assign tasks, pass their results to another agent and collect verification evidence. Give it an acceptance criterion you can check. [Work with a team of agents](docs/SWARM.md) · [Use independent panes](docs/MULTIPANE.md)
 
 ### Start a team and check a property

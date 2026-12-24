@@ -1,5 +1,5 @@
-use std::io::{self, Read, Seek};
-use std::path::PathBuf;
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,13 +17,49 @@ pub(in crate::agents) const DEFAULT_MODEL_LIST_ARG_SETS: &[&[&str]] = &[
     &["--list-models"],
 ];
 
-pub(in crate::agents) fn capture_cli_help_text(binary_name: &str) -> Option<String> {
-    let (exit_status, raw_stdout, _raw_stderr) =
-        run_command_capture_timeout(binary_name, &["--help"], SUBPROCESS_TIMEOUT).ok()?;
-    if !exit_status.success() {
-        return None;
+/// Probe a CLI without forwarding the workspace, credentials, or a user prompt.
+/// File-backed stdin is finite and signals EOF after the one control message.
+pub(in crate::agents) fn isolated_probe(
+    exe: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> io::Result<Vec<u8>> {
+    let dir = tempfile::tempdir()?;
+    let mut stdin = tempfile::tempfile()?;
+    stdin.write_all(input)?;
+    stdin.rewind()?;
+    let mut process = ProcessCommand::new(std::path::absolute(exe)?);
+    process
+        .args(args)
+        .current_dir(dir.path())
+        .stdin(stdin)
+        .env_clear();
+    for key in ["SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"] {
+        if let Some(value) = std::env::var_os(key) {
+            process.env(key, value);
+        }
     }
-    Some(String::from_utf8_lossy(&raw_stdout).into_owned())
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "CLAUDE_CONFIG_DIR",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        process.env(key, dir.path());
+    }
+    if let Some(path) = preferred_path_for_executable(exe) {
+        process.env("PATH", path);
+    }
+    process
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1");
+    let (status, stdout, _) = capture(process, SUBPROCESS_TIMEOUT)?;
+    if !status.success() {
+        return Err(io::Error::other("model discovery unavailable"));
+    }
+    Ok(stdout)
 }
 
 pub(in crate::agents) fn probe_models_from_cli(
@@ -80,19 +116,27 @@ fn run_command_capture_timeout(
 ) -> io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     let resolved_exe =
         find_executable_in_path(binary_name).unwrap_or_else(|| PathBuf::from(binary_name));
+    let mut process = ProcessCommand::new(&resolved_exe);
+    process.args(cli_args).stdin(Stdio::null());
+    if let Some(augmented_path) = preferred_path_for_executable(&resolved_exe) {
+        process.env("PATH", augmented_path);
+    }
+    capture(process, timeout)
+}
+
+const MAX_OUTPUT: u64 = 2 * 1024 * 1024;
+
+fn capture(
+    mut process: ProcessCommand,
+    timeout: Duration,
+) -> io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     // File-backed captures also complete when a wrapper exits but a descendant
     // retains its output handles. Pipe buffers can fill before the child exits.
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
-    let mut process = ProcessCommand::new(&resolved_exe);
     process
-        .args(cli_args)
-        .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
-    if let Some(augmented_path) = preferred_path_for_executable(&resolved_exe) {
-        process.env("PATH", augmented_path);
-    }
     let mut child = process.spawn()?;
     let started_at = Instant::now();
     loop {
@@ -103,13 +147,17 @@ fn run_command_capture_timeout(
                 read_capture(&mut stderr)?,
             ));
         }
+        if stdout.metadata().is_ok_and(|m| m.len() > MAX_OUTPUT)
+            || stderr.metadata().is_ok_and(|m| m.len() > MAX_OUTPUT)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("model discovery output too large"));
+        }
         if started_at.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
-            let suffix = format!(
-                "{binary_name} {} timed out after {timeout:?}",
-                cli_args.join(" ")
-            );
+            let suffix = format!("model discovery timed out after {timeout:?}");
             return Err(io::Error::new(io::ErrorKind::TimedOut, suffix));
         }
         thread::sleep(POLL_INTERVAL);
@@ -118,6 +166,9 @@ fn run_command_capture_timeout(
 
 fn read_capture(file: &mut std::fs::File) -> io::Result<Vec<u8>> {
     let size = file.metadata()?.len();
+    if size > MAX_OUTPUT {
+        return Err(io::Error::other("model discovery output too large"));
+    }
     file.rewind()?;
     let mut bytes = Vec::new();
     file.take(size).read_to_end(&mut bytes)?;

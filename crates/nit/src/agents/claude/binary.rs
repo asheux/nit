@@ -100,7 +100,7 @@ pub(crate) fn select_current_claude_models(models: Vec<String>) -> Vec<String> {
     result
 }
 
-fn normalize_claude_model_token(raw: &str) -> Option<&str> {
+pub(super) fn normalize_claude_model_token(raw: &str) -> Option<&str> {
     let stripped = raw.trim().strip_suffix("[1m]").unwrap_or(raw.trim());
     is_probable_claude_model(stripped).then_some(stripped)
 }

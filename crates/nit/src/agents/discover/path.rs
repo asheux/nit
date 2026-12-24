@@ -9,10 +9,12 @@ pub(in crate::agents) fn find_executable_in_path(binary_name: &str) -> Option<Pa
         .find_map(|dir| find_in_dir(&dir, binary_name))
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn find_in_dir(search_dir: &Path, binary_name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
     let candidate = search_dir.join(binary_name);
-    candidate.is_file().then_some(candidate)
+    let info = candidate.metadata().ok()?;
+    (info.is_file() && info.permissions().mode() & 0o111 != 0).then_some(candidate)
 }
 
 #[cfg(windows)]
@@ -33,19 +35,17 @@ fn find_in_dir(search_dir: &Path, binary_name: &str) -> Option<PathBuf> {
     }
 
     let bare_path = search_dir.join(binary_name);
-    if bare_path.is_file() {
-        return Some(bare_path);
-    }
+    // npm also installs an extensionless POSIX shim. Prefer the Windows launcher.
     for ext in &extensions {
         let with_extension = search_dir.join(format!("{binary_name}.{ext}"));
         if with_extension.is_file() {
             return Some(with_extension);
         }
     }
-    None
+    bare_path.is_file().then_some(bare_path)
 }
 
-pub(super) fn preferred_path_for_executable(resolved_exe: &Path) -> Option<OsString> {
+pub(crate) fn preferred_path_for_executable(resolved_exe: &Path) -> Option<OsString> {
     let mut combined = Vec::new();
     if let Some(parent_dir) = resolved_exe.parent() {
         combined.push(parent_dir.to_path_buf());
@@ -82,4 +82,27 @@ fn dedup_paths(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
         .into_iter()
         .filter(|entry| !entry.as_os_str().is_empty() && seen.insert(entry.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn npm_windows_shim_wins_over_shell_script() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("claude"), "#!/bin/sh").unwrap();
+        let launcher = dir.path().join("claude.cmd");
+        std::fs::write(&launcher, "@echo off").unwrap();
+        assert_eq!(find_in_dir(dir.path(), "claude"), Some(launcher));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skip_non_executable_shadow_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("claude"), "text").unwrap();
+        assert!(find_in_dir(dir.path(), "claude").is_none());
+    }
 }

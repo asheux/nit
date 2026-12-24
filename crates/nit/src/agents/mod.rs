@@ -4,6 +4,8 @@ mod codex;
 mod discover;
 mod gemini;
 
+pub(crate) use discover::preferred_path_for_executable;
+
 #[cfg(test)]
 pub(crate) use claude::{
     parse_claude_models_from_binary, parse_effort_choices_from_help, select_current_claude_models,
@@ -12,18 +14,24 @@ pub(crate) use claude::{
 pub(crate) use gemini::{parse_gemini_models_from_source, select_current_gemini_models};
 
 use nit_core::{
-    AgentAlert, AgentAlertSeverity, AgentLane, AgentLaneKind, AgentStatus, AgentsState,
+    AgentAlert, AgentAlertSeverity, AgentLane, AgentLaneKind, AgentStatus, AgentsState, BackendKind,
 };
 
 use crate::cli::AgentsArg;
 
 const LOCAL_LANE_ID: &str = "local";
 
+pub(crate) fn claude_executable() -> Option<std::path::PathBuf> {
+    // A relative PATH entry must still resolve against the launch directory
+    // when a Claude turn runs in a different pane or worktree.
+    std::path::absolute(discover::find_executable_in_path("claude")?).ok()
+}
+
 pub(crate) fn init_agents(backend_selection: AgentsArg) -> AgentsState {
     // CLI availability is cheap (a few `which`-style PATH walks). Keep it
     // synchronous so the rest of init has accurate booleans to branch on.
     let codex_path = discover::find_executable_in_path("codex");
-    let claude_path = discover::find_executable_in_path("claude");
+    let claude_path = claude_executable();
     let gemini_path = discover::find_executable_in_path("gemini");
     let codex_detected = codex_path.is_some();
     let claude_detected = claude_path.is_some();
@@ -34,134 +42,81 @@ pub(crate) fn init_agents(backend_selection: AgentsArg) -> AgentsState {
     roster.claude_cli_available = claude_detected;
     roster.gemini_cli_available = gemini_detected;
 
-    // Whether each backend is in scope for this `--agents` selection. A
-    // backend out-of-scope is treated as "no models", same as today — we
-    // don't probe or cache it.
-    let want_claude =
-        matches!(backend_selection, AgentsArg::All | AgentsArg::Claude) && claude_detected;
-    let want_gemini = matches!(backend_selection, AgentsArg::All) && gemini_detected;
-
-    if !want_claude && !want_gemini {
-        return roster;
-    }
-    // Only fingerprint backends included in this probe.
-    let claude_path = claude_path.filter(|_| want_claude);
-    let gemini_path = gemini_path.filter(|_| want_gemini);
-
-    // Try to skip the subprocess probes via the on-disk cache. Two miss
-    // conditions: TTL expired (`is_fresh`) or the resolved binary path
-    // changed since the last cache write (`binaries_match`). On hit, we
-    // populate the roster from disk in ~10 ms and return; on miss we
-    // probe in parallel and update the cache.
-    let now = cache::now_unix();
-    let cache_hit = cache::load().filter(|cached| {
-        cached.is_fresh(now)
-            && cached.binaries_match(claude_path.as_deref(), gemini_path.as_deref())
-    });
-
-    if let Some(cached) = cache_hit {
-        if want_claude {
-            roster.claude_models = cached.claude_models;
-            roster.claude_models_error = cached.claude_models_error;
-            if let Some(metadata) = cached.claude_metadata {
-                claude::populate_claude_model_metadata(&mut roster, metadata);
+    if matches!(backend_selection, AgentsArg::All | AgentsArg::Claude) {
+        if let Some(path) = claude_path {
+            if let Some((models, metadata)) = cache::load(BackendKind::Claude, &path) {
+                roster.claude_models = models;
+                if let Some(metadata) = metadata {
+                    claude::populate_claude_model_metadata(&mut roster, metadata);
+                }
+            } else {
+                roster.claude_models_loading = true;
+                spawn_background_probe(BackendKind::Claude, path);
             }
         }
-        if want_gemini {
-            roster.gemini_models = cached.gemini_models;
-            roster.gemini_models_error = cached.gemini_models_error;
-        }
-        sync_backend_model_lanes(&mut roster, backend_selection);
-        return roster;
     }
-
-    // Cache miss / stale: spawn the probe in the background so the TUI can
-    // paint immediately. The thread emits `BackendModelsLoaded` events on
-    // the shared async queue when each probe finishes; the event loop
-    // drains the queue and applies the events, replacing the placeholder
-    // lanes with the discovered ones and clearing the loading flag.
-    roster.claude_models_loading = want_claude;
-    roster.gemini_models_loading = want_gemini;
-    spawn_background_probe(BackgroundProbeArgs {
-        want_claude,
-        want_gemini,
-        claude_path,
-        gemini_path,
-    });
+    if matches!(backend_selection, AgentsArg::All) {
+        if let Some(path) = gemini_path {
+            if let Some((models, _)) = cache::load(BackendKind::Gemini, &path) {
+                roster.gemini_models = models;
+            } else {
+                roster.gemini_models_loading = true;
+                spawn_background_probe(BackendKind::Gemini, path);
+            }
+        }
+    }
     sync_backend_model_lanes(&mut roster, backend_selection);
     roster
 }
 
-struct BackgroundProbeArgs {
-    want_claude: bool,
-    want_gemini: bool,
-    claude_path: Option<std::path::PathBuf>,
-    gemini_path: Option<std::path::PathBuf>,
-}
-
-fn spawn_background_probe(args: BackgroundProbeArgs) {
-    std::thread::Builder::new()
-        .name("nit-agents-probe".into())
+/// Publish each backend independently. A slow CLI must never delay another
+/// provider's roster, or force discovery when only one cache has expired.
+fn spawn_background_probe(backend: BackendKind, path: std::path::PathBuf) {
+    let failed = move || nit_core::AgentBusEvent::BackendModelsLoaded {
+        backend,
+        models: Vec::new(),
+        error: Some(format!("{backend:?} model discovery unavailable")),
+        metadata: None,
+    };
+    let result = std::thread::Builder::new()
+        .name(format!("nit-probe-{backend:?}"))
         .spawn(move || {
-            // Both probes run in parallel sub-threads (when both are in
-            // scope) so their subprocess time overlaps. Cache write
-            // happens once both finish.
-            let claude_handle = args
-                .want_claude
-                .then(|| std::thread::spawn(claude::probe_claude_models));
-            let gemini_handle = args
-                .want_gemini
-                .then(|| std::thread::spawn(gemini::probe_gemini_models));
-
-            let (claude_models, claude_error) = match claude_handle {
-                Some(h) => h.join().unwrap_or_else(|_| {
-                    (Vec::new(), Some("claude probe thread panicked".to_string()))
-                }),
-                None => (Vec::new(), None),
-            };
-            let (gemini_models, gemini_error) = match gemini_handle {
-                Some(h) => h.join().unwrap_or_else(|_| {
-                    (Vec::new(), Some("gemini probe thread panicked".to_string()))
-                }),
-                None => (Vec::new(), None),
-            };
-
-            let claude_metadata = (!claude_models.is_empty())
-                .then(|| claude::build_claude_model_metadata(&claude_models));
-            // Persist for the next launch.
-            cache::save(&cache::ProbeCache::new(
-                args.claude_path.as_deref(),
-                claude_metadata.clone(),
-                claude_models.clone(),
-                claude_error.clone(),
-                args.gemini_path.as_deref(),
-                gemini_models.clone(),
-                gemini_error.clone(),
-            ));
-
-            // Notify the event loop for each backend included in the probe.
-            if args.want_claude {
-                nit_core::agent_bus::async_queue::push(
-                    nit_core::AgentBusEvent::BackendModelsLoaded {
-                        backend: nit_core::BackendKind::Claude,
-                        models: claude_models,
-                        error: claude_error,
-                        metadata: claude_metadata,
-                    },
-                );
-            }
-            if args.want_gemini {
-                nit_core::agent_bus::async_queue::push(
-                    nit_core::AgentBusEvent::BackendModelsLoaded {
-                        backend: nit_core::BackendKind::Gemini,
-                        models: gemini_models,
-                        error: gemini_error,
-                        metadata: None,
-                    },
-                );
-            }
-        })
-        .expect("failed to spawn nit-agents-probe thread");
+            let event = std::panic::catch_unwind(|| {
+                let before = cache::Binary::inspect(&path);
+                let (models, metadata, error, cacheable) = match backend {
+                    BackendKind::Claude => {
+                        let catalog = claude::probe_claude_models(&path);
+                        (
+                            catalog.models,
+                            Some(catalog.metadata),
+                            None,
+                            catalog.authoritative,
+                        )
+                    }
+                    BackendKind::Gemini => {
+                        let (models, error) = gemini::probe_gemini_models();
+                        (models, None, error, true)
+                    }
+                };
+                if models.is_empty() || before != cache::Binary::inspect(&path) {
+                    return failed();
+                }
+                if cacheable && error.is_none() && before.is_some() {
+                    cache::save(backend, &path, &models, metadata.as_ref());
+                }
+                nit_core::AgentBusEvent::BackendModelsLoaded {
+                    backend,
+                    models,
+                    error,
+                    metadata,
+                }
+            })
+            .unwrap_or_else(|_| failed());
+            nit_core::agent_bus::async_queue::push(event);
+        });
+    if result.is_err() {
+        nit_core::agent_bus::async_queue::push(failed());
+    }
 }
 
 pub(crate) fn sync_backend_model_lanes(roster: &mut AgentsState, selection: AgentsArg) {
@@ -197,6 +152,7 @@ pub(crate) fn sync_backend_model_lanes(roster: &mut AgentsState, selection: Agen
         );
     }
 
+    roster.rebuild_agents_index();
     restore_selection_after_expansion(roster, prior_selection);
 }
 
@@ -233,8 +189,15 @@ fn materialize_model_lanes(
 
 fn restore_selection_after_expansion(roster: &mut AgentsState, prior: Option<String>) {
     if let Some(ref id) = prior {
-        if let Some(pos) = roster.agents.iter().position(|lane| lane.id == *id) {
-            roster.selected_agent = prior;
+        let pos = roster.agents_index.get(id).copied().or_else(|| {
+            roster.agents.iter().position(|lane| match lane.kind {
+                AgentLaneKind::Claude => id.eq_ignore_ascii_case("claude"),
+                AgentLaneKind::Gemini => id.eq_ignore_ascii_case("gemini"),
+                _ => false,
+            })
+        });
+        if let Some(pos) = pos {
+            roster.selected_agent = Some(roster.agents[pos].id.clone());
             roster.roster_selected = pos;
             return;
         }
@@ -303,4 +266,23 @@ fn incorporate_codex_cache(destination: &mut AgentsState) {
 
 fn prefer_shorter_model_name(challenger: &str, incumbent: &str) -> bool {
     (challenger.len(), challenger) < (incumbent.len(), incumbent)
+}
+
+#[cfg(test)]
+mod roster_tests {
+    use super::*;
+
+    #[test]
+    fn replacing_a_selected_cached_placeholder_keeps_its_provider_and_index() {
+        let mut roster = assemble_local_roster();
+        roster.agents.push(claude::claude_lane());
+        roster.rebuild_agents_index();
+        roster.selected_agent = Some("claude".into());
+        roster.claude_models = vec!["claude-opus-5".into(), "claude-sonnet-5".into()];
+        sync_backend_model_lanes(&mut roster, AgentsArg::All);
+        assert_eq!(roster.selected_agent.as_deref(), Some("claude-opus-5"));
+        assert_eq!(roster.roster_selected, 1);
+        assert!(!roster.agents_index.contains_key("claude"));
+        assert_eq!(roster.agents_index["claude-sonnet-5"], 2);
+    }
 }

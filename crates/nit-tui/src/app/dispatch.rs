@@ -953,9 +953,8 @@ pub(super) fn maybe_dispatch_claude_turn(
         .agents
         .claude_selected_effort
         .get(&model)
-        .cloned()
-        .or_else(|| state.agents.claude_default_effort.get(&model).cloned())
-        .unwrap_or_else(|| "high".into());
+        .or_else(|| state.agents.claude_default_effort.get(&model))
+        .cloned();
 
     // Role-aware turn budget:
     // - Integrators run real verify loops (clippy → test → fmt → fix → re-check)
@@ -1008,7 +1007,7 @@ pub(super) fn maybe_dispatch_claude_turn(
         mission_id: mission_id.clone(),
         resume_session_id,
         persist_session: !read_only,
-        effort: Some(effort),
+        effort,
         prompt,
         read_only,
         max_turns,

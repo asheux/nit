@@ -160,6 +160,32 @@ fn four_panes_each_dispatch_to_their_own_cwd() {
 }
 
 #[test]
+fn claude_effort_override_only_applies_to_the_pane_that_selected_it() {
+    use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
+
+    let mut state = build_state(&[(0, "/p0"), (1, "/p1")]);
+    state.multipane.as_mut().unwrap().panes[0]
+        .selected_effort
+        .insert(CLAUDE_BACKEND.into(), "medium".into());
+    let mut vitals = VitalsState::default();
+    let (claude, commands) = ClaudeRunner::test_channel();
+    for (pane, expected) in [(0, Some("medium")), (1, None)] {
+        dispatch_pane_prompt(
+            &mut state,
+            &mut vitals,
+            None,
+            Some(&claude),
+            pane,
+            "hello".into(),
+        );
+        let ClaudeCommand::RunTurn { effort, .. } = commands.try_recv().unwrap() else {
+            panic!("expected Claude turn");
+        };
+        assert_eq!(effort.as_deref(), expected, "pane {pane}");
+    }
+}
+
+#[test]
 fn abort_in_focused_pane_only_kills_that_pane() {
     let mut state = build_state(&[(0, "/p0"), (1, "/p1")]);
     state.multipane.as_mut().unwrap().focused = 1;

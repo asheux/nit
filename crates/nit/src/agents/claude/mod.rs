@@ -8,8 +8,6 @@ pub(crate) use binary::{parse_claude_models_from_binary, select_current_claude_m
 #[cfg(test)]
 pub(crate) use probe::parse_effort_choices_from_help;
 
-use probe::{EXTENDED_CONTEXT_WINDOW, STANDARD_CONTEXT_WINDOW};
-
 pub(super) fn claude_lane() -> nit_core::AgentLane {
     nit_core::AgentLane {
         id: "claude".into(),
@@ -51,35 +49,4 @@ pub(super) fn populate_claude_model_metadata(
     roster.claude_supported_efforts = metadata.supported_efforts;
     roster.claude_default_effort = metadata.default_effort;
     roster.claude_selected_effort = metadata.selected_effort;
-}
-
-/// Compute the per-model metadata maps for the listed Claude models.
-pub(super) fn build_claude_model_metadata(model_ids: &[String]) -> nit_core::BackendModelsMetadata {
-    use std::collections::HashMap;
-    let supported = probe::probe_claude_supported_efforts();
-    let default_effort = probe::pick_claude_default_effort(&supported);
-
-    let mut effective_context_window_tokens: HashMap<String, u32> = HashMap::new();
-    let mut supported_efforts: HashMap<String, Vec<String>> = HashMap::new();
-    let mut default_effort_map: HashMap<String, String> = HashMap::new();
-    let mut selected_effort: HashMap<String, String> = HashMap::new();
-
-    for id in model_ids {
-        let window = if id.contains("[1m]") || id.contains("1m") {
-            EXTENDED_CONTEXT_WINDOW
-        } else {
-            STANDARD_CONTEXT_WINDOW
-        };
-        effective_context_window_tokens.insert(id.clone(), window);
-        supported_efforts.insert(id.clone(), supported.clone());
-        default_effort_map.insert(id.clone(), default_effort.clone());
-        selected_effort.insert(id.clone(), default_effort.clone());
-    }
-
-    nit_core::BackendModelsMetadata {
-        effective_context_window_tokens,
-        supported_efforts,
-        default_effort: default_effort_map,
-        selected_effort,
-    }
 }
