@@ -1,11 +1,11 @@
+use std::fs;
 use std::process::Command;
+
+const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/verification");
 
 fn nit() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nit"));
-    cmd.current_dir(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/verification"
-    ));
+    cmd.current_dir(EXAMPLES);
     cmd
 }
 
@@ -39,4 +39,183 @@ fn local_checker_exit_codes_match_the_report() {
         assert_eq!(out.status.code(), Some(exit), "{report}");
         assert_eq!(report["verdict"], verdict);
     }
+}
+
+const TARGET: &str = "main.assertion.1";
+
+fn paired(candidate: &str, control: &str, property: &str) -> Command {
+    let mut cmd = nit();
+    cmd.args([
+        "verify",
+        "reserve.c",
+        candidate,
+        "--reject",
+        control,
+        "--property",
+        property,
+        "--unwind",
+        "7",
+        "--json",
+    ]);
+    cmd
+}
+
+fn expect_report(cmd: &mut Command, exit: i32, verdict: &str) -> serde_json::Value {
+    let out = cmd.output().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|error| panic!("{cmd:?}: {error}: {out:?}"));
+    assert_eq!(out.status.code(), Some(exit), "{cmd:?}: {report}");
+    assert_eq!(report["verdict"], verdict, "{cmd:?}: {report}");
+    report
+}
+
+#[test]
+fn negative_control_needs_a_checker() {
+    let empty = tempfile::tempdir().unwrap();
+    expect_report(
+        paired("fits.c", "overflow.c", TARGET).env("PATH", empty.path()),
+        2,
+        "inconclusive",
+    );
+}
+
+#[test]
+fn negative_control_requires_one_c_or_cpp_implementation() {
+    for files in [
+        &["reserve.c"][..],
+        &["reserve.c", "fits.c", "overflow.c"],
+        &["swarm_size.rs", "fits.c"],
+    ] {
+        expect_report(
+            nit().arg("verify").args(files).args([
+                "--reject",
+                "overflow.c",
+                "--property",
+                TARGET,
+                "--json",
+            ]),
+            2,
+            "inconclusive",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn negative_control_rejects_malformed_checker_output() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let checker = bin.path().join("cbmc");
+    fs::write(&checker, "#!/bin/sh\necho 'not JSON'\nexit 10\n").unwrap();
+    fs::set_permissions(&checker, fs::Permissions::from_mode(0o755)).unwrap();
+    expect_report(
+        paired("fits.c", "overflow.c", TARGET).env("PATH", bin.path()),
+        2,
+        "inconclusive",
+    );
+}
+
+#[test]
+#[ignore = "requires CBMC 6.x"]
+fn negative_control_fails_the_selected_assertion_under_the_same_conditions() {
+    let report = expect_report(&mut paired("fits.c", "overflow.c", TARGET), 0, "verified");
+    let candidate = &report["candidate"];
+    let control = &report["control"];
+    assert_eq!(candidate["verdict"], "verified");
+    assert_eq!(control["verdict"], "counterexample");
+    for (run, status) in [(candidate, "SUCCESS"), (control, "FAILURE")] {
+        assert_eq!(run["harness"], "reserve.c");
+        assert_eq!(run["unwind"], 7);
+        let inputs = run["inputs_blake3"].as_object().unwrap();
+        assert_eq!(inputs.len(), 2);
+        for name in ["reserve.c", "fits.c"] {
+            assert_eq!(inputs[name].as_str().unwrap().len(), 64);
+        }
+        assert!(
+            run["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|check| check["property"] == TARGET && check["status"] == status),
+            "{report}"
+        );
+    }
+    assert_eq!(
+        candidate["inputs_blake3"]["reserve.c"],
+        control["inputs_blake3"]["reserve.c"]
+    );
+    assert_ne!(
+        candidate["inputs_blake3"]["fits.c"],
+        control["inputs_blake3"]["fits.c"]
+    );
+}
+
+#[test]
+#[ignore = "requires CBMC 6.x"]
+fn negative_control_does_not_hide_a_candidate_counterexample() {
+    let report = expect_report(
+        &mut paired("overflow.c", "fits.c", TARGET),
+        1,
+        "counterexample",
+    );
+    assert_eq!(report["candidate"]["verdict"], "counterexample");
+    assert!(report["control"].is_null());
+}
+
+#[test]
+#[ignore = "requires CBMC 6.x"]
+fn negative_control_requires_a_distinct_failing_implementation_and_exact_property() {
+    for (control, property) in [("fits.c", TARGET), ("overflow.c", "main.assertion.2")] {
+        expect_report(&mut paired("fits.c", control, property), 2, "inconclusive");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.c");
+    let passing = include_str!("../../../examples/verification/fits.c");
+    for source in [
+        passing,
+        &format!("{passing}\n// still correct\n"),
+        "int fits( {",
+    ] {
+        fs::write(&path, source).unwrap();
+        expect_report(
+            &mut paired("fits.c", path.to_str().unwrap(), TARGET),
+            2,
+            "inconclusive",
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires CBMC 6.x"]
+fn weak_unreachable_and_unrelated_assertions_cannot_validate_a_control() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["fits.c", "overflow.c"] {
+        fs::copy(format!("{EXAMPLES}/{file}"), dir.path().join(file)).unwrap();
+    }
+    for body in [
+        r#"__CPROVER_assert(fits(0, 1, 1), "fits exactly");"#,
+        r#"__CPROVER_assume(0);
+           __CPROVER_assert(!fits(~0u, 1, 0), "unreachable");"#,
+        r#"__CPROVER_assert(fits(0, 1, 1), "fits exactly");
+           __CPROVER_assert(!fits(~0u, 1, 0), "different assertion");"#,
+    ] {
+        fs::write(
+            dir.path().join("reserve.c"),
+            format!(
+                "int fits(unsigned, unsigned, unsigned);\nint main(void) {{ {body} return 0; }}"
+            ),
+        )
+        .unwrap();
+        expect_report(
+            paired("fits.c", "overflow.c", TARGET).current_dir(dir.path()),
+            2,
+            "inconclusive",
+        );
+    }
+    // The final harness distinguishes the implementations only at the second assertion.
+    expect_report(
+        paired("fits.c", "overflow.c", "main.assertion.2").current_dir(dir.path()),
+        0,
+        "verified",
+    );
 }

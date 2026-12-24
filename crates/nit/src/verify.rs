@@ -9,6 +9,12 @@ pub(crate) struct Verify {
     harness: PathBuf,
     /// Implementation files copied alongside the harness, with distinct filenames
     sources: Vec<PathBuf>,
+    /// Known-bad C/C++ implementation that must fail the selected harness assertion
+    #[arg(long, requires = "property", value_name = "SOURCE")]
+    reject: Option<PathBuf>,
+    /// Exact CBMC harness assertion ID expected to fail only in the control
+    #[arg(long, requires = "reject", value_name = "ID")]
+    property: Option<String>,
     /// Maximum loop unwind bound
     #[arg(long, default_value_t = 16)]
     unwind: u32,
@@ -23,39 +29,63 @@ pub(crate) struct Verify {
 impl Verify {
     pub(crate) fn run(&self, workspace: Option<&Path>) -> anyhow::Result<i32> {
         let root = workspace.unwrap_or_else(|| Path::new("."));
+        let verdict = match self.check(root) {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                if self.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"verdict":"inconclusive","reason":format!("{error:#}")})
+                    );
+                } else {
+                    eprintln!(
+                        "Inconclusive · {}",
+                        nit_verify::visible(&format!("{error:#}"), 1000)
+                    );
+                }
+                Verdict::Inconclusive
+            }
+        };
+        Ok(match verdict {
+            Verdict::Verified => 0,
+            Verdict::Counterexample => 1,
+            Verdict::Inconclusive => 2,
+        })
+    }
+
+    fn check(&self, root: &Path) -> anyhow::Result<Verdict> {
         let sources: Vec<_> = self.sources.iter().map(|file| root.join(file)).collect();
-        let plan = match Plan::new(
+        let plan = Plan::new(
             &root.join(&self.harness),
             &sources,
             self.unwind,
             self.timeout,
-        ) {
-            Ok(plan) => plan,
-            Err(error) if self.json => {
+        )?;
+        let cancel = AtomicBool::new(false);
+        if let (Some(source), Some(id)) = (&self.reject, &self.property) {
+            let paired = plan.verify_with_control(&root.join(source), id, &cancel)?;
+            if self.json {
+                println!("{}", serde_json::to_string_pretty(&paired)?);
+            } else {
                 println!(
-                    "{}",
-                    serde_json::json!({"verdict":"inconclusive","reason":format!("{error:#}")})
+                    "Candidate · {}\nControl · {}\n{:?} · {}",
+                    paired.candidate.summary(),
+                    paired
+                        .control
+                        .as_ref()
+                        .map_or_else(|| "skipped".to_owned(), nit_verify::Report::summary),
+                    paired.verdict,
+                    paired.reason
                 );
-                return Ok(2);
             }
-            Err(error) => {
-                eprintln!(
-                    "Inconclusive · {}",
-                    nit_verify::visible(&format!("{error:#}"), 1000)
-                );
-                return Ok(2);
-            }
-        };
-        let report = plan.verify(&AtomicBool::new(false));
+            return Ok(paired.verdict);
+        }
+        let report = plan.verify(&cancel);
         if self.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
             println!("{}", report.summary());
         }
-        Ok(match report.verdict {
-            Verdict::Verified => 0,
-            Verdict::Counterexample => 1,
-            Verdict::Inconclusive => 2,
-        })
+        Ok(report.verdict)
     }
 }

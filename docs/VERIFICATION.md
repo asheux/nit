@@ -37,6 +37,27 @@ Check a C++ class or the production Rust function that sizes a swarm from a file
 
 [swarm_size.rs](../examples/verification/swarm_size.rs) checks every modeled `usize` limit. It checks the range 1 through 256, one lane below the minimum usable budget, and maximal use of the available budget up to the cap. This proves the arithmetic under an assumed cost of four descriptors per lane and 32 reserved. The OS and provider can use more resources than the model assumes.
 
+## Challenge the harness with a known defect
+
+Before accepting a specification, check that it distinguishes the corrected implementation from a known regression. Run the buggy example once to find the harness assertion ID in its counterexample. The following command requires the corrected candidate to pass and the overflow example to fail specifically at `main.assertion.1`.
+
+```sh
+./target/release/nit verify examples/verification/reserve.c examples/verification/fits.c \
+  --reject examples/verification/overflow.c --property main.assertion.1 --json
+```
+
+In the paired report, read the **top-level verdict**. A verified result requires all of the following.
+
+- The candidate passes the normal checks including assertion coverage.
+- The control fails only the named harness assertion. Its ID, source location and description match the passing assertion on the candidate. A compiler error or failure in a different assertion cannot satisfy this condition.
+- Both runs use identical harness bytes, bound, logical filenames and reported CBMC version. Nit checks the input digests again before returning. The version string cannot identify the checker executable by itself. Use a trusted installation.
+
+The CLI accepts one C or C++ implementation and one distinct control of the same file extension. Nit copies each implementation into its own temporary directory **under the candidate’s filename**. Both JSON digest maps therefore use `fits.c` for this example. Compare the values in `candidate.inputs_blake3` and `control.inputs_blake3`. The override applies only in the scratch directories. The checkout stays untouched.
+
+The two runs share one timeout. If the initial candidate check fails or is inconclusive, Nit skips the second run and the JSON control is null. Exit 0 means the paired check succeeded. Exit 1 indicates a counterexample in the candidate. A timeout, detected input change, invalid configuration or unconfirmed control leaves the pair inconclusive (exit 2). A shared timeout or input change takes precedence even if one nested report already contains a failure.
+
+The paired check is available through the CLI and `Plan::verify_with_control`. Swarm proof gates still check only the supplied candidate. A good negative control rules out one specific blind spot. Review all other requirements independently.
+
 ## Put a proof on a swarm
 
 Choose one requirement, review the harness and name every implementation file. A complete runnable exercise uses a scratch copy of the deliberately broken C implementation.

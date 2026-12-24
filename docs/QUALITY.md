@@ -54,7 +54,7 @@ No substitution fired on the 40 added-comment controls per language. Comparing w
 
 ### Reproduce
 
-From the repository root, use the pinned Rust toolchain with `rustc` available. The optional feature builds the historical comparator for research. The editor never invokes it.
+The recorded measurement used revision `2e46add`. Later changes to the inputs can change the function counts and timings. From the repository root, use the pinned Rust toolchain with `rustc` available. The optional feature builds the historical comparator for research. The editor never invokes it.
 
 ```sh
 cargo build -p nit-core --features genome-study --release --locked --examples

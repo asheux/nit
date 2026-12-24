@@ -288,6 +288,7 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
         if h.n_failed == 0 {
             counts.successful += 1;
             report.checks.push(Check {
+                harness_assertion: false,
                 property: h.name,
                 description: format!(
                     "{} Kani checks, {}/{} cover goals satisfied",
@@ -303,6 +304,7 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
             counts.failed += 1;
             for failure in h.failed_properties {
                 report.checks.push(Check {
+                    harness_assertion: false,
                     property: failure.id,
                     description: failure.description,
                     location: format!("{}:{}", failure.file, failure.line),
