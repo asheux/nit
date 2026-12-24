@@ -634,13 +634,18 @@ fn swarm_artifacts_popup_follows_completed_clone_task() {
 
 #[test]
 fn swarm_artifacts_popup_follows_final_report() {
+    let workspace = tempfile::tempdir().unwrap();
     let editor = nit_core::Buffer::from_str("editor", "", None);
     let notes = nit_core::Buffer::from_str("notes", "", None);
-    let mut state = AppState::new(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-        editor,
-        notes,
-    );
+    let mut state = AppState::new(workspace.path().to_path_buf(), editor, notes);
+    let config_dir = state.workspace_root.join(".nit");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[[swarm.gates.custom]]\nname = 'tests'\ncommand = 'cargo test'\n",
+    )
+    .unwrap();
+    state.settings.genome.genome_gate_enabled = true;
     state.agents.messages.clear();
     state.agents.missions.clear();
     state.agents.agents.clear();
@@ -716,13 +721,31 @@ fn swarm_artifacts_popup_follows_final_report() {
         }) if mid == &mission_id && task_id == "t1"
     ));
 
+    // The event loop dispatches the verifier only after the advisory
+    // genome worker returns. A premature completion must have no effect.
+    assert!(clone_outcome.dispatches.is_empty());
     let verify_event = AgentBusEvent::TurnCompleted {
-        agent_id: clone_id,
+        agent_id: clone_id.clone(),
         mission_id: Some(mission_id.clone()),
         thread_id: Some("thr-verify".into()),
         token_count: None,
-        message: "verify output\n<SWARM_TASK_COMPLETE>".into(),
+        message: r#"{"overall_ok":true,"gates":[{"name":"tests","command":"cargo test","ok":true,"status":"pass"}]}"#.into(),
     };
+    assert!(swarm
+        .handle_event_outcome(&mut state, &verify_event)
+        .dispatches
+        .is_empty());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let turns = swarm.poll_genome_gates(&mut state);
+        if !turns.is_empty() {
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0].agent_id, clone_id);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     verify_event.apply(&mut state);
     let verify_outcome = swarm.handle_event_outcome(&mut state, &verify_event);
     assert_eq!(verify_outcome.dispatches.len(), 1);
@@ -737,6 +760,7 @@ fn swarm_artifacts_popup_follows_final_report() {
     };
     report_event.apply(&mut state);
     let report_outcome = swarm.handle_event_outcome(&mut state, &report_event);
+    assert_eq!(swarm.completion_label(&mission_id), Some("Done"));
     maybe_follow_swarm_artifact_in_popup(
         &mut state,
         &swarm,
