@@ -367,3 +367,194 @@ fn vitals_follow_the_oldest_running_turn_and_ignore_waiting_agents() {
     assert_eq!(snap.criticality, LabCriticality::Warn);
     assert_eq!(snap.reason, "Link error");
 }
+
+#[test]
+fn reset_context_waits_for_claude_then_dispatches_without_the_old_session() {
+    use crate::claude_runner::ClaudeCommand;
+    use nit_core::AgentLaneKind::{Claude, Codex};
+
+    for mission in [None, Some("mis-001".to_owned())] {
+        let mut state = state_for_test_in_workspace("reset-claude");
+        let mut swarm = SwarmRuntime::default();
+        let mut shadow = crate::shadow::ShadowRuntime::default();
+        let mut vitals = VitalsState::default();
+        let (runner, commands) = ClaudeRunner::test_channel();
+        // The selected roster lane is idle. A different lane owns the turn.
+        let agents = &mut state.agents;
+        agents.agents = vec![fresh_lane("idle", Codex), fresh_lane("worker", Claude)];
+        agents.selected_mission = mission.clone();
+        agents
+            .claude_session_ids
+            .insert("worker".into(), "local".into());
+        agents.claude_used_tokens.insert("worker".into(), 10);
+        agents
+            .claude_context_remaining_pct
+            .insert("worker".into(), 70);
+        for id in ["mis-001", "mis-002"] {
+            agents
+                .claude_mission_session_ids
+                .entry(id.into())
+                .or_default()
+                .insert("worker".into(), id.into());
+            agents
+                .claude_mission_used_tokens
+                .entry(id.into())
+                .or_default()
+                .insert("worker".into(), 25);
+            agents
+                .claude_mission_context_remaining_pct
+                .entry(id.into())
+                .or_default()
+                .insert("worker".into(), 60);
+            agents
+                .claude_estimated_tokens_used_by_mission
+                .insert(id.into(), 35);
+        }
+        agents.messages.push(AgentMessage {
+            at: "t+0".into(),
+            channel: AgentChannel::Agent,
+            agent_id: None,
+            mission_id: mission.clone(),
+            text: "old".into(),
+            prompt_msg_idx: None,
+            turn: None,
+            kind: None,
+        });
+        agents.claude_turn_prompt_idx.insert("worker".into(), 0);
+        maybe_dispatch_claude_turn(
+            &mut state,
+            &mut vitals,
+            Some(&runner),
+            Some("worker".into()),
+            mission.clone(),
+            "old".into(),
+            true,
+        );
+        let ClaudeCommand::RunTurn {
+            resume_session_id, ..
+        } = commands.try_recv().unwrap()
+        else {
+            panic!("expected a resumed Claude turn");
+        };
+        assert_eq!(
+            resume_session_id.as_deref(),
+            Some(mission.as_deref().unwrap_or("local"))
+        );
+
+        // A runner-queued turn can still finish before cancellation.
+        assert!(reset_roster_context(&mut state, &mut swarm, &mut shadow));
+        assert!(state.status.as_deref().unwrap().contains("Abort this turn"));
+        assert!(state.agents.active_turns.contains_key("worker"));
+        assert_eq!(state.agents.claude_turn_prompt_idx["worker"], 0);
+        assert_eq!(state.agents.messages.len(), 1);
+        apply_claude_event(
+            &mut state,
+            &AgentBusEvent::TurnCompleted {
+                agent_id: "worker".into(),
+                mission_id: mission.clone(),
+                thread_id: Some("late-session".into()),
+                token_count: None,
+                message: "late answer".into(),
+            },
+        );
+        assert_eq!(
+            state.agents.messages.last().unwrap().prompt_msg_idx,
+            Some(0)
+        );
+
+        assert!(reset_roster_context(&mut state, &mut swarm, &mut shadow));
+        let agents = &state.agents;
+        assert!(agents.messages.is_empty());
+        assert_eq!(
+            agents.claude_mission_session_ids["mis-002"]["worker"],
+            "mis-002"
+        );
+        assert_eq!(agents.claude_mission_used_tokens["mis-002"]["worker"], 25);
+        assert_eq!(
+            agents.claude_mission_context_remaining_pct["mis-002"]["worker"],
+            60
+        );
+        assert_eq!(
+            agents.claude_estimated_tokens_used_by_mission["mis-002"],
+            35
+        );
+        if let Some(id) = &mission {
+            assert!(!agents.claude_mission_session_ids.contains_key(id));
+            assert!(!agents.claude_mission_used_tokens.contains_key(id));
+            assert!(!agents.claude_mission_context_remaining_pct.contains_key(id));
+            assert!(!agents
+                .claude_estimated_tokens_used_by_mission
+                .contains_key(id));
+            assert_eq!(agents.claude_session_ids["worker"], "local");
+            assert_eq!(agents.claude_used_tokens["worker"], 10);
+        } else {
+            assert!(agents.claude_session_ids.is_empty());
+            assert!(agents.claude_used_tokens.is_empty());
+            assert!(agents.claude_context_remaining_pct.is_empty());
+        }
+        maybe_dispatch_claude_turn(
+            &mut state,
+            &mut vitals,
+            Some(&runner),
+            Some("worker".into()),
+            mission,
+            "fresh".into(),
+            true,
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(ClaudeCommand::RunTurn {
+                resume_session_id: None,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn reset_context_preserves_dispatched_team_work_queued_behind_another_mission() {
+    use nit_core::AgentLaneKind::{Claude, Codex};
+    for kind in [Codex, Claude] {
+        let mut state = state_for_test_in_workspace("reset-queued-team");
+        let mut swarm = crate::swarm::test_runtime_with_running_and_queued_tasks(
+            "mis-001",
+            &[],
+            &[("worker", "review")],
+        );
+        let mut shadow = crate::shadow::ShadowRuntime::default();
+        let mut lane = fresh_lane("worker", kind);
+        lane.status = AgentStatus::Running;
+        lane.current_mission = Some("mis-002".into());
+        state.agents.agents = vec![lane];
+        state.agents.selected_mission = Some("mis-001".into());
+        dispatch_swarm_prompt(
+            &mut state,
+            &mut VitalsState::default(),
+            None,
+            None,
+            crate::swarm::SwarmDispatch {
+                agent_id: "worker".into(),
+                mission_id: "mis-001".into(),
+                task_role: Some("review".into()),
+                prompt: "inspect".into(),
+                read_only: true,
+            },
+        );
+        assert!(reset_roster_context(&mut state, &mut swarm, &mut shadow));
+        assert!(state
+            .status
+            .as_deref()
+            .unwrap()
+            .contains("Abort this mission"));
+        assert_eq!(state.agents.agents[0].queue_len, 1);
+        let (mission, prompt) = if kind == Codex {
+            let q = &state.agents.queued_codex_turns[0];
+            (&q.mission_id, q.prompt_msg_idx)
+        } else {
+            let q = &state.agents.queued_claude_turns[0];
+            (&q.mission_id, q.prompt_msg_idx)
+        };
+        assert_eq!(mission.as_deref(), Some("mis-001"));
+        assert_eq!(prompt, None);
+    }
+}

@@ -48,7 +48,7 @@ fn publish_commentary(
         let _ = events.send(AgentBusEvent::TurnProgress {
             agent_id: agent.to_owned(),
             mission_id: mission.map(str::to_owned),
-            message: text.chars().take(512).collect(),
+            message: nit_core::agent_bus::bounded_progress(text).into_owned(),
         });
     }
 }

@@ -272,54 +272,6 @@ fn activity_row(
     })
 }
 
-/// A public sentence belongs under its own active lane, never in the
-/// transcript or in another mission on a reused lane. Bound the live
-/// footprint to two lines for solo work or one per team member.
-fn append_progress(
-    rows: &mut Vec<ThreadRow>,
-    state: &AppState,
-    agent_id: &str,
-    mission: Option<&str>,
-    width: usize,
-    team: bool,
-) {
-    use nit_core::state::ReplyTone;
-    let Some(agent) = state.agents.agents_get(agent_id) else {
-        return;
-    };
-    if width < 15 || agent.shadow || mission != agent.current_mission.as_deref() {
-        return;
-    }
-    let Some(text) = state
-        .agents
-        .active_turns
-        .get(agent_id)
-        .and_then(|turn| turn.progress_for(mission))
-    else {
-        return;
-    };
-    let prefix = "  │ ";
-    let available = width - prefix.width();
-    let lines = super::wrap_visual_line(text, available);
-    let limit = if team { 1 } else { 2 };
-    for (i, line) in lines.iter().take(limit).enumerate() {
-        let line = line.trim();
-        let text = if i + 1 == limit && lines.len() > limit {
-            format!("{prefix}{}…", pad_to_width(line, available - 1).trim_end())
-        } else {
-            format!("{prefix}{line}")
-        };
-        let spans = Box::new([
-            (prefix.len(), ReplyTone::Accent),
-            (text.len(), ReplyTone::Plain),
-        ]);
-        rows.push(ThreadRow {
-            kind: ThreadRowKind::Reply { spans },
-            text,
-        });
-    }
-}
-
 pub(super) fn inline_breather_rows(
     state: &AppState,
     agent_ids: &[String],
@@ -391,7 +343,7 @@ pub(super) fn inline_breather_rows(
             text: pad_to_width(&format!("↳ {stage}"), width),
             kind: ThreadRowKind::StatusSubRow,
         });
-        append_progress(&mut rows, state, id, mission, width, agent_ids.len() > 1);
+        super::progress::append(&mut rows, state, id, mission, width);
     }
     rows
 }
@@ -767,14 +719,7 @@ pub(super) fn breather_rows_for_user_prompt(
                 text: pad_to_width(&format!("{indent_str}\u{21b3} {stage}"), width),
                 kind: ThreadRowKind::StatusSubRow,
             });
-            append_progress(
-                &mut rows,
-                state,
-                id,
-                mission_ctx,
-                width,
-                swarm_mission_id.is_some(),
-            );
+            super::progress::append(&mut rows, state, id, mission_ctx, width);
         }
         if hidden_agent_count > 0 {
             rows.push(ThreadRow {
@@ -933,14 +878,7 @@ pub(super) fn breather_rows_for_user_prompt(
             ),
             kind: ThreadRowKind::StatusSubRow,
         });
-        append_progress(
-            &mut rows,
-            state,
-            id,
-            mission_ctx,
-            width,
-            swarm_mission_id.is_some(),
-        );
+        super::progress::append(&mut rows, state, id, mission_ctx, width);
     }
     if hidden_agent_count > 0 {
         rows.push(ThreadRow {

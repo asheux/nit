@@ -435,6 +435,10 @@ pub enum AgentConsoleRowKind {
     Reply {
         spans: Box<[(usize, ReplyTone)]>,
     },
+    /// Live public text. Keep the speaker available when the roster scrolls away.
+    Progress {
+        speaker: std::sync::Arc<str>,
+    },
     Breather,
     StatusHeader,
     StatusRow,

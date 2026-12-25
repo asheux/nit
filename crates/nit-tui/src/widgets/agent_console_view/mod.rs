@@ -20,6 +20,7 @@ use crate::widgets::{agent_ops_view, text_selection::apply_ui_selection};
 
 mod breather;
 mod finished;
+mod progress;
 mod rendering;
 mod reply;
 mod workspace_access;
@@ -670,6 +671,21 @@ pub fn render(
             .take(thread_height)
             .collect()
     };
+    // Long updates can scroll the speaker's row out of view. Reuse the
+    // free end of the context strip without consuming a transcript line.
+    if state.station_chat_center() && scroll_usize == max_scroll {
+        if let Some(ThreadRowKind::Progress { speaker }) = visible_rows.first().map(|r| &r.kind) {
+            let free = (chunks[0].width as usize).saturating_sub(context_width + 1);
+            let label = format!("▴ {speaker} · Update");
+            if label.width() <= free {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(label, Style::default().fg(theme.accent)))
+                        .right_aligned(),
+                    chunks[0],
+                );
+            }
+        }
+    }
     if state.station_chat_center() {
         for (offset, row) in visible_rows.iter().enumerate() {
             finished::remember(
@@ -1906,6 +1922,7 @@ pub(super) fn thread_lines<'a>(
                 Line::styled(row.text.clone(), theme.status_idle_style())
             }
             ThreadRowKind::Reply { ref spans } => finished::body_line(&row.text, spans, theme),
+            ThreadRowKind::Progress { .. } => progress::line(&row.text, theme),
             ThreadRowKind::ArtifactLink => artifact_link_line(&row.text, theme),
             ThreadRowKind::Breather => breather_line(&row.text, theme),
             ThreadRowKind::StatusHeader | ThreadRowKind::StatusSubRow => {

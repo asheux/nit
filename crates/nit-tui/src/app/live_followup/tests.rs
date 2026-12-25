@@ -362,6 +362,12 @@ fn unrelated_reset_keeps_direct_ack_queue_and_team_notice_attached() {
 fn cleared_steer_cannot_fall_back_onto_a_reused_prompt_slot() {
     let mut desk = Desk::new();
     let mut swarm = crate::swarm::SwarmRuntime::default();
+    // The original provider turn has ended, but the live steering
+    // acknowledgment has not yet been processed.
+    desk.terminal(true);
+    desk.state.agents.active_turns.clear();
+    desk.state.agents.codex_turn_prompt_idx.clear();
+    desk.state.agents.agents[0].status = AgentStatus::Idle;
     std::mem::swap(&mut swarm.chat_steers, &mut desk.pending);
     // A rejection already waiting in the channel must not re-queue
     // the note after a reset followed by the same text at the same index.

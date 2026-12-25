@@ -1479,9 +1479,15 @@ fn provider_progress_is_bounded_and_never_copies_tool_fields() {
     assert!(matches!(
         rx.try_recv().unwrap(),
         AgentBusEvent::TurnProgress { agent_id, mission_id: None, message }
-            if agent_id == "coder" && message == "é".repeat(512)
+            if agent_id == "coder" && message == "é".repeat(600)
     ));
     assert!(rx.try_recv().is_err());
+    let huge = json!({"type":"agent_message","phase":"commentary","text":"風".repeat(10000)});
+    super::publish_commentary(&tx, "coder", None, &huge, "agent_message");
+    assert!(
+        matches!(rx.try_recv().unwrap(), AgentBusEvent::TurnProgress { message, .. }
+        if message.len() <= 16 * 1024 && message.ends_with("[Update exceeds 16 KiB]"))
+    );
     for (kind, stage) in [
         ("fileChange", Some("Editing files")),
         ("commandExecution", Some("Running a command")),

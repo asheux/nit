@@ -201,7 +201,12 @@ fn a_finished_component_or_continuation_cannot_be_redirected_to_another_writer()
         .infer_followup(&state, MID, "Also fix the simulation")
         .is_err());
     swarm.runs.get_mut(MID).unwrap().tasks[1].state = crate::swarm::SwarmTaskState::Done;
-    for text in ["Fix the terminal", "Also use C17", followup] {
+    for text in [
+        "Fix the terminal",
+        "Writer, fix the terminal",
+        "Also use C17",
+        followup,
+    ] {
         state.agents.chat_input = text.into();
         assert!(!send(&mut swarm, &mut state), "{text}");
         assert_eq!(state.agents.chat_input, text);

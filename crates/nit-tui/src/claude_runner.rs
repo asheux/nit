@@ -2168,7 +2168,7 @@ impl TurnStream {
                         self.before_tool = block["text"]
                             .as_str()
                             .filter(|s| !s.trim().is_empty())
-                            .map(|s| s.chars().take(512).collect());
+                            .map(|s| nit_core::agent_bus::bounded_progress(s).into_owned());
                     }
                     Some("tool_use") => {
                         if let Some(message) = self.before_tool.take() {

@@ -1339,27 +1339,36 @@ pub(super) fn reset_roster_context(
     };
     let agent_id = agent.id.clone();
     let agent_label = agent.role.trim().to_string();
-    let is_codex = agent.is_codex();
     let mission_ctx = state
         .agents
         .selected_context_mission()
         .map(ToString::to_string);
 
-    state.agents.roster_tree_selected = None;
-    // The selected lane may still be working in another mission.
-    if agent.current_mission == mission_ctx {
-        state.agents.active_turns.remove(&agent_id);
-        if is_codex {
-            // Reset back to "full context" for display purposes.
-            state
-                .agents
-                .codex_context_remaining_pct
-                .insert(agent_id.clone(), 100);
-        } else {
-            state.agents.codex_context_remaining_pct.remove(&agent_id);
-        }
+    // A team can be between turns or waiting behind another mission on a
+    // shared lane. Its queued tasks still belong to the running scheduler.
+    if mission_ctx
+        .as_deref()
+        .is_some_and(|mid| swarm.is_active_mission(mid))
+    {
+        state.status = Some(
+            "Abort this mission before resetting its context, or wait for it to finish.".into(),
+        );
+        return true;
     }
-
+    // Reset clears every lane in this transcript. Even a turn waiting for a
+    // runner slot can still send back the old session ID and a late answer.
+    if let Some(lane) = state.agents.agents.iter().find(|lane| {
+        lane.current_mission == mission_ctx
+            && (state.agents.active_turns.contains_key(&lane.id)
+                || lane.status == AgentStatus::Running)
+    }) {
+        state.status = Some(format!(
+            "Abort this turn before resetting context, or wait for it to finish. /abort {}",
+            lane.id
+        ));
+        return true;
+    }
+    state.agents.roster_tree_selected = None;
     let before = state.agents.messages.len();
     if let Some(mission_id) = mission_ctx.as_deref() {
         if let Err(err) = write_agent_run_provenance(state, swarm, mission_id) {
@@ -1391,8 +1400,8 @@ pub(super) fn reset_roster_context(
                 .pending_provenance_mission_ids
                 .retain(|id| id != mission_id);
         }
-        // In mission context, the Codex session is shared by mission id. Resetting context should
-        // clear the mission transcript and forget the session id so the next prompt starts fresh.
+        // Both providers resume by mission and lane. Leave the ad-hoc
+        // session and all other missions on these same lanes untouched.
         state.agents.codex_mission_thread_ids.remove(mission_id);
         state
             .agents
@@ -1402,6 +1411,16 @@ pub(super) fn reset_roster_context(
         state
             .agents
             .codex_estimated_tokens_used_by_mission
+            .remove(mission_id);
+        state.agents.claude_mission_session_ids.remove(mission_id);
+        state
+            .agents
+            .claude_mission_context_remaining_pct
+            .remove(mission_id);
+        state.agents.claude_mission_used_tokens.remove(mission_id);
+        state
+            .agents
+            .claude_estimated_tokens_used_by_mission
             .remove(mission_id);
     } else {
         if let Err(err) = write_ad_hoc_run_provenance(state, &agent_id) {
@@ -1436,6 +1455,10 @@ pub(super) fn reset_roster_context(
         // In non-mission chat, the thread isn't partitioned by agent; reset the whole local thread.
         state.agents.codex_thread_ids.clear();
         state.agents.codex_used_tokens.clear();
+        state.agents.codex_context_remaining_pct.clear();
+        state.agents.claude_session_ids.clear();
+        state.agents.claude_used_tokens.clear();
+        state.agents.claude_context_remaining_pct.clear();
     }
     clear_context_messages(state, swarm, shadow, mission_ctx.as_deref());
 

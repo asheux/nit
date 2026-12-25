@@ -1144,7 +1144,7 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
     let updates = |state: &AppState, width| {
         super::breather::inline_breather_rows(state, &["a".into()], false, width, None)
             .into_iter()
-            .filter(|r| matches!(r.kind, ThreadRowKind::Reply { .. }))
+            .filter(|r| matches!(r.kind, ThreadRowKind::Progress { .. }))
             .map(|r| r.text)
             .collect::<Vec<_>>()
     };
@@ -1153,23 +1153,27 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
     progress(Some("other".into()), "other task").apply(&mut state);
     assert!(updates(&state, 80).is_empty());
     progress(None, "Checking\ncarriers\u{202e} now.").apply(&mut state);
-    assert_eq!(updates(&state, 80), ["  │ Checking carriers now."]);
+    assert_eq!(updates(&state, 80), ["  ╭ Checking", "  ╰ carriers now."]);
     let panel = super::breather::inline_breather_rows(&state, &["a".into()], false, 80, None);
     assert!(panel.iter().any(|row| row.text.trim() == "↳ Working"));
-    progress(None, &"風 ".repeat(700)).apply(&mut state);
-    assert!(
-        state.agents.active_turns["a"]
-            .progress_for(None)
-            .unwrap()
-            .chars()
-            .count()
-            <= 512
+    let note = format!("{}Refund the exact fuel.", "風 ".repeat(700));
+    progress(None, &note).apply(&mut state);
+    assert_eq!(
+        state.agents.active_turns["a"].progress_for(None),
+        Some(note.as_str())
     );
     for width in 15..95 {
         let lines = updates(&state, width);
-        assert_eq!(lines.len(), 2);
-        assert!(lines[1].ends_with('…'));
+        assert!(lines.len() > 2);
+        assert!(lines[0].starts_with("  ╭ "));
+        assert!(lines.last().unwrap().starts_with("  ╰ "));
         assert!(lines.iter().all(|line| line.width() <= width));
+        let body = lines
+            .iter()
+            .map(|line| &line["  │ ".len()..])
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(body, note);
     }
     assert_eq!(messages, state.agents.messages.len());
     AgentBusEvent::TurnHeartbeat {

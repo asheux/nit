@@ -227,7 +227,7 @@ impl SwarmRuntime {
 
         // A component like "terminal" or "simulation" can select between
         // parallel writers. Never use task output or a model's private text.
-        if request.is_none() {
+        if request.is_none() || request == Some("writer") {
             let query: HashSet<_> = words(&lower).filter(|w| topic(w)).collect();
             // Intersect hits by word. A common term cannot override a more
             // specific match, and two disjoint subjects require a choice.

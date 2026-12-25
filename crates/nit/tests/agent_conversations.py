@@ -117,7 +117,12 @@ def approval_fixture(home):
     target = dict(threadId="session", turnId="active", cwd=str(Path.cwd()))
     for item in [
         dict(type="reasoning", text="Hidden internal text"),
-        dict(type="agentMessage", phase="commentary", text="I am checking the tests."),
+        dict(type="agentMessage", phase="commentary", text=(
+            "I am checking the tests. I’ll test undo in both directions. After a pickup, "
+            "passengers must go back to their island. After a harbor delivery, they must "
+            "return to the ferry and come off the rescued total.\nBoth cases must refund "
+            "the exact fuel spent on that crossing."
+        )),
     ]:
         send(method="item/completed", params=dict(target, item=item))
     send(method="item/started", params=dict(
@@ -163,7 +168,7 @@ def approval_fixture(home):
 def approval_session(terminal, workspace, home):
     terminal.wait("READY")
     terminal.send("Check the test suite.\r")
-    frame = terminal.wait(chat=("I am checking the tests.", "Running a command"))
+    frame = terminal.wait(chat=("I am checking the tests.", "Running a command", "spent on that crossing."))
     assert "Hidden internal text" not in frame and "never display" not in frame, frame
     for index, instruction in enumerate(("Use C17", "Include the smoke tests")):
         terminal.send(instruction + "\r")
@@ -175,6 +180,7 @@ def approval_session(terminal, workspace, home):
         assert frame.count("Working ...") == 1, frame
         assert frame.index(instruction) < frame.rindex("Accepted on the current turn") < frame.index("Working ..."), frame
         assert frame.index("Working ...") < frame.index("I am checking the tests."), frame
+        assert frame.count("spent on that crossing.") == 1, frame
     (home / "progress-seen").touch()
     terminal.wait("Approval required", "Codex", "make test", "Allow once", "Deny")
     terminal.send("\r")
@@ -250,7 +256,8 @@ def fixture():
             if turn == 1 and not (home / "delivery").exists():
                 emit("item.completed", item={
                     "type": "agent_message", "phase": "commentary",
-                    "text": "Checking a mild dose." if key == PROPOSALS[0] else "Checking a strong dose.",
+                    "text": ("Checking a mild dose.\nConfirming the first batch."
+                             if key == PROPOSALS[0] else "Checking a strong dose.\nConfirming the second batch."),
                 })
                 wait_for(home / "proposals-seen")
         notes = {
@@ -337,7 +344,8 @@ def conversation(terminal, workspace, home, *, mode):
             terminal.wait(chat=(label, "AGENT", "ELAP", "HB", "OUT"))
             (home / f"{turn}-{key}.go").touch()
             if turn == 1 and key == "plan":
-                terminal.wait(chat=("Checking a mild dose.", "Checking a strong dose."))
+                terminal.wait(chat=("Checking a mild dose.", "Checking a strong dose.",
+                                    "Confirming the first batch.", "Confirming the second batch."))
                 terminal.send("Use metric units.\r")
                 frame = terminal.wait(chat=("Queued for integrate · writer", "Checking a mild dose."))
                 assert frame.index("Use metric units.") < frame.index("Queued for integrate") < frame.index("Checking a mild dose."), frame

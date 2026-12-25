@@ -105,18 +105,26 @@ pub(super) fn handle_progress(
     if turn.stage.as_deref() == Some("queued") {
         return;
     }
-    // One line of plain text. Keep direction overrides and terminal controls
-    // out of the display, and bound work even for a very large provider item.
-    let clean: String = message
-        .chars()
-        .take(512)
-        .map(|c| match c {
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => ' ',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect();
-    let text = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Preserve paragraphs, but never interpret terminal or bidi controls.
+    let mut text = String::new();
+    let mut separator = None;
+    for ch in super::bounded_progress(message).chars() {
+        match ch {
+            '\n' => separator = Some('\n'),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => (),
+            c if c.is_whitespace() || c.is_control() => {
+                separator.get_or_insert(' ');
+            }
+            _ => {
+                if let Some(space) = separator.take() {
+                    if !text.is_empty() {
+                        text.push(space);
+                    }
+                }
+                text.push(ch);
+            }
+        }
+    }
     if !text.is_empty() && turn.progress_for(mission) != Some(text.as_str()) {
         turn.progress = Some(AgentTurnProgress {
             mission_id: mission.map(str::to_owned),
