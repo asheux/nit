@@ -9,8 +9,13 @@ Choose what a session can access before sending it a repository question. Openin
 | Use the embedded terminal | A shell running with your account’s permissions. Commands you enter can change files and make network requests. |
 | Send a Codex or Claude turn | An external provider CLI using its configured credentials. The prompt, repository material read by that CLI and tool results may reach the provider. |
 | Run a swarm verification command | The project’s tests or commands specified in `.nit/config.toml`. Read custom commands before running a mission in an unfamiliar checkout. |
-| Run `nit verify` or opt into `--require-proof` | Local compiler and checker processes running with your OS account. Only use trusted inputs and tools. A swarm repair can send checker output to your provider. [Proof scope and limits](VERIFICATION.md) |
+| Open the single-pane editor | Without a configured proof, Nit reads a sample of local files to check syntax. With a saved proof, it also invokes the checker on launch and after saved input changes. |
+| Run `nit verify`, use `--require-proof` or reopen a workspace with a saved proof | Local compiler and checker processes running with your OS account. Only use trusted inputs and tools. A swarm repair can send checker output to your provider. [Proof scope and limits](VERIFICATION.md) |
 | Start or update nit | The release check can contact `download.nit.tools`. Set `NIT_NO_VERSION_CHECK=1` to skip the startup check. Updating downloads release software. |
+
+## Automatic proof checks
+
+Use `--remember-proof` only when you trust the workspace, tools on your PATH and future changes to the selected files. Nit pins the harness and records the implementation paths in your local state outside the workspace. Opening the same directory after a branch switch or replacing a checkout there can run the checker on new implementation bytes. A checker can read other files or start subprocesses. This feature provides no OS sandbox. Before working with untrusted changes, quit the editor and run `nit --forget-proof DIR`. This removes the saved configuration without running the checker. [Set up a proof](VERIFICATION.md#check-saved-inputs-on-launch)
 
 ## Review a repository
 

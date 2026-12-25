@@ -54,17 +54,25 @@ pub(crate) struct Cli {
     )]
     pub codex_max_parallel_turns: u8,
 
-    /// Require a local C/C++ or Rust proof harness before a single-pane swarm can finish
+    /// Check a local C/C++ or Rust harness at startup, on saved changes and before swarm completion
     #[arg(long, requires = "proof_source", value_name = "HARNESS")]
     pub require_proof: Option<PathBuf>,
 
-    /// Implementation file for the swarm proof, repeat for each source
+    /// Implementation file for the proof, repeat for each source
     #[arg(long, requires = "require_proof", value_name = "FILE")]
     pub proof_source: Vec<PathBuf>,
 
-    /// Unwind bound for the swarm proof (default 16)
+    /// Unwind bound for the proof (default 16)
     #[arg(long, requires = "require_proof")]
     pub proof_unwind: Option<u32>,
+
+    /// Trust this workspace to rerun the pinned harness on future launches and source edits
+    #[arg(long, requires = "require_proof")]
+    pub remember_proof: bool,
+
+    /// Remove this workspace’s automatic proof configuration and exit
+    #[arg(long, conflicts_with = "require_proof")]
+    pub forget_proof: bool,
 
     #[command(subcommand)]
     pub command: Option<Command>,

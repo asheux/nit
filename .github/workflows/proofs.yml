@@ -6,8 +6,12 @@ on:
     paths:
       - ".github/workflows/proofs.yml"
       - "crates/nit-verify/**"
+      - "crates/nit-tui/src/app/startup_*.rs"
+      - "crates/nit-tui/src/app/runner.rs"
       - "crates/nit-tui/src/swarm/**"
       - "crates/nit-tui/src/tests/swarm.rs"
+      - "crates/nit/src/proof_profile.rs"
+      - "crates/nit/tests/startup.py"
       - "crates/nit/src/verify.rs"
       - "crates/nit/src/quality.rs"
       - "crates/nit/tests/quality.rs"
@@ -40,3 +44,7 @@ jobs:
           cargo test --locked -p nit-verify -- --include-ignored
           cargo test --locked -p nit --test verification --test quality -- --include-ignored
           cargo test --locked -p nit-tui --lib local_proof_tests -- --include-ignored
+      - name: Exercise proof startup and cancellation in a terminal
+        run: |
+          cargo build --locked -p nit --bin nit
+          python3 crates/nit/tests/startup.py target/debug/nit

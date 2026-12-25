@@ -2,6 +2,10 @@
 
 use std::io::{self, Stdout};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
@@ -72,7 +76,15 @@ pub fn run_with_proof(
 ) -> io::Result<()> {
     let (guard, mut stdout) = TerminalGuard::activate()?;
     install_terminal_panic_hook(guard.weak_state());
-    if let Err(err) = guard.install_sigint_handler() {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let signal = if proof.is_some() {
+        // Give the checker watchdog a chance to stop and reap its own process group.
+        let quit = interrupted.clone();
+        ctrlc::set_handler(move || quit.store(true, Ordering::Release))
+    } else {
+        guard.install_sigint_handler()
+    };
+    if let Err(err) = signal {
         tracing::warn!("Failed to install Ctrl-C handler: {err}");
     }
     if guard.enable_mouse_capture(&mut stdout).is_err() {
@@ -130,11 +142,15 @@ pub fn run_with_proof(
         codex_config,
         claude_config,
         proof,
+        &interrupted,
     );
 
     terminal.show_cursor()?;
     guard.mark_cursor_hidden(false);
     guard.restore();
+    if interrupted.load(Ordering::Acquire) {
+        std::process::exit(130);
+    }
     let _ = save_notes_on_exit(&state);
     result
 }
@@ -164,6 +180,7 @@ pub(super) fn run_loop(
     codex_config: CodexRunnerConfig,
     claude_config: ClaudeRunnerConfig,
     proof: Option<nit_verify::Plan>,
+    interrupted: &AtomicBool,
 ) -> io::Result<()> {
     restore_followup_drafts(state);
     let popup_theme = theme.for_popup();
@@ -277,6 +294,9 @@ pub(super) fn run_loop(
     // Keep the MCP listener alive for the lifetime of the run loop.
     #[cfg(unix)]
     let _mcp_backchannel_keepalive = mcp_backchannel;
+    let mut startup_proof = proof.clone().map(super::startup_proof::StartupProof::start);
+    let startup_source = (startup_proof.is_none() && state.verification_status.is_some())
+        .then(|| super::startup_source::start(state));
     let mut swarm = SwarmRuntime::with_proof(proof);
     let mut shadow = crate::shadow::ShadowRuntime::default();
     // Multiway best-first search (NIT_MULTIWAY): the flag is resolved once here
@@ -316,10 +336,8 @@ pub(super) fn run_loop(
         initial_size.height,
         INITIAL_SIZE_SETTLE.as_millis()
     );
-    tracing::info!(
-        "SECURITY: no plugins; nit makes no network calls; external commands only run via explicit agent integrations (e.g. codex)"
-    );
-    loop {
+    tracing::info!("Nit editor started. Local proof monitoring uses configured checkers.");
+    while !interrupted.load(Ordering::Acquire) {
         fuzzy_runtime.tick_open(state);
         if let Some(deferred) = input_state.take_deferred() {
             if let Some(action) = map_key_to_action(deferred, state, &mut input_state) {
@@ -1154,6 +1172,16 @@ pub(super) fn run_loop(
             }
             last_agent_event_epoch = state.agents.event_epoch;
         }
+        // Mission proof reports remain independent. A background result
+        // never authorizes completion of a swarm or initiates a writer.
+        let verification = startup_proof
+            .as_mut()
+            .and_then(|worker| worker.tick())
+            .or_else(|| startup_source.as_ref()?.try_recv().ok());
+        if let Some(label) = verification {
+            state.verification_status = Some(label);
+            needs_redraw = true;
+        }
         for (mid, retry) in swarm.poll_proofs(state) {
             mark_mission_provenance_dirty(state, &mid);
             needs_redraw = true;
@@ -1332,6 +1360,8 @@ pub(super) fn run_loop(
             last_render = Instant::now();
         }
     }
+    drop(startup_proof);
+    drop(swarm);
     file_tree_runner.shutdown();
     file_watcher.shutdown();
     codex_runner.shutdown();
