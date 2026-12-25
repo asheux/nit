@@ -1,0 +1,116 @@
+use super::*;
+use crate::swarm::{test_runtime_with_running_tasks, SwarmArtifactFile};
+use nit_core::{AgentBusEvent, AppState, Buffer};
+use std::fs;
+
+const MID: &str = "mis-delivery";
+
+fn completed(agent: &str, message: &str) -> AgentBusEvent {
+    AgentBusEvent::TurnCompleted {
+        agent_id: agent.into(),
+        mission_id: Some(MID.into()),
+        message: message.into(),
+        thread_id: None,
+        token_count: None,
+    }
+}
+
+fn claim(path: &str) -> SwarmTaskArtifacts {
+    SwarmTaskArtifacts {
+        files: vec![SwarmArtifactFile {
+            path: path.into(),
+            notes: None,
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn only_writers_must_deliver_their_own_local_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/new.rs"), "fn main() {}").unwrap();
+    let mut runtime = test_runtime_with_running_tasks(MID, &[("writer", "integrate")]);
+    let task = &mut runtime.runs.get_mut(MID).unwrap().tasks[0];
+    assert!(failure(root, task, BLOCKED, Some(&claim("proposal.rs"))).is_none());
+    task.writes = true;
+    assert!(failure(root, task, "No changes", None).is_none());
+    assert!(failure(
+        root,
+        task,
+        "Removed old.rs",
+        Some(&SwarmTaskArtifacts::default())
+    )
+    .is_none());
+    assert!(failure(root, task, "", Some(&claim("./src/new.rs"))).is_none());
+    assert!(failure(root, task, BLOCKED, Some(&claim("src/new.rs"))).is_some());
+    for invalid in [
+        "src",
+        "src/../src/new.rs",
+        "missing",
+        "https://example.invalid/file",
+        "bad\nname",
+    ] {
+        assert!(failure(root, task, "", Some(&claim(invalid))).is_some());
+    }
+    let mut too_many = claim("src/new.rs");
+    too_many
+        .files
+        .resize(MAX_PATHS + 1, too_many.files[0].clone());
+    assert!(failure(root, task, "", Some(&too_many)).is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_must_resolve_inside_the_mission_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::write(dir.path().join("external"), "outside").unwrap();
+    std::os::unix::fs::symlink(dir.path(), root.join("link")).unwrap();
+    let mut runtime = test_runtime_with_running_tasks(MID, &[("writer", "integrate")]);
+    let task = &mut runtime.runs.get_mut(MID).unwrap().tasks[0];
+    task.writes = true;
+    assert!(failure(&root, task, "", Some(&claim("link/external"))).is_some());
+}
+
+#[test]
+fn blocked_writer_stops_dependents_and_retains_failure_after_an_independent_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::new(
+        dir.path().into(),
+        Buffer::empty("editor", None),
+        Buffer::empty("notes", None),
+    );
+    let mut runtime = test_runtime_with_running_tasks(
+        MID,
+        &[
+            ("writer", "integrate"),
+            ("test", "test"),
+            ("reviewer", "review"),
+            ("independent", "propose"),
+        ],
+    );
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.spawn_cwd = dir.path().into();
+    run.tasks[0].writes = true;
+    // Reverse dependency order to exercise transitive skipping.
+    run.tasks[1].deps = vec!["task-02".into()];
+    run.tasks[1].state = SwarmTaskState::Pending;
+    run.tasks[2].deps = vec!["task-00".into()];
+    run.tasks[2].state = SwarmTaskState::Ready;
+    let blocked = completed("writer", &format!("Permission denied.\n{BLOCKED}\n"));
+    assert!(runtime.handle_event(&mut state, &blocked).is_empty());
+    let run = &runtime.runs[MID];
+    assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+    assert_eq!(run.tasks[0].retries, 0);
+    assert_eq!(run.tasks[1].state, SwarmTaskState::Skipped);
+    assert_eq!(run.tasks[2].state, SwarmTaskState::Skipped);
+    assert_eq!(run.tasks[3].state, SwarmTaskState::Running);
+    let done = completed("independent", "done\n<SWARM_TASK_COMPLETE>");
+    assert!(runtime.handle_event(&mut state, &done).is_empty());
+    let run = &runtime.completed_runs[MID];
+    assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+    assert!(run.report_output.as_deref().unwrap().contains("blocked"));
+}

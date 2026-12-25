@@ -1010,6 +1010,13 @@ pub(super) fn wrap_task_prompt(
          Do not paraphrase it, do not wrap it in code fences, do not comment on it. Its presence is how the orchestrator knows you are done. Its absence triggers an automatic continuation turn with your partial output.\n"
     ));
 
+    if task.writes {
+        out.push_str(&format!(
+            "If workspace writes are blocked, stop, explain the blocker, and replace the completion line with {} on its own final line. Never bypass restrictions.\n",
+            super::delivery::BLOCKED,
+        ));
+    }
+
     out
 }
 
@@ -1083,7 +1090,7 @@ fn append_task_execution_mode(out: &mut String, task: &SwarmTask) {
          - The orchestrator parses your output for a machine-checked completion sentinel (see SIGN-OFF section at the end). Missing the sentinel is treated as an incomplete task and you will be re-dispatched with your partial output as context.\n",
     );
     if task.writes {
-        out.push_str("MODE: single-writer integrator (workspace writes allowed)\n");
+        out.push_str("MODE: single-writer integrator. Work only within the configured permissions. Confirm deliverables on disk in this workspace. Never use an external upload as a substitute for local delivery.\n");
     } else {
         out.push_str("MODE: read-only (do not edit the workspace)\n");
     }
@@ -1378,7 +1385,7 @@ fn append_task_structured_artifacts(out: &mut String, task: &SwarmTask) {
     let role_kind = task.role.as_deref().and_then(normalize_role_label);
     let role_kind = role_kind.as_deref();
     let is_propose_or_judge = matches!(role_kind, Some("propose") | Some("judge"));
-    if task.artifacts.is_empty() && !is_propose_or_judge {
+    if task.artifacts.is_empty() && !is_propose_or_judge && !task.writes {
         return;
     }
     out.push_str("\n## STRUCTURED ARTIFACTS (REQUIRED)\n");
@@ -1399,8 +1406,10 @@ fn append_task_structured_artifacts(out: &mut String, task: &SwarmTask) {
     out.push_str("  }\n");
     out.push_str("}\n");
     out.push_str("```\n");
-    out.push_str("Use the relevant keys. Test/review roles alone emit actionable `findings` for one integrator retry. Writers use `diffs` and `notes`. See NitSkill swarm-handoff for examples.\n");
-    if is_propose_or_judge {
+    out.push_str("Use the relevant keys. Test/review roles alone emit actionable `findings` for one integrator retry. Writers use `files`, `diffs` and `notes`. See NitSkill swarm-handoff for examples.\n");
+    if task.writes {
+        out.push_str("List only created or updated workspace-relative files in `files`. Record deletions, audit-only paths and legitimate no-ops in `notes`.\n");
+    } else if is_propose_or_judge {
         out.push_str("Include EVERY file the integrator must MODIFY or CREATE in `files`. Put paths read for context and AUDIT-ONLY decisions in `notes`. The judge selects the final scope hints.\n");
     }
 }

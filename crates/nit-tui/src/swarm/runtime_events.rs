@@ -506,8 +506,7 @@ fn finalize_plan(
     }
     let done = tasks_terminal_count(&run.tasks);
     update_mission_status(state, run, Some(done));
-    transition_after_tasks(state, outcome, run, done);
-    RunFate::Active
+    transition_after_tasks(state, outcome, run, done)
 }
 
 fn enrich_plan_with_required_tasks(
@@ -760,6 +759,13 @@ fn handle_completed_executing(
             mission_id: run.mission_id.clone(),
             task_id: completed.task_id.clone(),
         });
+        if let Some(reason) = completed.delivery_failure {
+            let report = format!("Delivery failed for {}. {reason}", completed.task_id);
+            super::mission::push_system_alert_to_mission(state, &run.mission_id, report.clone());
+            run.report_output = Some(report);
+            super::delivery::skip_dependents(run, &completed.task_id);
+            return advance_execution(state, outcome, run);
+        }
         if completed.expected_artifacts_missing {
             push_system_message_to_mission(
                 state,
@@ -805,6 +811,14 @@ fn handle_completed_executing(
             return RunFate::Active;
         }
     }
+    advance_execution(state, outcome, run)
+}
+
+fn advance_execution(
+    state: &mut AppState,
+    outcome: &mut SwarmEventOutcome,
+    run: &mut SwarmRun,
+) -> RunFate {
     refresh_task_readiness(run);
     emit_unresolved_dep_signals(state, run);
     outcome.dispatches.extend(dispatch_ready_tasks(run));
@@ -813,8 +827,7 @@ fn handle_completed_executing(
     }
     let done = tasks_terminal_count(&run.tasks);
     update_mission_status(state, run, Some(done));
-    transition_after_tasks(state, outcome, run, done);
-    RunFate::Active
+    transition_after_tasks(state, outcome, run, done)
 }
 
 // Emits a substrate signal for cross-mission observability when an
@@ -1193,8 +1206,7 @@ fn handle_failed_executing(
     }
     let done = tasks_terminal_count(&run.tasks);
     update_mission_status(state, run, Some(done));
-    transition_after_tasks(state, outcome, run, done);
-    RunFate::Active
+    transition_after_tasks(state, outcome, run, done)
 }
 
 // Returns `true` when the failed task was reset to Ready for retry.
@@ -1293,9 +1305,21 @@ fn transition_after_tasks(
     outcome: &mut SwarmEventOutcome,
     run: &mut SwarmRun,
     done: usize,
-) {
+) -> RunFate {
     if done != run.tasks.len() {
-        return;
+        return RunFate::Active;
+    }
+    if run
+        .tasks
+        .iter()
+        .any(|task| task.writes && task.failed && task.expected_artifacts_missing)
+    {
+        // No verification retries or model-generated success summary for
+        // files that could not be delivered to the mission workspace.
+        run.report_status = Some("FAILED".into());
+        update_mission_final(state, &run.mission_id, "FAILED");
+        cleanup_swarm_clones_for_mission(state, &run.mission_id);
+        return RunFate::Completed;
     }
     let label_and_verifier = run_gates_label(run).zip(run.verifier_agent_id.clone());
     if let Some((label, verifier)) = label_and_verifier {
@@ -1326,6 +1350,7 @@ fn transition_after_tasks(
             task_role: None,
         });
     }
+    RunFate::Active
 }
 
 fn non_planner_agents(run: &SwarmRun) -> Vec<String> {

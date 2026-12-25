@@ -58,6 +58,7 @@ pub(super) fn mark_task_running(run: &mut SwarmRun, agent_id: &str) {
 }
 
 pub(super) struct TaskCompletion {
+    pub(super) delivery_failure: Option<String>,
     pub(super) task_id: String,
     pub(super) expected_artifacts_missing: bool,
     pub(super) writes_expected: bool,
@@ -415,13 +416,23 @@ pub(super) fn mark_task_finished(
     let already_finished = pos_active.is_none();
 
     let parsed_artifacts = parse_task_artifacts(&run.tasks[pos].id, &message);
-    // Write-role tasks (integrate) produce file modifications as their
-    // primary output — the structured-artifacts JSON is optional metadata.
-    // Only flag missing artifacts for read-only tasks where the JSON is the
-    // sole output.
-    let expected_artifacts_missing = !run.tasks[pos].artifacts.is_empty()
-        && parsed_artifacts.is_none()
-        && !run.tasks[pos].writes;
+    let delivery_failure = if failed || already_finished {
+        None
+    } else {
+        super::delivery::failure(
+            &run.spawn_cwd,
+            &run.tasks[pos],
+            &message,
+            parsed_artifacts.as_ref(),
+        )
+    };
+    let failed = failed || delivery_failure.is_some();
+    // A writer need not emit metadata for a no-op. Once it declares
+    // local outputs, its own files must be present before review.
+    let expected_artifacts_missing = delivery_failure.is_some()
+        || (!run.tasks[pos].artifacts.is_empty()
+            && parsed_artifacts.is_none()
+            && !run.tasks[pos].writes);
 
     if already_finished {
         append_late_task_output(&mut run.tasks[pos], message);
@@ -443,6 +454,7 @@ pub(super) fn mark_task_finished(
     }
 
     Some(TaskCompletion {
+        delivery_failure,
         task_id: task.id.clone(),
         expected_artifacts_missing: if already_finished {
             false
