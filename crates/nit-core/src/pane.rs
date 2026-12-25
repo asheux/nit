@@ -4,7 +4,7 @@ pub enum PaneId {
     Notes,
     JobOutput,
     Editor,
-    Visualizer,
+    Changes,
     GateMonitor,
 }
 
@@ -13,7 +13,7 @@ impl PaneId {
         PaneId::Notes,
         PaneId::JobOutput,
         PaneId::Editor,
-        PaneId::Visualizer,
+        PaneId::Changes,
         PaneId::GateMonitor,
     ];
 
@@ -23,7 +23,7 @@ impl PaneId {
             PaneId::Notes => "AGENT CHAT",
             PaneId::JobOutput => "AGENT OPS",
             PaneId::Editor => "EDITOR",
-            PaneId::Visualizer => "VISUALIZER",
+            PaneId::Changes => "CHANGES",
             PaneId::GateMonitor => "GATE MONITOR",
         }
     }

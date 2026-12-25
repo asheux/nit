@@ -34,7 +34,7 @@ pub(super) enum PaneTab {
 }
 
 /// Build the pill-button tab line shown in each multipane cell's
-/// title bar. Mirrors the visualizer pane's title-button styling
+/// title bar. Matches the chat pane's title-button styling
 /// (active = `bg = title_color`, `fg = background`; inactive = muted
 /// border-tone outline) so the buttons read as clickable affordances.
 pub(super) fn pane_tabs_line(

@@ -8,7 +8,6 @@
 members = [
     "crates/nit",
     "crates/nit-core",
-    "crates/nit-gol",
     "crates/nit-mcp",
     "crates/nit-multiway",
     "crates/nit-syntax",

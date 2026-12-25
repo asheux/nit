@@ -48,24 +48,6 @@ const FIXTURES: &[Fixture] = &[
         ],
     },
     Fixture {
-        path: "hilbert.rs",
-        source: include_str!("../../nit-tui/src/seed_render/hilbert.rs"),
-        probe: stringify!(
-            (0..4).map(|i| index_to_xy(1, i)).collect::<Vec<_>>()
-                == [(0, 0), (0, 1), (1, 1), (1, 0)]
-                && index_to_xy(2, 4) == (0, 2)
-        ),
-        rename: ("rotate_quadrant", "turn_quadrant"),
-        // The sole caller masks ry to one bit.
-        equivalent: ("bit-test", "if ry == 0", "if ry != 1"),
-        mutants: &[
-            ("boundary", "while s < n", "while s <= n"),
-            ("divisor", "t / 2", "t / 3"),
-            ("bitwise", "t ^ rx", "t | rx"),
-            ("operand", "ny + s * ry", "ny + s * rx"),
-        ],
-    },
-    Fixture {
         path: "lines.rs",
         source: include_str!("../../nit-syntax/src/highlight/lines.rs"),
         probe: stringify!(

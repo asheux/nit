@@ -8,17 +8,16 @@ pub struct MainLayout {
     pub notes: Rect,
     pub job: Rect,
     pub editor: Rect,
-    pub visualizer: Rect,
+    pub changes: Rect,
     pub gate: Rect,
 }
 
 // Column percentages sum to 100. The editor takes the widest slice because
-// that is where typing happens; on the right, the visualiser is taller than
-// the gate monitor for the same reason.
+// that is where typing happens. The Changes pane has extra room for diffs.
 const COL_LEFT_PCT: u16 = 25;
 const COL_EDITOR_PCT: u16 = 40;
 const COL_RIGHT_PCT: u16 = 35;
-const RIGHT_VISUALIZER_PCT: u16 = 55;
+const RIGHT_CHANGES_PCT: u16 = 55;
 const RIGHT_GATE_PCT: u16 = 45;
 
 const TOP_BAR_ROWS: u16 = 3;
@@ -53,7 +52,7 @@ pub fn split(frame: Rect) -> MainLayout {
     let right_col = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Percentage(RIGHT_VISUALIZER_PCT),
+            Constraint::Percentage(RIGHT_CHANGES_PCT),
             Constraint::Percentage(RIGHT_GATE_PCT),
         ])
         .split(columns[2]);
@@ -66,7 +65,7 @@ pub fn split(frame: Rect) -> MainLayout {
         notes: left_col[0],
         job: left_col[1],
         editor: columns[1],
-        visualizer: right_col[0],
+        changes: right_col[0],
         gate: right_col[1],
     }
 }

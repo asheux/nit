@@ -1,4 +1,4 @@
-//! Keymap routing tests: agent_ops tabs, command_prompt, petri,
+//! Keymap routing tests: agent_ops tabs, command_prompt,
 //! file_tree, fuzzy_file_search, ctrl chords, parse_abort.
 
 use super::*;
@@ -6,7 +6,7 @@ use super::*;
 #[test]
 fn expanded_commit_patch_scrolls_without_changing_the_selected_commit() {
     let mut state = state_for_test();
-    state.focus = PaneId::Visualizer;
+    state.focus = PaneId::Changes;
     let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
     let area = ratatui::layout::Rect::new(0, 0, 66, 19);
     let mut press = |state: &mut AppState, key| {
@@ -39,7 +39,7 @@ fn expanded_commit_patch_scrolls_without_changing_the_selected_commit() {
     assert_eq!(state.change_review.selected, 1);
     assert!(press(&mut state, KeyCode::Esc));
     assert!(!state.change_review.history_patch_open);
-    assert_eq!(state.focus, PaneId::Visualizer);
+    assert_eq!(state.focus, PaneId::Changes);
     assert!(press(&mut state, KeyCode::Home));
     assert_eq!(state.change_review.selected, 0);
     assert!(press(&mut state, KeyCode::Right));
@@ -1449,39 +1449,6 @@ fn command_prompt_open_key_triggers_in_normal_mode() {
 }
 
 #[test]
-fn petri_show_key_matches_ctrl_caret_terminal_variants() {
-    let mut state = state_for_test();
-    state.visualizer.running = true;
-    state.visualizer.petri_hidden = true;
-
-    let ctrl_six = KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL);
-    assert!(is_petri_show_key(&ctrl_six, &state));
-
-    let ctrl_caret = KeyEvent::new(KeyCode::Char('^'), KeyModifiers::CONTROL);
-    assert!(is_petri_show_key(&ctrl_caret, &state));
-
-    let rs_control_char = KeyEvent::new(KeyCode::Char('\u{1e}'), KeyModifiers::empty());
-    assert!(is_petri_show_key(&rs_control_char, &state));
-}
-
-#[test]
-fn map_key_to_action_can_show_hidden_petri_from_editor_focus() {
-    let mut state = state_for_test();
-    state.show_change_review = false;
-    state.focus = PaneId::Editor;
-    state.mode = Mode::Insert;
-    state.visualizer.running = true;
-    state.visualizer.petri_hidden = true;
-    let mut input = InputState::new();
-
-    let ctrl_six = KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL);
-    assert_eq!(
-        map_key_to_action(ctrl_six, &state, &mut input),
-        Some(Action::PetriShow)
-    );
-}
-
-#[test]
 fn file_tree_does_not_consume_command_or_help_toggle_keys() {
     let mut state = state_for_test();
     state.file_tree.open = true;
@@ -1498,16 +1465,6 @@ fn file_tree_does_not_consume_command_or_help_toggle_keys() {
 
     let help = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT);
     assert!(!handle_file_tree_key(&help, &mut state, &mut syntax, area));
-
-    state.visualizer.running = true;
-    state.visualizer.petri_hidden = true;
-    let show_hidden = KeyEvent::new(KeyCode::Char('\u{1e}'), KeyModifiers::empty());
-    assert!(!handle_file_tree_key(
-        &show_hidden,
-        &mut state,
-        &mut syntax,
-        area
-    ));
 }
 
 #[test]
@@ -1666,50 +1623,6 @@ fn status_looks_busy_matches_expected_keywords() {
     assert!(status_looks_busy("Loading workspace..."));
     assert!(!status_looks_busy("Analysis completed"));
     assert!(!status_looks_busy("Saved"));
-}
-
-#[test]
-fn vitals_smoke_gol_run_then_stall_hits_crit_boundary() {
-    let mut state = state_for_test();
-    state.visualizer.running = true;
-    state.visualizer.paused = false;
-
-    let mut vitals = VitalsState::default();
-    let mut now = Instant::now();
-    let dt = Duration::from_millis(100);
-
-    let mut snapshot = vitals.tick(
-        now,
-        dt,
-        is_lab_job_running(&state),
-        current_agent_state(&state),
-    );
-    for _ in 0..30 {
-        now += dt;
-        vitals.record_job_event(now);
-        snapshot = vitals.tick(
-            now,
-            dt,
-            is_lab_job_running(&state),
-            current_agent_state(&state),
-        );
-    }
-
-    assert!(snapshot.hb_age.unwrap_or(Duration::MAX) < Duration::from_secs(1));
-    assert_ne!(snapshot.criticality, crate::vitals::LabCriticality::Crit);
-
-    for _ in 0..120 {
-        now += dt;
-        snapshot = vitals.tick(
-            now,
-            dt,
-            is_lab_job_running(&state),
-            current_agent_state(&state),
-        );
-    }
-
-    assert!(snapshot.hb_age.unwrap_or_default() >= Duration::from_secs(10));
-    assert_eq!(snapshot.criticality, crate::vitals::LabCriticality::Crit);
 }
 
 #[test]

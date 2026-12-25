@@ -19,11 +19,10 @@ just run -- <args>  # cargo run -- <args>
 | Crate | Purpose |
 |-------|---------|
 | `nit` | CLI binary entry point |
-| `nit-core` | State (`AppState`), agent bus, config, buffers, substrate, source reports, seed encoders |
+| `nit-core` | State (`AppState`), agent bus, config, buffers, substrate, source reports |
 | `nit-tui` | TUI loop, widgets, swarm, shadows, intake, multipane, terminal, Codex and Claude runners |
 | `nit-multiway` | Best-first search engine over git worktrees (opt-in, `NIT_MULTIWAY=1`) |
 | `nit-mcp` | MCP stdio JSON-RPC server (`nit-mcp-server`) that exposes substrate tools to spawned `codex` |
-| `nit-gol` | Game of Life engine |
 | `nit-syntax` | Tree-sitter highlighting (30 grammars; the language table is `nit-core::languages::LANGUAGES`) |
 | `nit-verify` | Local CBMC and Kani verification, pinned harness inputs and structured checker results |
 | `nit-utils` | Shared filesystem, hashing, and path helpers |
@@ -37,7 +36,7 @@ just run -- <args>  # cargo run -- <args>
 - `crates/nit-core/src/agent_bus/`: `AgentBusEvent` and how events apply to state.
 - `crates/nit-core/src/state/`: `AppState`, `AgentsState`, `AgentLane`, `MissionRecord`, queue types, `AgentOpsTab` (8 UI tabs plus one internal `Patch` tab).
 - `crates/nit-core/src/genome_report/` contains the syntax analysis used by the editor and `nit quality`. See [source analysis benchmarks](docs/QUALITY.md#run-the-source-analysis-examples) for timing and paired edit examples.
-- `crates/nit-core/src/languages.rs`: the `LANGUAGES` table (extensions, filenames, shebangs, injection aliases, `is_code`). Used by `nit-syntax` detection, the file watcher, the swarm scope walk, and the seed encoders. To add a language: append a `LanguageInfo` here, add the grammar dep and arm in `nit-syntax/src/language/grammars.rs`, and add a `SeedLanguage::ts_language` arm in `nit-core/src/seed/encoders/lang.rs` if the encoders should score it.
+- `crates/nit-core/src/languages.rs` defines `LANGUAGES` for syntax detection, file watching and swarm scope. To add a language, register its `LanguageInfo` and its highlighting grammar in `nit-syntax/src/language/grammars.rs`. For source analysis, include the grammar in `SourceLanguage` in `nit-core/src/source.rs`.
 - `crates/nit-tui/src/swarm/`: swarm orchestrator (DAG planning and execution, gate bundles `rust-ci` / `node-ci` / `python-ci` / `go-ci`, custom gates, validator, repair, budgets).
 - `crates/nit-tui/src/shadow.rs`: shadow pipeline (`propose-a` / `propose-b`, then `judge`, then `review`, then the main agent).
 - `crates/nit-tui/src/intake.rs`: hidden intake classifier (Claude lanes only).
@@ -81,11 +80,6 @@ the quick version; keep the two in sync.
 | `NIT_MCP_TURN_IDLE_TIMEOUT_SECS` | disabled | Idle timeout for a Codex MCP turn, for example `600`. |
 | `NIT_AUTO_SWARM` | enabled | Set to `0`, `false`, `no` or `off` to disable task-based team selection in single-pane chat. Explicit commands and roster choices still apply. |
 | `NIT_INTAKE_DISABLED` | unset | `1` turns the intake agent off. Read on every dispatch. |
-| `NIT_SNAPSHOT_QUEUE` | `64` | Snapshot writer channel capacity. |
-| `NIT_SNAPSHOT_DEBUG` | unset | Verbose snapshot logging to stderr. |
-| `NIT_SNAPSHOT_CYCLE` | unset | Force a snapshot when an attractor cycle is found. |
-| `NIT_GOL_STACK_MB` | `256` | Stack size for Game of Life worker threads. |
-| `NIT_GOL_IO_STACK_MB` | `256` | Stack size for snapshot-stress I/O threads. Falls back to `NIT_GOL_STACK_MB`. |
 
 ## Swarm size limits
 
@@ -119,8 +113,8 @@ opens N independent chat panes (default 8, range `1..=32`, grid `ceil(sqrt(N))` 
 `--backend` is optional: omit it for a per-pane picker, name a family (`claude` / `codex`)
 to filter the picker, or name a lane id to pre-pick every pane. `--terminal-command`
 takes exactly one command per pane and starts that pane in its terminal. Per-pane agent
-ids are `<base>#mp-pane-NN`. Only chat dispatch is wired; editor, agent ops, and
-visualizer panes are unavailable.
+ids are `<base>#mp-pane-NN`. Multipane supports chat and pane terminals. Use the
+single-pane station for the editor, Agent Ops and Changes.
 
 Every pane runs the standard `app::chat_input::submit_chat_input_and_dispatch` through
 the alias-and-restore wrapper `multipane::dispatch::with_pane_aliased`, so every chat

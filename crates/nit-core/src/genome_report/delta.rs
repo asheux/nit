@@ -1,7 +1,7 @@
 //! Syntax changes worth checking against boundary cases and tests. A change
 //! here is evidence of an edit, not evidence that either version is correct.
 
-use crate::seed::encoders::{ast_features::seed_parse, SeedLanguage};
+use crate::source::parse_complete;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -113,20 +113,8 @@ type Key<'a> = Vec<(&'static str, &'a str)>;
 type Index<'a> = BTreeMap<Key<'a>, Option<Function<'a>>>;
 
 fn functions<'a>(source: &'a str, path: &Path) -> Result<Index<'a>, &'static str> {
-    let Some((tree, _)) = seed_parse(source, Some(path)) else {
-        return Err(
-            match crate::languages::detect_by_path(path)
-                .and_then(|lang| SeedLanguage::from_label(lang.label))
-            {
-                None => "unsupported language",
-                Some(_) => "parser unavailable",
-            },
-        );
-    };
+    let tree = parse_complete(source, path)?;
     let root = tree.root_node();
-    if root.has_error() {
-        return Err("syntax error");
-    }
     let mut index = BTreeMap::new();
     collect(root, None, source, &mut Vec::new(), &mut index, 0)?;
     Ok(index)

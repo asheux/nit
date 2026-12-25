@@ -23,11 +23,11 @@ use crate::logging::{init_tracing, install_panic_hook, log_path_for_workspace};
 use crate::workspace::{find_theme, load_notes, open_target};
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse_from(cli::normalize_lab_args(std::env::args()));
+    let cli = Cli::parse();
 
     if cli.forget_proof {
         anyhow::ensure!(
-            cli.command.is_none() && cli.lab.is_none(),
+            cli.command.is_none(),
             "--forget-proof expects only a workspace"
         );
         let (root, _) = open_target(cli.path.as_deref())?;
@@ -44,7 +44,7 @@ fn main() -> anyhow::Result<()> {
 
     let proof = if let Some(harness) = cli.require_proof.as_deref() {
         anyhow::ensure!(
-            cli.command.is_none() && cli.lab.is_none(),
+            cli.command.is_none(),
             "--require-proof is only available in the single-pane editor"
         );
         Some(nit_verify::Plan::new(
@@ -104,54 +104,41 @@ fn main() -> anyhow::Result<()> {
 
     let (runtime_mode, codex_runner_config, claude_runner_config) =
         bootstrap::build_runner_configs(&cli);
-    let backend_selection = cli.agents;
+    if let Some(Command::Multipane(args)) = cli.command {
+        return multipane_setup::run_multipane(
+            args,
+            runtime_mode,
+            codex_runner_config,
+            claude_runner_config,
+        );
+    }
 
-    let review_on_launch = cli.command.is_none() && cli.lab.is_none();
-    let target_path = match cli.command {
-        Some(Command::Multipane(args)) => {
-            return multipane_setup::run_multipane(
-                args,
-                runtime_mode,
-                codex_runner_config,
-                claude_runner_config,
-            );
+    let (mut app_state, theme, log_receiver) = prepare_app_state(cli.path.as_deref(), cli.agents)?;
+    let root = &app_state.workspace_root;
+    app_state.verification_status = Some("Verification ready".into());
+    app_state.verification.enabled = true;
+    let proof = if let Some(plan) = proof {
+        anyhow::ensure!(plan.within(root), "proof inputs must be in this workspace");
+        if cli.remember_proof {
+            plan.input_fingerprint()?;
+            proof_profile::remember(root, &plan)?;
         }
-        Some(Command::Gol { path }) => path.or(cli.path),
-        _ => cli.path,
-    };
-    let (mut app_state, theme, log_receiver) =
-        prepare_app_state(target_path.as_deref(), backend_selection, review_on_launch)?;
-
-    let proof = if review_on_launch {
-        let root = &app_state.workspace_root;
-        app_state.verification_status = Some("Verification ready".into());
-        app_state.verification.enabled = true;
-        if let Some(plan) = proof {
-            anyhow::ensure!(plan.within(root), "proof inputs must be in this workspace");
-            if cli.remember_proof {
-                plan.input_fingerprint()?;
-                proof_profile::remember(root, &plan)?;
-            }
-            Some(plan)
-        } else {
-            use anyhow::Context;
-            let saved = proof_profile::load(root).context(
-                "Cannot use the saved proof. Review the harness and use --require-proof with --remember-proof again, or run nit --forget-proof in this workspace"
-            )?;
-            saved.or_else(|| {
-                if std::env::var_os("NIT_BUILTIN_KANI").as_deref()
-                    == Some(std::ffi::OsStr::new("0"))
-                {
-                    return None;
-                }
-                let plan = nit_verify::Plan::discover_builtin(root)
-                    .filter(nit_verify::Plan::builtin_available)?;
-                app_state.verification.builtin = true;
-                Some(plan)
-            })
-        }
+        Some(plan)
     } else {
-        None
+        use anyhow::Context;
+        let saved = proof_profile::load(root).context(
+            "Cannot use the saved proof. Review the harness and use --require-proof with \
+             --remember-proof again, or run nit --forget-proof in this workspace",
+        )?;
+        saved.or_else(|| {
+            if std::env::var_os("NIT_BUILTIN_KANI").as_deref() == Some(std::ffi::OsStr::new("0")) {
+                return None;
+            }
+            let plan = nit_verify::Plan::discover_builtin(root)
+                .filter(nit_verify::Plan::builtin_available)?;
+            app_state.verification.builtin = true;
+            Some(plan)
+        })
     };
     run_with_proof(
         app_state,
@@ -168,7 +155,6 @@ fn main() -> anyhow::Result<()> {
 fn prepare_app_state(
     target_path: Option<&Path>,
     agents: Option<AgentsArg>,
-    review_on_launch: bool,
 ) -> anyhow::Result<(AppState, Theme, mpsc::Receiver<String>)> {
     let (workspace_root, editor_buffer) = open_target(target_path)?;
     let theme = Theme::load(find_theme().as_deref());
@@ -183,9 +169,7 @@ fn prepare_app_state(
     let notes_buffer = load_notes(&workspace_root);
     let mut state = AppState::new(workspace_root, editor_buffer, notes_buffer);
     state.substrate = SubstrateState::load(&state.workspace_root);
-    bootstrap::configure_app_state(&mut state, agents, target_path, review_on_launch);
-
-    bootstrap::init_gol_rules(&mut state);
+    bootstrap::configure_app_state(&mut state, agents, target_path);
 
     Ok((state, theme, log_receiver))
 }

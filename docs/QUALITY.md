@@ -24,7 +24,7 @@ The CLI considers up to 64 files, preferring likely code over deletions and know
 
 ## Why Nit retired simulation scores
 
-The old simulation tier changed for just one of 16 Rust edits that broke a checked output. Nit removed the scoring code and ignores cache entries containing those scores. Replace any explicit `genome` verification gate with a [real check](SWARM.md#verification-gates). The optional [visualizer](SEEDS.md) remains independent.
+The old simulation tier changed for just one of 16 Rust edits that broke a checked output. Nit removed the scoring code and ignores cache entries containing those scores. Replace any explicit `genome` verification gate with a [real check](SWARM.md#verification-gates).
 
 The following results are historical. At revision `2e46add`, a release build on one Apple Silicon Mac analyzed three Rust files containing 34 function-like nodes. Median time over seven alternating warm in-memory batches was **4.09 ms for source analysis and 116.72 ms including the old simulation**. The benchmark checked that both paths produced equal function ranges and counts. It excluded disk, Git, process startup and UI costs.
 
@@ -54,7 +54,7 @@ No substitution fired on the 40 added-comment controls per language. Comparing w
 
 ## Run the source analysis examples
 
-In a trusted Nit checkout, run these commands from the repository root with the pinned Rust toolchain. `quality_bench` times seven warm batches of source analysis. `quality_edits` invokes `rustc` and runs probes on the fixed Rust variants. It reports changes to structural counts, substitution hints and token sequences. The examples omit the retired simulation columns. Results can change as the source files evolve.
+In a trusted Nit checkout, run these commands from the repository root with the pinned Rust toolchain. `quality_bench` times seven warm batches of source analysis. `quality_edits` invokes `rustc` and runs probes on three of the four original Rust modules. The fourth module was removed with the visualizer, leaving 27 pairs across text truncation, line indexing and model discovery. It reports changes to structural counts, substitution hints and token sequences. The examples omit the retired simulation columns. Results can change as the source files evolve.
 
 ```sh
 cargo build -p nit-core --release --locked --examples

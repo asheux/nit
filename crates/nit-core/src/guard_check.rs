@@ -15,7 +15,7 @@ use std::{
 };
 use tree_sitter::{Node, ParseOptions, Parser};
 
-use crate::{languages::detect_by_path, seed::encoders::SeedLanguage};
+use crate::source::SourceLanguage;
 
 /// One independent guard. A missing witness means the outcome is impossible
 /// in this model. Skipped guards never produce a record.
@@ -53,13 +53,11 @@ pub fn check(text: &str, path: &Path, limit: usize) -> Vec<GuardCheck> {
 /// An empty success means the parser accepted the file but no guards were
 /// reported. A timeout discards any partial results.
 pub fn analyze(text: &str, path: &Path, limit: usize) -> Result<Vec<GuardCheck>, &'static str> {
-    use SeedLanguage::*;
+    use SourceLanguage::*;
     if text.len() > MAX_BYTES {
         return Err("file too large");
     }
-    let lang = detect_by_path(path)
-        .and_then(|info| SeedLanguage::from_label(info.label))
-        .ok_or("unsupported language")?;
+    let lang = SourceLanguage::detect(path)?;
     let start = Instant::now();
     let mut parser = Parser::new();
     parser
@@ -114,7 +112,7 @@ pub fn analyze(text: &str, path: &Path, limit: usize) -> Result<Vec<GuardCheck>,
     Err("analysis timeout")
 }
 
-fn check_guard(node: Node<'_>, text: &str, lang: SeedLanguage) -> Option<GuardCheck> {
+fn check_guard(node: Node<'_>, text: &str, lang: SourceLanguage) -> Option<GuardCheck> {
     let condition = node.child_by_field_name("condition")?;
     let keyword = condition.prev_sibling()?;
     // Skip initializers and modifiers such as C++ 'if constexpr'. The node
@@ -215,7 +213,7 @@ struct Variable<'a> {
 }
 
 struct Model<'a> {
-    lang: SeedLanguage,
+    lang: SourceLanguage,
     variables: Vec<Variable<'a>>,
 }
 
@@ -329,7 +327,7 @@ impl<'a> Model<'a> {
     fn parse(&mut self, node: Node<'_>, text: &'a str) -> Option<Guard> {
         let node = unwrapped(node)?;
         match node.kind() {
-            "call_expression" if self.lang == SeedLanguage::Rust => {
+            "call_expression" if self.lang == SourceLanguage::Rust => {
                 return self.rust_range(node, text)
             }
             "unary_expression" | "not_operator"
@@ -347,7 +345,7 @@ impl<'a> Model<'a> {
             "binary_expression" | "boolean_operator" | "comparison_operator" => {}
             _ => return Some(Guard::Flag(self.bind(node, text, true)?)),
         }
-        if self.lang == SeedLanguage::Python
+        if self.lang == SourceLanguage::Python
             && node.kind() == "comparison_operator"
             && node.child_count() == 5
         {

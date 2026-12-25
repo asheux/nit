@@ -9,10 +9,6 @@ use nit_core::{
 
 use super::chat_cursor::timestamp_label;
 
-pub(super) fn is_lab_job_running(state: &AppState) -> bool {
-    state.visualizer.running && !state.visualizer.paused
-}
-
 pub(super) fn record_log_line_vitals(vitals: &mut VitalsState, now: Instant, line: &str) {
     if let Some(severity) = log_diag_severity(line) {
         vitals.record_diag_event(now, severity);

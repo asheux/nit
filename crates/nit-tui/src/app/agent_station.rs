@@ -53,8 +53,6 @@ pub(super) fn handle_agent_station_key_with_clipboard(
     if state.command_line.is_some()
         || state.prompt.is_some()
         || state.show_help
-        || state.rule_picker.open
-        || state.protocol_picker.open
         || state.fuzzy_search.open
     {
         return false;

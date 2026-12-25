@@ -54,7 +54,6 @@ Writing tasks and the command verifier use the provider permissions you configur
 | `.nit/chat/followups/` | Direct chat corrections, their recipient and delivery status |
 | `.nit/followup-drafts/` | Unsent follow-ups saved after a routing error, with their original text and source context |
 | nit’s application state or data directory | Workspace logs and saved sessions. `NIT_LOG_PATH` selects a path for the workspace log. |
-| `gol-snapshots/` | Snapshots from the source visualizer |
 
 Review generated files before committing them or attaching them to an issue. Provider sessions and credentials are also subject to the provider CLI’s storage settings. [Configuration](ENVIRONMENT.md)
 

@@ -63,7 +63,7 @@ pub(crate) fn tokens_from_paths(paths: &[String]) -> Vec<String> {
             for tok in tokenize(part) {
                 out.push(tok);
             }
-            // Also keep the full part when non-trivial (e.g. "nit-gol").
+            // Also keep the full part when non-trivial (e.g. "nit-utils").
             let lower = part.to_lowercase();
             if lower.len() >= 2 && !STOPWORDS.contains(&lower.as_str()) {
                 out.push(lower);

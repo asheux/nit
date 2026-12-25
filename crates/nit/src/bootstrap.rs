@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use nit_core::{AppState, Mode, PaneId};
+use nit_core::{AppState, StationCenterTab};
 use nit_tui::claude_runner::ClaudeRunnerConfig;
 use nit_tui::codex_runner::{CodexRunnerConfig, CodexRuntimeMode};
 
@@ -35,7 +35,6 @@ pub(crate) fn configure_app_state(
     state: &mut AppState,
     agent_selection: Option<AgentsArg>,
     target_path: Option<&Path>,
-    review_on_launch: bool,
 ) {
     let selection = agent_selection.unwrap_or(AgentsArg::All);
     state.agents = agents::init_agents(selection);
@@ -46,30 +45,20 @@ pub(crate) fn configure_app_state(
             .insert(nit_core::AgentLaneKind::Codex);
         state.agents.roster_selected_backend = Some(nit_core::AgentLaneKind::Codex);
     }
-    state.mode = Mode::Normal;
-    state.show_change_review = review_on_launch;
-
     migrate_legacy_notes(state);
 
     // Record launch mode for the `:wq` dispatcher. File-launch → `:wq` quits;
     // directory-launch → `:wq` closes the active buffer in place.
     state.launched_with_file_path = target_path.is_some_and(|p| p.is_file());
 
-    // Open the file tree when launching into a directory rather than a single file.
-    if review_on_launch {
-        let tab = if state.launched_with_file_path {
-            nit_core::StationCenterTab::Editor
-        } else {
-            nit_core::StationCenterTab::Chat
-        };
-        state.center_tab = Some(tab);
-        state.file_tree.open = true;
-        state.select_station_center(tab);
-    } else if !state.launched_with_file_path {
-        state.file_tree.root = state.workspace_root.clone();
-        state.file_tree.open = true;
-        state.focus = PaneId::Editor;
-    }
+    let tab = if state.launched_with_file_path {
+        StationCenterTab::Editor
+    } else {
+        StationCenterTab::Chat
+    };
+    state.center_tab = Some(tab);
+    state.file_tree.open = true;
+    state.select_station_center(tab);
 }
 
 fn migrate_legacy_notes(state: &mut AppState) {
@@ -81,45 +70,4 @@ fn migrate_legacy_notes(state: &mut AppState) {
             snapshot_path.display()
         ));
     }
-}
-
-pub(crate) fn init_gol_rules(state: &mut AppState) {
-    let nit_core::RuleConfigLoad {
-        rule: prefs,
-        rules,
-        workspace_rule,
-        global_path,
-        workspace_path,
-        warnings,
-    } = nit_core::load_rule_config(&state.workspace_root);
-
-    let (catalog, mut diagnostics) = nit_core::load_rule_catalog(&rules.user);
-    diagnostics.extend(warnings);
-    for message in diagnostics {
-        tracing::warn!("{message}");
-    }
-
-    // Workspace-level override takes priority over the global default.
-    let chosen_key = prefs
-        .workspace_override
-        .then_some(workspace_rule)
-        .flatten()
-        .unwrap_or_else(|| prefs.default.clone());
-
-    let resolved_rule = catalog.select(&chosen_key).unwrap_or_else(|err| {
-        tracing::warn!("invalid GoL rule '{chosen_key}': {err}");
-        nit_core::SelectedRule::default()
-    });
-
-    state.settings.gol.rule = prefs.clone();
-    state.settings.gol.rules = rules;
-    state.init_rules(
-        catalog,
-        resolved_rule,
-        nit_core::RulePersistence {
-            global_path,
-            workspace_path,
-            workspace_override: prefs.workspace_override,
-        },
-    );
 }

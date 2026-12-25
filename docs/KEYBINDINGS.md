@@ -98,17 +98,3 @@ In **Agent Ops**, use Left/Right to change tabs and Up/Down or `k`/`j` to select
 Press `F3` to inspect signals, file claims, and assumptions. Use `Tab` to switch tables, the wheel to scroll, and `Esc` to close. The commands `:signals`, `:claims`, and `:assumptions` open specific tables. See [Coordination records](SUBSTRATE.md).
 
 For separate conversations in a grid, use [Multipane](MULTIPANE.md). For an enabled multiway search, `Ctrl+Shift+M` opens its graph. See [Multiway search](MULTIWAY.md).
-
-## Run a simulation
-
-Use `:gol` to switch the Changes pane to the Game of Life visualizer, or launch with `nit gol`. `Ctrl+Enter` runs the simulation, and `F6` pauses or resumes it. The seed used in the GoL lab is a grid derived from source text. The chosen rule determines how its cells evolve. Use `:changes` to return to Git.
-
-| In the GoL visualizer | Control |
-|---|---|
-| Change the encoding | `Ctrl+E` cycles encoders. `:gol encoder NAME` selects one directly. See [Seed encodings](SEEDS.md). |
-| Inspect the seed | `Ctrl+V` toggles the grid view, `Ctrl+R` cycles views, `Ctrl+M` changes rendering, and `Ctrl+Shift+V` cycles overlays. Use `i` to toggle the inspector, arrows to move, Home/End for the edges, and `c` to centre. |
-| Adjust or record a seed | **SEED** or `Ctrl+S` cycles symmetry. **SEARCH** or `Ctrl+G` toggles the search for seed settings. **APPLY** or `Ctrl+A` applies a proposal. **SNAP** or `Ctrl+N` saves the seed and its metadata. |
-| Run or stop | `:gol run` starts the Petri Dish. `:gol hide` and `:gol show` change visibility while it runs. `:gol stop` stops it. |
-| Choose a rule | `:gol rules` lists rules. `:gol rule conway` selects Conway's rule. `:gol rule B3/S23` specifies the same birth and survival counts directly. |
-
-In the GoL **Petri Dish**, `Space` pauses or resumes, `Enter` steps one generation while paused, `+`/`-` changes speed, and `s` saves a snapshot. `Ctrl+R` reseeds from the editor. `F2` or `Ctrl+P` opens the rule picker, `p` opens protocols, `t` toggles wrapping, and `o` cycles automatic stopping. `g` searches for rules and `a` applies the best proposal. `h` hides the simulation and `Esc` closes it.

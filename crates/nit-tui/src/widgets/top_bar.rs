@@ -66,11 +66,7 @@ pub fn render(
     vitals: &LabVitalsSnapshot,
 ) {
     let mode = format!("{:?}", state.mode).to_uppercase();
-    let app_label = if state.change_review_active() {
-        "REVIEW"
-    } else {
-        "GOL"
-    };
+    let app_label = "REVIEW";
     let home = host_home_dir();
     let workspace_root = state.workspace_root.as_path();
     let file = state
@@ -436,12 +432,6 @@ fn minify_status_text(status_text: &str) -> String {
     }
 
     // Prefer terse status verbs over repeating the chosen option/value.
-    if text.starts_with("Protocol set to ") {
-        return "Protocol set".into();
-    }
-    if text.starts_with("GoL rule set to ") {
-        return "GoL rule set".into();
-    }
 
     // If there's a long detail payload after a colon, keep just the label.
     if let Some((left, right)) = text.split_once(':') {

@@ -29,27 +29,18 @@ fn verification_is_the_default_and_commands_focus_each_monitor_view() {
 }
 
 #[test]
-fn run_aliases_start_the_visualizer_and_reject_unknown_targets() {
-    let (_root, mut state) = empty_state("cmd-gol-run");
-    for command in [
-        ":run",
-        ":gol run",
-        ":run gol",
-        ":life run",
-        ":gol start",
-        ":run life",
-    ] {
-        state.visualizer.pending_run = false;
-        state.visualizer.pending_snapshot = false;
-        assert!(!handle_command_line(&mut state, command));
-        assert!(state.visualizer.pending_run, "{command}");
-        assert!(state.visualizer.pending_snapshot, "{command}");
-    }
-    state.visualizer.pending_run = false;
-    state.visualizer.pending_snapshot = false;
+fn changes_refreshes_and_focuses_git_review() {
+    let (_root, mut state) = empty_state("cmd-changes");
+    assert!(!state.change_review.refresh);
+    assert!(!handle_command_line(&mut state, ":changes"));
+    assert_eq!(state.focus, PaneId::Changes);
+    assert!(state.change_review.refresh);
+}
+
+#[test]
+fn unknown_commands_report_the_full_input() {
+    let (_root, mut state) = empty_state("cmd-unknown");
     assert!(!handle_command_line(&mut state, ":run unknown"));
-    assert!(!state.visualizer.pending_run);
-    assert!(!state.visualizer.pending_snapshot);
     assert_eq!(
         state.status.as_deref(),
         Some("Unknown command: run unknown")

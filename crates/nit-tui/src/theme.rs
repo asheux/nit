@@ -26,9 +26,8 @@ struct ThemeFile {
     success: Option<String>,
     error: Option<String>,
     accent: Option<String>,
+    accent_2: Option<String>,
     hl: Option<HighlightThemeFile>,
-    gol: Option<GolThemeFile>,
-    seed: Option<SeedThemeFile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,37 +63,6 @@ struct HighlightThemeFile {
     warning: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct GolThemeFile {
-    bg: Option<String>,
-    live_new: Option<String>,
-    live: Option<String>,
-    live_old: Option<String>,
-    trail_1: Option<String>,
-    trail_2: Option<String>,
-    trail_3: Option<String>,
-    bbox: Option<String>,
-    hud_dim: Option<String>,
-    hud_text: Option<String>,
-    hud_spark: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SeedThemeFile {
-    bg: Option<String>,
-    live: Option<String>,
-    live_dim: Option<String>,
-    halo_1: Option<String>,
-    halo_2: Option<String>,
-    grid: Option<String>,
-    bbox: Option<String>,
-    hud_text: Option<String>,
-    hud_dim: Option<String>,
-    accent: Option<String>,
-    accent_2: Option<String>,
-    tissue_palette: Option<Vec<String>>,
-}
-
 #[derive(Clone, Debug)]
 pub struct Theme {
     pub background: Color,
@@ -117,43 +85,11 @@ pub struct Theme {
     pub success: Color,
     pub error: Color,
     pub accent: Color,
+    pub accent_2: Color,
     pub hl: HighlightTheme,
-    pub gol: GolTheme,
-    pub seed: SeedTheme,
     pub diff_added: Color,
     pub diff_modified: Color,
     pub diff_deleted: Color,
-}
-
-#[derive(Clone, Debug)]
-pub struct GolTheme {
-    pub bg: Color,
-    pub live_new: Color,
-    pub live: Color,
-    pub live_old: Color,
-    pub trail_1: Color,
-    pub trail_2: Color,
-    pub trail_3: Color,
-    pub bbox: Color,
-    pub hud_dim: Color,
-    pub hud_text: Color,
-    pub hud_spark: Color,
-}
-
-#[derive(Clone, Debug)]
-pub struct SeedTheme {
-    pub bg: Color,
-    pub live: Color,
-    pub live_dim: Color,
-    pub halo_1: Color,
-    pub halo_2: Color,
-    pub grid: Color,
-    pub bbox: Color,
-    pub hud_text: Color,
-    pub hud_dim: Color,
-    pub accent: Color,
-    pub accent_2: Color,
-    pub tissue_palette: Vec<Color>,
 }
 
 #[derive(Clone, Debug)]
@@ -268,14 +204,9 @@ impl Theme {
         overlay(&mut theme.success, cfg.success.as_deref());
         overlay(&mut theme.error, cfg.error.as_deref());
         overlay(&mut theme.accent, cfg.accent.as_deref());
+        overlay(&mut theme.accent_2, cfg.accent_2.as_deref());
         if let Some(hl) = cfg.hl {
             apply_highlight_overlay(&mut theme.hl, &hl);
-        }
-        if let Some(gol) = cfg.gol {
-            apply_gol_overlay(&mut theme.gol, &gol);
-        }
-        if let Some(seed) = cfg.seed {
-            apply_seed_overlay(&mut theme.seed, &seed);
         }
         theme
     }
@@ -382,58 +313,14 @@ impl Default for Theme {
             success: Color::Rgb(158, 223, 168),
             error: Color::Rgb(255, 139, 132),
             accent: Color::Rgb(0, 239, 255),
+            accent_2: Color::Rgb(179, 136, 255),
             hl: HighlightTheme::default(),
-            gol: GolTheme::default(),
-            seed: SeedTheme::default(),
             diff_added: Color::Rgb(158, 223, 168),
             diff_modified: Color::Rgb(122, 219, 228),
             diff_deleted: Color::Rgb(255, 163, 155),
         };
         theme.set_editor_backgrounds(None);
         theme
-    }
-}
-
-impl Default for GolTheme {
-    fn default() -> Self {
-        GolTheme {
-            bg: Color::Rgb(7, 20, 32),
-            live_new: Color::Rgb(168, 255, 247),
-            live: Color::Rgb(0, 246, 255),
-            live_old: Color::Rgb(0, 179, 192),
-            trail_1: Color::Rgb(10, 74, 87),
-            trail_2: Color::Rgb(8, 56, 69),
-            trail_3: Color::Rgb(6, 39, 52),
-            bbox: Color::Rgb(26, 214, 214),
-            hud_dim: Color::Rgb(58, 169, 179),
-            hud_text: Color::Rgb(164, 236, 234),
-            hud_spark: Color::Rgb(255, 209, 102),
-        }
-    }
-}
-
-impl Default for SeedTheme {
-    fn default() -> Self {
-        SeedTheme {
-            bg: Color::Rgb(7, 20, 32),
-            live: Color::Rgb(0, 246, 255),
-            live_dim: Color::Rgb(0, 179, 192),
-            halo_1: Color::Rgb(6, 48, 64),
-            halo_2: Color::Rgb(8, 69, 90),
-            grid: Color::Rgb(11, 47, 61),
-            bbox: Color::Rgb(26, 214, 214),
-            hud_text: Color::Rgb(164, 236, 234),
-            hud_dim: Color::Rgb(58, 169, 179),
-            accent: Color::Rgb(255, 209, 102),
-            accent_2: Color::Rgb(179, 136, 255),
-            tissue_palette: vec![
-                Color::Rgb(0, 246, 255),
-                Color::Rgb(0, 215, 255),
-                Color::Rgb(0, 179, 192),
-                Color::Rgb(26, 214, 214),
-                Color::Rgb(42, 176, 255),
-            ],
-        }
     }
 }
 
@@ -507,40 +394,6 @@ fn apply_highlight_overlay(dst: &mut HighlightTheme, src: &HighlightThemeFile) {
     overlay(&mut dst.link, src.link.as_deref());
     overlay(&mut dst.error, src.error.as_deref());
     overlay(&mut dst.warning, src.warning.as_deref());
-}
-
-fn apply_gol_overlay(dst: &mut GolTheme, src: &GolThemeFile) {
-    overlay(&mut dst.bg, src.bg.as_deref());
-    overlay(&mut dst.live_new, src.live_new.as_deref());
-    overlay(&mut dst.live, src.live.as_deref());
-    overlay(&mut dst.live_old, src.live_old.as_deref());
-    overlay(&mut dst.trail_1, src.trail_1.as_deref());
-    overlay(&mut dst.trail_2, src.trail_2.as_deref());
-    overlay(&mut dst.trail_3, src.trail_3.as_deref());
-    overlay(&mut dst.bbox, src.bbox.as_deref());
-    overlay(&mut dst.hud_dim, src.hud_dim.as_deref());
-    overlay(&mut dst.hud_text, src.hud_text.as_deref());
-    overlay(&mut dst.hud_spark, src.hud_spark.as_deref());
-}
-
-fn apply_seed_overlay(dst: &mut SeedTheme, src: &SeedThemeFile) {
-    overlay(&mut dst.bg, src.bg.as_deref());
-    overlay(&mut dst.live, src.live.as_deref());
-    overlay(&mut dst.live_dim, src.live_dim.as_deref());
-    overlay(&mut dst.halo_1, src.halo_1.as_deref());
-    overlay(&mut dst.halo_2, src.halo_2.as_deref());
-    overlay(&mut dst.grid, src.grid.as_deref());
-    overlay(&mut dst.bbox, src.bbox.as_deref());
-    overlay(&mut dst.hud_text, src.hud_text.as_deref());
-    overlay(&mut dst.hud_dim, src.hud_dim.as_deref());
-    overlay(&mut dst.accent, src.accent.as_deref());
-    overlay(&mut dst.accent_2, src.accent_2.as_deref());
-    if let Some(raw) = src.tissue_palette.as_ref() {
-        let palette: Vec<Color> = raw.iter().filter_map(|s| parse_color(s)).collect();
-        if !palette.is_empty() {
-            dst.tissue_palette = palette;
-        }
-    }
 }
 
 // Accepts `#RRGGBB` and `RRGGBB`. Any other form (shorthand, alpha, named

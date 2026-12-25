@@ -3,7 +3,7 @@
 //! Adding a new language is **one edit here** plus three grammar-crate
 //! references: a Cargo.toml dep, an arm in
 //! `nit_syntax::grammars::tree_sitter_language`, and an arm in
-//! `nit_core::seed::encoders::lang::SeedLanguage::ts_language`. Every
+//! `nit_core::source::SourceLanguage::ts_language`. Every
 //! other gate (extension lists, file-watcher filter, swarm scope walk,
 //! markdown code-block alias resolver, label diagnostics) derives from
 //! the `LANGUAGES` table below.
@@ -103,7 +103,7 @@ pub struct LanguageInfo {
 ///
 /// `Awk` highlights through a second vendored grammar
 /// (`vendor/tree-sitter-awk`, from Beaglefoot/tree-sitter-awk, MIT, ABI 14),
-/// wired exactly like Wolfram but also scored by the seed encoders.
+/// wired exactly like Wolfram but available for source analysis.
 ///
 /// `Dotenv` reuses `tree-sitter-bash` (shell-style `KEY=value`); no
 /// dedicated dotenv crate is pulled in. Detection covers `.env`,
@@ -459,7 +459,7 @@ pub const LANGUAGES: &[LanguageInfo] = &[
 ];
 
 /// Markup / config / data extensions that the editor will track but
-/// that don't get a tree-sitter genome score. Kept here so the
+/// that skip structural source analysis. Kept here so the
 /// file-watcher's "broader than CODE_EXTENSIONS" set has one source.
 pub const MARKUP_AUXILIARY_EXTENSIONS: &[&str] = &["txt", "conf"];
 

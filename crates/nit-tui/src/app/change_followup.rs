@@ -3,16 +3,13 @@ use crate::{swarm::SwarmRuntime, widgets::change_review_view::interaction};
 use nit_core::{followups::Source, AgentConsoleTab, AppState, Mode, PaneId};
 
 pub(super) fn focused(state: &AppState) -> bool {
-    state.change_review_active()
-        && state.focus == PaneId::Visualizer
+    state.focus == PaneId::Changes
         && !state.terminal_popup.visible
         && state.command_line.is_none()
         && state.prompt.is_none()
         && state.search_prompt.is_none()
         && !state.fuzzy_search.open
         && !state.show_help
-        && !state.protocol_picker.open
-        && !state.rule_picker.open
         && state.definition_popup.is_none()
         && !state.agents.artifacts_popup_open
         && !state.agents.global_archive_open
@@ -160,8 +157,7 @@ mod tests {
             Buffer::empty("e", None),
             Buffer::empty("n", None),
         );
-        state.show_change_review = true;
-        state.focus = PaneId::Visualizer;
+        state.focus = PaneId::Changes;
         let r = &mut state.change_review;
         r.files.push(ChangedFile {
             path: "src/lib.rs".into(),

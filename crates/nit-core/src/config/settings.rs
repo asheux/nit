@@ -1,6 +1,5 @@
 use super::editor::EditorConfig;
 use super::genome::AgentGenomeConfig;
-use super::gol::GolConfig;
 use super::highlight::HighlightConfig;
 use super::power::PowerConfig;
 use super::swarm::SwarmConfig;
@@ -12,7 +11,6 @@ use super::swarm::SwarmConfig;
 pub struct Settings {
     pub highlight: HighlightConfig,
     pub editor: EditorConfig,
-    pub gol: GolConfig,
     #[serde(default)]
     pub genome: AgentGenomeConfig,
     #[serde(default)]
@@ -31,7 +29,6 @@ impl Default for Settings {
         Self {
             highlight: HighlightConfig::default(),
             editor: EditorConfig::default(),
-            gol: GolConfig::default(),
             genome: AgentGenomeConfig::default(),
             swarm: SwarmConfig::default(),
             power: PowerConfig::default(),

@@ -26,7 +26,6 @@
 /crates/nit/            @asheux
 /crates/nit-core/       @asheux
 /crates/nit-tui/        @asheux
-/crates/nit-gol/        @asheux
 /crates/nit-mcp/        @asheux
 /crates/nit-syntax/     @asheux
 /crates/nit-utils/      @asheux

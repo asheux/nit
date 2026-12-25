@@ -114,7 +114,7 @@ When the prompt identifies paths under `crates/<pkg>/`, a scoped Rust gate can r
 
 During a swarm, file conflicts, coordination warnings, source observations and background compiler diagnostics remain available for inspection. They cannot independently start another writing turn. The swarm scheduler controls repair tasks, including retries during verification.
 
-[Source review](QUALITY.md) shows functions, branches and substitutions worth checking. Nit no longer runs simulations, ranks work by tiers or initiates rewrites based on a score.
+[Source review](QUALITY.md) shows functions, branches and substitutions worth checking. These observations cannot trigger a rewrite.
 
 ## Find the evidence
 

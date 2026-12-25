@@ -31,7 +31,7 @@ const LEAK_TOKENS: &[&str] = &[
     "Cargo.toml",
     "nit-tui",
     "nit-core",
-    "nit-gol",
+    "nit-verify",
 ];
 
 fn fresh_dir(label: &str) -> PathBuf {
@@ -259,7 +259,7 @@ fn no_nit_literals_in_dotfiles_workspace() {
             .split_once("Operator request:")
             .map(|(_, tail)| tail)
             .unwrap_or(&prompt);
-        for tok in ["crates/nit-", "nit-tui", "nit-core", "nit-gol"] {
+        for tok in ["crates/nit-", "nit-tui", "nit-core", "nit-verify"] {
             assert!(
                 !after_role_contract.contains(tok),
                 "leak `{tok}` after role contract for role={role}:\n{after_role_contract}",

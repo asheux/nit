@@ -187,10 +187,10 @@ fn scroll_main_layout_panes(
 ) -> bool {
     let layout = layout::split_for_state(screen, state);
     let point = (mouse.column, mouse.row).into();
-    if state.change_review_active() && layout.visualizer.contains(point) {
+    if layout.changes.contains(point) {
         crate::widgets::change_review_view::mouse_scroll(
             &mut state.change_review,
-            layout.visualizer,
+            layout.changes,
             point,
             delta,
         );
@@ -289,9 +289,6 @@ fn handle_scroll_event(
 ) -> bool {
     let delta = scroll_delta(&mouse);
     if state.command_line.is_some() || state.prompt.is_some() {
-        return true;
-    }
-    if state.rule_picker.open || state.protocol_picker.open {
         return true;
     }
     if state.fuzzy_search.open {
@@ -762,9 +759,6 @@ pub(super) fn handle_mouse_down_with_swarm(
     if state.command_line.is_some() || state.prompt.is_some() {
         return true;
     }
-    if state.rule_picker.open || state.protocol_picker.open {
-        return true;
-    }
     // Modal terminal popup: a click on its grid starts a text selection; any
     // other click while it's open is absorbed so it can't reach the layout
     // behind (the runner handles the outside-click close before dispatching).
@@ -963,8 +957,7 @@ pub(super) fn handle_mouse_down_with_swarm(
     // chat console and the inline T6 PTY pane via Action::Toggle
     // TerminalPane. The Ctrl+Shift+T popup stays its own keybinding
     // and is NOT triggered here — see `popup_keys.rs`. No-op when the
-    // click already matches the active surface. Mirrors the visualizer
-    // / gate-monitor title-button pattern.
+    // click already matches the active surface.
     if !state.station_chat_center() && mouse.row == layout.notes.y && layout.notes.contains(point) {
         let col_in_rect = mouse.column.saturating_sub(layout.notes.x);
         if let Some(tab) = agent_console_view::chat_tab_at_column(col_in_rect) {
@@ -1145,16 +1138,16 @@ pub(super) fn handle_mouse_down_with_swarm(
     {
         let layout = layout::split_for_state(screen, state);
         let point = (mouse.column, mouse.row).into();
-        if state.change_review_active() && layout.visualizer.contains(point) {
-            state.focus = PaneId::Visualizer;
+        if layout.changes.contains(point) {
+            state.focus = PaneId::Changes;
             state.mode = Mode::Normal;
             use crate::widgets::change_review_view::interaction;
-            if interaction::follow_hit(&state.change_review, layout.visualizer, point) {
+            if interaction::follow_hit(&state.change_review, layout.changes, point) {
                 change_followup::draft(state, swarm, None);
                 return true;
             }
             if let Some((line, col)) =
-                interaction::position(&state.change_review, layout.visualizer, point, false)
+                interaction::position(&state.change_review, layout.changes, point, false)
             {
                 state.ui_selection = Some(UiSelection {
                     pane: UiSelectionPane::ChangesPatch,
@@ -1175,21 +1168,10 @@ pub(super) fn handle_mouse_down_with_swarm(
             input_state.mouse_select_anchor = None;
             crate::widgets::change_review_view::mouse_select(
                 &mut state.change_review,
-                layout.visualizer,
+                layout.changes,
                 point,
             );
             return true;
-        }
-        if !state.change_review_active()
-            && mouse.row == layout.visualizer.y
-            && layout.visualizer.contains(point)
-        {
-            let col_in_rect = mouse.column.saturating_sub(layout.visualizer.x);
-            if let Some(action) = visualizer_view::title_button_hit(col_in_rect) {
-                state.focus = PaneId::Visualizer;
-                apply_action(state, action);
-                return true;
-            }
         }
         if gate_monitor_view::verification::click(state, layout.gate, point)
             || gate_monitor_view::skills::click(state, layout.gate, point)
@@ -1594,7 +1576,7 @@ pub(super) fn handle_mouse_drag_with_swarm(
                 }
                 UiSelectionPane::ChangesPatch => {
                     use crate::widgets::change_review_view::interaction;
-                    let area = layout::split(screen).visualizer;
+                    let area = layout::split(screen).changes;
                     let patch = interaction::patch_area(&state.change_review, area);
                     if mouse.row < patch.y || mouse.row >= patch.bottom() {
                         crate::widgets::change_review_view::scroll_patch(

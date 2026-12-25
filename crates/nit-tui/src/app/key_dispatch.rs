@@ -78,12 +78,7 @@ pub(super) fn handle_editor_buffer_shortcuts(
     syntax: &mut SyntaxRuntime,
     clipboard: &mut Option<Clipboard>,
 ) -> bool {
-    if state.command_line.is_some()
-        || state.prompt.is_some()
-        || state.rule_picker.open
-        || state.protocol_picker.open
-        || state.show_help
-    {
+    if state.command_line.is_some() || state.prompt.is_some() || state.show_help {
         return false;
     }
     if !pane_accepts_text_input(state, state.focus) {
@@ -472,11 +467,7 @@ pub(super) fn handle_paste_event(
         return true;
     }
 
-    if state.prompt.is_some()
-        || state.rule_picker.open
-        || state.protocol_picker.open
-        || state.show_help
-    {
+    if state.prompt.is_some() || state.show_help {
         return false;
     }
 
@@ -570,7 +561,6 @@ pub(super) fn map_key_to_action(
     state: &AppState,
     input: &mut InputState,
 ) -> Option<Action> {
-    input.expire_visualizer_jump();
     // Prompt confirm takes precedence
     if let Some(Prompt::ConfirmQuit) = state.prompt {
         return match key.code {
@@ -649,26 +639,6 @@ pub(super) fn map_key_to_action(
 
     if is_job_pause_key(&key) {
         return Some(Action::ToggleJobPause);
-    }
-
-    if !state.change_review_active() && is_petri_show_key(&key, state) {
-        return Some(Action::PetriShow);
-    }
-
-    if !state.change_review_active() && is_global_run_key(&key) {
-        return Some(Action::VisualizerRun);
-    }
-
-    if !state.change_review_active() {
-        if let Some(action) = visualizer_ctrl_action(&key, state) {
-            return Some(action);
-        }
-
-        if state.focus == PaneId::Visualizer {
-            if let Some(action) = visualizer_inspector_action(&key, state, input) {
-                return Some(action);
-            }
-        }
     }
 
     if let Some(dir) = ctrl_nav_dir(&key) {
@@ -859,26 +829,6 @@ pub(super) fn map_key_to_action(
         {
             Some(Action::ToggleSyntax)
         }
-        KeyEvent {
-            code: KeyCode::Char('g'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        } if !state.change_review_active() => Some(Action::VisualizerToggleSearch),
-        KeyEvent {
-            code: KeyCode::Char('y'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Char('\u{19}'),
-            modifiers: KeyModifiers::NONE,
-            ..
-        } if !state.change_review_active() => Some(Action::VisualizerToggleSeedSource),
-        KeyEvent {
-            code: KeyCode::Char('n'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        } if !state.change_review_active() => Some(Action::VisualizerSnapshot),
         KeyEvent {
             code: KeyCode::Char('b') | KeyCode::Char('B'),
             modifiers: KeyModifiers::CONTROL,

@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use nit_core::{AppState, PaneId};
+use nit_core::PaneId;
 
 use super::input_state::FocusDir;
 
@@ -22,17 +22,6 @@ pub(super) fn map_focus_hotkey(key: &KeyEvent) -> Option<PaneId> {
         } if modifiers.contains(KeyModifiers::CONTROL) => Some(PaneId::Notes),
         _ => None,
     }
-}
-
-pub(super) fn is_global_run_key(key: &KeyEvent) -> bool {
-    matches!(
-        key,
-        KeyEvent {
-            code: KeyCode::Enter | KeyCode::Char('\n') | KeyCode::Char('\r'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::CONTROL)
-    )
 }
 
 pub(crate) fn is_global_quit_key(key: &KeyEvent) -> bool {
@@ -76,25 +65,6 @@ pub(super) fn is_help_toggle_key(key: &KeyEvent) -> bool {
             ..
         } if modifiers.is_empty() || *modifiers == KeyModifiers::SHIFT
     )
-}
-
-pub(super) fn is_petri_show_key(key: &KeyEvent, state: &AppState) -> bool {
-    if !state.visualizer.petri_hidden || !state.visualizer.running {
-        return false;
-    }
-    match key {
-        KeyEvent {
-            code: KeyCode::Char('^') | KeyCode::Char('6'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::CONTROL) => true,
-        KeyEvent {
-            code: KeyCode::Char('\u{1e}'),
-            modifiers,
-            ..
-        } if modifiers.is_empty() || modifiers.contains(KeyModifiers::CONTROL) => true,
-        _ => false,
-    }
 }
 
 pub(super) fn is_job_pause_key(key: &KeyEvent) -> bool {

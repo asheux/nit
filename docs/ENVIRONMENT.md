@@ -30,6 +30,8 @@ For a PowerShell session, use `$env:NIT_TUI_FPS = "30"` before launching nit. Re
 
 When a Codex MCP timeout fires, nit restarts the shared MCP server. **All turns in flight on that server fail**, including turns that were still making progress.
 
+nit supplies `NIT_MCP_AGENT_ID` and the connection address (`NIT_MCP_BACKCHANNEL_SOCKET` or `NIT_MCP_BACKCHANNEL_PORT`) to its MCP subprocesses automatically.
+
 ## Tune planning and verification
 
 | Variable | Default | Effect |
@@ -53,15 +55,3 @@ The default byte limits are **INTEGRATE** 480,000, **JUDGE** 320,000, **RESEARCH
 | `NIT_MULTIWAY_GATES` | Detect checks for each worktree | Set the checks each candidate must pass, separated by semicolons. An explicitly empty value disables command checks. |
 
 For example, `NIT_MULTIWAY_GATES="uv run pytest -q"` runs that command inside each candidate worktree. Commands are executed directly, so shell pipes and redirection require a separate script. See [Multiway search](MULTIWAY.md).
-
-## Run and record simulations
-
-| Variable | Default | Effect |
-|---|---|---|
-| `NIT_SNAPSHOT_QUEUE` | 64 | Number of snapshots the writer can queue. |
-| `NIT_SNAPSHOT_CYCLE` | Unset | Set to `1` to save a snapshot when the simulation detects a repeating cycle. |
-| `NIT_SNAPSHOT_DEBUG` | Unset | Set to `1` for diagnostic snapshot output. |
-| `NIT_GOL_STACK_MB` | 256 MiB | Game of Life worker thread stack size, with a minimum of 32 MiB. |
-| `NIT_GOL_IO_STACK_MB` | Uses `NIT_GOL_STACK_MB`, otherwise 256 MiB | Override the I/O thread stack for the snapshot stress utility. |
-
-nit supplies `NIT_MCP_AGENT_ID` and the connection address (`NIT_MCP_BACKCHANNEL_SOCKET` or `NIT_MCP_BACKCHANNEL_PORT`) to its MCP subprocesses automatically.

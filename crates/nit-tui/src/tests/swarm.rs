@@ -6977,7 +6977,7 @@ fn structural_split_gaps_accepts_thin_shell_with_substantive_siblings() {
     // Source: shrunk to 5-line thin re-export shell.
     std::fs::write(
         workspace.join("state.rs"),
-        "pub use crate::state::agents::*;\npub use crate::state::visualizer::*;\n",
+        "pub use crate::state::agents::*;\npub use crate::state::changes::*;\n",
     )
     .unwrap();
     // New sibling: 30 lines of real content (above MIN_NON_STUB_LINES).

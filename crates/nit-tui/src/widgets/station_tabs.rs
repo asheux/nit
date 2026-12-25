@@ -37,13 +37,7 @@ pub(crate) fn tab_at(area: Rect, point: Position) -> Option<StationCenterTab> {
         .map(|(tab, _, _)| tab)
 }
 
-pub(crate) fn render(
-    frame: &mut Frame,
-    area: Rect,
-    active: StationCenterTab,
-    switch_shortcut: bool,
-    theme: &Theme,
-) {
+pub(crate) fn render(frame: &mut Frame, area: Rect, active: StationCenterTab, theme: &Theme) {
     if area.is_empty() {
         return;
     }
@@ -67,7 +61,7 @@ pub(crate) fn render(
         right = r.right();
     }
     let hint = "F6 switch";
-    if switch_shortcut && area.right().saturating_sub(right) >= hint.len() as u16 + 2 {
+    if area.right().saturating_sub(right) >= hint.len() as u16 + 2 {
         frame.render_widget(
             Paragraph::new(hint).style(Style::default().fg(theme.muted)),
             Rect::new(
@@ -91,7 +85,7 @@ mod tests {
         for width in [3, 11, 20, 32, 33, 62] {
             let area = Rect::new(1, 1, width, 1);
             let mut t = Terminal::new(TestBackend::new(width + 2, 3)).unwrap();
-            t.draw(|f| render(f, area, StationCenterTab::Chat, true, &theme))
+            t.draw(|f| render(f, area, StationCenterTab::Chat, &theme))
                 .unwrap();
             let buffer = t.backend().buffer();
             let spans = tabs(area).collect::<Vec<_>>();

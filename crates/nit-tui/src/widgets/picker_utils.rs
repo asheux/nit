@@ -1,22 +1,4 @@
-//! Layout and text helpers shared by the popup picker widgets.
-
-use ratatui::layout::Rect;
-
-const ELLIPSIS: &str = "...";
-
-// Char-safe so Unicode rule names (byte count ≠ char count) never slice mid-codepoint.
-pub(crate) fn truncate_text(text: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if text.chars().count() > max && max > ELLIPSIS.len() {
-        let mut out: String = text.chars().take(max - ELLIPSIS.len()).collect();
-        out.push_str(ELLIPSIS);
-        out
-    } else {
-        text.chars().take(max).collect()
-    }
-}
+//! Text wrapping for the verification and skills panels.
 
 // Words longer than `width` are hard-broken on char boundaries so no row
 // overflows. Empty input still yields one empty line for anchor rendering.
@@ -60,15 +42,4 @@ pub(crate) fn wrap_text(text: &str, width: usize) -> Vec<String> {
         lines.push(current);
     }
     lines
-}
-
-pub(crate) fn centered_rect_px(screen: Rect, width: u16, height: u16) -> Rect {
-    let w = width.min(screen.width);
-    let h = height.min(screen.height);
-    Rect {
-        x: screen.x + screen.width.saturating_sub(w) / 2,
-        y: screen.y + screen.height.saturating_sub(h) / 2,
-        width: w,
-        height: h,
-    }
 }

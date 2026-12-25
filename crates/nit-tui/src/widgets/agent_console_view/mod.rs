@@ -51,8 +51,7 @@ const USER_PROMPT_BG_BACKGROUND_PCT: u8 = 80;
 /// disagree on the label widths.
 pub(crate) const CHAT_TAB_AGENT_LABEL: &str = " AGENT CHAT ";
 pub(crate) const CHAT_TAB_TERMINAL_LABEL: &str = " TERMINAL ";
-/// Single-space gap between the two pill buttons (matches the
-/// visualizer pane's title-button spacing).
+/// Single-space gap between the two pill buttons.
 const CHAT_TAB_SEP_WIDTH: u16 = 1;
 
 /// Which tab a click on the chat-pane title row maps to.
@@ -68,8 +67,6 @@ pub enum ChatPaneTab {
 /// non-tab columns. `col_in_rect` is the column relative to the
 /// chat pane rect's left edge (i.e. `mouse.column - layout.notes.x`).
 ///
-/// Mirrors `visualizer_view::title_button_hit`'s "subtract 1 for the
-/// border corner, then walk fixed-width labels left-to-right" pattern.
 /// `col_in_rect == 0` is the border corner — never a tab hit.
 pub fn chat_tab_at_column(col_in_rect: u16) -> Option<ChatPaneTab> {
     if col_in_rect == 0 {
@@ -96,7 +93,7 @@ pub fn chat_tab_at_column(col_in_rect: u16) -> Option<ChatPaneTab> {
 /// math used by `chat_tab_at_column` always matches what the operator
 /// sees on screen.
 ///
-/// Buttons are styled to match the visualizer pane: the active tab is
+/// The active tab is
 /// a solid pill (`bg = title_color`, `fg = background`, BOLD), the
 /// inactive tab keeps the same outline but uses muted text
 /// so it reads as a clickable button while staying secondary. `focused`
@@ -435,8 +432,7 @@ pub fn render(
     } else {
         Style::default().fg(theme.border)
     };
-    // Two-tab title bar — mirrors the visualizer pane's ROSTER /
-    // MISSIONS / DAG / … tab styling. AGENT CHAT is the active tab on
+    // AGENT CHAT is the active tab on
     // this surface because the chat console is only rendered when the
     // inline terminal pane is inactive (`draw.rs` swaps to a TERMINAL-
     // active title when `terminal_pane_active`). Both labels are
@@ -855,7 +851,7 @@ pub fn render(
                 label,
                 Style::default()
                     .fg(theme.background)
-                    .bg(theme.seed.accent_2)
+                    .bg(theme.accent_2)
                     .add_modifier(Modifier::BOLD),
             ));
         }

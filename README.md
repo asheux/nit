@@ -71,8 +71,5 @@ Run `nit --version` to identify your installed build and `nit update` to upgrade
 | Read unfamiliar code or review an agent’s edits | `nit .` or `nit path/to/file` |
 | Try editing without a live model | `nit --agents local .` |
 | Give Codex a read-only review | `nit --agents codex --codex-sandbox read-only .` |
-| Examine how source text behaves in a cellular automaton | `nit gol path/to/file`, or `:gol` from the editor |
-
-**About the standalone visualizer.** The Game of Life lab encodes source text as a grid and observes how the pattern evolves under a chosen rule. A survival time describes that simulation. To establish whether a change fixes a bug, use a reproducing test, a diff review and checks against the intended behavior. [Interpret the lab measurements](docs/SEEDS.md)
 
 Press F1 in the editor for controls. The guides cover daily workflows, what agents can access, and how to interpret results. [Browse the documentation](docs/README.md) · [Tour the editor](https://nit.tools/#features) · [MIT license](LICENSE)

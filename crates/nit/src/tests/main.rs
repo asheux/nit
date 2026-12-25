@@ -380,53 +380,43 @@ fn station_launch_shows_chat_for_directories_and_editor_for_files() {
 
     let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let file = directory.join("Cargo.toml");
-    for (target, tree_open) in [(Some(&file), false), (Some(&directory), true), (None, true)] {
-        for review in [true, false] {
-            let mut state = AppState::new(
-                directory.clone(),
-                Buffer::empty("editor", None),
-                Buffer::empty("notes", None),
-            );
-            crate::bootstrap::configure_app_state(
-                &mut state,
-                Some(AgentsArg::Local),
-                target.map(PathBuf::as_path),
-                review,
-            );
-            assert_eq!(
-                state.gate_monitor_sub_view,
-                GateMonitorSubView::Verification
-            );
-            assert_eq!(state.show_change_review, review);
-            let expects_chat = review && tree_open;
-            assert_eq!(
-                state.focus,
-                if expects_chat {
-                    PaneId::Notes
-                } else {
-                    PaneId::Editor
-                }
-            );
-            assert_eq!(state.file_tree.open, review || tree_open);
-            assert_eq!(state.station_chat_center(), review);
-            if review {
-                assert_eq!(
-                    state.station_center_tab(),
-                    if expects_chat {
-                        nit_core::StationCenterTab::Chat
-                    } else {
-                        nit_core::StationCenterTab::Editor
-                    }
-                );
-            }
-            assert_eq!(state.selected_skill, 0);
-            assert!(!state.skill_reader_open);
-        }
+    for (target, tab, focus) in [
+        (
+            Some(&file),
+            nit_core::StationCenterTab::Editor,
+            PaneId::Editor,
+        ),
+        (
+            Some(&directory),
+            nit_core::StationCenterTab::Chat,
+            PaneId::Notes,
+        ),
+        (None, nit_core::StationCenterTab::Chat, PaneId::Notes),
+    ] {
+        let mut state = AppState::new(
+            directory.clone(),
+            Buffer::empty("editor", None),
+            Buffer::empty("notes", None),
+        );
+        crate::bootstrap::configure_app_state(
+            &mut state,
+            Some(AgentsArg::Local),
+            target.map(PathBuf::as_path),
+        );
+        assert_eq!(
+            state.gate_monitor_sub_view,
+            GateMonitorSubView::Verification
+        );
+        assert_eq!(state.focus, focus);
+        assert!(state.file_tree.open);
+        assert_eq!(state.center_tab, Some(tab));
+        assert_eq!(state.selected_skill, 0);
+        assert!(!state.skill_reader_open);
     }
 }
 
 #[test]
-fn switching_between_changes_and_gol_preserves_selected_quality_tab() {
+fn focusing_changes_preserves_selected_quality_tab() {
     use nit_core::{apply_action, Action, AppState, Buffer, GateMonitorSubView, PaneId};
 
     let mut state = AppState::new(
@@ -438,16 +428,13 @@ fn switching_between_changes_and_gol_preserves_selected_quality_tab() {
         &mut state,
         Action::GateMonitorSetSubView(GateMonitorSubView::FileScores),
     );
-    for (command, review) in [("gol", false), ("changes", true)] {
-        apply_action(&mut state, Action::CommandPromptOpen);
-        for ch in command.chars() {
-            apply_action(&mut state, Action::CommandPromptInput(ch));
-        }
-        apply_action(&mut state, Action::CommandPromptExecute);
-        assert_eq!(state.show_change_review, review);
-        assert_eq!(state.gate_monitor_sub_view, GateMonitorSubView::FileScores);
-        assert_eq!(state.focus, PaneId::Visualizer);
+    apply_action(&mut state, Action::CommandPromptOpen);
+    for ch in "changes".chars() {
+        apply_action(&mut state, Action::CommandPromptInput(ch));
     }
+    apply_action(&mut state, Action::CommandPromptExecute);
+    assert_eq!(state.gate_monitor_sub_view, GateMonitorSubView::FileScores);
+    assert_eq!(state.focus, PaneId::Changes);
 }
 
 #[test]
@@ -459,12 +446,7 @@ fn station_expands_codex_once_and_respects_user_choice_during_model_refresh() {
         Buffer::empty("editor", None),
         Buffer::empty("notes", None),
     );
-    crate::bootstrap::configure_app_state(
-        &mut state,
-        Some(AgentsArg::Codex),
-        Some(root.path()),
-        true,
-    );
+    crate::bootstrap::configure_app_state(&mut state, Some(AgentsArg::Codex), Some(root.path()));
     assert_eq!(
         state.agents.roster_selected_backend,
         Some(AgentLaneKind::Codex)
@@ -501,12 +483,7 @@ fn station_expands_codex_once_and_respects_user_choice_during_model_refresh() {
         .agents
         .roster_expanded_backend_kinds
         .contains(&AgentLaneKind::Codex));
-    crate::bootstrap::configure_app_state(
-        &mut state,
-        Some(AgentsArg::Local),
-        Some(root.path()),
-        true,
-    );
+    crate::bootstrap::configure_app_state(&mut state, Some(AgentsArg::Local), Some(root.path()));
     assert!(state.agents.roster_expanded_backend_kinds.is_empty());
     assert_ne!(
         state.agents.roster_selected_backend,
@@ -515,22 +492,12 @@ fn station_expands_codex_once_and_respects_user_choice_during_model_refresh() {
 }
 
 #[test]
-fn former_tournament_name_is_a_normal_workspace_path() {
-    let args = Cli::try_parse_from(["nit", "games"]).unwrap();
-    assert!(args.command.is_none());
-    assert_eq!(args.path.as_deref(), Some(std::path::Path::new("games")));
-    assert!(Cli::try_parse_from(["nit", "games", "run"]).is_err());
-    assert!(Cli::try_parse_from(["nit", "--lab=games"]).is_err());
-}
-
-#[test]
-fn source_visualizer_stays_available_by_command_and_legacy_flag() {
-    let args = Cli::try_parse_from(["nit", "gol", "src"]).unwrap();
-    assert!(
-        matches!(args.command, Some(Command::Gol { path: Some(path) }) if path == std::path::Path::new("src"))
-    );
-    let argv = crate::cli::normalize_lab_args(["nit", "--lab", "gol", "src"].map(String::from));
-    let args = Cli::try_parse_from(argv).unwrap();
-    assert_eq!(args.lab.as_deref(), Some("gol"));
-    assert_eq!(args.path, Some(PathBuf::from("src")));
+fn retired_commands_are_ordinary_workspace_paths() {
+    for name in ["gol", "games"] {
+        let args = Cli::try_parse_from(["nit", name]).unwrap();
+        assert!(args.command.is_none());
+        assert_eq!(args.path, Some(PathBuf::from(name)));
+        assert!(Cli::try_parse_from(["nit", name, "src"]).is_err());
+        assert!(Cli::try_parse_from(["nit", "--lab", name]).is_err());
+    }
 }
