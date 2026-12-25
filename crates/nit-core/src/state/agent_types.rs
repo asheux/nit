@@ -469,6 +469,8 @@ pub struct AgentConsoleRowsCache {
     /// be inserted before render.
     pub breather_slots: Vec<(usize, usize)>,
     pub expanded_updates: Option<usize>,
+    /// Only changing disclosure should hold the reader in place on reflow.
+    pub hold_scroll_on_refresh: bool,
     visible_buttons: Vec<ConsoleButton>,
 }
 

@@ -2098,6 +2098,73 @@ fn chat_reply(text: &str) -> AgentMessage {
 }
 
 #[test]
+fn live_reply_before_primary_completion_follows_only_at_the_bottom() {
+    use ratatui::{backend::TestBackend, Terminal};
+    for scroll_back in [false, true] {
+        let mut state = test_state();
+        state.center_tab = Some(nit_core::StationCenterTab::Chat);
+        let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
+        let mut draw = |state: &mut AppState| {
+            terminal
+                .draw(|frame| {
+                    super::render(
+                        frame,
+                        frame.size(),
+                        state,
+                        &SwarmRuntime::default(),
+                        &Theme::default(),
+                    );
+                })
+                .unwrap();
+        };
+        state.agents.console_scroll = nit_core::CONSOLE_SCROLL_BOTTOM;
+        state
+            .agents
+            .messages
+            .push(chat_reply(&"previous line\n".repeat(30)));
+        draw(&mut state);
+        let initial = state.agents.console_max_scroll;
+        assert!(initial > 4);
+        if scroll_back {
+            state.agents.console_scroll = initial - 4;
+        }
+        // A live Claude receipt changes in place and invalidates the cache.
+        state
+            .agents
+            .messages
+            .push(chat_reply("Follow-up\nsecond line\nthird line"));
+        state.agents.console_rows_cache.key = None;
+        draw(&mut state);
+        assert!(state.agents.console_max_scroll > initial);
+        assert_eq!(
+            state.agents.console_scroll,
+            if scroll_back {
+                initial - 4
+            } else {
+                state.agents.console_max_scroll
+            }
+        );
+        AgentBusEvent::TurnCompleted {
+            agent_id: "codex".into(),
+            mission_id: None,
+            thread_id: None,
+            token_count: None,
+            message: "Final primary reply".into(),
+        }
+        .apply(&mut state);
+        draw(&mut state);
+        assert_eq!(
+            state.agents.console_scroll,
+            if scroll_back {
+                initial - 4
+            } else {
+                state.agents.console_max_scroll
+            }
+        );
+    }
+}
+
+#[test]
 fn central_chat_shows_the_answer_and_keeps_display_and_selection_in_sync() {
     let mut state = test_state();
     state.center_tab = Some(nit_core::StationCenterTab::Chat);

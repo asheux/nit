@@ -560,9 +560,9 @@ pub fn render(
     let pulse_on = pulse_on(state);
     let thread_width = layout.thread_area.width.max(1) as usize;
     // Continue following the tail across reflow, live follow-ups and status
-    // changes. Explicitly expanding work invalidates the key to stay put.
+    // changes. A stale cache alone says nothing about scroll intent.
     let following = state.station_chat_center()
-        && state.agents.console_rows_cache.key.is_some()
+        && !state.agents.console_rows_cache.hold_scroll_on_refresh
         && state.agents.console_scroll == state.agents.console_max_scroll;
     refresh_thread_rows_cache(state, Some(swarm), thread_width);
     let thread_height = layout.thread_area.height.max(1) as usize;
@@ -1143,6 +1143,7 @@ pub(crate) fn toggle_updates(state: &mut AppState, first: usize) {
     let cache = &mut state.agents.console_rows_cache;
     cache.expanded_updates = (cache.expanded_updates != Some(first)).then_some(first);
     cache.key = None;
+    cache.hold_scroll_on_refresh = true;
     cache.clear_buttons();
     state.ui_selection = None;
 }

@@ -9,7 +9,7 @@ fn failed(msg: &AgentMessage) -> Option<&'static str> {
         Some(TurnOutcome::Failed) => {
             Some(nit_core::agent_bus::provider_failure(&msg.text).unwrap_or("Failed"))
         }
-        Some(TurnOutcome::Aborted) => Some("Aborted"),
+        Some(TurnOutcome::Aborted) => Some("Aborted locally · stop requested"),
         _ => None,
     }
 }

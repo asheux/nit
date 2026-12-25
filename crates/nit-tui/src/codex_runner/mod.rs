@@ -822,6 +822,48 @@ struct InFlightMcpTurn {
     last_token_count: Option<AgentTokenCount>,
 }
 
+/// Multiplexed calls share a server. Ask it to stop each targeted RPC
+/// before retiring the local request. MCP cancellation is best effort and
+/// servers need not reply, so late results are ignored by request ID.
+fn cancel_mcp_turns(
+    mut server: Option<&mut McpServer>,
+    active: &mut HashMap<u64, InFlightMcpTurn>,
+    by_agent: &mut HashMap<String, u64>,
+    events: &Sender<AgentBusEvent>,
+    target: Option<&str>,
+) {
+    active.retain(|id, turn| {
+        if target.is_some_and(|agent| agent != turn.agent_id) {
+            return true;
+        }
+        let sent = server.as_mut().is_some_and(|server| {
+            server.rpc_notify(
+                "notifications/cancelled",
+                serde_json::json!({"requestId": id, "reason": nit_core::OPERATOR_CANCEL_TURN_MESSAGE}),
+            ).is_ok()
+        });
+        if !sent {
+            // Keep tracking the turn. Its slot must not be reused as if
+            // the request had been cancelled on a healthy connection.
+            let _ = events.send(AgentBusEvent::TurnStage {
+                agent_id: turn.agent_id.clone(),
+                mission_id: turn.mission_id.clone(),
+                stage: "Could not send stop request to MCP".into(),
+            });
+            return true;
+        }
+        by_agent.remove(&turn.agent_id);
+        let _ = events.send(AgentBusEvent::TurnFailed {
+            agent_id: turn.agent_id.clone(),
+            mission_id: turn.mission_id.take(),
+            thread_id: turn.resume_thread_id.take(),
+            token_count: turn.last_token_count.take(),
+            message: nit_core::OPERATOR_CANCEL_TURN_MESSAGE.into(),
+        });
+        false
+    });
+}
+
 fn fail_queued_mcp_turns(
     queue: &mut VecDeque<CodexCommand>,
     event_tx: &Sender<AgentBusEvent>,
@@ -912,40 +954,24 @@ fn runner_loop_mcp(
                     queue.clear();
                 }
                 CodexCommand::CancelTurn { agent_id } => {
-                    // MCP turns multiplex through the shared mcp-server process;
-                    // cancellation is per-RPC by request id. Find every in-flight
-                    // turn for this agent, fail it, free its slot.
-                    let ids_to_cancel: Vec<u64> = in_flight
-                        .iter()
-                        .filter(|(_, t)| t.agent_id == agent_id)
-                        .map(|(id, _)| *id)
-                        .collect();
-                    for id in ids_to_cancel {
-                        if let Some(turn) = in_flight.remove(&id) {
-                            in_flight_by_agent.remove(&turn.agent_id);
-                            let _ = event_tx.send(AgentBusEvent::TurnFailed {
-                                agent_id: turn.agent_id,
-                                mission_id: turn.mission_id,
-                                thread_id: turn.resume_thread_id,
-                                token_count: turn.last_token_count,
-                                message: nit_core::OPERATOR_CANCEL_TURN_MESSAGE.into(),
-                            });
-                        }
-                    }
+                    cancel_mcp_turns(
+                        server.as_mut(),
+                        &mut in_flight,
+                        &mut in_flight_by_agent,
+                        &event_tx,
+                        Some(&agent_id),
+                    );
                     cancel_queued_turns(&mut queue, &event_tx, Some(&agent_id));
                 }
                 CodexCommand::CancelAll => {
+                    cancel_mcp_turns(
+                        server.as_mut(),
+                        &mut in_flight,
+                        &mut in_flight_by_agent,
+                        &event_tx,
+                        None,
+                    );
                     cancel_queued_turns(&mut queue, &event_tx, None);
-                    for (_id, turn) in in_flight.drain() {
-                        let _ = event_tx.send(AgentBusEvent::TurnFailed {
-                            agent_id: turn.agent_id,
-                            mission_id: turn.mission_id,
-                            thread_id: turn.resume_thread_id,
-                            token_count: turn.last_token_count,
-                            message: nit_core::OPERATOR_CANCEL_TURN_MESSAGE.into(),
-                        });
-                    }
-                    in_flight_by_agent.clear();
                 }
             },
             Err(mpsc::RecvTimeoutError::Timeout) => {}
