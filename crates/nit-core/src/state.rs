@@ -292,7 +292,7 @@ pub struct AppState {
     /// the file-per-report disk tier under `.nit/genome/v1/<shard>/`. Read by
     /// the agent ops UI, dispatch landscape builder, and source review.
     #[serde(skip)]
-    pub genome_reports: crate::genome_report_cache::GenomeReportMap,
+    pub genome_reports: crate::GenomeReportMap,
     /// Last source analysis summary for the current session.
     #[serde(skip)]
     pub last_genome_diff: Option<String>,

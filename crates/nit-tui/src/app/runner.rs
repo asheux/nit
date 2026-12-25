@@ -225,11 +225,8 @@ pub(super) fn run_loop(
     // triggers the walk via the EVALUATE button in the gate monitor's
     // FILESCORES sub-view (`Action::WorkspaceScanStart`).
     workspace_scan.load_cache(state);
-    // Dry walk: count code files + stale reports so the EVAL button can
-    // show "stale/total" before the operator clicks. This walk is cheap
-    // (filesystem traversal + mtime lookups, no tree-sitter or GoL) — the
-    // CPU cost we were avoiding lives in the per-file genome eval, not in
-    // the walk itself.
+    // Count code files and stale reports using mtimes so the EVAL button
+    // can show "stale/total" without parsing the workspace on launch.
     let (stale, total) = crate::workspace_scan::WorkspaceScanRuntime::count_workspace(state);
     state.agents.workspace_scan_stale_files = stale;
     state.agents.workspace_scan_total_files = total;

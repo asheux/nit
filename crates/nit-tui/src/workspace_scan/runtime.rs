@@ -90,16 +90,7 @@ impl WorkspaceScanRuntime {
 
         nit_core::agent_bus::gc_genome_cache(&workspace_root);
 
-        // Old cache entries may carry a fresh timestamp but no source review.
-        // Leave them on disk until a new review replaces them.
-        state
-            .genome_reports
-            .retain(|_, r| r.is_source_only() && !r.has_measurements());
-        state.genome_reports.extend(
-            loaded
-                .into_iter()
-                .filter(|(_, r)| r.is_source_only() && !r.has_measurements()),
-        );
+        state.genome_reports.extend(loaded);
     }
 
     /// Full hydrate: ensure the disk cache is loaded, walk the workspace,
@@ -122,7 +113,7 @@ impl WorkspaceScanRuntime {
         let gitignored = state.gitignored_dirs.clone();
         // `walk_source_files` is the broad predicate the file watcher uses
         // (covers md/toml/yaml/json for buffer-reload hooks); narrow to code
-        // here since evaluating a README against GoL produces no signal.
+        // here to files eligible for structural review.
         let files = walk_source_files(&workspace_root, &gitignored);
 
         // The walk-time backfill is visible in LIVE as scan-evaluating /
@@ -227,7 +218,7 @@ impl WorkspaceScanRuntime {
     ///
     /// We still act on deletions: if the file is gone on disk, its cached
     /// report is a ghost entry and must be purged so FILESCORES stops
-    /// showing tiers for files that no longer exist.
+    /// showing function counts for files that no longer exist.
     pub fn note_change(&mut self, state: &mut AppState, path: PathBuf) {
         if !state.settings.genome.genome_context_enabled {
             return;

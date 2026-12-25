@@ -19,7 +19,7 @@ just run -- <args>  # cargo run -- <args>
 | Crate | Purpose |
 |-------|---------|
 | `nit` | CLI binary entry point |
-| `nit-core` | State (`AppState`), agent bus, config, buffers, substrate, genome reports, seed encoders |
+| `nit-core` | State (`AppState`), agent bus, config, buffers, substrate, source reports, seed encoders |
 | `nit-tui` | TUI loop, widgets, swarm, shadows, intake, multipane, terminal, Codex and Claude runners |
 | `nit-multiway` | Best-first search engine over git worktrees (opt-in, `NIT_MULTIWAY=1`) |
 | `nit-mcp` | MCP stdio JSON-RPC server (`nit-mcp-server`) that exposes substrate tools to spawned `codex` |
@@ -36,7 +36,7 @@ just run -- <args>  # cargo run -- <args>
 - `crates/nit-tui/src/app/chat_input.rs`: chat command parsing (`@all`, `@swarm`, `@shadow`, `@multiway`, `@new`, `@queue`, `/abort`).
 - `crates/nit-core/src/agent_bus/`: `AgentBusEvent` and how events apply to state.
 - `crates/nit-core/src/state/`: `AppState`, `AgentsState`, `AgentLane`, `MissionRecord`, queue types, `AgentOpsTab` (8 UI tabs plus one internal `Patch` tab).
-- `crates/nit-core/src/genome_report/` contains the syntax analysis used by the editor and `nit quality`. The historical simulation comparison requires the research feature `genome-study`.
+- `crates/nit-core/src/genome_report/` contains the syntax analysis used by the editor and `nit quality`. See [source analysis benchmarks](docs/QUALITY.md#run-the-source-analysis-examples) for timing and paired edit examples.
 - `crates/nit-core/src/languages.rs`: the `LANGUAGES` table (extensions, filenames, shebangs, injection aliases, `is_code`). Used by `nit-syntax` detection, the file watcher, the swarm scope walk, and the seed encoders. To add a language: append a `LanguageInfo` here, add the grammar dep and arm in `nit-syntax/src/language/grammars.rs`, and add a `SeedLanguage::ts_language` arm in `nit-core/src/seed/encoders/lang.rs` if the encoders should score it.
 - `crates/nit-tui/src/swarm/`: swarm orchestrator (DAG planning and execution, gate bundles `rust-ci` / `node-ci` / `python-ci` / `go-ci`, custom gates, validator, repair, budgets).
 - `crates/nit-tui/src/shadow.rs`: shadow pipeline (`propose-a` / `propose-b`, then `judge`, then `review`, then the main agent).

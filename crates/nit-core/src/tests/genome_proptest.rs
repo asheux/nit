@@ -1,23 +1,7 @@
-//! Property-based invariance tests for the genome score.
-//!
-//! Generates random *behaviour-equivalent* rewrites of a small corpus of base
-//! source files and asserts every variant produces the same
-//! `compute_genome_report_fast` as the original. Catches gaming levers nobody
-//! enumerated — unlike the adversarial corpus, which only covers known
-//! patterns.
-//!
-//! Hand-rolled rather than using `proptest` to avoid the dev-dep +
-//! `Cargo.lock` churn. The shape is the same: deterministic PRNG →
-//! composable transforms → invariance assertion over N iterations. Seeds
-//! ride in the failure message so any regression is reproducible.
-//!
-//! Bases sit above `GENOME_MIN_SIGNIFICANT_LINES` (~30+ sig lines) so the
-//! encoder pipeline actually runs.
+//! Compose deterministic edits to comments, names, attributes and strings.
+//! Each variant should preserve the base file's control flow.
 
-use std::collections::BTreeSet;
-use std::path::Path;
-
-use crate::genome_report::compute_genome_report_fast;
+use super::adversarial::control_metrics;
 use nit_utils::rng::SplitMix64;
 
 const BASES: &[&str] = &[BASE_SIMPLE, BASE_BRANCHY, BASE_NESTED, BASE_MULTI_ITEM];
@@ -207,90 +191,25 @@ const ITERATIONS: usize = 64;
 const MAX_TRANSFORMS_PER_VARIANT: u32 = 8;
 
 #[test]
-fn random_behaviour_equivalent_rewrites_yield_identical_report() {
-    let p = Path::new("test.rs");
-    let mut failures: Vec<String> = Vec::new();
-
+fn random_rewrites_preserve_function_control_flow() {
+    let expected: Vec<_> = BASES.iter().map(|base| control_metrics(base)).collect();
     for run_idx in 0..ITERATIONS {
-        // Deterministic seed: failure messages quote it so any regression is
-        // reproducible from the assertion text alone.
         let seed = 0xc0ffee_u64.wrapping_add((run_idx as u64).wrapping_mul(0x9e3779b97f4a7c15));
         let mut rng = SplitMix64::new(seed);
-
-        let base = BASES[(rng.next_u64() as usize) % BASES.len()];
-        let variant = apply_random_transforms(base, &mut rng);
-
-        let original = compute_genome_report_fast(base, p);
-        let mutated = compute_genome_report_fast(&variant, p);
-        let gens_o: Vec<u32> = original
-            .encoder_scores
-            .iter()
-            .map(|s| s.generations_survived)
-            .collect();
-        let gens_m: Vec<u32> = mutated
-            .encoder_scores
-            .iter()
-            .map(|s| s.generations_survived)
-            .collect();
-        // `token_entropy` and `nesting_depth` are computed over fixed-size
-        // row windows. Random comment / attribute insertion shifts those
-        // windows, so a metric that fires on the base may not fire on the
-        // variant (or vice versa) without any meaningful structural change.
-        // The curated adversarial corpus controls for this; the random
-        // generator cannot.
-        let metrics_o: BTreeSet<&str> = stable_metric_keys(&original.recommendations);
-        let metrics_m: BTreeSet<&str> = stable_metric_keys(&mutated.recommendations);
-        if original.tier != mutated.tier
-            || gens_o != gens_m
-            || original.grid_size != mutated.grid_size
-            || metrics_o != metrics_m
-        {
-            failures.push(format!(
-                "seed=0x{seed:x}: tier {:?}→{:?}, grid {}→{}, gens {:?}→{:?}, metrics {:?}→{:?}\nvariant:\n{}",
-                original.tier,
-                mutated.tier,
-                original.grid_size,
-                mutated.grid_size,
-                gens_o,
-                gens_m,
-                metrics_o,
-                metrics_m,
-                variant,
-            ));
-            if failures.len() >= 3 {
-                break;
-            }
-        }
+        let index = (rng.next_u64() as usize) % BASES.len();
+        let variant = apply_random_transforms(BASES[index], &mut rng);
+        assert_eq!(
+            control_metrics(&variant),
+            expected[index],
+            "seed=0x{seed:x}\n{variant}"
+        );
     }
-
-    assert!(
-        failures.is_empty(),
-        "{} random invariance violations:\n---\n{}",
-        failures.len(),
-        failures.join("\n---\n"),
-    );
 }
-
-fn stable_metric_keys(recs: &[crate::genome_report::GenomeRecommendation]) -> BTreeSet<&str> {
-    const ROW_WINDOW_METRICS: &[&str] = &["token_entropy", "nesting_depth"];
-    recs.iter()
-        .map(|r| r.metric.as_str())
-        .filter(|m| !ROW_WINDOW_METRICS.contains(m))
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Transforms. Each preserves program behaviour.
-// ---------------------------------------------------------------------------
 
 fn apply_random_transforms(base: &str, rng: &mut SplitMix64) -> String {
     let mut text = base.to_string();
     let count = (rng.next_u64() as u32 % MAX_TRANSFORMS_PER_VARIANT) + 1;
     for _ in 0..count {
-        // `double_blank_lines` is intentionally absent: repeated application
-        // creates pathological row gaps that trip windowed recommendations
-        // (token_entropy, nesting_depth) without representing a realistic
-        // agent attack — no agent reformats blank lines geometrically.
         text = match rng.next_u64() % 6 {
             0 => insert_line_comment(&text, rng),
             1 => insert_block_comment(&text, rng),

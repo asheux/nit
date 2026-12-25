@@ -10,7 +10,6 @@ pub mod config;
 pub mod cursor;
 pub mod followups;
 pub mod genome_report;
-pub mod genome_report_cache;
 pub mod genome_storage;
 pub mod gol_rules;
 pub mod guard_check;
@@ -59,14 +58,10 @@ pub use config::{
     HighlightEngine, Settings, SnapshotPrunePolicy,
 };
 pub use cursor::Cursor;
-#[cfg(any(test, feature = "genome-study"))]
-pub use genome_report::compute_genome_report;
 pub use genome_report::{
-    compute_genome_diff, compute_source_report, format_genome_diff, format_genome_report,
-    EncoderDiff, EncoderScore, GenomeDiff, GenomeRecommendation, GenomeReport, GenomeTier,
-    GrowthClass, ParsimonyInfo, RecommendationSeverity, GENOME_AGENT_INSTRUCTIONS,
+    compute_source_report, format_genome_report, GenomeRecommendation, GenomeReport,
+    GenomeReportMap, RecommendationSeverity, GENOME_AGENT_INSTRUCTIONS,
 };
-pub use genome_report_cache::{count_at_or_above, tier_histogram, GenomeReportMap};
 pub use gol_rules::{load_rule_catalog, NamedRule, RuleCatalog, RuleSelectError, SelectedRule};
 pub use io::{load_to_string, save_buffer};
 pub use metabolism::{MetabolicTickOutcome, METABOLIC_TICK_INTERVAL};

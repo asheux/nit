@@ -142,12 +142,12 @@ fn agent_context_shows_source_ranges_without_presets_or_other_agents_results() {
     let path = state.workspace_root.join("parser.rs");
     let text = "fn parse(ok: bool) { if ok { return; } }";
     let report = nit_core::genome_report::compute_source_report(text, &path);
-    assert!(!report.has_measurements());
+    assert_eq!(report.function_scores.len(), 1);
     state.genome_reports.insert(path.clone(), report);
     state
         .genome_turn_modified
         .insert("worker".into(), [path].into_iter().collect());
-    state.last_genome_diff = Some("unrelated.rs boosted to tier V".into());
+    state.last_genome_diff = Some("unrelated.rs · 10 functions detected".into());
     let mut vitals = VitalsState::default();
     let (codex, rx) = CodexRunner::test_channel();
     super::super::dispatch::dispatch_agent_prompt(
@@ -166,15 +166,8 @@ fn agent_context_shows_source_ranges_without_presets_or_other_agents_results() {
     assert!(prompt.contains("lines 1-1: 2 control-flow nodes, nesting-weighted count 3"));
     assert!(!prompt.to_ascii_lowercase().contains("simulation"));
     assert!(prompt.contains("[/genome context]\n\nCheck parser"));
-    for stale in [
-        "1.00",
-        "tier III",
-        "unrelated.rs",
-        "weakest encoder",
-        "IMPROVED",
-    ] {
-        assert!(!prompt.contains(stale), "{prompt}");
-    }
+    assert!(prompt.contains("\"parser.rs\": 1 function"), "{prompt}");
+    assert!(!prompt.contains("unrelated.rs"), "{prompt}");
 }
 
 #[test]

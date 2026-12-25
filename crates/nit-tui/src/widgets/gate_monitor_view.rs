@@ -188,13 +188,10 @@ pub fn render(
         .path()
         .and_then(|p| state.genome_reports.get(p));
 
-    let title_prefix = match genome_report {
-        _ if sub_view == GateMonitorSubView::Skills => " NITSKILLS ".to_owned(),
-        Some(report) if report.has_measurements() => format!(
-            " STRUCTURAL REVIEW [{}x{}] ",
-            report.grid_size, report.grid_size,
-        ),
-        _ => " STRUCTURAL REVIEW ".to_string(),
+    let title_prefix = if sub_view == GateMonitorSubView::Skills {
+        " NITSKILLS "
+    } else {
+        " STRUCTURAL REVIEW "
     };
 
     let btn_active = Style::default()
@@ -381,7 +378,7 @@ fn draw_no_file_placeholder(frame: &mut Frame, area: ratatui::layout::Rect, them
     if area.width < 4 || area.height < 1 {
         return;
     }
-    let msg = "Open a file in the editor to view its code genome";
+    let msg = "Open a source file to review its functions";
     let msg_len = msg.chars().count() as u16;
     if msg_len > area.width.saturating_sub(2) {
         return;
@@ -479,7 +476,7 @@ fn build_lines_filescores(state: &AppState, theme: &Theme, width: usize) -> Vec<
     let mut rows: Vec<_> = state
         .genome_reports
         .iter()
-        .filter(|(path, r)| r.is_source_only() && !is_gitignored(path))
+        .filter(|(path, _)| !is_gitignored(path))
         .map(|(path, r)| (relative_file_path(path, &state.workspace_root), r))
         .collect();
     rows.sort_by(|(a, x), (b, y)| {

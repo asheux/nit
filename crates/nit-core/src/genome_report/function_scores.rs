@@ -9,10 +9,7 @@ use crate::seed::encoders::{
 };
 
 use super::FunctionScore;
-#[cfg(any(test, feature = "genome-study"))]
-use super::{GenomeRecommendation, RecommendationSeverity};
-
-/// Analyze source without running the grid encoders or simulation. An empty
+/// Analyze one source file. An empty
 /// result means the selected grammar recognized no function-like nodes.
 /// A successful parse does not imply that the source compiles.
 pub fn analyze_function_scores(
@@ -144,37 +141,6 @@ fn is_function_kind(kind: &str) -> bool {
             | "method"
             | "method_declaration"
     )
-}
-
-#[cfg(any(test, feature = "genome-study"))]
-pub(super) fn surface_top_offender_recommendation(
-    function_scores: &[FunctionScore],
-    recommendations: &mut Vec<GenomeRecommendation>,
-) {
-    let Some(worst) = function_scores.first() else {
-        return;
-    };
-    const COGNITIVE_WARN: u32 = 25;
-    if worst.cognitive < COGNITIVE_WARN {
-        return;
-    }
-    recommendations.push(GenomeRecommendation {
-        metric: "cognitive_complexity".into(),
-        severity: RecommendationSeverity::Warning,
-        message: format!(
-            "Function at lines {}-{} has a nesting-weighted score of {} ({} control-flow nodes, max depth {}). Check whether splitting it would clarify the logic.",
-            worst.start_line,
-            worst.end_line,
-            worst.cognitive,
-            worst.cyclomatic,
-            worst.max_depth,
-        ),
-        // Use the `start-end` separator so the recommendations dedupe pass
-        // (in `recommendations.rs::demote_findings_inside_critical_fns`)
-        // can parse the range. A colon would have left this rec to slip
-        // past the dedupe.
-        location: Some(format!("{}-{}", worst.start_line, worst.end_line)),
-    });
 }
 
 #[cfg(test)]

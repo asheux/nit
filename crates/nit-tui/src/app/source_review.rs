@@ -238,11 +238,8 @@ pub(super) fn maybe_compute_genome_report(
     if !crate::workspace_scan::is_code_file(&file_path) {
         return;
     }
-    if let Some(report) = state.genome_reports.get(&file_path) {
-        if report.is_source_only() && !report.has_measurements() {
-            return;
-        }
-        state.genome_reports.remove(&file_path);
+    if state.genome_reports.contains_key(&file_path) {
+        return;
     }
     if state.genome_computing {
         return; // Already dispatched, waiting for result.

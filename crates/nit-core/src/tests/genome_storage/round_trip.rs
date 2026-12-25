@@ -3,7 +3,6 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::sample_report;
-use crate::genome_report::GenomeTier;
 use crate::genome_storage::cache::{
     delete_genome_report, load_genome_reports, persist_genome_report,
 };
@@ -42,8 +41,23 @@ fn round_trip_persists_and_loads() {
 
     let got = loaded.get(&source).expect("report present after persist");
     assert_eq!(got.file_path, source);
-    assert_eq!(got.tier, GenomeTier::Spaceship);
     assert_eq!(got.timestamp_ms, report.timestamp_ms);
+}
+
+#[test]
+fn loader_rejects_legacy_measurements_and_accepts_fresh_analysis() {
+    let ws = temp_dir("genome-legacy-report");
+    let path = ws.join("example.rs");
+    let report = crate::compute_source_report("fn f() {}", &path);
+    let mut old = serde_json::to_value(&report).unwrap();
+    old["tier"] = serde_json::json!("Spaceship");
+    old["encoder_scores"] = serde_json::json!([]);
+    let cache = report_path(&ws, &path);
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(&cache, serde_json::to_vec(&old).unwrap()).unwrap();
+    assert!(load_genome_reports(&ws).is_empty());
+    persist_genome_report(&ws, &report);
+    assert_eq!(load_genome_reports(&ws)[&path].function_scores.len(), 1);
 }
 
 #[test]

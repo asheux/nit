@@ -1,14 +1,8 @@
-//! Canonical AST features shared by every quality encoder.
+//! Canonical syntax features for the visualizer's structural seed encoders.
 //!
-//! Encoders consume this projection — never raw source text — so comment
-//! padding, identifier renames, whitespace reflow, and attribute stuffing
-//! can't perturb the seed. Each `AstNodeFeature` carries the role band
-//! (declaration / control-flow / etc.), a 0-255 kind weight, AST depth,
-//! source row (for row-grouped metrics only), the depth-1 ancestor index
-//! (for signature-sorted item ordering), and the control-flow ancestor
-//! count (for cognitive complexity). Comments / attributes / macro
-//! invocations are excluded — they're gaming levers an agent can sprinkle
-//! without changing program behaviour.
+//! Skip comments and attributes, collapse macro bodies, and order top-level
+//! items by structural signature. The shared role classifier also identifies
+//! control flow for the per-function source metrics.
 
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
@@ -21,19 +15,10 @@ use super::node_class::ast_node_class;
 
 pub(crate) use super::lang::seed_parse;
 
-#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct AstFeatures {
     pub(crate) nodes: Vec<AstNodeFeature>,
-    /// Number of distinct rows that contain at least one significant node.
-    pub(crate) significant_rows: usize,
-    /// Per-row aggregates — retained for invariance tests + future row-aware
-    /// encoders; the live encoders index `nodes` directly because raw-row
-    /// bucketing is sensitive to comment / blank-line shifts.
-    pub(crate) rows: Vec<RowMetrics>,
-    /// Stable hash of the `(kind_weight, role_band, depth, cf_depth)` tuple
-    /// per node. Drives `apply_structural_noise`; replaces the byte hash that
-    /// used to leak comment / identifier / whitespace changes into the seed.
+    /// Drives structural noise independently of spelling and spacing.
     pub(crate) feature_hash: u64,
 }
 
@@ -75,16 +60,6 @@ impl RoleBand {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-#[allow(dead_code)]
-pub(crate) struct RowMetrics {
-    pub(super) max_depth: u8,
-    pub(super) control_flow_count: u8,
-}
-
-/// Decision returned by `classify_kind_for_skip`. Bundles three formerly
-/// separate predicates so the walker takes one classification pass per node
-/// instead of three.
 enum SkipDecision {
     /// Comments + attributes — drop the whole subtree.
     Skip,
@@ -125,10 +100,7 @@ fn classify_kind_for_skip(kind: &str) -> SkipDecision {
 /// Encoders treat `None` as "uniform / degenerate output"; they do not
 /// fall back to byte-level processing.
 pub(crate) fn compute_ast_features(text: &str, file_path: Option<&Path>) -> Option<AstFeatures> {
-    // Thread-local 1-entry cache: within a single `compute_genome_report`,
-    // `count_significant_lines`, parsimony, four encoders, and the jitter
-    // hash all hit this function with the same `(text, file_path)`. Seven+
-    // invocations collapse to one parse. Across files the slot is replaced.
+    // Reuse the last parse when the encoder and jitter use the same input.
     let content_hash = stable_hash_bytes(text.as_bytes());
     let path_hash = file_path
         .map(|p| stable_hash_bytes(p.to_string_lossy().as_bytes()))
@@ -143,7 +115,7 @@ pub(crate) fn compute_ast_features(text: &str, file_path: Option<&Path>) -> Opti
         return Some(cached);
     }
     let (tree, _lang) = seed_parse(text, file_path)?;
-    let features = build_features(text, &tree);
+    let features = build_features(&tree);
     AST_FEATURES_CACHE.with(|c| {
         *c.borrow_mut() = Some((key, features.clone()));
     });
@@ -155,11 +127,8 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-fn build_features(text: &str, tree: &Tree) -> AstFeatures {
+fn build_features(tree: &Tree) -> AstFeatures {
     let mut nodes = Vec::new();
-    let mut significant_rows_set = std::collections::BTreeSet::new();
-    let mut row_max_depth: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
-    let mut row_cf_count: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
 
     // Iterative DFS — recursion would stack-overflow on pathological trees.
     // Stack tuple: `(node, depth, top_level_idx, cf_depth)`.
@@ -194,11 +163,7 @@ fn build_features(text: &str, tree: &Tree) -> AstFeatures {
         if !node.is_named() {
             continue;
         }
-        // Unrecognised by the six structural bands — could be a legitimate
-        // kind we haven't catalogued or a gaming surface. We can't tell, so
-        // we don't emit a feature. Real grammars get explicit support via
-        // `classify_role`. Children are still walked so their meaningful
-        // kinds aren't lost.
+        // Keep children even when the parent has no recognized role.
         if role_band == RoleBand::Other {
             continue;
         }
@@ -213,13 +178,6 @@ fn build_features(text: &str, tree: &Tree) -> AstFeatures {
             top_level_idx: my_top_level_idx,
             cf_depth: parent_cf_depth,
         });
-        significant_rows_set.insert(row_u32);
-        let entry_max = row_max_depth.entry(row_u32).or_insert(0);
-        *entry_max = (*entry_max).max(depth_u8);
-        if role_band == RoleBand::ControlFlow {
-            let entry_cf = row_cf_count.entry(row_u32).or_insert(0);
-            *entry_cf = entry_cf.saturating_add(1);
-        }
     }
 
     // Two-step sort:
@@ -232,31 +190,9 @@ fn build_features(text: &str, tree: &Tree) -> AstFeatures {
     nodes.sort_by(|a, b| (a.row_raw, a.depth).cmp(&(b.row_raw, b.depth)));
     let nodes = sort_groups_by_signature(nodes);
 
-    // Collapse raw row indices to dense "significant row" positions so
-    // metrics aren't shifted by blank-line / comment-only rows.
-    let significant_rows = significant_rows_set.len();
-    let mut row_remap = std::collections::HashMap::with_capacity(significant_rows);
-    for (idx, raw) in significant_rows_set.iter().enumerate() {
-        row_remap.insert(*raw, idx);
-    }
-    let mut rows = vec![RowMetrics::default(); significant_rows.max(1)];
-    for (raw, &md) in row_max_depth.iter() {
-        if let Some(&idx) = row_remap.get(raw) {
-            rows[idx].max_depth = md;
-        }
-    }
-    for (raw, &cf) in row_cf_count.iter() {
-        if let Some(&idx) = row_remap.get(raw) {
-            rows[idx].control_flow_count = cf;
-        }
-    }
-
-    let feature_hash = hash_features(&nodes, &rows);
-    let _ = text; // invariant proof: text is deliberately unused
+    let feature_hash = hash_features(&nodes);
     AstFeatures {
         nodes,
-        significant_rows,
-        rows,
         feature_hash,
     }
 }
@@ -318,10 +254,7 @@ pub(crate) fn classify_role(kind: &str) -> RoleBand {
     RoleBand::Other
 }
 
-/// Reorder nodes so groups (one group = one top-level item) appear in
-/// signature-sorted order; in-group order is preserved. Closes the
-/// function-reorder lever — swapping two `fn` items changes `row_raw` but
-/// not the per-group structural signature.
+/// Sort top-level items by structure and preserve the order within each item.
 fn sort_groups_by_signature(nodes: Vec<AstNodeFeature>) -> Vec<AstNodeFeature> {
     use std::collections::HashMap;
     let mut groups: HashMap<u32, Vec<AstNodeFeature>> = HashMap::new();
@@ -342,24 +275,15 @@ fn sort_groups_by_signature(nodes: Vec<AstNodeFeature>) -> Vec<AstNodeFeature> {
             if key == u32::MAX {
                 return (0, group);
             }
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            for node in &group {
-                node.kind_weight.hash(&mut hasher);
-                node.role_band.hash(&mut hasher);
-                node.depth.hash(&mut hasher);
-                node.cf_depth.hash(&mut hasher);
-            }
-            (hasher.finish().max(1), group)
+            (hash_features(&group).max(1), group)
         })
         .collect();
     signed.sort_by_key(|(sig, _)| *sig);
     signed.into_iter().flat_map(|(_, group)| group).collect()
 }
 
-fn hash_features(nodes: &[AstNodeFeature], _rows: &[RowMetrics]) -> u64 {
-    // Hash only the structural triple — row-level aggregates are positional
-    // artefacts (comments push rows down, blank lines shift row counts) and
-    // including them would re-introduce the leak we're closing.
+fn hash_features(nodes: &[AstNodeFeature]) -> u64 {
+    // Moving an item changes row numbers without changing its structure.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for node in nodes {
         node.kind_weight.hash(&mut hasher);

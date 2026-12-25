@@ -6,8 +6,7 @@
 use std::path::Path;
 use std::thread::available_parallelism;
 
-// Tree-sitter + GoL pegs a core per eval; past ~16 the contention for
-// memory bandwidth swamps any speedup.
+// Limit concurrent parses to bound memory use during workspace scans.
 pub const WORKSPACE_SCAN_MAX_CAP: usize = 16;
 
 // Floor for single/dual-core boxes — enough parallelism to hide I/O waits
@@ -27,8 +26,7 @@ pub fn workspace_scan_max_in_flight() -> usize {
 /// True when the file's central-table entry has `is_code = true` — a
 /// programming-language source eligible for source analysis.
 /// Narrower than the file-watcher's `is_trackable_source` (which also
-/// keeps markdown / json / toml for buffer-reload hooks) because
-/// evaluating data files against the GoL simulation produces no signal.
+/// keeps markdown / json / toml for buffer-reload hooks).
 pub fn is_code_file(path: &Path) -> bool {
     nit_core::languages::detect_by_path(path).is_some_and(|info| info.is_code)
 }

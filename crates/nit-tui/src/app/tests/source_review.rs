@@ -6,7 +6,7 @@ use super::*;
 fn all_worker_paths_produce_only_source_reviews() {
     let state = state_for_test_in_workspace("source-review");
     let path = state.workspace_root.join("source.rs");
-    let text = "fn parse() {}\n".repeat(30);
+    let text = "fn parse(ok: bool) { if ok { return; } }\n".repeat(30);
     fs::write(&path, &text).unwrap();
     let worker = crate::genome_worker::GenomeWorker::new();
     assert!(worker.evaluate_editor(path.clone(), text));
@@ -19,9 +19,13 @@ fn all_worker_paths_produce_only_source_reviews() {
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap();
         let report = result.report.unwrap();
-        assert!(report.is_source_only());
-        assert!(!report.has_measurements());
+        assert_eq!(report.file_path, result.path);
+        assert!(report.recommendations.is_empty());
         assert_eq!(report.function_scores.len(), 30);
+        assert!(report
+            .function_scores
+            .iter()
+            .all(|score| (score.cyclomatic, score.cognitive) == (2, 3)));
     }
 }
 
