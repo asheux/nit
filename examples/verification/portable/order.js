@@ -18,4 +18,4 @@ for (const state of ["unpaid", "paid", "shipped", "breach"]) {
     transitions.push({ from: state, event, to: observe(state, effect) });
   }
 }
-console.log(JSON.stringify({ version: 1, transitions }));
+console.log(JSON.stringify({ version: 2, initial: "unpaid", transitions }));

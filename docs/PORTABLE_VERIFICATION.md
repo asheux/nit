@@ -59,6 +59,14 @@ Version 1 observations retain their row-only meaning. Consumers requiring startu
 
 A row mismatch shows a shortest prefix **from the model start** to the source of that row. If the observed start differs, the implementation may never reach that source. Diagnose the initial state first. An adapter should reject conflicting outcomes for the same state and event before deduplicating rows. Nit cannot detect an outcome that the adapter silently discarded.
 
+### Can the supplied rows actually reach a forbidden state?
+
+With a complete version 2 or 3 observation table, read `observed_safety`. Nit starts at `observed_initial` and follows the supplied transitions. It reports the number of states reached and a shortest `witness` to a state in the model’s forbidden set. The witness has zero events if the supplied start is itself forbidden. A null witness means that no forbidden state is reachable in that table. Nit omits this check when it has no supplied start or cannot complete the comparison, including when a snapshot pin is stale.
+
+In the order example the first mismatched row says `ship` from `shipped` has a different effect. The observed witness gives a replay from a fresh instance, `pay → ship → ship`. In general a row mismatch and an unsafe trace can involve different events. The top-level `witness` still follows the reference model. `observations_verdict` still measures agreement. An unsafe model can agree exactly with unsafe rows.
+
+Nit reuses the safety result when the starts and all transitions match. Otherwise it runs a separate breadth-first traversal of the supplied table and checks the visited states against the forbidden set. This check covers forbidden states only. It trusts the supplied monitor’s labels. To catch a clock that is consistently wrong, include an independent clock in the monitored state. A monitor that reads the same incorrect clock as the implementation can miss the violation.
+
 ### Detect stale observations on replay
 
 An unchanged set of rows can still agree after a source edit. To guard a replay, generate the rows and capture a reference from the **same stable checkout**. Include the emitter, its implementation and any local dependencies that affect the rows. In the order example one file contains both the emitter and the implementation.
@@ -153,6 +161,8 @@ For example, both people see a waiting screen. Pressing `issue` should show the 
 Run `nit verify --model receipt.nit-model.json --json`. Change the second receipt value to `receipt-with-dot` and rerun. The shortest difference is now one event, `issue`. See `visibility.witness` for the events, both states and both outputs. An empty event list means the initial outputs differ. Safety, progress and recovery still use the original initial state. Repeat those checks with the other initial state if required.
 
 Every state needs exactly one named output, including states unreachable from either start. Output labels may repeat. They use the same length and control-character restrictions as the state names. Equality is exact. To compare implementation data, supply **version 3 observations** containing only `version`, `initial`, `transitions` and `visibility` with the same two nested fields. Nit compares both starts, every transition and every output, including unreachable entries. Check `output_comparison` separately from the transition counts. A missing output, duplicate row, null field or older observation format makes this comparison inconclusive. Version 3 requires a model with a public view.
+
+For complete version 3 data with two distinct starts, `observed_visibility` checks the supplied pair against the supplied transitions and outputs. Its `witness` gives a shortest shared sequence distinguishing those starts, or null for agreement on every sequence. The reference result remains in `visibility`. A difference on an unreachable label may fail the row comparison without distinguishing the starts. A changed transition from the alternate alone can reveal a difference even when the primary avoids all forbidden states. When the supplied starts coincide Nit reports a start mismatch and omits `observed_visibility`. It also omits that field for invalid or stale comparisons.
 
 The search follows pairs of states in breadth-first order. It keeps a pair when it joins two previously separate classes. If a skipped pair could be distinguished by a suffix, that suffix would distinguish some earlier neighboring pair on the path connecting them. At most one fewer pairs than states need expansion. Before accepting equality, Nit checks that the starts are related and every class agrees on its output and successor classes.
 

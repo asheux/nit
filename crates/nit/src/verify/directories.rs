@@ -112,12 +112,7 @@ fn check(path: &Path) -> Result<model::Report> {
 pub(super) fn run(root: &Path, dirs: &[PathBuf], json: bool) -> Result<Verdict> {
     // Selection errors can still be reported as a standalone JSON document.
     let files = inventory(root, dirs)?;
-    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    let result = emit(root, &files, json, &mut out);
-    // Never append a diagnostic to a partial JSON document or retry a
-    // failed write when the buffered writer drops.
-    let _ = out.into_parts();
-    match result {
+    match super::write_once(|out| emit(root, &files, json, out)) {
         Ok(verdict) => Ok(verdict),
         Err(error) => {
             let _ = writeln!(
@@ -185,6 +180,5 @@ fn emit(root: &Path, files: &[String], json: bool, mut out: impl Write) -> Resul
     } else {
         writeln!(out,"{} models · {verified} verified · {counterexamples} counterexamples · {inconclusive} inconclusive",files.len())?;
     }
-    out.flush()?;
     Ok(verdict)
 }

@@ -82,8 +82,15 @@ jobs:
           done
           python3 "$demo/order.py" --buggy > "$RUNNER_TEMP/buggy.json"
           result=0
-          target/debug/nit verify --model "$model" --observations "$RUNNER_TEMP/buggy.json" || result=$?
+          target/debug/nit verify --model "$model" --observations "$RUNNER_TEMP/buggy.json" --json > "$RUNNER_TEMP/report.json" || result=$?
           test "$result" = 1
+          python3 - "$RUNNER_TEMP/report.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as source:
+              report = json.load(source)
+          assert report["model_verdict"] == "verified" and report["witness"] is None
+          assert report["observed_safety"]["witness"] == {"events": ["pay", "ship", "ship"], "forbidden": "breach"}
+          PY
           target/debug/nit verify --trusted-lean crates/nit-verify/proofs/GuardDomain.lean --theorem GuardDomain.representatives
           target/debug/nit verify --trusted-lean crates/nit-verify/proofs/Recovery.lean --theorem Recovery.safeRecovery
           for theorem in Progress.tight Progress.stall Renewal.ofRanks Renewal.characterization; do

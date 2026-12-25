@@ -44,6 +44,12 @@ pub struct Report {
     /// Present only after validating a complete version 2 or 3 observation table.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_initial: Option<String>,
+    /// Reachability using only validated v2/v3 rows and their own initial state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_safety: Option<ObservedSafety>,
+    /// Public traces under the two distinct starts supplied in a valid v3 table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_visibility: Option<Visibility>,
     pub witness: Option<Witness>,
     pub recovery: Option<Recovery>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,6 +80,14 @@ pub struct OutputMismatch {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ObservedSafety {
+    pub reachable_states: usize,
+    /// A shortest path through the supplied rows to a model-forbidden state.
+    /// Absent when no such state is reachable from the supplied start.
+    pub witness: Option<Witness>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct Witness {
     /// A shortest event sequence from the initial state, possibly empty.
     pub events: Vec<String>,
@@ -182,6 +196,20 @@ impl Report {
                 findings.push("observed outputs");
             }
         }
+        if self
+            .observed_safety
+            .as_ref()
+            .is_some_and(|s| s.witness.is_some())
+        {
+            findings.push("observed safety");
+        }
+        if self
+            .observed_visibility
+            .as_ref()
+            .is_some_and(|v| v.witness.is_some())
+        {
+            findings.push("observed visibility");
+        }
         if !findings.is_empty() {
             out.push_str(&format!("\nFindings · {}", findings.join(" · ")));
         }
@@ -190,6 +218,38 @@ impl Report {
                 "\nRows differ {}/{}",
                 self.mismatched_rows, self.compared_rows
             ));
+        }
+        if let Some(view) = &self.observed_visibility {
+            if let Some(w) = &view.witness {
+                out.push_str(&format!(
+                    "\nObserved public outputs differ after {} events · {} · {:?} versus {:?}.",
+                    w.events.len(),
+                    preview(&w.events),
+                    w.left_output,
+                    w.right_output
+                ));
+            } else {
+                out.push_str("\nObserved public outputs agree after every shared event sequence.");
+            }
+        } else if self.output_comparison.is_some() {
+            out.push_str(
+                "\nObserved public comparison skipped · the two supplied starts are identical.",
+            );
+        }
+        if let Some(safety) = &self.observed_safety {
+            if let Some(w) = &safety.witness {
+                out.push_str(&format!(
+                    "\nObserved forbidden state {:?} after {} events from the supplied start · {}",
+                    w.forbidden,
+                    w.events.len(),
+                    preview(&w.events)
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\nObserved rows · {} states reachable from the supplied start · no forbidden state reached",
+                    safety.reachable_states
+                ));
+            }
         }
         if let Some(snapshot) = &self.snapshot {
             let status = if snapshot.pin_checked {
@@ -589,6 +649,54 @@ fn valid_recovery(
         })
 }
 
+struct Traversal {
+    order: Vec<usize>,
+    parent: Vec<Option<(usize, usize)>>,
+}
+
+impl Traversal {
+    fn new(model: &Model, next: &[usize], start: usize) -> Self {
+        // A FIFO traversal visits each reachable state exactly once. Event order
+        // in the model breaks shortest-path ties, including ties between violations.
+        let width = model.events.len();
+        let mut order = vec![start];
+        let mut parent = vec![None; model.states.len()];
+        let mut cursor = 0;
+        while cursor < order.len() {
+            let from = order[cursor];
+            cursor += 1;
+            for event in 0..width {
+                let to = next[from * width + event];
+                if to != start && parent[to].is_none() {
+                    parent[to] = Some((from, event));
+                    order.push(to);
+                }
+            }
+        }
+        Self { order, parent }
+    }
+
+    fn trace(&self, model: &Model, mut state: usize) -> Vec<String> {
+        let mut path = Vec::new();
+        while let Some((prev, event)) = self.parent[state] {
+            path.push(model.events[event].clone());
+            state = prev;
+        }
+        path.reverse();
+        path
+    }
+
+    fn witness(&self, model: &Model, forbidden: &Index) -> Option<Witness> {
+        self.order
+            .iter()
+            .find(|&&s| forbidden.contains_key(model.states[s].as_str()))
+            .map(|&bad| Witness {
+                events: self.trace(model, bad),
+                forbidden: model.states[bad].clone(),
+            })
+    }
+}
+
 fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> Result<()> {
     let Object(model) = serde_json::from_slice::<Object<Model>>(bytes)?;
     ensure!(model.version == 1, "expected version 1");
@@ -620,36 +728,14 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
     );
     let next = table(&states, &events, &model.transitions)?;
 
-    // A FIFO traversal visits each reachable state exactly once. Event order
-    // in the model breaks shortest-path ties, including ties between violations.
     let width = events.len();
-    let mut order = vec![start];
-    let mut parent = vec![None; states.len()];
-    let mut cursor = 0;
-    while cursor < order.len() {
-        let from = order[cursor];
-        cursor += 1;
-        for event in 0..width {
-            let to = next[from * width + event];
-            if to != start && parent[to].is_none() {
-                parent[to] = Some((from, event));
-                order.push(to);
-            }
-        }
-    }
-    let trace = |mut state: usize| {
-        let mut path = Vec::new();
-        while let Some((prev, event)) = parent[state] {
-            path.push(model.events[event].clone());
-            state = prev;
-        }
-        path.reverse();
-        path
-    };
+    let forward = Traversal::new(&model, &next, start);
+    let order = &forward.order;
+    let trace = |state| forward.trace(&model, state);
     let recovery = if let Some(goal) = recovery_goal {
         let distances = recovery_distances(&next, width, goal);
         ensure!(
-            valid_recovery(&next, width, goal, &distances, start, &order),
+            valid_recovery(&next, width, goal, &distances, start, order),
             "recovery search failed validation"
         );
         Some((goal, distances))
@@ -670,21 +756,15 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
     report.states = states.len();
     report.events = width;
     report.transitions = next.len();
-    report.initial = Some(model.initial);
+    report.initial = Some(model.initial.clone());
     report.reachable_states = order.len();
     report.forbidden_states = forbidden.len();
-    if let Some(&bad) = order
-        .iter()
-        .find(|&&s| forbidden.contains_key(model.states[s].as_str()))
-    {
-        report.witness = Some(Witness {
-            events: trace(bad),
-            forbidden: model.states[bad].clone(),
-        });
-        report.model_verdict = Verdict::Counterexample;
+    report.witness = forward.witness(&model, &forbidden);
+    report.model_verdict = if report.witness.is_some() {
+        Verdict::Counterexample
     } else {
-        report.model_verdict = Verdict::Verified;
-    }
+        Verdict::Verified
+    };
     if let Some((goal, distances)) = recovery {
         // Forward BFS order chooses a shortest way to lose recovery. Ignore
         // states that cannot be reached from the initial state.
@@ -736,14 +816,13 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
             ),
             "visibility models require version 3 observations with public outputs. Other models require version 1 or 2 observations without visibility"
         );
-        let start_differs = match (obs.version, obs.initial.as_deref()) {
-            (1, None) => false,
-            (2 | 3, Some(label)) => {
+        let observed_start = match (obs.version, obs.initial.as_deref()) {
+            (1, None) => None,
+            (2 | 3, Some(label)) => Some(
                 *states
                     .get(label)
-                    .context("unknown observed initial state")?
-                    != start
-            }
+                    .context("unknown observed initial state")?,
+            ),
             (1, Some(_)) => anyhow::bail!("version 1 observations must omit initial"),
             (2 | 3, None) => anyhow::bail!("observations require initial"),
             _ => anyhow::bail!("unsupported observation version"),
@@ -767,6 +846,15 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
                 });
             let mismatched_outputs = differences.count();
             output_differs = alternate != observed || mismatched_outputs > 0;
+            // Replaying a single reported start against itself would give
+            // vacuous agreement. Still report its discrepancy with the model.
+            if let Some(s) = observed_start.filter(|&s| s != observed) {
+                report.observed_visibility = if s == start && !output_differs && next == actual {
+                    report.visibility.clone()
+                } else {
+                    Some(visibility::check(&model, &actual, s, observed, &values)?)
+                };
+            }
             report.output_comparison = Some(OutputComparison {
                 observed_alternate: public.alternate,
                 compared_outputs: expected.len(),
@@ -777,7 +865,7 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
         report.observed_initial = obs.initial;
         // Prefer a shortest reachable disagreement. Also compare unreachable
         // rows, without presenting those as traces from the initial state.
-        let unreachable = (0..states.len()).filter(|&s| s != start && parent[s].is_none());
+        let unreachable = (0..states.len()).filter(|&s| s != start && forward.parent[s].is_none());
         for from in order.iter().copied().chain(unreachable) {
             for event in 0..width {
                 let i = from * width + event;
@@ -792,12 +880,29 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
                         event: model.events[event].clone(),
                         expected: model.states[next[i]].clone(),
                         actual: model.states[actual[i]].clone(),
-                        model_prefix: (from == start || parent[from].is_some())
+                        model_prefix: (from == start || forward.parent[from].is_some())
                             .then(|| trace(from)),
                     });
                 }
             }
         }
+        // A mismatch prefix belongs to the reference. The supplied table
+        // can enter a forbidden state along an entirely different route.
+        // Without an observed start (v1), do not infer one from the model.
+        let start_differs = observed_start.is_some_and(|s| s != start);
+        report.observed_safety = observed_start.map(|s| {
+            if !start_differs && report.mismatched_rows == 0 {
+                return ObservedSafety {
+                    reachable_states: report.reachable_states,
+                    witness: report.witness.clone(),
+                };
+            }
+            let graph = Traversal::new(&model, &actual, s);
+            ObservedSafety {
+                reachable_states: graph.order.len(),
+                witness: graph.witness(&model, &forbidden),
+            }
+        });
         report.observations_verdict = Some(
             if start_differs || output_differs || report.mismatch.is_some() {
                 Verdict::Counterexample
@@ -841,6 +946,8 @@ pub fn check(model: &[u8], observations: Option<&[u8]>) -> Result<Report> {
         mismatched_rows: 0,
         initial: None,
         observed_initial: None,
+        observed_safety: None,
+        observed_visibility: None,
         witness: None,
         recovery: None,
         progress: None,
@@ -894,6 +1001,56 @@ mod tests {
         check(&serde_json::to_vec(model).unwrap(), bytes.as_deref()).unwrap()
     }
 
+    #[test]
+    fn observed_safety_matches_every_small_table_and_start() {
+        let m = model();
+        let mut rows = json!({"version":2, "transitions":m["transitions"]});
+        // Each of the six possible inputs can land on any of three
+        // states. A shortest path has no repeated state, so two events
+        // suffice. Enumerate words explicitly in declared event order.
+        let words: &[&[usize]] = &[&[], &[0], &[1], &[0, 0], &[0, 1], &[1, 0], &[1, 1]];
+        for mut code in 0..729 {
+            let mut dest = [0; 6];
+            for (i, to) in dest.iter_mut().enumerate() {
+                *to = code % 3;
+                code /= 3;
+                rows["transitions"][i]["to"] = m["states"][*to].clone();
+            }
+            for start in 0..3 {
+                rows["initial"] = m["states"][start].clone();
+                let mut reached = [false; 3];
+                let mut witness = None;
+                for &word in words {
+                    let end = word.iter().fold(start, |s, &e| dest[2 * s + e]);
+                    reached[end] = true;
+                    if end == 2 && witness.is_none() {
+                        witness = Some(
+                            word.iter()
+                                .map(|&e| ["unlock", "try"][e])
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                }
+                let r = run(&m, Some(&rows));
+                assert!(r.witness.is_none());
+                let obs = r.observed_safety.unwrap();
+                assert_eq!(obs.reachable_states, reached.iter().filter(|&&s| s).count());
+                assert_eq!(
+                    obs.witness.as_ref().map(|w| w
+                        .events
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()),
+                    witness
+                );
+                if let Some(w) = obs.witness {
+                    assert_eq!(w.forbidden, "breach");
+                    assert_eq!(r.verdict, Counterexample);
+                }
+            }
+        }
+    }
+
     fn paired() -> (Value, Value) {
         let mut m = model();
         m["visibility"] = json!({"alternate":"open","outputs":[
@@ -904,6 +1061,48 @@ mod tests {
         let obs = json!({"version":3,"initial":"locked","transitions":m["transitions"],
                        "visibility":m["visibility"]});
         (m, obs)
+    }
+
+    #[test]
+    fn observed_public_traces_follow_the_supplied_pair_rows_and_outputs() {
+        let (mut m, mut obs) = paired();
+        // Keep the alternate unreachable from the primary, even after unlock.
+        m["transitions"][0]["to"] = json!("locked");
+        obs["transitions"] = m["transitions"].clone();
+        let same = run(&m, Some(&obs));
+        assert!(same.observed_visibility.unwrap().witness.is_none());
+        // Only the alternate reaches red. Safety from the primary stays intact.
+        obs["transitions"][3]["to"] = json!("breach");
+        let r = run(&m, Some(&obs));
+        assert!(r.visibility.unwrap().witness.is_none());
+        assert!(r.observed_safety.unwrap().witness.is_none());
+        assert_eq!(r.verdict, Counterexample);
+        let d = r.observed_visibility.unwrap().witness.unwrap();
+        assert_eq!(d.events, ["try"]);
+        assert_eq!(d.left_state, "locked");
+        assert_eq!(d.right_state, "breach");
+        assert_eq!(d.right_output, "red");
+
+        // A changed label can conceal the difference even with the faulty row.
+        obs["visibility"]["outputs"][0]["value"] = json!("idle");
+        let r = run(&m, Some(&obs));
+        assert_eq!(r.verdict, Counterexample);
+        assert!(r.observed_visibility.unwrap().witness.is_none());
+        obs["visibility"]["outputs"][0]["value"] = json!("amber");
+        obs["initial"] = json!("breach");
+        let d = run(&m, Some(&obs))
+            .observed_visibility
+            .unwrap()
+            .witness
+            .unwrap();
+        assert!(d.events.is_empty());
+        assert_eq!(d.left_output, "amber");
+        obs["visibility"]["alternate"] = json!("breach");
+        let r = run(&m, Some(&obs));
+        assert_eq!(r.verdict, Counterexample);
+        assert!(r.summary().contains("two supplied starts are identical"));
+        assert!(r.observed_visibility.is_none());
+        assert!(r.observed_safety.unwrap().witness.is_some());
     }
 
     #[test]

@@ -243,6 +243,8 @@ fn certificate_inspection_is_offline_and_separate_from_the_verdict() {
             .arg(&path);
         cmd
     };
+    #[cfg(unix)]
+    check_disconnected_reader(&mut inspect());
     let out = inspect().output().unwrap();
     assert!(out.status.success(), "{out:?}");
     let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -258,6 +260,8 @@ fn certificate_inspection_is_offline_and_separate_from_the_verdict() {
         );
     }
     fs::write(&path, b"{}").unwrap();
+    #[cfg(unix)]
+    check_disconnected_reader(&mut inspect());
     let out = inspect().output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -542,4 +546,85 @@ fn lean_pin_catches_changed_definitions_behind_the_same_statement() {
     let changed = expect_report(&mut verify(), 0, "verified");
     assert_eq!(reviewed["statement"], changed["statement"]);
     assert_ne!(reviewed["source_blake3"], changed["source_blake3"]);
+}
+
+#[cfg(unix)]
+fn check_disconnected_reader(cmd: &mut Command) {
+    use std::process::Stdio;
+
+    // Close the pipe before spawning Nit. Even a short buffered report must
+    // notice the failed final flush, without relying on scheduler timing.
+    let mut sink = Command::new("true").stdin(Stdio::piped()).spawn().unwrap();
+    let pipe = sink.stdin.take().unwrap();
+    sink.wait().unwrap();
+    let out = cmd
+        .stdout(Stdio::from(pipe))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{cmd:?} {text}");
+    assert!(
+        text.contains("Incomplete verification report"),
+        "{cmd:?} {text}"
+    );
+    assert!(!text.contains("panicked"), "{cmd:?} {text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_single_report_writes_never_panic_or_claim_success() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("demo.py"), "if 0 < x < 2:\n    pass\n").unwrap();
+    fs::write(
+        dir.path().join("model.nit-model.json"),
+        include_bytes!("../../../examples/verification/portable/order.nit-model.json"),
+    )
+    .unwrap();
+    for json in [false, true] {
+        for flags in [&["--model", "model.nit-model.json"][..], &["--workspace"]] {
+            let mut cmd = nit();
+            cmd.current_dir(dir.path()).arg("verify").args(flags);
+            if json {
+                cmd.arg("--json");
+            }
+            check_disconnected_reader(&mut cmd);
+        }
+    }
+    check_disconnected_reader(nit().current_dir(dir.path()).args([
+        "verify",
+        "--workspace",
+        "--branch-certificate",
+    ]));
+    // Both a preflight failure and an unavailable checker use JSON output.
+    check_disconnected_reader(nit().args(["verify", "--model", "missing.json", "--json"]));
+    check_disconnected_reader(nit().env("PATH", dir.path()).args([
+        "verify",
+        "reserve.c",
+        "fits.c",
+        "--json",
+    ]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_stdout_does_not_silently_accept_verification_reports() {
+    use std::process::Stdio;
+    let model = "portable/order.nit-model.json";
+    for flags in [["--model", model], ["--model-dir", "portable"]] {
+        let run = |out: Stdio| {
+            nit()
+                .arg("verify")
+                .args(flags)
+                .arg("--json")
+                .stdout(out)
+                .output()
+                .unwrap()
+        };
+        let file = fs::File::open(std::path::Path::new(EXAMPLES).join(model)).unwrap();
+        let failed = run(Stdio::from(file));
+        assert_eq!(failed.status.code(), Some(2), "{flags:?} {failed:?}");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("Incomplete"));
+        assert!(run(Stdio::null()).status.success());
+    }
 }

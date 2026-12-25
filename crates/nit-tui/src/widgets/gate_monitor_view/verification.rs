@@ -464,8 +464,9 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             }
         }
     } else {
-        let info = if !historical && body.height < 7 && panel.harness.is_some() && !panel.agent_only
-        {
+        let short_proof =
+            !historical && body.height < 7 && panel.harness.is_some() && !panel.agent_only;
+        let mut info = if short_proof {
             overview::compact(panel, theme, strong)
         } else {
             overview::lines(panel, record, historical, theme, color)
@@ -501,6 +502,16 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             body.width.saturating_sub(offset + 1),
             body.height,
         );
+        // Preserve all existing scan, warning and proof rows in a short pane.
+        // Only the short proof summary puts a harness before the reporter.
+        if panel.enabled && !historical && info.len() < usize::from(info_area.height) {
+            if let Some(path) =
+                overview::agent_path(scan, usize::from(info_area.width), short_proof)
+            {
+                let after_reporter = 1 + usize::from(short_proof);
+                info.insert(after_reporter.min(info.len()), (path, muted));
+            }
+        }
         let spacing = if body.height >= 11
             && usize::from(body.height) >= (info.len() * 2).saturating_sub(1)
         {
@@ -905,6 +916,15 @@ mod tests {
         ] {
             assert!(compact.contains(part), "{compact}");
         }
+        assert!(!compact.contains("Last scan"));
+        let roomier = draw(&mut s, 58, 9);
+        for part in [
+            "Proof · proof.c",
+            "Last scan · src/lib.rs +1",
+            "2 files · 1 warning",
+        ] {
+            assert!(roomier.contains(part), "{roomier}");
+        }
         activate(&mut s, Action::Workspace);
         assert!(selected(&s.verification).is_none());
         s.verification.coverage = Default::default();
@@ -921,6 +941,73 @@ mod tests {
         assert!(!report.contains("PROOF PASSED") && !report.contains("Export JSON"));
         activate(&mut s, Action::Live);
         assert!(!draw(&mut s, 80, 24).contains("Reported by Codex"));
+    }
+
+    #[test]
+    fn compact_agent_report_names_only_the_latest_scan() {
+        use nit_core::verification::ModelEvidence;
+        let mut s = state();
+        s.verification.agent_only = true;
+        let c = &mut s.verification.coverage;
+        c.scope = ScanScope::Agent("Ada".into());
+        c.visited = 1;
+        c.paths = vec!["service.nit-model.json".into()];
+        c.models.push(ModelEvidence {
+            path: c.paths[0].clone(),
+            digest: String::new(),
+            verdict: VerificationVerdict::Counterexample,
+            detail: "Cannot reach goal".into(),
+            additional_details: Vec::new(),
+            failed_properties: vec!["progress"],
+            progress_bound: None,
+        });
+        let first = draw(&mut s, 85, 20);
+        assert!(first.contains("REVIEW") && first.contains("1 model · 0 passed"));
+        assert_eq!(first.matches("service.nit-model.json").count(), 1);
+
+        let mut with_proof = state();
+        with_proof.verification.push(result(None));
+        let mixed = &mut with_proof.verification.coverage;
+        mixed.scope = ScanScope::Agent("Ada".into());
+        mixed.visited = 2;
+        mixed.models = vec![
+            ModelEvidence {
+                path: "other.nit-model.json".into(),
+                verdict: VerificationVerdict::Verified,
+                ..s.verification.coverage.models[0].clone()
+            },
+            s.verification.coverage.models[0].clone(),
+        ];
+        let short = draw(&mut with_proof, 58, 9);
+        assert!(short.contains("service.nit-model.json +1"), "{short}");
+        assert!(short.contains("1 warning"), "{short}");
+
+        let c = &mut s.verification.coverage;
+        c.paths[0] = "other.nit-model.json".into();
+        c.models[0].path = c.paths[0].clone();
+        c.models[0].verdict = VerificationVerdict::Verified;
+        let second = draw(&mut s, 85, 20);
+        for text in [
+            "Reported by Ada",
+            "Last scan · other.nit-model.json",
+            "1 model · 1 passed",
+        ] {
+            assert!(second.contains(text), "{second}");
+        }
+        assert!(!second.contains("service.nit-model.json"));
+        let tiny = draw(&mut s, 26, 5);
+        assert!(tiny.contains("Reported by Ada") && tiny.contains("1 model · 1 passed"));
+        assert!(!tiny.contains("Last scan"));
+
+        // Prefer the model even when a source path comes first in a mixed scan.
+        let c = &mut s.verification.coverage;
+        c.visited = 2;
+        c.paths.insert(0, "code.py".into());
+        c.parsed = 1;
+        assert!(draw(&mut s, 85, 20).contains("Last scan · other.nit-model.json +1"));
+        s.verification.coverage.scope = ScanScope::Workspace;
+        let workspace = draw(&mut s, 85, 20);
+        assert!(workspace.contains("WORKSPACE") && !workspace.contains("Last scan"));
     }
 
     #[test]

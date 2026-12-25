@@ -99,24 +99,21 @@ pub(crate) struct Verify {
 impl Verify {
     pub(crate) fn run(&self, workspace: Option<&Path>) -> anyhow::Result<i32> {
         let root = workspace.unwrap_or_else(|| Path::new("."));
-        if let Some(path) = &self.inspect_certificate {
-            return Ok(self.inspect(&root.join(path)));
-        }
         let verdict = match self.check(root) {
             Ok(verdict) => verdict,
+            Err(error) if self.json => deliver(Verdict::Inconclusive, |out| {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({"verdict":"inconclusive","reason":format!("{error:#}")})
+                )
+            }),
             Err(error) => {
-                if self.json {
-                    let _ = writeln!(
-                        std::io::stdout().lock(),
-                        "{}",
-                        serde_json::json!({"verdict":"inconclusive","reason":format!("{error:#}")})
-                    );
-                } else {
-                    eprintln!(
-                        "Inconclusive · {}",
-                        nit_verify::visible(&format!("{error:#}"), 1000)
-                    );
-                }
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Inconclusive · {}",
+                    nit_verify::visible(&format!("{error:#}"), 1000)
+                );
                 Verdict::Inconclusive
             }
         };
@@ -127,34 +124,56 @@ impl Verify {
         })
     }
 
-    fn inspect(&self, path: &Path) -> i32 {
+    fn inspect(&self, path: &Path) -> Verdict {
         match inspect_file(path) {
-            Ok(id) => {
+            Ok(id) => deliver(Verdict::Verified, |out| {
                 if self.json {
-                    println!(
+                    writeln!(
+                        out,
                         "{}",
                         serde_json::json!({"integrity":"match","id_blake3":id,"authenticated":false,"inputs_checked":false,"verdict_checked":false})
-                    );
+                    )
                 } else {
-                    println!("Certificate digest matches · BLAKE3 {id}\nUnsigned local evidence. Inputs and verdict were not checked.");
+                    writeln!(out, "Certificate digest matches · BLAKE3 {id}\nUnsigned local evidence. Inputs and verdict were not checked.")
                 }
-                0
-            }
+            }),
+            Err(error) if self.json => deliver(Verdict::Inconclusive, |out| {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({"integrity":"error","reason":error.to_string()})
+                )
+            }),
             Err(error) => {
-                if self.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({"integrity":"error","reason":error.to_string()})
-                    );
-                } else {
-                    eprintln!("Certificate inspection failed · {error}");
-                }
-                2
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Certificate inspection failed · {error}"
+                );
+                Verdict::Inconclusive
             }
         }
     }
 
+    fn report(
+        &self,
+        verdict: Verdict,
+        data: &impl serde::Serialize,
+        text: impl FnOnce() -> String,
+    ) -> Verdict {
+        deliver(verdict, |out| {
+            if self.json {
+                serde_json::to_writer_pretty(&mut *out, data)?;
+                writeln!(out)
+            } else {
+                writeln!(out, "{}", text())
+            }
+        })
+    }
+
     fn check(&self, root: &Path) -> anyhow::Result<Verdict> {
+        if let Some(path) = &self.inspect_certificate {
+            return Ok(self.inspect(&root.join(path)));
+        }
         if !self.model_dir.is_empty() {
             return directories::run(root, &self.model_dir, self.json);
         }
@@ -165,15 +184,9 @@ impl Verify {
                     .canonical_branch
                     .as_deref()
                     .context("no branch certificate available for this scan")?;
-                let mut stdout = std::io::stdout().lock();
-                stdout.write_all(bytes)?;
-                stdout.flush()?;
-            } else if self.json {
-                println!("{}", serde_json::to_string_pretty(&scan)?);
-            } else {
-                println!("{}", scan.summary());
+                return Ok(deliver(scan.outcome(), |out| out.write_all(bytes)));
             }
-            return Ok(scan.outcome());
+            return Ok(self.report(scan.outcome(), &scan, || scan.summary()));
         }
         if let Some(file) = &self.model {
             let data = read_input(&root.join(file))?;
@@ -201,12 +214,7 @@ impl Verify {
                     self.expect_snapshot_blake3,
                 )?,
             };
-            if self.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!("{}", report.summary());
-            }
-            return Ok(report.verdict);
+            return Ok(self.report(report.verdict, &report, || report.summary()));
         }
         if let (Some(file), Some(name)) = (&self.trusted_lean, &self.theorem) {
             let data = read_input(&root.join(file))?;
@@ -216,26 +224,21 @@ impl Verify {
                 self.timeout,
                 self.expect_source_blake3,
             )?;
-            if self.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!(
+            return Ok(self.report(report.verdict, &report, || {
+                format!(
                     "Proved · {} · {}\n{}\n{}\nAxioms · {:?}",
                     report.checker,
                     report.scope,
                     nit_verify::visible(name, 512),
                     nit_verify::visible(&report.result.statement, 2048),
                     report.result.axioms
-                );
-            }
-            return Ok(report.verdict);
+                )
+            }));
         }
         if self.claim_policy {
             let report = lean::verify_claim_policy(&claim_decisions(), self.timeout)?;
-            if self.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!(
+            return Ok(self.report(report.verdict, &report, || {
+                let mut text = format!(
                     "{:?} · {} · {}\n{}\n{} decisions compared · {} mismatches",
                     report.verdict,
                     report.checker,
@@ -245,10 +248,10 @@ impl Verify {
                     report.mismatches
                 );
                 if let Some(row) = &report.first_mismatch {
-                    println!("{row}");
+                    text.push_str(&format!("\n{row}"));
                 }
-            }
-            return Ok(report.verdict);
+                text
+            }));
         }
         let sources: Vec<_> = self.sources.iter().map(|file| root.join(file)).collect();
         let plan = Plan::new(
@@ -260,10 +263,8 @@ impl Verify {
         let cancel = AtomicBool::new(false);
         if let (Some(source), Some(id)) = (&self.reject, &self.property) {
             let paired = plan.verify_with_control(&root.join(source), id, &cancel)?;
-            if self.json {
-                println!("{}", serde_json::to_string_pretty(&paired)?);
-            } else {
-                println!(
+            return Ok(self.report(paired.verdict, &paired, || {
+                format!(
                     "Candidate · {}\nControl · {}\n{:?} · {}",
                     paired.candidate.summary(),
                     paired
@@ -272,18 +273,45 @@ impl Verify {
                         .map_or_else(|| "skipped".to_owned(), nit_verify::Report::summary),
                     paired.verdict,
                     paired.reason
-                );
-            }
-            return Ok(paired.verdict);
+                )
+            }));
         }
         let report = plan.verify(&cancel);
-        if self.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            println!("{}", report.summary());
-        }
-        Ok(report.verdict)
+        Ok(self.report(report.verdict, &report, || report.summary()))
     }
+}
+
+// Once a report has started, a delivery failure belongs on stderr. Appending a
+// second result could turn a partial JSON document into ambiguous evidence.
+fn deliver(verdict: Verdict, emit: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) -> Verdict {
+    if let Err(error) = write_once(|out| Ok(emit(out)?)) {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "Incomplete verification report · {error}"
+        );
+        return Verdict::Inconclusive;
+    }
+    verdict
+}
+
+// On Unix std::io::stdout treats EBADF as a successful write. Use an owned
+// duplicate so a read-only descriptor cannot silently swallow a report.
+// Keep the standard console writer on other platforms (notably Windows).
+fn write_once<T>(emit: impl FnOnce(&mut dyn Write) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    #[cfg(unix)]
+    let sink = {
+        use std::os::fd::AsFd;
+        std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?)
+    };
+    #[cfg(not(unix))]
+    let sink = std::io::stdout().lock();
+    let mut out = std::io::BufWriter::new(sink);
+    let result = emit(&mut out).and_then(|value| {
+        out.flush()?;
+        Ok(value)
+    });
+    let _ = out.into_parts(); // Do not retry buffered bytes on drop.
+    result
 }
 
 fn inspect_file(path: &Path) -> anyhow::Result<String> {

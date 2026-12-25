@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
 
 #[test]
 fn long_model_diagnostics_keep_all_findings_and_row_counts_in_view() {
@@ -59,6 +59,15 @@ fn long_model_diagnostics_keep_all_findings_and_row_counts_in_view() {
     assert_eq!(report["mismatched_rows"], 1);
     assert_eq!(report["output_comparison"]["mismatched_outputs"], 1);
     assert_eq!(report["observed_initial"], states[1]);
+    // From review we can reach lost and goal. Recall from lost still reaches stuck.
+    assert_eq!(
+        report["observed_safety"],
+        json!({"reachable_states": 4, "witness": {"events": [events[0]], "forbidden": states[2]}})
+    );
+    let public = &report["observed_visibility"]["witness"];
+    assert_eq!(public["events"], json!([events[0]]));
+    assert_eq!(public["left_output"], label("revised"));
+    assert_eq!(public["right_output"], label("quiet"));
     let pair = json!([events[0], events[0]]);
     assert_eq!(report["witness"]["events"], pair);
     assert_eq!(report["recovery"]["witness"]["state"], states[2]);
@@ -88,10 +97,184 @@ fn long_model_diagnostics_keep_all_findings_and_row_counts_in_view() {
         "visibility",
         "initial state",
         "observed outputs",
+        "observed safety",
+        "observed visibility",
     ] {
         assert!(
             findings.split(" · ").any(|item| item == property),
             "missing {property} in {front}"
         );
+    }
+}
+
+fn safety_model() -> Value {
+    let states = ["lobby", "slow", "ready", "breach", "other"];
+    let events = ["wait", "call"];
+    let mut rows = Vec::new();
+    for (from, targets) in [[0_usize, 2], [2, 1], [2, 0], [4, 3], [4, 4]]
+        .iter()
+        .enumerate()
+    {
+        for (event, &to) in events.iter().zip(targets) {
+            rows.push(json!({"from": states[from], "event": event, "to": states[to]}));
+        }
+    }
+    json!({
+        "version": 1, "initial": "lobby", "states": states, "events": events,
+        "forbidden": ["other", "breach"], "transitions": rows
+    })
+}
+
+fn compare(root: &Path, flags: &[&str], exit: i32) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_nit"))
+        .current_dir(root)
+        .args(["verify", "--model", "model", "--observations", "rows"])
+        .args(flags)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(exit), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn comparison(root: &Path, rows: &Value, exit: i32) -> Value {
+    fs::write(root.join("rows"), rows.to_string()).unwrap();
+    serde_json::from_str(&compare(root, &["--json"], exit)).unwrap()
+}
+
+#[test]
+fn observed_safety_follows_actual_rows_beyond_the_first_difference() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let model = safety_model();
+    fs::write(root.join("model"), model.to_string()).unwrap();
+    let mut rows = json!({"version": 2, "initial": "lobby", "transitions": model["transitions"]});
+    // The first mismatch opens a harmless detour. Calling immediately is
+    // shorter. From ready either event fails, with wait first in event order.
+    rows["transitions"][0]["to"] = json!("slow");
+    rows["transitions"][4]["to"] = json!("breach");
+    rows["transitions"][5]["to"] = json!("other");
+    rows["transitions"].as_array_mut().unwrap().reverse();
+    let report = comparison(root, &rows, 1);
+    assert_eq!(report["verdict"], "counterexample");
+    assert_eq!(report["model_verdict"], "verified");
+    assert!(report["witness"].is_null());
+    assert_eq!(report["reachable_states"], 2);
+    assert_eq!(report["observations_verdict"], "counterexample");
+    assert_eq!(report["mismatched_rows"], 3);
+    assert_eq!(report["mismatch"]["event"], "wait");
+    assert_eq!(report["mismatch"]["actual"], "slow");
+    assert_eq!(
+        report["observed_safety"],
+        json!({"reachable_states": 5,
+            "witness": {"events": ["call", "wait"], "forbidden": "breach"}})
+    );
+    let text = compare(root, &[], 1);
+    assert!(text.contains("Observed forbidden"), "{text}");
+}
+
+#[test]
+fn equal_rows_can_start_in_different_places_or_agree_on_an_unsafe_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut model = safety_model();
+    fs::write(root.join("model"), model.to_string()).unwrap();
+    let mut rows = json!({"version": 2, "initial": "lobby", "transitions": model["transitions"]});
+    let safe = comparison(root, &rows, 0);
+    assert_eq!(
+        safe["observed_safety"],
+        json!({"reachable_states": 2, "witness": null})
+    );
+    assert!(!compare(root, &[], 0).contains("Observed forbidden"));
+
+    rows["initial"] = json!("breach");
+    let changed = comparison(root, &rows, 1);
+    assert_eq!(changed["model_verdict"], "verified");
+    assert_eq!(changed["observations_verdict"], "counterexample");
+    assert_eq!(changed["mismatched_rows"], 0);
+    // A zero-event witness must not stop enumeration of reachable states.
+    assert_eq!(
+        changed["observed_safety"],
+        json!({"reachable_states": 2, "witness": {"events": [], "forbidden": "breach"}})
+    );
+
+    model["initial"] = json!("breach");
+    fs::write(root.join("model"), model.to_string()).unwrap();
+    let same = comparison(root, &rows, 1);
+    assert_eq!(same["verdict"], "counterexample");
+    assert_eq!(same["model_verdict"], "counterexample");
+    assert_eq!(same["observations_verdict"], "verified");
+    assert_eq!(same["observed_safety"], changed["observed_safety"]);
+    assert_eq!(same["witness"], same["observed_safety"]["witness"]);
+
+    rows["initial"] = json!("lobby");
+    let fixed = comparison(root, &rows, 1);
+    assert_eq!(fixed["model_verdict"], "counterexample");
+    assert_eq!(fixed["observations_verdict"], "counterexample");
+    assert_eq!(fixed["observed_safety"], safe["observed_safety"]);
+}
+
+#[test]
+fn observed_safety_requires_a_valid_start_and_complete_current_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut model = safety_model();
+    fs::write(root.join("model"), model.to_string()).unwrap();
+    let legacy = json!({"version": 1, "transitions": model["transitions"]});
+    let report = comparison(root, &legacy, 0);
+    assert_eq!(report["compared_rows"], 10);
+    assert!(report.get("observed_safety").is_none());
+
+    let mut rows = json!({"version": 2, "initial": "lobby", "transitions": model["transitions"]});
+    fs::write(root.join("rows"), rows.to_string()).unwrap();
+    fs::write(root.join("source"), "first").unwrap();
+    let fresh: Value = serde_json::from_str(&compare(
+        root,
+        &["--json", "--observation-input", "source"],
+        0,
+    ))
+    .unwrap();
+    assert_eq!(fresh["observed_safety"]["reachable_states"], 2);
+    let pin = fresh["snapshot"]["blake3"].as_str().unwrap();
+    fs::write(root.join("source"), "changed").unwrap();
+    let flags = [
+        "--json",
+        "--observation-input",
+        "source",
+        "--expect-snapshot-blake3",
+        pin,
+    ];
+    let stale: Value = serde_json::from_str(&compare(root, &flags, 2)).unwrap();
+    assert!(stale["error"]
+        .as_str()
+        .unwrap()
+        .contains("snapshot changed"));
+    fs::remove_file(root.join("rows")).unwrap();
+    let missing: Value = serde_json::from_str(&compare(root, &["--json"], 2)).unwrap();
+    rows["initial"] = json!("nowhere");
+    let unknown_start = comparison(root, &rows, 2);
+    rows["initial"] = json!("lobby");
+    rows["transitions"].as_array_mut().unwrap().pop();
+    let partial = comparison(root, &rows, 2);
+
+    // Even a complete transition table is insufficient when version 3
+    // visibility fails validation after the transitions have been read.
+    let outputs: Vec<_> = model["states"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| json!({"state": s, "value": "quiet"}))
+        .collect();
+    model["visibility"] = json!({"alternate": "ready", "outputs": outputs});
+    fs::write(root.join("model"), model.to_string()).unwrap();
+    let mut invalid = json!({"version": 3, "initial": "lobby",
+        "transitions": model["transitions"], "visibility": model["visibility"]});
+    invalid["visibility"]["outputs"][4]["state"] = json!("lobby");
+    let malformed = comparison(root, &invalid, 2);
+    for report in [stale, missing, unknown_start, partial, malformed] {
+        assert_eq!(report["model_verdict"], "verified");
+        assert_eq!(report["observations_verdict"], "inconclusive");
+        assert_eq!(report["compared_rows"], 0);
+        assert!(report.get("observed_safety").is_none(), "{report}");
+        assert!(report.get("observed_visibility").is_none(), "{report}");
     }
 }
