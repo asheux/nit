@@ -1,6 +1,7 @@
 //! Opt-in app-server transport. Each running lane owns its stdio connection,
 //! working directory, tool configuration and acknowledged provider turn ID.
 use super::{args, CodexRunnerConfig, ExecOutput, ExecStop};
+use crate::runner_output::workspace_change;
 use crate::steering::SteerOutcome;
 use nit_core::{AgentBusEvent, AgentTokenCount};
 use serde_json::{json, Value};
@@ -420,28 +421,6 @@ impl Pending {
         let _ = tx.send(outcome);
         true
     }
-}
-/// A moved or deleted file may no longer exist. Resolve the nearest existing
-/// ancestor so a symlink cannot attribute another workspace's file to this one.
-pub(super) fn workspace_change(cwd: &Path, raw: &str) -> Option<PathBuf> {
-    if raw.is_empty() || raw.chars().any(char::is_control) {
-        return None;
-    }
-    let path = cwd.join(raw);
-    if path
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
-        return None;
-    }
-    let root = cwd.canonicalize().ok()?;
-    let ancestor = path.ancestors().find(|p| p.symlink_metadata().is_ok())?;
-    let mut resolved = ancestor.canonicalize().ok()?;
-    let suffix = path.strip_prefix(ancestor).ok()?;
-    if !suffix.as_os_str().is_empty() {
-        resolved.push(suffix);
-    }
-    (resolved != root && resolved.starts_with(&root)).then_some(resolved)
 }
 struct Session<'a> {
     target: &'a CodexLiveTurn,

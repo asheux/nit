@@ -166,9 +166,10 @@ pub fn select_swarm_agents(
         .agents
         .agents
         .iter()
-        .filter(|lane| lane.is_codex() || lane.is_claude())
+        .filter(|lane| !lane.shadow && (lane.is_codex() || lane.is_claude()))
         .filter(|lane| lane.id.as_str() != planner)
         .filter(|lane| !is_any_clone_lane(lane.id.as_str()))
+        .filter(|lane| !crate::multipane::agent_id::is_multipane_pane_id(&lane.id))
         .filter(|lane| is_priority_agent(state, lane.id.as_str()))
         .map(|lane| {
             let id = lane.id.clone();
@@ -203,8 +204,14 @@ pub fn swarm_intended_size(state: &AppState, size: SwarmSize) -> usize {
             .agents
             .agents
             .iter()
-            .filter(|lane| lane.is_codex() || lane.is_claude())
+            .filter(|lane| !lane.shadow && (lane.is_codex() || lane.is_claude()))
             .filter(|lane| !is_any_clone_lane(lane.id.as_str()))
+            .filter(|lane| !crate::multipane::agent_id::is_multipane_pane_id(&lane.id))
+            .filter(|lane| {
+                state.agents.swarm_priority_agent_ids.is_empty()
+                    || state.agents.selected_agent.as_deref() == Some(lane.id.as_str())
+                    || is_priority_agent(state, &lane.id)
+            })
             .count()
             .max(1),
         SwarmSize::Count(n) => n.max(1),

@@ -57,45 +57,52 @@ fn try_dispatch_swarm_command(
     launch: SwarmLaunch,
     raw: &str,
 ) -> bool {
-    let planner = state
-        .agents
-        .selected_agent
-        .as_deref()
+    // Planning sends the entire request and workspace context to the
+    // selected model. Never substitute an unrelated provider.
+    let planner = chat_recipient(state)
         .filter(|id| recipient::runner_available(state, id, codex, claude))
-        .or_else(|| {
-            state
-                .agents
-                .agents
-                .iter()
-                .map(|lane| lane.id.as_str())
-                .find(|id| recipient::runner_available(state, id, codex, claude))
-        })
         .map(str::to_owned);
 
     if let Some(planner) = planner {
         let original_size = cmd.size;
         let bulk_template = matches!(cmd.template.as_deref(), Some("bulk") | Some("bo"));
-        let bulk_capped_from: Option<usize> = if bulk_template {
-            let intended = swarm_intended_size(state, original_size);
-            if intended > BULK_PRACTICAL_MAX {
-                cmd.size = SwarmSize::Count(BULK_PRACTICAL_MAX);
-                Some(intended)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let intended_count = swarm_intended_size(state, original_size);
+        let mut bulk_capped_from = None;
+        if bulk_template && original_size != SwarmSize::All && intended_count > BULK_PRACTICAL_MAX {
+            cmd.size = SwarmSize::Count(BULK_PRACTICAL_MAX);
+            bulk_capped_from = Some(intended_count);
+        }
         // A plain request is addressed to the selected model only. Do not
         // bring a different provider into the conversation via priority marks.
-        let agents = match launch {
+        let mut agents = match launch {
             SwarmLaunch::Inferred(_) => vec![planner.clone()],
             SwarmLaunch::Requested => {
                 select_swarm_agents(state, &planner, cmd.size, cmd.template.as_deref())
             }
         };
+        agents.retain(|id| recipient::runner_available(state, id, codex, claude));
+        if bulk_template && agents.len() > BULK_PRACTICAL_MAX {
+            bulk_capped_from = Some(agents.len());
+            agents.truncate(BULK_PRACTICAL_MAX);
+        }
+        // "all" normally joins the marked roster. Without marks, use only
+        // the selected model, keeping the ordinary unmarked team-size bound.
+        let unmarked_all = original_size == SwarmSize::All
+            && agents.len() == 1
+            && state.agents.swarm_priority_agent_ids.is_empty();
+        if unmarked_all {
+            let count = state
+                .agents
+                .agents
+                .iter()
+                .filter(|lane| !crate::swarm::is_any_clone_agent_id(&lane.id))
+                .filter(|lane| !crate::multipane::agent_id::is_multipane_pane_id(&lane.id))
+                .filter(|lane| recipient::runner_available(state, &lane.id, codex, claude))
+                .take(DEFAULT_SWARM_SIZE)
+                .count();
+            cmd.size = SwarmSize::Count(count);
+        }
         let agent_count = agents.len();
-        let intended_count = swarm_intended_size(state, original_size);
         let size = cmd.size;
         let prompt = cmd.prompt.clone();
         if let Some((mission_id, dispatches)) =
@@ -115,7 +122,13 @@ fn try_dispatch_swarm_command(
             };
             let was_clamped = intended_count > final_size;
             let fd_bound_clamp = was_clamped && bulk_capped_from.is_none() && final_size == ceiling;
-            if let Some(intended_bulk) = bulk_capped_from {
+            if unmarked_all {
+                push_system_alert_to_mission(
+                    state,
+                    &mission_id,
+                    format!("No models marked. Started {final_size} agents using {planner} only."),
+                );
+            } else if let Some(intended_bulk) = bulk_capped_from {
                 push_system_alert_to_mission(
                     state,
                     &mission_id,
@@ -1508,6 +1521,29 @@ pub(crate) fn submit_chat_input_and_dispatch(
         reset_chat_input_and_history_nav(state);
         return aborted;
     }
+    // An unsupported provider mention must not become the body of a
+    // request to the currently selected (possibly external) provider.
+    if let Some(name) = raw
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.strip_prefix('@'))
+    {
+        if name.eq_ignore_ascii_case("gemini")
+            || name.eq_ignore_ascii_case("local")
+            || state.agents.agents_get(name).is_some_and(|lane| {
+                matches!(
+                    lane.kind,
+                    nit_core::AgentLaneKind::Gemini | nit_core::AgentLaneKind::Mock
+                )
+            })
+        {
+            state.status = Some(
+                "Draft kept. Choose an available Codex or Claude model with @agent MODEL MESSAGE."
+                    .into(),
+            );
+            return false;
+        }
+    }
     // Multiway cannot run the required local proof. Reject conflicts before
     // an active mission can consume a leading mode token as a follow-up.
     if state.agents.multiway_enabled
@@ -1539,7 +1575,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
     // byte-identical off-path (the FROZEN non-negotiable). Each branch only
     // records an intent on `state.agents`; the run loop owns the `MultiwayRuntime`,
     // so this signature stays frozen for the shared multipane path.
-    if state.agents.multiway_enabled {
+    if state.agents.multiway_enabled && !direct_address {
         // Phase 6a: render the current DAG to an image on demand.
         if multiway_dispatch::parse_multiway_graph_command(&raw) {
             state.agents.pending_multiway_graph = true;
@@ -1551,6 +1587,18 @@ pub(crate) fn submit_chat_input_and_dispatch(
             state.agents.show_multiway_popup = !state.agents.show_multiway_popup;
             reset_chat_input_and_history_nav(state);
             return true;
+        }
+        // Every Multiway search uses a dedicated Claude runner, regardless
+        // of the current chat recipient. Keep the draft if it is excluded.
+        if !state.agents.claude_cli_available
+            && (parse_multiway_command(&raw).is_some()
+                || multiway_dispatch::extract_mode_multiway(&raw).0
+                || (state.agents.multiway_default_mode_on
+                    && !swarm.requires_proof()
+                    && multiway_dispatch::classify(&raw).is_some()))
+        {
+            state.status = Some("Draft kept. Multiway requires an enabled Claude runner.".into());
+            return false;
         }
         if parse_multiway_command(&raw).is_some() {
             state.agents.pending_multiway = Some(nit_core::PendingMultiway {

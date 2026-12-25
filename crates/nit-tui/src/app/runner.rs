@@ -236,12 +236,8 @@ pub(super) fn run_loop(
     if let Some(ref path) = last_watched_path {
         file_watcher.watch(path.clone());
     }
-    let has_codex = state.agents.agents.iter().any(|lane| lane.is_codex());
-    let codex_runtime = if has_codex {
-        codex_runtime
-    } else {
-        CodexRuntimeMode::Exec
-    };
+    let has_codex =
+        state.agents.codex_cli_available && state.agents.agents.iter().any(|lane| lane.is_codex());
     state.agents.codex_max_parallel_turns = codex_config.max_parallel_turns;
     // nit-mcp back-channel: spawn the UDS listener before Codex so the
     // socket is bound by the time Codex's first tool call arrives.
@@ -275,14 +271,21 @@ pub(super) fn run_loop(
             None
         }
     };
-    let mut codex_runner =
-        CodexRunner::spawn(codex_runtime, codex_config, mcp_backchannel_socket.clone());
+    let mut codex_runner = if has_codex {
+        CodexRunner::spawn(codex_runtime, codex_config, mcp_backchannel_socket.clone())
+    } else {
+        CodexRunner::disabled()
+    };
     state.agents.claude_max_parallel_turns = claude_config.max_parallel_turns;
     // Clone the Claude config before it's moved into the app runner: each
     // `@multiway` search spawns its own dedicated `ClaudeRunner` from this so its
     // event channel never competes with the app runner's.
     let multiway_claude_config = claude_config.clone();
-    let mut claude_runner = ClaudeRunner::spawn(claude_config);
+    let mut claude_runner = if state.agents.claude_cli_available {
+        ClaudeRunner::spawn(claude_config)
+    } else {
+        ClaudeRunner::disabled()
+    };
     // Keep the MCP listener alive for the lifetime of the run loop.
     #[cfg(unix)]
     let _mcp_backchannel_keepalive = mcp_backchannel;
@@ -927,7 +930,10 @@ pub(super) fn run_loop(
             let preserve = file_tree::selected_path(state);
             match event {
                 FileTreeEvent::DirListed { dir, entries } => {
-                    state.file_tree.cache.insert(dir.clone(), entries);
+                    // A relisting after a create or rename supersedes the cached paths.
+                    if state.file_tree.cache.insert(dir.clone(), entries).is_some() {
+                        state.fuzzy_search.invalidate_paths();
+                    }
                     state.file_tree.loading_dirs.remove(&dir);
                     file_tree::rebuild_view(state, Some(preserve));
                     needs_redraw = true;
@@ -1624,6 +1630,10 @@ fn start_multiway(
     claude_config: &ClaudeRunnerConfig,
     pending: &nit_core::PendingMultiway,
 ) {
+    if !state.agents.claude_cli_available {
+        state.status = Some("Multiway requires an enabled Claude runner.".into());
+        return;
+    }
     let Some((policy, task)) = resolve_multiway_dispatch(state, pending) else {
         return;
     };

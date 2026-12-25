@@ -113,6 +113,37 @@ pub fn install_filtered(
     Ok(())
 }
 
+/// A saved recipient is a preference, never permission to use an excluded
+/// backend. Preserve drafts while resolving saved picks against today's roster.
+pub(super) fn restore_session(state: &mut AppState, prior: MultipaneState) {
+    let Some(grid) = state.multipane.as_mut() else {
+        return;
+    };
+    if !super::persistence::merge_prior(grid, prior) {
+        return;
+    }
+    let mut picks = Vec::new();
+    for (index, pane) in grid.panes.iter_mut().enumerate() {
+        if !pane.agent_id.is_empty() {
+            // An explicit --backend model wins over any prior selection.
+            pane.selected_agent_id = Some(pane.agent_id.clone());
+            continue;
+        }
+        let Some(saved) = pane.selected_agent_id.take() else {
+            continue;
+        };
+        let Some((base, owner)) = super::agent_id::parse_pane_agent_id(&saved) else {
+            continue;
+        };
+        if owner == index && saved == pane_agent_id(base, index) {
+            picks.push((index, base.to_owned()));
+        }
+    }
+    for (index, base) in picks {
+        materialise_pane_lane(state, index, &base);
+    }
+}
+
 /// Bind launch-time terminal commands to the installed panes.
 pub fn install_terminal_commands(state: &mut AppState, commands: &[String]) -> Result<(), String> {
     if commands.is_empty() {
@@ -151,6 +182,8 @@ pub fn materialise_pane_lane(
     pane_idx: usize,
     selected_base: &str,
 ) -> Option<String> {
+    let grid = state.multipane.as_ref()?;
+    grid.panes.get(pane_idx)?;
     let pane_id_value = pane_agent_id(selected_base, pane_idx);
 
     let base_lane = state
@@ -158,6 +191,7 @@ pub fn materialise_pane_lane(
         .agents
         .iter()
         .find(|l| l.id == selected_base)
+        .filter(|l| super::roster_view::selectable(l, grid.backend_filter.as_deref()))
         .cloned()?;
     let already_present = state.agents.agents_get(&pane_id_value).is_some();
     if !already_present {
@@ -187,3 +221,94 @@ pub fn materialise_pane_lane(
 #[cfg(test)]
 #[path = "../tests/multipane_setup.rs"]
 mod tests;
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use nit_core::{AgentLane, AgentLaneKind, AgentStatus, Buffer};
+
+    fn grid(filter: Option<&str>, local: bool) -> AppState {
+        let mut state = AppState::new(
+            std::env::temp_dir(),
+            Buffer::empty("source", None),
+            Buffer::empty("notes", None),
+        );
+        for (model, kind) in [
+            ("local", AgentLaneKind::Mock),
+            ("code-model", AgentLaneKind::Codex),
+            ("other-model", AgentLaneKind::Claude),
+        ] {
+            if local && kind != AgentLaneKind::Mock {
+                continue;
+            }
+            state.agents.agents.push(AgentLane {
+                id: model.into(),
+                kind,
+                role: model.into(),
+                lane: model.into(),
+                status: AgentStatus::Idle,
+                heartbeat_age_secs: 0,
+                queue_len: 0,
+                current_mission: None,
+                last_message: String::new(),
+                shadow: false,
+            });
+        }
+        state.agents.rebuild_agents_index();
+        install_filtered(&mut state, filter, 2, std::env::temp_dir()).unwrap();
+        state
+    }
+
+    #[test]
+    fn saved_provider_respects_current_roster_family_and_explicit_model() {
+        let mut prior = grid(Some("code-model"), false).multipane.unwrap();
+        prior.panes[0].chat_input = "private local draft".into();
+        for (filter, local, expected) in [
+            (None, true, None),
+            (Some("claude"), false, None),
+            (Some("other-model"), false, Some("other-model")),
+            (None, false, Some("code-model")),
+        ] {
+            let mut state = grid(filter, local);
+            restore_session(&mut state, prior.clone());
+            let pane = &state.multipane.as_ref().unwrap().panes[0];
+            assert_eq!(pane.chat_input, "private local draft");
+            assert_eq!(
+                pane.selected_agent_id,
+                expected.map(|base| pane_agent_id(base, 0))
+            );
+            assert_eq!(
+                pane.agent_id,
+                pane.selected_agent_id.clone().unwrap_or_default()
+            );
+            if let Some(id) = &pane.selected_agent_id {
+                assert!(state.agents.agents_get(id).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn local_session_rejects_stale_swarm_recipient_and_preserves_draft() {
+        let mut state = grid(None, true);
+        let mut prior = grid(Some("code-model"), false).multipane.unwrap();
+        prior.panes[0].chat_input = "@swarm 2 LOCAL-MODE-PROOF".into();
+        restore_session(&mut state, prior);
+        let (codex, codex_commands) = crate::codex_runner::CodexRunner::test_channel();
+        let (claude, claude_commands) = crate::claude_runner::ClaudeRunner::test_channel();
+        crate::multipane::dispatch_focused::submit_focused_pane_input(
+            &mut state,
+            &mut crate::vitals::VitalsState::default(),
+            &codex,
+            &claude,
+            &mut crate::swarm::SwarmRuntime::default(),
+            &mut crate::shadow::ShadowRuntime::default(),
+        );
+        assert!(codex_commands.try_recv().is_err());
+        assert!(claude_commands.try_recv().is_err());
+        assert!(state.agents.active_turns.is_empty());
+        assert_eq!(
+            state.multipane.unwrap().panes[0].chat_input,
+            "@swarm 2 LOCAL-MODE-PROOF"
+        );
+    }
+}

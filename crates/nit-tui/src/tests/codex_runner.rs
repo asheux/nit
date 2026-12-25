@@ -1103,3 +1103,49 @@ exit "$1"
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn cancellation_does_not_wait_for_exec_prompt_reader() {
+    use std::{
+        process::Command,
+        sync::{atomic::Ordering, Arc},
+        thread,
+        time::Duration,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(super::ExecStop::default());
+    let cancel = stop.clone();
+    let cwd = root.path().to_owned();
+    let task = thread::spawn(move || {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(&cwd)
+            .args(["-c", ": > ready; exec sleep 6"]);
+        super::run_exec_command(
+            cmd,
+            &tx,
+            1,
+            "codex".into(),
+            None,
+            None,
+            "x".repeat(2 * 1024 * 1024),
+            cwd.join("last-message"),
+            cancel,
+            Instant::now(),
+        );
+    });
+    let until = Instant::now() + Duration::from_secs(3);
+    while !root.path().join("ready").exists() {
+        assert!(Instant::now() < until, "fixture did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    stop.cancelled.store(true, Ordering::Release);
+    let terminal = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("cancel blocked by stdin");
+    assert!(
+        matches!(terminal, AgentBusEvent::TurnFailed {message, ..} if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE)
+    );
+    task.join().unwrap();
+}

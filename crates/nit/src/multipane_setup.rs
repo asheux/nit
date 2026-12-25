@@ -8,18 +8,20 @@ use nit_tui::multipane;
 use nit_tui::swarm::effective_max_swarm_size;
 use nit_tui::{run, Theme};
 
-use crate::agents;
+use crate::bootstrap;
 use crate::cli::{AgentsArg, MultipaneArgs};
 use crate::logging::{init_tracing, install_panic_hook, log_path_for_workspace};
 use crate::workspace::{find_theme, load_notes, open_target};
 
 pub(crate) fn run_multipane(
     args: MultipaneArgs,
+    selection: AgentsArg,
     runtime_mode: CodexRuntimeMode,
     codex_config: CodexRunnerConfig,
     claude_config: ClaudeRunnerConfig,
 ) -> anyhow::Result<()> {
-    let roster = agents::init_agents(AgentsArg::All);
+    validate_family(selection, args.backend.as_deref())?;
+    let roster = bootstrap::selected_agents(selection);
     validate_backend(&roster, args.backend.as_deref());
 
     let pane_count = usize::from(args.panes);
@@ -37,8 +39,7 @@ pub(crate) fn run_multipane(
         &args.terminal_commands,
     )?;
 
-    let (codex_config, claude_config) =
-        scale_runner_concurrency(pane_count, codex_config, claude_config);
+    let (codex_config, claude_config) = clamp_runner_concurrency(codex_config, claude_config);
 
     run(
         state,
@@ -48,6 +49,23 @@ pub(crate) fn run_multipane(
         codex_config,
         claude_config,
     )?;
+    Ok(())
+}
+
+fn validate_family(selection: AgentsArg, backend: Option<&str>) -> anyhow::Result<()> {
+    let Some(family) = backend.filter(|name| multipane::setup::is_backend_family(name)) else {
+        return Ok(());
+    };
+    let allowed = match selection {
+        AgentsArg::All => return Ok(()),
+        AgentsArg::Codex => "codex",
+        AgentsArg::Claude => "claude",
+        AgentsArg::Local => "local",
+    };
+    anyhow::ensure!(
+        family.eq_ignore_ascii_case(allowed),
+        "--backend {family} is excluded by --agents {allowed}"
+    );
     Ok(())
 }
 
@@ -94,33 +112,18 @@ fn bootstrap_state(
     Ok((state, theme, log_receiver))
 }
 
-// Without scaling, the runner thread's `while active.len() < max_parallel`
-// gate (default 2) serializes panes despite per-agent state-side queueing
-// being correct. We clamp to the FD ceiling already protecting swarm fan-out.
-fn scale_runner_concurrency(
-    pane_count: usize,
-    codex_config: CodexRunnerConfig,
-    claude_config: ClaudeRunnerConfig,
+// More panes may queue work. They never increase the runner limit.
+fn clamp_runner_concurrency(
+    mut codex: CodexRunnerConfig,
+    mut claude: ClaudeRunnerConfig,
 ) -> (CodexRunnerConfig, ClaudeRunnerConfig) {
-    let host_fd_ceiling = effective_max_swarm_size();
-    let requested = pane_count.max(codex_config.max_parallel_turns);
-    let scaled = requested.min(host_fd_ceiling);
-    if scaled < pane_count {
-        eprintln!(
-            "nit multipane: clamped runner concurrency to {scaled} \
-             (host FD ceiling), below requested {pane_count} panes — \
-             raise with `ulimit -n 4096` and restart to lift it."
-        );
+    let ceiling = effective_max_swarm_size();
+    if codex.max_parallel_turns > ceiling || claude.max_parallel_turns > ceiling {
+        eprintln!("nit multipane: limiting runner concurrency to {ceiling} due to the host file descriptor limit.");
     }
-    let codex_scaled = CodexRunnerConfig {
-        max_parallel_turns: scaled,
-        ..codex_config
-    };
-    let claude_scaled = ClaudeRunnerConfig {
-        max_parallel_turns: scaled,
-        ..claude_config
-    };
-    (codex_scaled, claude_scaled)
+    codex.max_parallel_turns = codex.max_parallel_turns.min(ceiling);
+    claude.max_parallel_turns = claude.max_parallel_turns.min(ceiling);
+    (codex, claude)
 }
 
 fn sorted_backend_ids(roster: &AgentsState) -> Vec<String> {
@@ -138,5 +141,55 @@ fn report_unknown_backend(backend: &str, known: &[String]) {
     eprintln!("available backends:");
     for id in known {
         eprintln!("  {id}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn multipane_respects_the_configured_cap_even_with_more_panes() {
+        for (limit, panes) in [(1, 2), (3, 12), (8, 32)] {
+            let cli = crate::cli::Cli::try_parse_from([
+                "nit",
+                "--codex-max-parallel-turns",
+                &limit.to_string(),
+                "multipane",
+                "--panes",
+                &panes.to_string(),
+            ])
+            .unwrap();
+            let (_, codex, claude) = crate::bootstrap::build_runner_configs(&cli);
+            let (codex, claude) = clamp_runner_concurrency(codex, claude);
+            let expected = limit.min(effective_max_swarm_size());
+            assert_eq!(codex.max_parallel_turns, expected);
+            assert_eq!(claude.max_parallel_turns, expected);
+        }
+    }
+
+    #[test]
+    fn multipane_local_roster_never_offers_an_external_backend() {
+        let cli = crate::cli::Cli::try_parse_from([
+            "nit",
+            "--agents",
+            "local",
+            "multipane",
+            "--panes",
+            "2",
+        ])
+        .unwrap();
+        let selection = cli.agents.unwrap();
+        let roster = bootstrap::selected_agents(selection);
+        assert_eq!(sorted_backend_ids(&roster), ["local"]);
+        assert!(!roster.codex_cli_available && !roster.claude_cli_available);
+        for backend in ["codex", "Claude", "GEMINI"] {
+            assert!(validate_family(selection, Some(backend)).is_err());
+        }
+        assert!(validate_family(selection, Some("local")).is_ok());
+        assert!(validate_family(AgentsArg::Codex, Some("claude")).is_err());
+        assert!(validate_family(AgentsArg::Claude, Some("codex")).is_err());
+        assert!(validate_family(AgentsArg::All, Some("claude")).is_ok());
     }
 }

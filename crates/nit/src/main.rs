@@ -107,6 +107,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(Command::Multipane(args)) = cli.command {
         return multipane_setup::run_multipane(
             args,
+            cli.agents.unwrap_or(AgentsArg::All),
             runtime_mode,
             codex_runner_config,
             claude_runner_config,

@@ -453,30 +453,27 @@ pub fn cleanup_idle_chat_clone(state: &mut AppState, clone_id: &str) {
         return;
     }
 
-    // Purge runtime metadata (mirrors cleanup_swarm_clones_for_mission).
-    state.agents.active_turns.remove(clone_id);
-    state.agents.codex_thread_ids.remove(clone_id);
-    state.agents.codex_used_tokens.remove(clone_id);
-    state.agents.codex_context_remaining_pct.remove(clone_id);
-    state
-        .agents
-        .codex_effective_context_window_tokens
-        .remove(clone_id);
-    state.agents.codex_default_reasoning_effort.remove(clone_id);
-    state
-        .agents
-        .codex_supported_reasoning_efforts
-        .remove(clone_id);
-    state
-        .agents
-        .codex_selected_reasoning_effort
-        .remove(clone_id);
-    state.agents.swarm_role_by_agent_id.remove(clone_id);
-    state.agents.swarm_priority_agent_ids.remove(clone_id);
-    state
-        .agents
-        .roster_tree_collapsed_agent_ids
-        .remove(clone_id);
+    // Chat clone IDs are reused. Retire provider sessions and usage for
+    // both direct turns and synthetic pane missions before releasing the ID.
+    purge_per_clone_runtime_state(state, &HashSet::from([clone_id.to_owned()]));
+    fn remove_clone<V>(map: &mut HashMap<String, HashMap<String, V>>, id: &str) {
+        map.retain(|_, lanes| {
+            lanes.remove(id);
+            !lanes.is_empty()
+        });
+    }
+    remove_clone(&mut state.agents.codex_mission_thread_ids, clone_id);
+    remove_clone(&mut state.agents.codex_mission_used_tokens, clone_id);
+    remove_clone(
+        &mut state.agents.codex_mission_context_remaining_pct,
+        clone_id,
+    );
+    remove_clone(&mut state.agents.claude_mission_session_ids, clone_id);
+    remove_clone(&mut state.agents.claude_mission_used_tokens, clone_id);
+    remove_clone(
+        &mut state.agents.claude_mission_context_remaining_pct,
+        clone_id,
+    );
 
     let selected_clone_removed = state.agents.selected_agent.as_deref() == Some(clone_id);
     let old_roster_selected = state.agents.roster_selected;

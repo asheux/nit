@@ -1,7 +1,7 @@
 mod live;
 pub use live::ClaudeLiveTurn;
-use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -114,8 +114,18 @@ pub struct ClaudeRunner {
 }
 
 impl ClaudeRunner {
+    /// No worker, provider discovery or live command receiver. Sends fail
+    /// immediately even if a stale pane attempts to use this provider.
+    pub(crate) fn disabled() -> Self {
+        Self::channel_pair().0
+    }
+
     #[cfg(test)]
     pub(crate) fn test_channel() -> (Self, Receiver<ClaudeCommand>) {
+        Self::channel_pair()
+    }
+
+    fn channel_pair() -> (Self, Receiver<ClaudeCommand>) {
         let (cmd_tx, commands) = mpsc::channel();
         let (_, events) = mpsc::channel();
         (
@@ -680,7 +690,7 @@ fn run_cold_process(
         let (stdout, out_writer) = crate::runner_output::private_output_stream()?;
         let (stderr, err_writer) = crate::runner_output::private_output_stream()?;
         let child = cmd
-            .stdin(Stdio::piped())
+            .stdin(crate::runner_output::prompt_input(&prompt)?)
             .stdout(out_writer)
             .stderr(err_writer)
             .spawn()?;
@@ -719,11 +729,6 @@ fn run_cold_process(
         },
     });
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes());
-        let _ = stdin.write_all(b"\n");
-    }
-
     let mut stream = TurnStream::new();
     let mut pending = Vec::new();
     let mut buf = [0u8; 32 * 1024];
@@ -738,7 +743,7 @@ fn run_cold_process(
             kill_reason = Some(TurnKillReason::OperatorCancel);
         } else if stream.result_seen {
             kill_reason = Some(TurnKillReason::ResultSeen);
-        } else if !stream.turn_did_writes
+        } else if !stream.has_write_activity()
             && idle_timeout.is_some_and(|t| last_stdout_at.elapsed() >= t)
         {
             kill_reason = Some(TurnKillReason::IdleTimeout);
@@ -1575,7 +1580,20 @@ fn run_turn_pooled(
         )
     });
 
-    if let Err(err) = worker.write_envelope(envelope.as_bytes()) {
+    let idle_timeout = claude_turn_idle_timeout();
+    worker.set_write_limits(Arc::clone(&cancel), idle_timeout);
+    if let Err(err) = worker.write_owned_envelope(envelope.into_bytes()) {
+        if cancel.load(Ordering::Acquire) {
+            worker.recycle(RecycleReason::Cancel);
+            let _ = event_tx.send(AgentBusEvent::TurnFailed {
+                agent_id: model,
+                mission_id,
+                thread_id: resume_session_id,
+                token_count: None,
+                message: nit_core::OPERATOR_CANCEL_TURN_MESSAGE.into(),
+            });
+            return;
+        }
         worker.recycle(RecycleReason::BrokenPipe);
         let _ = event_tx.send(AgentBusEvent::McpStatus {
             status: McpStatus {
@@ -1605,7 +1623,6 @@ fn run_turn_pooled(
     });
 
     let mut state = TurnStream::new();
-    let idle_timeout = claude_turn_idle_timeout();
     let mut kill_reason: Option<TurnKillReason> = None;
     let mut last_heartbeat_at = Instant::now();
     let mut last_stdout_at = Instant::now();
@@ -1626,7 +1643,7 @@ fn run_turn_pooled(
             } else if state.result_seen {
                 break;
             } else if let Some(timeout) = idle_timeout {
-                if !state.turn_did_writes && last_stdout_at.elapsed() >= timeout {
+                if !state.has_write_activity() && last_stdout_at.elapsed() >= timeout {
                     worker.kill_child();
                     kill_reason = Some(TurnKillReason::IdleTimeout);
                 }
@@ -1641,6 +1658,9 @@ fn run_turn_pooled(
             s.pump(&mut worker);
             if s.uncertain {
                 worker.kill_child();
+                if cancel.load(Ordering::Acquire) {
+                    kill_reason = Some(TurnKillReason::OperatorCancel);
+                }
                 break;
             }
         }
@@ -1914,6 +1934,7 @@ fn elapsed_ms(started_at: Instant) -> u64 {
 struct TurnStream {
     result_seen: bool,
     turn_did_writes: bool,
+    pending_writes: HashMap<String, Option<String>>,
     stdout_buf: Vec<u8>,
     json_errors: Vec<String>,
     last_stage: Option<String>,
@@ -1921,118 +1942,148 @@ struct TurnStream {
 }
 
 impl TurnStream {
-    fn observe(
-        &mut self,
-        line: &str,
-        event_tx: &Sender<AgentBusEvent>,
-        model: &str,
-        mission_id: &Option<String>,
-        cwd: &Path,
-    ) {
-        let obs = process_stream_json_line(
-            line,
-            &mut self.stdout_buf,
-            &mut self.json_errors,
-            &mut self.last_stage,
-            &mut self.last_stage_sent_at,
-            event_tx,
-            model,
-            mission_id,
-            cwd,
-        );
-        self.result_seen |= obs.result_seen;
-        self.turn_did_writes |= obs.turn_did_writes;
-    }
-
     fn new() -> Self {
         Self {
             result_seen: false,
             turn_did_writes: false,
+            pending_writes: HashMap::new(),
             stdout_buf: Vec::new(),
             json_errors: Vec::new(),
             last_stage: None,
             last_stage_sent_at: Instant::now(),
         }
     }
-}
 
-#[derive(Default)]
-struct StreamObservations {
-    result_seen: bool,
-    turn_did_writes: bool,
-}
-
-// Shared stream-json event parser for cold and pooled turns.
-#[allow(clippy::too_many_arguments)]
-fn process_stream_json_line(
-    raw_line: &str,
-    stdout_buf: &mut Vec<u8>,
-    json_errors: &mut Vec<String>,
-    last_stage: &mut Option<String>,
-    last_stage_sent_at: &mut Instant,
-    event_tx: &Sender<AgentBusEvent>,
-    model: &str,
-    mission_id: &Option<String>,
-    cwd: &Path,
-) -> StreamObservations {
-    let mut obs = StreamObservations::default();
-    append_stdout_line_capped(stdout_buf, raw_line.as_bytes());
-    let trimmed = raw_line.trim();
-    if trimmed.is_empty() {
-        return obs;
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        let _ = event_tx.send(AgentBusEvent::TurnLog {
-            agent_id: model.to_string(),
-            message: trimmed.to_string(),
-        });
-        return obs;
-    };
-
-    if is_stream_result_event(&value) {
-        obs.result_seen = true;
+    fn has_write_activity(&self) -> bool {
+        self.turn_did_writes || !self.pending_writes.is_empty()
     }
 
-    if let Some(token_count) = claude_token_count_from_value(&value) {
-        let _ = event_tx.send(AgentBusEvent::TokenCount {
-            agent_id: model.to_string(),
-            mission_id: mission_id.clone(),
-            token_count,
-        });
-    }
-
-    let kind = value.get("type").and_then(|v| v.as_str());
-    if let Some(kind) = kind {
-        emit_stage_event_if_changed(
-            kind,
-            &value,
-            last_stage,
-            last_stage_sent_at,
-            event_tx,
-            model,
-            mission_id,
-        );
-    }
-
-    if kind == Some("error") {
-        if let Some(msg) = value
-            .get("error")
-            .and_then(|v| v.as_str())
-            .or_else(|| value.get("message").and_then(|v| v.as_str()))
-        {
-            push_json_error_capped(json_errors, msg.to_string());
+    // Shared stream-json event parser for cold and pooled turns.
+    fn observe(
+        &mut self,
+        raw_line: &str,
+        event_tx: &Sender<AgentBusEvent>,
+        model: &str,
+        mission_id: &Option<String>,
+        cwd: &Path,
+    ) {
+        append_stdout_line_capped(&mut self.stdout_buf, raw_line.as_bytes());
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             let _ = event_tx.send(AgentBusEvent::TurnLog {
                 agent_id: model.to_string(),
-                message: msg.to_string(),
+                message: trimmed.to_string(),
             });
+            return;
+        };
+
+        if is_stream_result_event(&value) {
+            self.result_seen = true;
+        }
+
+        if let Some(token_count) = claude_token_count_from_value(&value) {
+            let _ = event_tx.send(AgentBusEvent::TokenCount {
+                agent_id: model.to_string(),
+                mission_id: mission_id.clone(),
+                token_count,
+            });
+        }
+
+        let kind = value.get("type").and_then(|v| v.as_str());
+        if let Some(kind) = kind {
+            emit_stage_event_if_changed(
+                kind,
+                &value,
+                &mut self.last_stage,
+                &mut self.last_stage_sent_at,
+                event_tx,
+                model,
+                mission_id,
+            );
+        }
+
+        if kind == Some("error") {
+            if let Some(msg) = value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .or_else(|| value.get("message").and_then(|v| v.as_str()))
+            {
+                push_json_error_capped(&mut self.json_errors, msg.to_string());
+                let _ = event_tx.send(AgentBusEvent::TurnLog {
+                    agent_id: model.to_string(),
+                    message: msg.to_string(),
+                });
+            }
+        }
+
+        if matches!(kind, Some("assistant" | "user")) && value["isReplay"] != true {
+            self.observe_tools(&value, event_tx, model, mission_id, cwd);
         }
     }
 
-    if kind == Some("assistant") {
-        scan_assistant_tool_uses(&value, &mut obs, event_tx, model, mission_id, cwd);
+    // Tool requests can overlap or fail. A matching user message confirms
+    // execution before we attribute a write to this turn.
+    fn observe_tools(
+        &mut self,
+        value: &serde_json::Value,
+        event_tx: &Sender<AgentBusEvent>,
+        model: &str,
+        mission_id: &Option<String>,
+        cwd: &Path,
+    ) {
+        let kind = value["type"].as_str();
+        let Some(blocks) = value["message"]["content"].as_array() else {
+            return;
+        };
+        for block in blocks {
+            match (kind, block["type"].as_str()) {
+                (Some("assistant"), Some("tool_use")) => {
+                    let Some(id) = block["id"].as_str().filter(|id| !id.is_empty()) else {
+                        continue;
+                    };
+                    let name = block["name"].as_str();
+                    let input = &block["input"];
+                    if !tool_invokes_writes(name, Some(input)) {
+                        continue;
+                    }
+                    // Bash and MCP activity can extend the idle deadline, but
+                    // a path passed to one of them need not be a local target.
+                    let target = match name {
+                        Some("Write" | "Edit" | "MultiEdit") => input["file_path"].as_str(),
+                        Some("NotebookEdit") => input["notebook_path"].as_str(),
+                        _ => None,
+                    };
+                    self.pending_writes
+                        .insert(id.into(), target.map(str::to_owned));
+                }
+                (Some("user"), Some("tool_result")) => {
+                    let Some(target) = block["tool_use_id"]
+                        .as_str()
+                        .and_then(|id| self.pending_writes.remove(id))
+                    else {
+                        continue;
+                    };
+                    if block.get("is_error").is_some_and(|e| e != false) {
+                        continue;
+                    }
+                    self.turn_did_writes = true;
+                    if let Some(path) =
+                        target.and_then(|raw| crate::runner_output::workspace_change(cwd, &raw))
+                    {
+                        let _ = event_tx.send(AgentBusEvent::FileWrite {
+                            agent_id: model.to_owned(),
+                            mission_id: mission_id.clone(),
+                            path,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
     }
-
-    obs
 }
 
 fn emit_stage_event_if_changed(
@@ -2069,60 +2120,6 @@ fn emit_stage_event_if_changed(
         mission_id: mission_id.clone(),
         stage,
     });
-}
-
-fn scan_assistant_tool_uses(
-    value: &serde_json::Value,
-    obs: &mut StreamObservations,
-    event_tx: &Sender<AgentBusEvent>,
-    model: &str,
-    mission_id: &Option<String>,
-    cwd: &Path,
-) {
-    let Some(content) = value
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_array())
-    else {
-        return;
-    };
-    for block in content {
-        if block.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
-            continue;
-        }
-        let tool_name = block.get("name").and_then(|v| v.as_str());
-        let input = block.get("input");
-        if !tool_invokes_writes(tool_name, input) {
-            continue;
-        }
-        obs.turn_did_writes = true;
-        emit_file_write_if_path_present(input, event_tx, model, mission_id, cwd);
-    }
-}
-
-fn emit_file_write_if_path_present(
-    input: Option<&serde_json::Value>,
-    event_tx: &Sender<AgentBusEvent>,
-    model: &str,
-    mission_id: &Option<String>,
-    cwd: &Path,
-) {
-    for key in ["file_path", "path", "file"] {
-        let Some(raw) = input.and_then(|v| v.get(key)).and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let path = if std::path::Path::new(raw).is_absolute() {
-            std::path::PathBuf::from(raw)
-        } else {
-            cwd.join(raw)
-        };
-        let _ = event_tx.send(AgentBusEvent::FileWrite {
-            agent_id: model.to_string(),
-            mission_id: mission_id.clone(),
-            path,
-        });
-        return;
-    }
 }
 
 fn derive_stage_label(kind: &str, value: &serde_json::Value) -> String {

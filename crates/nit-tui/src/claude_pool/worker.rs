@@ -138,11 +138,12 @@ impl WorkerInner {
         drop(self.stdin.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(join) = self.stdout_join.take() {
-            let _ = join.join();
-        }
-        if let Some(join) = self.stderr_join.take() {
-            let _ = join.join();
+        // Descendants can inherit the child's output pipes. Never wait for
+        // their EOF when retiring a slot. Detached readers own no pool handles.
+        for join in [self.stdout_join, self.stderr_join].into_iter().flatten() {
+            if join.is_finished() {
+                let _ = join.join();
+            }
         }
     }
 }
@@ -151,6 +152,8 @@ pub struct PoolWorker {
     inner: Option<Box<WorkerInner>>,
     receiver: Receiver<PoolLine>,
     pool: Arc<ClaudePool>,
+    write_cancel: Option<Arc<AtomicBool>>,
+    write_timeout: Option<Duration>,
 }
 
 impl PoolWorker {
@@ -163,6 +166,8 @@ impl PoolWorker {
             inner: Some(inner),
             receiver: rx,
             pool,
+            write_cancel: None,
+            write_timeout: None,
         }
     }
 
@@ -185,13 +190,69 @@ impl PoolWorker {
             .unwrap_or(true)
     }
 
+    /// Apply the turn's cancellation and idle policy to all writes on this
+    /// checkout, including live follow-ups. Never carry it into the next turn.
+    pub(crate) fn set_write_limits(&mut self, cancel: Arc<AtomicBool>, timeout: Option<Duration>) {
+        self.write_cancel = Some(cancel);
+        self.write_timeout = timeout;
+    }
+
     pub fn write_envelope(&mut self, payload: &[u8]) -> std::io::Result<()> {
+        self.write_owned_envelope(payload.to_vec())
+    }
+
+    pub(crate) fn write_owned_envelope(&mut self, payload: Vec<u8>) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        let cancelled = || {
+            self.write_cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+        };
+        if cancelled() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        // Only return stdin after the complete frame is flushed. A partial
+        // envelope must never be continued by a future checkout.
         let inner = self.inner.as_mut().expect("worker drained");
-        let stdin = inner.stdin.as_mut().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "claude pool stdin closed")
-        })?;
-        stdin.write_all(payload)?;
-        stdin.flush()
+        let mut stdin = inner
+            .stdin
+            .take()
+            .ok_or_else(|| Error::new(ErrorKind::BrokenPipe, "claude pool stdin closed"))?;
+        // ChildStdin is blocking on all platforms. Give the writer only the
+        // pipe so this thread can always kill and reap an unresponsive child.
+        let (tx, rx) = bounded(1);
+        thread::Builder::new()
+            .name("nit-claude-pool-stdin".into())
+            .spawn(move || {
+                let result = stdin.write_all(&payload).and_then(|_| stdin.flush());
+                let _ = tx.send((stdin, result));
+            })?;
+        let start = Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok((stdin, result)) => {
+                    result?;
+                    inner.stdin = Some(stdin);
+                    return Ok(());
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    return Err(ErrorKind::BrokenPipe.into());
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            }
+            if cancelled() {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            if self
+                .write_timeout
+                .is_some_and(|limit| start.elapsed() >= limit)
+            {
+                return Err(Error::new(
+                    ErrorKind::TimedOut,
+                    "Claude pool input timed out",
+                ));
+            }
+        }
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Option<PoolLine> {
@@ -220,7 +281,11 @@ impl PoolWorker {
 
     pub fn check_in(mut self) {
         if let Some(inner) = self.inner.take() {
-            Arc::clone(&self.pool).return_idle(inner);
+            if inner.stdin.is_some() {
+                Arc::clone(&self.pool).return_idle(inner);
+            } else {
+                Arc::clone(&self.pool).destroy(inner);
+            }
         }
     }
 
