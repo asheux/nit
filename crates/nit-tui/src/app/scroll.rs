@@ -121,7 +121,8 @@ pub(super) fn adjust_fuzzy_scroll(state: &mut AppState, list_height: usize) {
 }
 
 pub(super) fn adjust_file_tree_scroll(state: &mut AppState, editor_area: ratatui::layout::Rect) {
-    let inner_height = editor_area.height.saturating_sub(2) as usize;
+    let inner_height =
+        crate::widgets::file_tree_view::rows_area(editor_area, state).height as usize;
     if inner_height == 0 {
         return;
     }

@@ -9,6 +9,7 @@ The thin blue-gray outline marks the focused pane. The bottom bar also names it 
 | Task | Control |
 |---|---|
 | Browse the file tree (NITTree) | `Ctrl+T` or `:tree` focuses NITTree. Click a file to open it or a directory to expand it. With the keyboard, move with Up/Down or `k`/`j` and press Enter. Esc brings you back to the center pane. |
+| Find a file inside NITTREE | Press `/` and type part of its name or path. Search includes collapsed folders. Use ↑/↓ to choose, Enter or a click to open, Esc to return to the tree, and Tab for content search. F2 toggles hidden files, F3 toggles ignored files and F5 refreshes the search index. |
 | Create, rename, or refresh in the tree | `n` creates a file, `N` creates a directory, `r` renames, and `R` refreshes. Use `.` for hidden files and `i` for ignored files. |
 | Find by name | `Ctrl+P` or `:find`. Type part of the filename. |
 | Find text across files | `Ctrl+F` or `:grep`. Type the text to find. Open a result with `Enter` to visit its location. |
@@ -62,6 +63,8 @@ Use the arrows or `h j k l` to move left, down, up, and right in Normal or Visua
 ## Review changes, switch panes, or quit
 
 Run `:changes` to focus Git review. With a clean working tree, the pane shows up to 24 recent commits. The ahead and behind counts compare your branch with its locally recorded upstream. Use ↑/↓, `j`/`k` or a click to select a recent commit and preview its patch. Press Enter or → to expand the patch, PageUp/PageDown to scroll and Esc or ← to return to the list.
+
+Use `[` and `]` or the arrows around the hunk counter to move between changes. The filename stays visible as the patch scrolls. In commit history, `,` and `.` go to the previous and next file, `<` and `>` jump ten files, and `g` and `G` go to the first and last file. Use Alt+←/→ to pan long lines.
 
 When the working tree has changes, each file row shows two Git status characters. The first describes the staged copy, the second the working copy. `MM` means a file has both staged and unstaged edits, `??` marks an untracked file, and `UU` marks a conflict where both sides modified the file. Select with `j`/`k`, Up/Down, or a click. Use `PageUp`/`PageDown` to read the patch and `Enter` to open the selected path. The pane refreshes automatically. Press `r` to refresh immediately.
 

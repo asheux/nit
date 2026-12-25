@@ -163,3 +163,36 @@ fn trailing_whitespace_in_the_query_does_not_hide_a_file() {
     assert!(normalize_fuzzy_query("   ").is_empty());
     assert_eq!(normalize_fuzzy_query("Doc Svc"), b"docsvc".to_vec());
 }
+
+#[test]
+fn fuzzy_path_ranking_prefers_exact_names_and_highlights_filename_bytes() {
+    let mut indices = Vec::new();
+    let path = "main/工具/dir/main.rs";
+    let exact = score_path(path, b"main.rs", &mut indices).unwrap();
+    assert_eq!(indices, (path.len() - 7..path.len()).collect::<Vec<_>>());
+    assert!(exact > score_path("main.rst", b"main.rs", &mut indices).unwrap());
+    assert!(score_path(path, b"mdir/mrs", &mut indices).is_some());
+    assert!(score_path(path, b"nomatch", &mut indices).is_none());
+}
+
+#[test]
+fn fuzzy_query_is_rescored_when_late_index_batches_finish() {
+    let mut state = FuzzyState {
+        index_generation: 4,
+        query: "src".into(),
+        ..Default::default()
+    };
+    let mut flags = TickFlags::default();
+    apply_fuzzy_command(
+        FuzzyCommand::IndexDone { generation: 3 },
+        &mut state,
+        &mut flags,
+    );
+    assert!(!flags.recompute);
+    apply_fuzzy_command(
+        FuzzyCommand::IndexDone { generation: 4 },
+        &mut state,
+        &mut flags,
+    );
+    assert!(flags.recompute);
+}

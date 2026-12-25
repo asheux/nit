@@ -18,7 +18,7 @@ fn selected_row_spans_the_tree_interior_and_retains_nested_alignment() {
     .into_iter()
     .map(|(text, kind, depth)| FileTreeRow {
         text: text.into(),
-        path: text.into(),
+        path: text.split_whitespace().last().unwrap().into(),
         kind,
         depth,
     })
@@ -58,35 +58,139 @@ fn selected_row_spans_the_tree_interior_and_retains_nested_alignment() {
     }
 }
 
-#[test]
-fn shortcuts_fit_as_complete_labels_across_terminal_widths() {
-    let state = AppState::new(
-        ".".into(),
-        Buffer::empty("e", None),
-        Buffer::empty("n", None),
+fn tree_state() -> AppState {
+    let mut state = AppState::new(
+        "project".into(),
+        Buffer::empty("a.rs", Some("project/a.rs".into())),
+        Buffer::empty("notes", None),
     );
-    let theme = Theme::default();
+    state.center_tab = Some(nit_core::StationCenterTab::Editor);
+    state.focus_file_tree();
+    state
+}
+
+fn draw(state: &AppState, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| render(frame, frame.size(), state, &Theme::default()))
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn line(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+    (0..buf.area.width)
+        .map(|x| buf.get(x, y).symbol())
+        .collect()
+}
+
+#[test]
+fn title_and_footer_fit_and_expose_filter_state() {
+    let mut state = tree_state();
+    state.file_tree.show_hidden = true;
+    state.file_tree.show_ignored = true;
     for width in [10, 20, 25, 40, 67, 120] {
-        let mut terminal = Terminal::new(TestBackend::new(width, 5)).unwrap();
-        terminal
-            .draw(|frame| render(frame, frame.size(), &state, &theme))
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        let row = (1..width - 1)
-            .map(|x| buf.get(x, 0).symbol())
-            .collect::<String>();
-        assert!(row.starts_with(TREE_TITLE));
-        let hints = header_commands(&state, width);
-        assert!(row.contains(&hints), "width {width}: {row}");
-        assert_eq!(row.matches('[').count(), row.matches(']').count());
-        if width >= 25 {
-            assert!(hints.contains("[Enter open]"));
+        let buf = draw(&state, width, 5);
+        let title = line(&buf, 0);
+        assert!(title.contains(TREE_TITLE) && !title.contains("Open"));
+        assert!(line(&buf, 4).contains("/ Find"));
+        if width >= 20 {
+            assert!(title.contains("project"));
+            assert!(line(&buf, 4).contains("↵ Open"));
         }
-        if width >= 67 {
-            assert!(hints.contains("[F1 help]") && hints.contains("[Esc close]"));
-        }
-        if width >= 120 {
-            assert!(hints.contains("[i ignored:"));
+        if width >= 40 {
+            assert!(title.contains("hidden") && title.contains("ignored"));
         }
     }
+}
+
+#[test]
+fn search_preserves_byte_matches_and_selection_after_shortening() {
+    let mut state = tree_state();
+    let search = &mut state.fuzzy_search;
+    search.open = true;
+    search.in_tree = true;
+    search.query = "lib".into();
+    search.selected = 1;
+    search.scroll_offset = 1;
+    let path = "crates/名前/very-long-folder/é_lib.rs";
+    let first = path.find("lib").unwrap();
+    search.file_results = vec![
+        SearchResultFile {
+            rel_path: path.into(),
+            abs_path: path.into(),
+            score: 0,
+            matched_indices: (first..first + 3).collect(),
+        };
+        2
+    ];
+    let buf = draw(&state, 24, 7);
+    let rows = search_rows(buf.area);
+    assert_eq!(rows, Rect::new(1, 2, 22, 4));
+    assert!(line(&buf, 1).contains("/ lib"));
+    assert!(line(&buf, 2).contains("…") && line(&buf, 2).contains("é_lib.rs"));
+    assert!(line(&buf, 6).contains("Esc Back"));
+    let x = (1..23)
+        .find(|&x| buf.get(x, rows.y).symbol() == "b")
+        .unwrap();
+    for col in x - 2..=x {
+        assert_eq!(buf.get(col, rows.y).fg, Theme::default().accent);
+        assert_eq!(buf.get(col, rows.y).bg, Theme::default().selection_bg);
+    }
+    assert_eq!(buf.get(x + 1, rows.y).fg, Theme::default().foreground);
+    for width in [1, 2, 3, 4, 8, 19] {
+        draw(&state, width, 3);
+    }
+}
+
+#[test]
+fn prompt_and_file_markers_respect_the_active_buffer() {
+    use nit_core::state::{file_tree::FileTreePrompt, ChangedFile};
+    let mut state = tree_state();
+    let theme = Theme::default();
+    let path = Path::new("project/a.rs");
+    assert_eq!(file_mark(path, &state, &theme), ("• ", theme.accent));
+    state.change_review.root = "project".into();
+    state.change_review.files.push(ChangedFile {
+        path: "a.rs".into(),
+        index: ' ',
+        worktree: 'M',
+    });
+    assert_eq!(file_mark(path, &state, &theme), ("M ", theme.diff_modified));
+    assert_eq!(
+        file_mark(Path::new("project/sub/a.rs"), &state, &theme).0,
+        "  "
+    );
+    state.editor_buffer_mut().insert_char('x');
+    assert_eq!(file_mark(path, &state, &theme), ("● ", theme.warning));
+    state.file_tree.prompt = Some(FileTreePrompt {
+        kind: FileTreePromptKind::Rename,
+        input: "long_name_for_renamed_file.rs".into(),
+        target_dir: state.file_tree.root.clone(),
+        source: Some(path.into()),
+        submitted: false,
+    });
+    let buf = draw(&state, 25, 5);
+    let rows = rows_area(buf.area, &state);
+    assert_eq!(rows, Rect::new(1, 1, 23, 2));
+    assert!(line(&buf, rows.bottom()).contains("file.rs▏"));
+    assert!(line(&buf, 4).contains("Esc Cancel"));
+    assert!(line(&draw(&state, 9, 5), rows.bottom()).contains(".rs▏"));
+}
+
+#[test]
+fn deeply_nested_files_with_matching_suffixes_stay_distinct() {
+    let mut state = tree_state();
+    state.file_tree.rows = ["auth_configuration.rs", "data_configuration.rs"]
+        .into_iter()
+        .map(|name| FileTreeRow {
+            text: name.into(),
+            path: name.into(),
+            kind: FileTreeKind::File,
+            depth: 40,
+        })
+        .collect();
+    let buf = draw(&state, 18, 5);
+    assert!(line(&buf, 1).contains("auth….rs"));
+    assert!(line(&buf, 2).contains("data….rs"));
+    assert_eq!(short_name("名前の長い文書.rs", 8), "名前….rs");
 }

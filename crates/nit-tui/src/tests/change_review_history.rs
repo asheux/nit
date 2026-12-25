@@ -224,3 +224,183 @@ fn commit_dates_align_under_their_heading_and_yield_space_on_small_panes() {
         }
     }
 }
+
+fn commit_diff() -> AppState {
+    let mut state = fixture();
+    let review = &mut state.change_review;
+    review.commits[0].subject = "Validate quantity at payment".into();
+    review.preview = [
+        "diff --git a/src/lib.rs b/src/lib.rs",
+        "index 5fdb..690a 100644",
+        "--- a/src/lib.rs",
+        "+++ b/src/lib.rs",
+        "@@ -12,2 +12,2 @@ fn calculate()",
+        " let count = read();",
+        "-return count;",
+        "+return count.max(1);",
+        "diff --git a/other file b/other file",
+        "index a1bc..6789 100644",
+        "--- a/other file\t",
+        "+++ b/other file\t",
+        "@@ -28,2 +29,2 @@ fn confirm()",
+        " unchanged",
+        "--- a/source",
+        "+++ b/source",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    crate::change_review::patch::prepare(review);
+    state
+}
+
+#[test]
+fn prepared_history_shows_file_numbers_and_clean_hunks_with_real_follow_up_context() {
+    let mut state = commit_diff();
+    let area = Rect::new(0, 0, 64, 23);
+    let output = screen(&state, area.width, area.height);
+    for hidden in [
+        "diff --git",
+        "index 5fdb",
+        "--- a/src/lib.rs",
+        "+++ b/src/lib.rs",
+        "@@",
+    ] {
+        assert!(!output.contains(hidden), "{hidden}: {output}");
+    }
+    for shown in [
+        "src/lib.rs",
+        "12 12  let count",
+        "-return count",
+        "+return count",
+        "fn calculate()",
+        "[ 1/2 ]",
+        "other file",
+        "--- a/source",
+        "+++ b/source",
+    ] {
+        assert!(output.contains(shown), "{shown}: {output}");
+    }
+    let row = layout(area, &state.change_review).path;
+    for (x, delta) in [(row.right() - 2, 1), (row.right() - 8, -1)] {
+        assert_eq!(
+            hunk_hit(&state.change_review, area, Position::new(x, row.y)),
+            Some(delta)
+        );
+    }
+    assert!(!jump_hunk(&mut state.change_review, area, -1));
+    assert!(jump_hunk(&mut state.change_review, area, 1));
+    assert_eq!(state.change_review.scroll, 5);
+    assert!(!jump_hunk(&mut state.change_review, area, 1));
+    let output = screen(&state, area.width, area.height);
+    assert!(
+        output.contains("other file")
+            && output.contains("[ 2/2 ]")
+            && !output.contains("src/lib.rs")
+    );
+    let draft = interaction::context(&state).unwrap();
+    assert_eq!(draft.0, "other file");
+    assert_eq!(draft.2.as_deref(), Some("@@ -28,2 +29,2 @@ fn confirm()"));
+    let patch = interaction::patch_area(&state.change_review, area);
+    let hit = interaction::position(
+        &state.change_review,
+        area,
+        Position::new(patch.x + 4, patch.y + 2),
+        false,
+    );
+    assert_eq!(hit, Some((7, 4)));
+    state.ui_selection = Some(nit_core::UiSelection {
+        pane: nit_core::UiSelectionPane::ChangesPatch,
+        start_line: 7,
+        start_col: 0,
+        end_line: 7,
+        end_col: 4,
+    });
+    assert_eq!(interaction::source_line(&state), Some((true, 29)));
+    assert_eq!(interaction::context(&state), Some(draft));
+    assert!(jump_hunk(&mut state.change_review, area, -1));
+    assert_eq!(state.change_review.scroll, 0);
+    for (w, h) in [(2, 2), (20, 8), (32, 17)] {
+        screen(&state, w, h);
+    }
+}
+
+#[test]
+fn file_arrows_jump_past_all_hunks_in_a_file_and_reach_mode_only_changes() {
+    let mut state = fixture();
+    let review = &mut state.change_review;
+    review.preview = [
+        "diff --git a/first b/first",
+        "--- a/first",
+        "+++ b/first",
+        "@@ -2,1 +2,1 @@",
+        "-removed",
+        "+added",
+        "@@ -20,0 +21,1 @@",
+        "+extra",
+        "diff --git a/second b/second",
+        "old mode 100644",
+        "new mode 100755",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    crate::change_review::patch::prepare(review);
+    let area = Rect::new(6, 9, 50, 18);
+    for expanded in [false, true] {
+        state.change_review.history_patch_open = expanded;
+        let detail = layout(area, &state.change_review).detail;
+        assert_eq!(
+            file_hit(
+                &state.change_review,
+                area,
+                Position::new(detail.x + 8, detail.y)
+            ),
+            Some(-1)
+        );
+        assert_eq!(
+            file_hit(
+                &state.change_review,
+                area,
+                Position::new(detail.x + 14, detail.y)
+            ),
+            Some(1)
+        );
+        assert!(!jump_file(&mut state.change_review, area, -1));
+        state.change_review.horizontal_scroll = 8;
+        assert!(jump_file(&mut state.change_review, area, 1));
+        assert!(screen(&state, 50, 18).contains("Files  ‹ 2/2 ›"));
+        assert_eq!(state.change_review.horizontal_scroll, 0);
+        assert_eq!(
+            state.change_review.preview[state.change_review.scroll],
+            "old mode 100644"
+        );
+        let draft = interaction::context(&state).unwrap();
+        assert_eq!(draft.0, "second");
+        assert!(draft.2.is_none());
+        assert!(!jump_file(&mut state.change_review, area, 1));
+        assert!(jump_file(&mut state.change_review, area, -1));
+        assert_eq!(state.change_review.scroll, 0);
+        assert_eq!(state.change_review.selected, 0);
+    }
+}
+
+#[test]
+fn bounded_file_controls_stay_clickable_while_next_patch_is_pending() {
+    let mut state = commit_diff();
+    let review = &mut state.change_review;
+    review.commit_file_count = 500;
+    review.file_list_limited = true;
+    review.patch_limited = true;
+    let area = Rect::new(0, 0, 54, 16);
+    let detail = layout(area, review).detail;
+    let output = screen(&state, area.width, area.height);
+    assert!(output.contains("Files  ‹ 1/500+ ›") && output.contains("Partial patch"));
+    assert!(jump_file(&mut state.change_review, area, 1));
+    assert_eq!(layout(area, &state.change_review).detail, detail);
+    let point = Position::new(detail.x + 17, detail.y);
+    assert_eq!(file_hit(&state.change_review, area, point), Some(1));
+    let output = screen(&state, area.width, area.height);
+    assert!(output.contains("Files  ‹ 2/500+ ›") && output.contains("Loading file…"));
+    assert!(!output.contains("Partial patch") && !output.contains("src/lib.rs"));
+}

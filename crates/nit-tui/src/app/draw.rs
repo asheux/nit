@@ -92,7 +92,14 @@ pub(super) fn draw(
             );
         }
         if !layout.tree.is_empty() {
-            adjust_file_tree_scroll(state, layout.tree);
+            if state.fuzzy_search.in_tree {
+                adjust_fuzzy_scroll(
+                    state,
+                    file_tree_view::search_rows(layout.tree).height.max(1) as usize,
+                );
+            } else {
+                adjust_file_tree_scroll(state, layout.tree);
+            }
             file_tree_view::render(f, layout.tree, state, theme);
         }
         let editor_cursor = if layout.editor.is_empty() || (!station && state.file_tree.open) {
@@ -319,7 +326,7 @@ pub(super) fn draw(
             let area = multiway_popup::preferred_size(screen);
             multiway_popup::render(f, area, &state.agents, popup_theme);
         }
-        if state.fuzzy_search.open {
+        if state.fuzzy_search.open && !state.fuzzy_search.in_tree {
             let area = dynamic_popup_rect(screen, fuzzy_popup_size(screen, state));
             fuzzy_search_popup::render(
                 f,
@@ -353,7 +360,7 @@ pub(super) fn draw(
             render_search_prompt(f, area, popup_theme, &message);
             command_cursor = command_prompt_cursor(area, &prompt.input, prompt.cursor);
         }
-        let fuzzy_cursor = if state.fuzzy_search.open {
+        let fuzzy_cursor = if state.fuzzy_search.open && !state.fuzzy_search.in_tree {
             let area = dynamic_popup_rect(screen, fuzzy_popup_size(screen, state));
             fuzzy_search_cursor(area, state)
         } else {

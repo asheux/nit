@@ -33,7 +33,28 @@ pub(super) fn handle_mouse_event_with_swarm(
             handle_scroll_event(swarm, mouse, screen, state, fuzzy_runtime, theme)
         }
         MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-            if state.fuzzy_search.open {
+            if state.fuzzy_search.in_tree {
+                let tree = layout::split_for_state(screen, state).tree;
+                let rows = file_tree_view::search_rows(tree);
+                let point = (mouse.column, mouse.row).into();
+                if rows.contains(point) {
+                    let target = state.fuzzy_search.scroll_offset + usize::from(mouse.row - rows.y);
+                    if target < state.fuzzy_search.file_results.len() {
+                        state.fuzzy_search.selected = target;
+                        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                        return handle_fuzzy_search_key(
+                            &enter,
+                            state,
+                            syntax,
+                            fuzzy_runtime,
+                            screen,
+                        );
+                    }
+                } else if !tree.contains(point) {
+                    state.fuzzy_search.close();
+                }
+                true
+            } else if state.fuzzy_search.open {
                 handle_fuzzy_search_mouse_down(mouse, screen, state, fuzzy_runtime)
             } else {
                 handle_mouse_down_with_swarm(
@@ -289,6 +310,17 @@ fn handle_scroll_event(
 ) -> bool {
     let delta = scroll_delta(&mouse);
     if state.command_line.is_some() || state.prompt.is_some() {
+        return true;
+    }
+    if state.fuzzy_search.in_tree {
+        let rows = file_tree_view::search_rows(layout::split_for_state(screen, state).tree);
+        if point_in_rect(mouse.column, mouse.row, rows) {
+            state.fuzzy_search.selected = state
+                .fuzzy_search
+                .selected
+                .saturating_add_signed(delta as isize);
+            adjust_fuzzy_scroll(state, rows.height as usize);
+        }
         return true;
     }
     if state.fuzzy_search.open {
@@ -918,7 +950,7 @@ pub(super) fn handle_mouse_down_with_swarm(
     if layout.tree.contains(point) {
         let station = state.station_chat_center();
         state.focus_file_tree();
-        let inner = Block::default().borders(Borders::ALL).inner(layout.tree);
+        let inner = file_tree_view::rows_area(layout.tree, state);
         if state.file_tree.prompt.is_none() && inner.contains(point) {
             let index = state.file_tree.scroll_offset + usize::from(mouse.row - inner.y);
             if index < state.file_tree.rows.len() {
@@ -1142,6 +1174,17 @@ pub(super) fn handle_mouse_down_with_swarm(
             state.focus = PaneId::Changes;
             state.mode = Mode::Normal;
             use crate::widgets::change_review_view::interaction;
+            use crate::widgets::change_review_view::{file_hit, hunk_hit};
+            if let Some(jump) = hunk_hit(&state.change_review, layout.changes, point)
+                .map(ReviewJump::Hunk)
+                .or_else(|| {
+                    file_hit(&state.change_review, layout.changes, point).map(ReviewJump::File)
+                })
+            {
+                jump_review(state, layout.changes, jump);
+                input_state.mouse_select_anchor = None;
+                return true;
+            }
             if interaction::follow_hit(&state.change_review, layout.changes, point) {
                 change_followup::draft(state, swarm, None);
                 return true;

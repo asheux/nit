@@ -1981,3 +1981,103 @@ fn idle_empty_station_tree_lists_once_until_manual_refresh() {
     runner.shutdown();
     fs::remove_dir_all(&state.workspace_root).unwrap();
 }
+
+#[test]
+fn tree_fuzzy_search_can_open_a_collapsed_path_typed_before_index_completion() {
+    use std::time::{Duration, Instant};
+    let mut state = state_for_test_in_workspace("inline-fuzzy");
+    let path = state.workspace_root.join("packages/ui/src/main.rs");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "fn main() {}").unwrap();
+    fs::write(state.workspace_root.join("main_thread.rs"), "other").unwrap();
+    let screen = Rect::new(0, 0, 180, 52);
+    let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
+    let mut runtime = FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+    let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+    state.focus_file_tree();
+    let tree = layout::split_for_state(screen, &state).tree;
+    let open = key(KeyCode::Char('/'));
+    for cancel in [true, false] {
+        assert!(handle_file_tree_key(&open, &mut state, &mut syntax, tree));
+        assert!(state.fuzzy_search.in_tree);
+        runtime.tick_open(&mut state);
+        for c in "mainrs".chars() {
+            handle_fuzzy_search_key(
+                &key(KeyCode::Char(c)),
+                &mut state,
+                &mut syntax,
+                &mut runtime,
+                screen,
+            );
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while state.fuzzy_search.indexing || state.fuzzy_search.file_results.is_empty() {
+            assert!(Instant::now() < until, "{:?}", state.fuzzy_search);
+            while let Ok(event) = runtime.indexer.events.try_recv() {
+                handle_fuzzy_index_event(&mut state, &mut runtime, event);
+            }
+            while let Ok(event) = runtime.fuzzy.events.try_recv() {
+                handle_fuzzy_file_event(&mut state, &mut runtime, event);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(state.fuzzy_search.file_results[0].abs_path, path);
+        assert!(runtime.last_preview_key.is_none());
+        assert!(state.file_tree.expanded_dirs.is_empty());
+        let action = if cancel { KeyCode::Esc } else { KeyCode::Enter };
+        handle_fuzzy_search_key(&key(action), &mut state, &mut syntax, &mut runtime, screen);
+        assert!(!state.fuzzy_search.open && !state.fuzzy_search.in_tree);
+        runtime.tick_open(&mut state);
+        if cancel {
+            assert!(state.tree_focused());
+            assert!(state.editor_buffer().path().is_none());
+        }
+    }
+    assert_eq!(state.editor_buffer().path(), Some(&path));
+    assert_eq!(runtime.index_gen, 1, "second query must reuse the index");
+    runtime.shutdown();
+    fs::remove_dir_all(state.workspace_root).unwrap();
+}
+
+#[test]
+fn review_jump_keys_follow_the_same_commit_across_files_and_hunks() {
+    use nit_core::{UiSelection, UiSelectionPane};
+    let mut state = state_for_test();
+    let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
+    let review = &mut state.change_review;
+    review.commits.push(nit_core::state::ReviewCommit {
+        id: "sha".into(),
+        subject: "a change".into(),
+        author: "a".into(),
+        date: "today".into(),
+    });
+    review.preview_commit = Some("sha".into());
+    review.preview_files = [(0, "a.rs".into()), (5, "b.rs".into())].into();
+    review.preview = (0..10)
+        .map(|n| {
+            if matches!(n, 0 | 3 | 6) {
+                "@@ -1 +1 @@".into()
+            } else {
+                n.to_string()
+            }
+        })
+        .collect();
+    state.ui_selection = Some(UiSelection {
+        pane: UiSelectionPane::ChangesPatch,
+        start_line: 0,
+        start_col: 0,
+        end_line: 0,
+        end_col: 1,
+    });
+    for (c, row) in [(']', 3), ('.', 6), (',', 0), (']', 3), ('[', 0)] {
+        assert!(handle_change_review_key(
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            &mut state,
+            &mut syntax,
+            Rect::new(0, 0, 80, 26)
+        ));
+        assert_eq!(state.change_review.scroll, row);
+        assert_eq!(state.change_review.selected, 0);
+        assert!(state.ui_selection.is_none());
+    }
+}

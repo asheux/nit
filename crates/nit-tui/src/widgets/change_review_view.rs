@@ -13,6 +13,10 @@ use crate::theme::Theme;
 
 mod history;
 pub(crate) mod interaction;
+mod patch;
+pub(crate) use history::{file_hit, jump_file};
+use patch::{first_patch_row, gutter_width, paint_patch, path_tail, path_title};
+pub(crate) use patch::{hunk_hit, jump_hunk};
 
 struct Regions {
     summary: Rect,
@@ -241,7 +245,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 format!("{} ", file.worktree),
                 style.fg(status_color(file.worktree, false, file.conflicted(), theme)),
             ),
-            Span::styled(visible(&path), style.fg(theme.foreground)),
+            Span::styled(
+                path_tail(&path, r.files.width.saturating_sub(5)),
+                style.fg(theme.foreground),
+            ),
         ]);
         frame.render_widget(
             Paragraph::new(line).style(style),
@@ -249,13 +256,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         );
     }
     if let Some(file) = review.files.get(review.selected) {
-        section(
-            frame,
-            r.detail,
-            "Patch",
-            &file.path.to_string_lossy(),
-            theme,
-        );
+        path_title(frame, r.detail, review, &file.path.to_string_lossy(), theme);
     }
     let current = review
         .files
@@ -357,34 +358,6 @@ fn patch_line(text: &str, in_hunk: bool, theme: &Theme) -> Line<'static> {
     Line::styled(visible(text).into_owned(), style)
 }
 
-fn paint_patch(frame: &mut Frame, state: &AppState, patch: Rect, theme: &Theme) {
-    let review = &state.change_review;
-    let start = review
-        .scroll
-        .min(review.preview.len().saturating_sub(patch.height as usize));
-    let mut in_hunk = review.preview[..start]
-        .iter()
-        .rev()
-        .find_map(|l| hunk_boundary(l))
-        .unwrap_or(false);
-    let lines: Vec<_> = review.preview[start..]
-        .iter()
-        .take(patch.height as usize)
-        .map(|line| {
-            if let Some(boundary) = hunk_boundary(line) {
-                in_hunk = boundary;
-            }
-            patch_line(line, in_hunk, theme)
-        })
-        .collect();
-    frame.render_widget(
-        Paragraph::new(interaction::highlight(state, lines, start, theme))
-            .style(Style::default().bg(theme.background))
-            .scroll((0, review.horizontal_scroll)),
-        patch,
-    );
-}
-
 pub(crate) fn select(review: &mut ChangeReview, index: usize) {
     let count = if review.files.is_empty() {
         review.commits.len()
@@ -394,6 +367,11 @@ pub(crate) fn select(review: &mut ChangeReview, index: usize) {
     let next = index.min(count.saturating_sub(1));
     if next != review.selected {
         review.selected = next;
+        review.preview_commit = None;
+        review.commit_file = 0;
+        review.commit_file_count = 0;
+        review.file_list_limited = false;
+        review.patch_limited = false;
         review.scroll = 0;
         review.horizontal_scroll = 0;
         review.refresh = true;
@@ -416,10 +394,13 @@ pub(crate) fn scroll_patch(review: &mut ChangeReview, area: Rect, delta: isize, 
     } else {
         delta
     };
-    review.scroll = review
-        .scroll
-        .saturating_add_signed(amount)
-        .min(review.preview.len().saturating_sub(rows));
+    review.scroll = review.scroll.saturating_add_signed(amount).min(
+        review
+            .preview
+            .len()
+            .saturating_sub(rows)
+            .max(first_patch_row(review)),
+    );
 }
 
 pub(crate) fn mouse_select(review: &mut ChangeReview, area: Rect, point: Position) {

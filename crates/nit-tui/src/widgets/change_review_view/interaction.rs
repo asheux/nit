@@ -14,11 +14,15 @@ pub(crate) fn ready(review: &ChangeReview) -> bool {
 }
 
 pub(crate) fn patch_area(review: &ChangeReview, area: Rect) -> Rect {
-    if review.files.is_empty() {
+    let mut patch = if review.files.is_empty() {
         history::layout(area, review).patch
     } else {
         regions(area, review.files.len()).patch
-    }
+    };
+    let gutter = gutter_width(review, patch.width);
+    patch.x += gutter;
+    patch.width -= gutter;
+    patch
 }
 
 pub(crate) fn follow_hit(review: &ChangeReview, area: Rect, point: Position) -> bool {
@@ -61,9 +65,7 @@ pub(crate) fn position(
     {
         return None;
     }
-    let top = review
-        .scroll
-        .min(review.preview.len().saturating_sub(patch.height as usize));
+    let top = first_patch_row(review);
     let index = top + usize::from(point.y.clamp(patch.y, patch.bottom() - 1) - patch.y);
     if !clamp && index >= review.preview.len() {
         return None;
@@ -146,50 +148,11 @@ pub(crate) fn selected(state: &AppState) -> Option<UiSelection> {
         .filter(|s| s.pane == UiSelectionPane::ChangesPatch && ready(&state.change_review))
 }
 
-/// Git prefixes both sides of a patch path and may C-quote their bytes.
-fn path_header(line: &str) -> Option<String> {
-    let raw = line.trim_end_matches('\t');
-    let decoded = if let Some(raw) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut bytes = Vec::new();
-        let mut it = raw.bytes();
-        while let Some(b) = it.next() {
-            if b != b'\\' {
-                bytes.push(b);
-                continue;
-            }
-            let n = it.next()?;
-            bytes.push(match n {
-                b'0'..=b'3' => {
-                    let lo = it.next()?.checked_sub(b'0')?;
-                    let hi = it.next()?.checked_sub(b'0')?;
-                    if lo > 7 || hi > 7 {
-                        return None;
-                    }
-                    ((n - b'0') << 6) | (lo << 3) | hi
-                }
-                b't' => b'\t',
-                b'n' => b'\n',
-                b'r' => b'\r',
-                b'v' => 11,
-                b'f' => 12,
-                b'a' => 7,
-                b'b' => 8,
-                b'"' | b'\\' => n,
-                _ => return None,
-            });
-        }
-        String::from_utf8(bytes).ok()?
-    } else {
-        raw.to_owned()
-    };
-    decoded
-        .strip_prefix("b/")
-        .or_else(|| decoded.strip_prefix("a/"))
-        .map(str::to_owned)
-}
-
 pub(crate) fn context(state: &AppState) -> Option<(String, Option<String>, Option<String>)> {
     let r = &state.change_review;
+    if r.commit_file_count > 0 && !ready(r) {
+        return None;
+    }
     let mut path = r
         .files
         .get(r.selected)
@@ -202,6 +165,27 @@ pub(crate) fn context(state: &AppState) -> Option<(String, Option<String>, Optio
     let mut hunk = None;
     if ready(r) {
         let index = selected(state).map_or(r.scroll, |s| s.start_line.min(s.end_line));
+        if !r.line_numbers.is_empty() {
+            let start = r
+                .preview_files
+                .range(..=index)
+                .next_back()
+                .map_or(0, |(row, name)| {
+                    path = Some(name.clone());
+                    *row
+                });
+            let hunk =
+                r.hunks
+                    .range(start..=index)
+                    .next_back()
+                    .and_then(|(row, heading)| {
+                        (!r.preview.get(*row..=index)?.iter().any(|s| {
+                            matches!(s.as_str(), "Staged" | "Unstaged" | "Merge conflict")
+                        }))
+                        .then(|| heading.clone())
+                    });
+            return Some((path.unwrap_or_default(), revision, hunk));
+        }
         let mut header = true;
         for row in r.preview.iter().take(index.saturating_add(1)) {
             if row.starts_with("diff --git ")
@@ -220,7 +204,7 @@ pub(crate) fn context(state: &AppState) -> Option<(String, Option<String>, Optio
                     .strip_prefix("+++ ")
                     .or_else(|| row.strip_prefix("--- "))
                 {
-                    if let Some(p) = path_header(raw) {
+                    if let Some(p) = crate::change_review::patch::path_header(raw) {
                         path = Some(p);
                     }
                 }
@@ -237,6 +221,13 @@ pub(crate) fn source_line(state: &AppState) -> Option<(bool, usize)> {
         return None;
     }
     let i = selected(state).map_or(r.scroll, |s| s.start_line.min(s.end_line));
+    if let Some(&(old, new)) = r.line_numbers.get(i) {
+        return match (old, new) {
+            (0, 0) => None,
+            (line, 0) => Some((true, line)),
+            (_, line) => Some((false, line)),
+        };
+    }
     let mut lines = r.preview.get(..=i)?.iter().rev();
     let header = lines.position(|s| {
         s.starts_with("@@")
@@ -244,21 +235,7 @@ pub(crate) fn source_line(state: &AppState) -> Option<(bool, usize)> {
             || matches!(s.as_str(), "Staged" | "Unstaged" | "Merge conflict")
     })?;
     let start = i - header;
-    let mut ranges = r.preview[start].strip_prefix("@@ ")?.split_whitespace();
-    let mut old = ranges
-        .next()?
-        .strip_prefix('-')?
-        .split(',')
-        .next()?
-        .parse::<usize>()
-        .ok()?;
-    let mut new = ranges
-        .next()?
-        .strip_prefix('+')?
-        .split(',')
-        .next()?
-        .parse::<usize>()
-        .ok()?;
+    let (mut old, mut new) = crate::change_review::patch::ranges(&r.preview[start])?;
     for (offset, line) in r.preview[start + 1..=i].iter().enumerate() {
         let sign = *line.as_bytes().first()?;
         if !matches!(sign, b'+' | b'-' | b' ') {

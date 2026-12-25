@@ -956,3 +956,57 @@ fn station_artifacts_button_pins_original_reply_after_scrolling_and_new_completi
     close_artifacts_popup(&mut state);
     assert!(state.agents.artifacts_popup_reply_idx.is_none());
 }
+
+#[test]
+fn tree_fuzzy_click_uses_the_scrolled_row_and_skips_the_query_line() {
+    let mut state = state_for_test_in_workspace("tree-mouse");
+    state.focus_file_tree();
+    state
+        .fuzzy_search
+        .open(SearchMode::Files, state.workspace_root.clone());
+    state.fuzzy_search.in_tree = true;
+    let screen = Rect::new(0, 0, 180, 52);
+    let area = file_tree_view::search_rows(layout::split_for_state(screen, &state).tree);
+    assert!(area.height > 2);
+    let path = state.workspace_root.join("chosen.rs");
+    fs::write(&path, "fn selected() {}").unwrap();
+    for n in 0..80 {
+        state
+            .fuzzy_search
+            .file_results
+            .push(nit_core::SearchResultFile {
+                rel_path: n.to_string(),
+                abs_path: if n == 8 {
+                    path.clone()
+                } else {
+                    state.workspace_root.join("other")
+                },
+                score: 0,
+                matched_indices: vec![],
+            });
+    }
+    state.fuzzy_search.scroll_offset = 7;
+    let theme = Theme::default();
+    let mut runtime = FuzzySearchRuntime::new(&theme, state.settings.highlight.clone());
+    for row in [area.y - 1, area.y + 1] {
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: area.x + 2,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_mouse_event(
+            click,
+            screen,
+            &mut state,
+            &mut runtime,
+            &mut InputState::new(),
+            &mut None,
+            &theme
+        ));
+        assert_eq!(state.fuzzy_search.open, row < area.y);
+    }
+    assert_eq!(state.editor_buffer().path(), Some(&path));
+    runtime.shutdown();
+    fs::remove_dir_all(state.workspace_root).unwrap();
+}

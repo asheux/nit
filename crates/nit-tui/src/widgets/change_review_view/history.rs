@@ -7,6 +7,7 @@ pub(super) struct Layout {
     heading: Rect,
     pub(super) commits: Rect,
     detail: Rect,
+    pub(super) path: Rect,
     pub(super) patch: Rect,
     pub(super) footer: Rect,
 }
@@ -39,21 +40,34 @@ pub(super) fn layout(area: Rect, review: &ChangeReview) -> Layout {
         result
     };
     let summary = take(1);
-    let tracking = take(u16::from(inner.height >= 8 && !review.history_patch_open));
+    let tracking = take(u16::from(
+        inner.height >= 8 && !review.history_patch_open && !inline_tracking(review, inner.width),
+    ));
     let expanded = review.history_patch_open && !review.commits.is_empty();
     let heading = take(u16::from(!expanded && inner.height >= 9));
     let remaining = inner
         .height
         .saturating_sub(summary.height + tracking.height + heading.height + footer.height);
+    // Hold the file arrows still while fetching a new large-commit page.
+    let has_path = review.commit_file_count > 0
+        || (interaction::ready(review) && !review.preview_files.is_empty());
     let count = if expanded {
         0
     } else if remaining < 4 {
-        remaining
+        remaining.min(1)
     } else {
-        (remaining / 2).clamp(2, 6)
+        (remaining
+            .saturating_sub(u16::from(has_path))
+            .saturating_mul(2)
+            / 5)
+        .clamp(1, 5)
     };
     let commits = take(count.min(review.commits.len() as u16));
-    let detail = take(u16::from(!review.commits.is_empty()));
+    let details = remaining.saturating_sub(commits.height);
+    let detail = take(u16::from(
+        !review.commits.is_empty() && (!has_path || details >= 4),
+    ));
+    let path = take(u16::from(has_path));
     let patch = body;
     Layout {
         summary,
@@ -61,8 +75,86 @@ pub(super) fn layout(area: Rect, review: &ChangeReview) -> Layout {
         heading,
         commits,
         detail,
+        path,
         patch,
         footer,
+    }
+}
+
+fn inline_tracking(review: &ChangeReview, width: u16) -> bool {
+    !review.unborn && usize::from(width) >= tracking(review, width).width() + 24
+}
+
+fn file_position(review: &ChangeReview) -> Option<(usize, usize)> {
+    if !review.files.is_empty() {
+        return None;
+    }
+    // Keep accepting rapid file jumps while the worker is fetching a patch.
+    if review.commit_file_count > 1 {
+        return Some((review.commit_file, review.commit_file_count));
+    }
+    if review.preview_files.len() < 2 || !interaction::ready(review) {
+        return None;
+    }
+    let current = review
+        .preview_files
+        .range(..=first_patch_row(review))
+        .count()
+        .checked_sub(1)?;
+    Some((current, review.preview_files.len()))
+}
+
+pub(crate) fn jump_file(review: &mut ChangeReview, area: Rect, delta: isize) -> bool {
+    let Some((current, total)) = file_position(review) else {
+        return false;
+    };
+    let target = current.saturating_add_signed(delta).min(total - 1);
+    if current == target || layout(area, review).patch.is_empty() {
+        return false;
+    }
+    if review.commit_file_count > 0 {
+        review.commit_file = target;
+        review.preview_commit = None;
+        review.preview.clear();
+        review.preview_files.clear();
+        review.hunks.clear();
+        review.line_numbers.clear();
+        review.preview_generation = review.preview_generation.wrapping_add(1);
+        review.patch_limited = false;
+        review.scroll = 0;
+        review.refresh = true;
+    } else {
+        let Some((&start, path)) = review.preview_files.iter().nth(target) else {
+            return false;
+        };
+        // Later files have an inline divider. Land on their first actual
+        // change, including mode-only and binary changes without a hunk.
+        review.scroll = (start + usize::from(start > 0 && !path.is_empty()))
+            .min(review.preview.len().saturating_sub(1));
+    }
+    review.horizontal_scroll = 0;
+    true
+}
+
+fn file_label(review: &ChangeReview) -> Option<String> {
+    let (current, total) = file_position(review)?;
+    let more = if review.file_list_limited { "+" } else { "" };
+    Some(format!("Files  ‹ {}/{total}{more} ›", current + 1))
+}
+
+pub(crate) fn file_hit(review: &ChangeReview, area: Rect, point: Position) -> Option<isize> {
+    let detail = layout(area, review).detail;
+    if !detail.contains(point) {
+        return None;
+    }
+    let label = file_label(review)?;
+    let x = usize::from(point.x - detail.x);
+    if (7..=9).contains(&x) {
+        Some(-1)
+    } else if (label.width() - 1..=label.width() + 1).contains(&x) {
+        Some(1)
+    } else {
+        None
     }
 }
 
@@ -164,7 +256,11 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         .filter(|_| review.history_patch_open)
     {
         frame.render_widget(
-            Paragraph::new(clipped(&commit.subject, r.summary.width)).style(title),
+            Paragraph::new(format!(
+                " {}",
+                clipped(&commit.subject, r.summary.width.saturating_sub(1))
+            ))
+            .style(title),
             r.summary,
         );
     } else {
@@ -177,12 +273,23 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
             r.summary,
         );
     }
+    let tracking_area = if !review.history_patch_open && inline_tracking(review, r.summary.width) {
+        let width = tracking(review, r.summary.width).width() as u16 + 2;
+        Rect::new(
+            r.summary.right() - width,
+            r.summary.y,
+            width,
+            r.summary.height,
+        )
+    } else {
+        r.tracking
+    };
     frame.render_widget(
         Paragraph::new(format!(
             " {}",
             clipped(
-                &tracking(review, r.tracking.width.saturating_sub(1)),
-                r.tracking.width.saturating_sub(1),
+                &tracking(review, tracking_area.width.saturating_sub(1)),
+                tracking_area.width.saturating_sub(1),
             )
         ))
         .style(if review.upstream_gone || review.behind > 0 {
@@ -192,7 +299,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         } else {
             muted
         }),
-        r.tracking,
+        tracking_area,
     );
     if review.commits.is_empty() {
         return;
@@ -238,7 +345,14 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
                     style.fg(theme.muted)
                 },
             ),
-            Span::styled(subject.clone(), style.fg(theme.foreground)),
+            Span::styled(
+                subject.clone(),
+                if selected {
+                    style.fg(theme.foreground).add_modifier(Modifier::BOLD)
+                } else {
+                    style.fg(theme.foreground)
+                },
+            ),
         ];
         if show_date {
             spans.push(Span::raw(" ".repeat(
@@ -262,7 +376,10 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     }
     if let Some(commit) = review.commits.get(review.selected) {
         let id: String = commit.id.chars().take(7).collect();
-        let label = if review.history_patch_open {
+        let files = file_label(review);
+        let label = if let Some(label) = files.as_deref() {
+            label
+        } else if review.history_patch_open {
             id.as_str()
         } else {
             "Patch"
@@ -271,7 +388,13 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         let author = visible(&commit.author);
         // In a narrow pane prioritize the complete date over a clipped author.
         let available = usize::from(r.detail.width).saturating_sub(label.width() + 3);
-        let info = if author.is_empty() || available < date.width() + 6 {
+        let info = if review.patch_limited && interaction::ready(review) {
+            "Partial patch".to_owned()
+        } else if (show_date && !review.history_patch_open && !review.preview_files.is_empty())
+            || available < date.width()
+        {
+            author.into_owned()
+        } else if author.is_empty() || available < date.width() + 6 {
             date.into_owned()
         } else {
             format!("{date} · {author}")
@@ -280,22 +403,49 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         if review.preview_commit.as_deref() != Some(commit.id.as_str()) || review.message.is_some()
         {
             frame.render_widget(
-                Paragraph::new(visible(
-                    review.message.as_deref().unwrap_or("Loading commit…"),
-                ))
+                Paragraph::new(visible(review.message.as_deref().unwrap_or(
+                    if review.commit_file_count > 0 {
+                        "Loading file…"
+                    } else {
+                        "Loading commit…"
+                    },
+                )))
                 .style(muted.bg(theme.background)),
-                r.patch,
+                if r.path.is_empty() { r.patch } else { r.path },
             );
         } else {
+            if let Some((_, path)) = review
+                .preview_files
+                .range(..=first_patch_row(review))
+                .next_back()
+            {
+                path_title(
+                    frame,
+                    r.path,
+                    review,
+                    if path.is_empty() {
+                        "Unknown path"
+                    } else {
+                        path
+                    },
+                    theme,
+                );
+            }
             paint_patch(frame, state, r.patch, theme);
         }
     }
     let label = action(review, r.footer.width);
     let mut hints = vec![Span::styled(label, Style::default().fg(theme.accent))];
     let mut used = label.width();
+    let files = if file_position(review).is_some() {
+        "  , . file"
+    } else {
+        ""
+    };
     let options = if review.history_patch_open {
         [
             "  f Follow up",
+            files,
             "  ↑↓ scroll",
             "  PgUp/PgDn page",
             "  r refresh",
@@ -303,6 +453,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     } else {
         [
             "  f Follow up",
+            files,
             "  ↑↓ commit",
             "  PgUp/PgDn patch",
             "  r refresh",

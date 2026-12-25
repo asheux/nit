@@ -557,27 +557,24 @@ fn score_candidates(
 ) -> (BinaryHeap<std::cmp::Reverse<Candidate>>, usize) {
     let mut total_matches = 0usize;
     let mut heap: BinaryHeap<std::cmp::Reverse<Candidate>> = BinaryHeap::new();
+    // Reuse one scratch buffer for misses and candidates below the cutoff.
+    let mut indices = Vec::new();
     for (idx, item) in index.iter().enumerate() {
-        let Some((score, indices)) = fuzzy_score_bytes(item.rel_lower.as_bytes(), needle_lc) else {
+        let Some(score) = score_path(&item.rel_lower, needle_lc, &mut indices) else {
             continue;
         };
         total_matches += 1;
-        let cand = Candidate {
+        if heap.len() == MAX_FILE_RESULTS {
+            if heap.peek().is_some_and(|r| score <= r.0.score) {
+                continue;
+            }
+            heap.pop();
+        }
+        heap.push(std::cmp::Reverse(Candidate {
             score,
             idx,
-            matched_indices: indices,
-        };
-        if heap.len() < MAX_FILE_RESULTS {
-            heap.push(std::cmp::Reverse(cand));
-            continue;
-        }
-        let Some(worst_score) = heap.peek().map(|r| r.0.score) else {
-            continue;
-        };
-        if cand.score > worst_score {
-            let _ = heap.pop();
-            heap.push(std::cmp::Reverse(cand));
-        }
+            matched_indices: indices.clone(),
+        }));
     }
     (heap, total_matches)
 }
@@ -616,7 +613,13 @@ fn apply_fuzzy_command(
                 flags.index_changed = true;
             }
         }
-        FuzzyCommand::IndexDone { .. } => {}
+        FuzzyCommand::IndexDone { generation } => {
+            // A query can run before its matching paths have been indexed.
+            // Score once more at completion, not on every incoming batch.
+            if generation == state.index_generation && !state.query.is_empty() {
+                flags.recompute = true;
+            }
+        }
         FuzzyCommand::Query { generation, query } => {
             state.query_generation = generation;
             state.query = query;
@@ -628,10 +631,45 @@ fn apply_fuzzy_command(
 }
 
 pub(crate) fn fuzzy_score_bytes(hay: &[u8], needle: &[u8]) -> Option<(i64, Vec<usize>)> {
-    if needle.is_empty() {
-        return Some((0, Vec::new()));
+    let mut indices = Vec::new();
+    let score = score_into(hay, needle, &mut indices)?;
+    Some((score, indices))
+}
+
+// A filename match shouldn't start in an earlier directory with the same
+// letters. Keep offsets relative to the full path for both picker views.
+fn score_path(path: &str, needle: &[u8], indices: &mut Vec<usize>) -> Option<i64> {
+    let name = path.rsplit('/').next().unwrap_or(path).as_bytes();
+    if let Some(score) = score_into(name, needle, indices) {
+        let prefix = path.len() - name.len();
+        for i in indices {
+            *i += prefix;
+        }
+        let bonus = if name == needle {
+            90
+        } else if name.starts_with(needle) && name.get(needle.len()) == Some(&b'.') {
+            60
+        } else if name.starts_with(needle) {
+            40
+        } else {
+            20
+        };
+        return Some(score + bonus - (prefix / 12).min(12) as i64);
     }
-    let mut indices: Vec<usize> = Vec::with_capacity(needle.len());
+    if name.len() == path.len() {
+        return None;
+    }
+    score_into(path.as_bytes(), needle, indices)
+}
+
+fn score_into(hay: &[u8], needle: &[u8], indices: &mut Vec<usize>) -> Option<i64> {
+    indices.clear();
+    if needle.len() > hay.len() {
+        return None;
+    }
+    if needle.is_empty() {
+        return Some(0);
+    }
     let mut score: i64 = 0;
     let mut h = 0usize;
     let mut last = None;
@@ -659,7 +697,7 @@ pub(crate) fn fuzzy_score_bytes(hay: &[u8], needle: &[u8]) -> Option<(i64, Vec<u
     }
     score += (needle.len() as i64) * 20;
     score -= (hay.len() as i64) / 10;
-    Some((score, indices))
+    Some(score)
 }
 
 pub enum ContentCommand {
