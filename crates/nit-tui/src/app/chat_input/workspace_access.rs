@@ -41,12 +41,18 @@ pub(super) fn ask(state: &mut AppState, swarm: &SwarmRuntime, prompt: &str) -> b
         || state.agents.artifacts_popup_open
         || prompt.trim_start().starts_with('/')
         || !requests_edits(prompt)
-        || busy(state, swarm)
     {
         return false;
     }
+    if busy(state, swarm) {
+        state.status =
+            Some("Draft kept. Wait for active work to finish before granting edit access.".into());
+        return true;
+    }
     clear_chat_esc_state();
     state.workspace_access = WorkspaceAccess::Pending {
+        recipient: state.agents.selected_agent.clone(),
+        mission: state.agents.selected_mission.clone(),
         root: state.workspace_root.clone(),
         draft: state.agents.chat_input.clone(),
     };
@@ -93,6 +99,9 @@ fn set_auto(state: &mut AppState, swarm: &SwarmRuntime, enable: bool, from_comma
         _ => {}
     }
     if !enable {
+        if let WorkspaceAccess::Unattended(_, grant) = &state.workspace_access {
+            grant.revoke();
+        }
         state.workspace_access = WorkspaceAccess::Ask;
         state.status = Some(
             "Auto off for future turns in this session. Running turns keep their settings.".into(),
@@ -143,7 +152,21 @@ pub(in crate::app) fn key(
     key: KeyEvent,
 ) -> Option<Decision> {
     let (root, draft, auto_command) = match &state.workspace_access {
-        WorkspaceAccess::Pending { root, draft } => (root, draft, None),
+        WorkspaceAccess::Pending {
+            root,
+            draft,
+            recipient,
+            mission,
+        } => {
+            if recipient != &state.agents.selected_agent
+                || mission != &state.agents.selected_mission
+            {
+                cancel(state);
+                state.status = Some("Recipient changed. Review the draft and send again.".into());
+                return Some(Decision::Handled);
+            }
+            (root, draft, None)
+        }
         WorkspaceAccess::ConfirmAuto {
             root,
             draft,
@@ -172,13 +195,14 @@ pub(in crate::app) fn key(
             state.status =
                 Some("Workspace or draft changed. Review the draft and press Enter again.".into());
         }
+        (KeyCode::Char('y' | 'n'), KeyModifiers::CONTROL) if busy(state, swarm) => {
+            cancel(state);
+            state.status = Some("Work started. Wait for it to finish and try again.".into());
+        }
         (KeyCode::Char('y'), KeyModifiers::CONTROL) => {
             // Recheck on confirmation. Work may have started since the prompt appeared.
-            if busy(state, swarm) {
-                cancel(state);
-                state.status = Some("Work started. Wait for it to finish and try again.".into());
-            } else if let Some(from_command) = auto_command {
-                state.workspace_access = WorkspaceAccess::Unattended(state.workspace_root.clone());
+            if let Some(from_command) = auto_command {
+                state.workspace_access = WorkspaceAccess::enable_auto(state.workspace_root.clone());
                 if from_command {
                     reset_chat_input_and_history_nav(state);
                 }

@@ -88,7 +88,7 @@ pub enum ClaudeCommand {
         /// shadow advisory agents that must not modify the workspace.
         read_only: bool,
         workspace_edits: bool,
-        auto: bool,
+        auto: Option<nit_core::state::AutoGrant>,
         /// Override for `--max-turns`. When `None` the runner uses
         /// `DEFAULT_MAX_TURNS`. Integrator tasks run real verify loops
         /// (clippy → test → fmt → fix → re-check) and routinely need more
@@ -365,6 +365,16 @@ fn runner_loop(
                 else {
                     continue;
                 };
+                let auto = auto.is_some_and(|grant| grant.active());
+                let turn_config = config.for_turn(read_only, workspace_edits, auto);
+                let same_mode = config.permission_mode == turn_config.permission_mode;
+                // A cold resume updates the saved session outside the parked
+                // worker. Retire its stale context before changing permissions.
+                if !same_mode {
+                    if let (Some(pool), Some(id)) = (&pool, &resume_session_id) {
+                        pool.retire_session(id);
+                    }
+                }
                 let _ = event_tx.send(AgentBusEvent::McpStatus {
                     status: McpStatus {
                         state: McpConnectionState::Connecting,
@@ -385,11 +395,6 @@ fn runner_loop(
                     &prompt,
                 );
                 seq = seq.wrapping_add(1);
-                // The warm pool was spawned with the original CLI permissions.
-                // A temporary grant must never leak to a later turn or reuse a
-                // worker with a different policy.
-                let turn_config = config.for_turn(read_only, workspace_edits, auto);
-                let same_mode = config.permission_mode == turn_config.permission_mode;
                 active.push(spawn_turn_worker(
                     &event_tx,
                     seq,
@@ -1121,9 +1126,12 @@ fn prepare_claude_command(
     cmd
 }
 
-fn add_skill_references(args: &mut Vec<String>) {
-    if let Some(dir) = nit_core::skills::reference_dir() {
-        args.extend(["--add-dir".into(), dir.display().to_string()]);
+fn add_skill_references(args: &mut Vec<String>, config: &ClaudeRunnerConfig) {
+    // --add-dir would also allow automatic edits to the shared skills cache.
+    if config.permission_mode.as_deref().map(str::trim) != Some("acceptEdits") {
+        if let Some(dir) = nit_core::skills::reference_dir() {
+            args.extend(["--add-dir".into(), dir.display().to_string()]);
+        }
     }
     args.extend([
         "--append-system-prompt".into(),
@@ -1175,7 +1183,7 @@ fn build_claude_args(
         args.extend(["--model".into(), model.into()]);
     }
 
-    add_skill_references(&mut args);
+    add_skill_references(&mut args, config);
 
     // Effort level.
     if let Some(effort) = effort.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1552,7 +1560,7 @@ fn build_pool_worker_args(key: &WorkerKey, config: &ClaudeRunnerConfig) -> Vec<S
     } else {
         args.push("--no-session-persistence".into());
     }
-    add_skill_references(&mut args);
+    add_skill_references(&mut args, config);
     add_tool_permissions(&mut args, key.read_only, config);
     args.push("--max-turns".into());
     args.push(

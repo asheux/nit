@@ -28,7 +28,7 @@ pub use breather::{
     build_pane_thread_rows_with_breathers, build_pane_thread_rows_with_breathers_for_pane,
 };
 pub use rendering::render_pane;
-pub use workspace_access::{auto_toggle_hit, workspace_choice_hit};
+pub use workspace_access::{auto_toggle_hit, workspace_choice_hit, workspace_choice_visible};
 
 pub struct ChatCursor {
     pub x: u16,
@@ -455,7 +455,10 @@ pub fn render(
     frame.render_widget(block, area);
 
     state.agents.console_rows_cache.clear_buttons();
-    let layout = compute_console_layout(area, state)?;
+    let Some(layout) = compute_console_layout(area, state) else {
+        workspace_access::render_resize(frame, inner, state, theme);
+        return None;
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([

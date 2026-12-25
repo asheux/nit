@@ -104,7 +104,7 @@ fn workspace_choice_sends_exactly_once_with_only_the_selected_access() {
         }
         chat.ctrl(choice);
         assert!(
-            matches!(chat.commands.try_recv(), Ok(CodexCommand::RunTurn { workspace_edits, auto: false, .. }) if workspace_edits == allowed)
+            matches!(chat.commands.try_recv(), Ok(CodexCommand::RunTurn { workspace_edits, auto: None, .. }) if workspace_edits == allowed)
         );
         assert!(chat.commands.try_recv().is_err());
         assert_eq!(chat.state.agents.messages.len(), 1);
@@ -202,7 +202,7 @@ fn full_auto_is_a_separate_local_choice_and_can_be_disabled_while_busy() {
     chat.enter();
     assert!(matches!(
         chat.commands.try_recv(),
-        Ok(CodexCommand::RunTurn { auto: true, .. })
+        Ok(CodexCommand::RunTurn { auto: Some(_), .. })
     ));
     chat.state.agents.chat_input = "/auto off".into();
     chat.enter();
@@ -325,9 +325,56 @@ fn a_plain_write_request_to_claude_requires_workspace_consent() {
         commands.try_recv(),
         Ok(crate::claude_runner::ClaudeCommand::RunTurn {
             workspace_edits: true,
-            auto: false,
+            auto: None,
             ..
         })
     ));
     assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn pending_edit_is_bound_to_the_recipient_and_mission() {
+    let draft = "Implement the grid";
+    for key in ['y', 'n'] {
+        for change_mission in [false, true] {
+            let mut chat = Chat::new(draft);
+            chat.enter();
+            assert!(matches!(
+                chat.state.workspace_access,
+                WorkspaceAccess::Pending { .. }
+            ));
+            if change_mission {
+                chat.state.agents.selected_mission = Some("mis-changed".into());
+            } else {
+                chat.state.agents.selected_agent = Some("other-agent".into());
+            }
+            chat.ctrl(key);
+            assert_eq!(chat.state.workspace_access, WorkspaceAccess::Ask);
+            assert_eq!(chat.state.agents.chat_input, draft);
+            assert!(chat.commands.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn disabling_auto_revokes_existing_queue_grants_even_after_reenabling() {
+    let mut chat = Chat::new("/auto on");
+    chat.enter();
+    chat.ctrl('y');
+    let root = chat.state.workspace_root.clone();
+    let first = chat
+        .state
+        .workspace_access
+        .grant_for(&root)
+        .unwrap()
+        .clone();
+    assert!(first.active());
+    chat.state.agents.chat_input = "/auto off".into();
+    chat.enter();
+    assert!(!first.active());
+    chat.state.agents.chat_input = "/auto on".into();
+    chat.enter();
+    chat.ctrl('y');
+    assert!(chat.state.workspace_access.unattended(&root));
+    assert!(!first.active());
 }

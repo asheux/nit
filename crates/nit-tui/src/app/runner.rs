@@ -632,6 +632,25 @@ pub(super) fn run_loop(
                             continue;
                         }
                     }
+                    if matches!(
+                        state.workspace_access,
+                        nit_core::state::WorkspaceAccess::Pending { .. }
+                            | nit_core::state::WorkspaceAccess::ConfirmAuto { .. }
+                    ) && matches!(key.code, event::KeyCode::Char('y' | 'n'))
+                        && key.modifiers.contains(event::KeyModifiers::CONTROL)
+                    {
+                        let area =
+                            layout::split_for_state(terminal.size().unwrap_or_default(), state)
+                                .notes;
+                        if !crate::widgets::agent_console_view::workspace_choice_visible(
+                            area, state,
+                        ) {
+                            state.status =
+                                Some("Resize Agent Chat to review the permission request.".into());
+                            needs_redraw = true;
+                            continue;
+                        }
+                    }
                     if handle_agent_station_key_with_clipboard(
                         key,
                         state,

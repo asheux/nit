@@ -59,7 +59,7 @@ fn queue_len_returns_to_zero_after_cancel_all_with_queued_turns() {
     state.agents.rebuild_agents_index();
 
     let pending = |lane: &str, mission: &str| super::ClaudeCommand::RunTurn {
-        auto: false,
+        auto: None,
         workspace_edits: false,
         model: lane.into(),
         cwd: ".".into(),
@@ -821,7 +821,7 @@ sys.stdin.read()
     let mut runner = ClaudeRunner::spawn_with_pool(config, Some(pool));
     let cwd = tempfile::tempdir().unwrap();
     let send = |prompt: &str, session| ClaudeCommand::RunTurn {
-        auto: false,
+        auto: None,
         workspace_edits: false,
         model: "sonnet".into(),
         cwd: cwd.path().into(),
@@ -1159,5 +1159,108 @@ fn claude_access_modes_do_not_cross_turns_or_override_advisory_tools() {
             .permission_mode
             .as_deref(),
         Some("manual")
+    );
+}
+
+#[test]
+fn workspace_edits_never_add_the_shared_skill_cache_as_a_writable_directory() {
+    let config = ClaudeRunnerConfig::default().for_turn(false, true, false);
+    let cwd = Path::new("/project");
+    let key = WorkerKey::new("sonnet", cwd, false);
+    for args in [
+        build_claude_args("sonnet", cwd, true, None, None, false, None, &config),
+        build_pool_worker_args(&key, &config),
+    ] {
+        assert!(has_arg(&args, "--append-system-prompt"));
+        assert!(has_arg(&args, "acceptEdits"));
+        let dirs: Vec<_> = args
+            .windows(2)
+            .filter(|a| a[0] == "--add-dir")
+            .map(|a| a[1].as_str())
+            .collect();
+        assert_eq!(dirs, ["/project"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn queued_revocation_reuses_the_worker_but_a_cold_resume_retires_its_stale_session() {
+    use nit_core::state::AutoGrant;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("claude");
+    fs::write(&cli, r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+if "--help" in sys.argv:
+    print("--replay-user-messages")
+    sys.exit()
+mode = sys.argv[sys.argv.index("--permission-mode")+1] if "--permission-mode" in sys.argv else "default"
+with open("spawns", "a") as log:
+    print(mode, file=log)
+# A warm worker keeps an in-memory history. A fresh resume rereads the session.
+path = pathlib.Path("history")
+history = path.read_text() if path.exists() else ""
+for line in sys.stdin:
+    msg = json.loads(line) if "--input-format" in sys.argv else None
+    text = msg["message"]["content"] if msg else line.strip()
+    if text == "A":
+        while not pathlib.Path("go").exists():
+            time.sleep(.01)
+    history += text
+    path.write_text(history)
+    print(json.dumps(dict(type="result", subtype="success", result=history, is_error=False,
+        session_id="session", user_message_uuid=msg["uuid"] if msg else None)), flush=True)
+"#).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = ClaudeRunnerConfig {
+        executable: Some(cli),
+        max_parallel_turns: 1,
+        ..Default::default()
+    };
+    let pool = ClaudePool::new(1, Box::new(ClaudeCliSpawner::new(config.clone())));
+    let mut runner = ClaudeRunner::spawn_with_pool(config, Some(pool));
+    let send = |prompt: &str, auto| {
+        assert!(runner.send(ClaudeCommand::RunTurn {
+            model: "sonnet".into(),
+            cwd: dir.path().to_owned(),
+            mission_id: None,
+            resume_session_id: Some("session".into()),
+            persist_session: true,
+            effort: None,
+            prompt: prompt.into(),
+            read_only: false,
+            workspace_edits: false,
+            auto,
+            max_turns: None,
+        }))
+    };
+    send("A", None);
+    let grant = AutoGrant::new();
+    send("B", Some(grant.clone()));
+    grant.revoke();
+    send("C", Some(AutoGrant::new()));
+    send("D", None);
+    fs::write(dir.path().join("go"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for expected in ["A", "AB", "ABC", "ABCD"] {
+        loop {
+            match runner
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                AgentBusEvent::TurnCompleted { message, .. } => {
+                    assert_eq!(message, expected);
+                    break;
+                }
+                AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+    runner.shutdown();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("spawns")).unwrap(),
+        "default\nauto\ndefault\n"
     );
 }

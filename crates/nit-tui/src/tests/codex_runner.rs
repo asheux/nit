@@ -603,7 +603,7 @@ fn queue_len_returns_to_zero_after_cancel_all_with_queued_turns() {
         prompt: "queued".into(),
         read_only: true,
         workspace_edits: false,
-        auto: false,
+        auto: None,
     };
     let mut queue = std::collections::VecDeque::from([
         pending("gpt-test", "first"),
@@ -947,7 +947,7 @@ fn exec_resumes_same_lane_while_previous_cli_is_still_draining() {
                     prompt: prompt.into(),
                     read_only: true,
                     workspace_edits: false,
-                    auto: false,
+                    auto: None,
                 })
                 .unwrap();
             loop {
@@ -1218,7 +1218,7 @@ read -r next
             prompt: agent.into(),
             read_only: false,
             workspace_edits: false,
-            auto: false,
+            auto: None,
         }));
         assert!(
             matches!(next_turn_event(), AgentBusEvent::TurnStarted { agent_id, .. } if agent_id == agent)
@@ -1336,7 +1336,7 @@ read -r next
         prompt: "write".into(),
         read_only: false,
         workspace_edits: false,
-        auto: false,
+        auto: None,
     };
     assert!(runner.send(turn("writer")));
     assert!(runner.send(turn("cancelled")));

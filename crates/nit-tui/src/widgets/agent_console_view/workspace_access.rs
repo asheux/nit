@@ -157,9 +157,18 @@ fn prompt(inner: Rect, composer: Rect, state: &AppState, theme: &Theme) -> Optio
     );
     lines.push(row);
 
-    let height = inner.height.min(lines.len() as u16 + 2);
-    let y = composer.y.saturating_sub(height).max(inner.y);
-    let area = Rect::new(inner.x, y, inner.width, height);
+    // A wrapped path can push the warning or choices out of view. Never
+    // offer a partially drawn permission card or cover the pending draft.
+    let height = lines.len() + 2;
+    let columns = usize::from(inner.width.saturating_sub(2));
+    if height > usize::from(composer.y.saturating_sub(inner.y))
+        || title.len() > columns
+        || lines.iter().any(|line| line.width() > columns)
+    {
+        return None;
+    }
+    let height = height as u16;
+    let area = Rect::new(inner.x, composer.y - height, inner.width, height);
     Some(Prompt {
         area,
         title,
@@ -169,25 +178,37 @@ fn prompt(inner: Rect, composer: Rect, state: &AppState, theme: &Theme) -> Optio
     })
 }
 
+fn pending(state: &AppState) -> bool {
+    matches!(
+        state.workspace_access,
+        WorkspaceAccess::Pending { .. } | WorkspaceAccess::ConfirmAuto { .. }
+    )
+}
+
+fn interactive_prompt(area: Rect, state: &AppState) -> Option<Prompt> {
+    if state.terminal_pane_active
+        || state.multipane.is_some()
+        || state.agents.artifacts_popup_open
+        || !pending(state)
+    {
+        return None;
+    }
+    let layout = compute_console_layout(area, state)?;
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    prompt(inner, layout.input_chunk, state, &Theme::default())
+}
+
+pub fn workspace_choice_visible(area: Rect, state: &AppState) -> bool {
+    interactive_prompt(area, state).is_some()
+}
+
 pub fn workspace_choice_hit(
     area: Rect,
     state: &AppState,
     column: u16,
     row: u16,
 ) -> Option<KeyEvent> {
-    if state.terminal_pane_active
-        || state.multipane.is_some()
-        || state.agents.artifacts_popup_open
-        || !matches!(
-            state.workspace_access,
-            WorkspaceAccess::Pending { .. } | WorkspaceAccess::ConfirmAuto { .. }
-        )
-    {
-        return None;
-    }
-    let layout = compute_console_layout(area, state)?;
-    let inner = Block::default().borders(Borders::ALL).inner(area);
-    let card = prompt(inner, layout.input_chunk, state, &Theme::default())?;
+    let card = interactive_prompt(area, state)?;
     if !Block::default()
         .borders(Borders::ALL)
         .inner(card.area)
@@ -201,6 +222,32 @@ pub fn workspace_choice_hit(
         .find_map(|(rect, event)| rect.contains(point).then_some(event))
 }
 
+pub(super) fn render_resize(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> bool {
+    if !pending(state) {
+        return false;
+    }
+    let hint = [
+        "Resize chat to review access · Esc cancels",
+        "Resize chat · Esc cancels",
+        "Resize · Esc",
+        "Resize",
+    ]
+    .into_iter()
+    .find(|hint| hint.chars().count() <= usize::from(area.width))
+    .unwrap_or("↔");
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(hint).style(Style::default().fg(theme.warning)),
+        area,
+    );
+    true
+}
+
 /// Draw immediately above the composer, leaving the exact draft in place.
 pub(super) fn render(
     frame: &mut Frame,
@@ -210,7 +257,8 @@ pub(super) fn render(
     theme: &Theme,
 ) -> bool {
     let Some(card) = prompt(inner, composer, state, theme) else {
-        return false;
+        let row = Rect::new(inner.x, composer.y.saturating_sub(1), inner.width, 1);
+        return render_resize(frame, row, state, theme);
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -221,4 +269,52 @@ pub(super) fn render(
     frame.render_widget(Clear, card.area);
     frame.render_widget(Paragraph::new(card.lines).block(block), card.area);
     true
+}
+
+#[cfg(test)]
+#[test]
+fn resize_replaces_all_choices_until_the_warning_fits() {
+    use nit_core::Buffer;
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut state = AppState::new(
+        "/work/project".into(),
+        Buffer::empty("editor", None),
+        Buffer::empty("notes", None),
+    );
+    state.workspace_access = WorkspaceAccess::ConfirmAuto {
+        root: state.workspace_root.clone(),
+        draft: String::new(),
+        from_command: false,
+        previous: Box::new(WorkspaceAccess::Ask),
+    };
+    for (w, h) in [(80, 4), (80, 9), (22, 30), (84, 18)] {
+        let area = Rect::new(0, 0, w, h);
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|frame| {
+                super::render(
+                    frame,
+                    area,
+                    &mut state,
+                    &Default::default(),
+                    &Theme::default(),
+                );
+            })
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let visible = (w, h) == (84, 18);
+        assert_eq!(workspace_choice_visible(area, &state), visible);
+        assert_eq!(text.contains("Resize"), !visible);
+        assert_eq!(text.contains("Ctrl+Y"), visible);
+        assert_eq!(text.contains("outside this workspace"), visible);
+        if !visible {
+            assert!(workspace_choice_hit(area, &state, 4, h - 4).is_none());
+        }
+    }
 }

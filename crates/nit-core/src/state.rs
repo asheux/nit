@@ -184,6 +184,34 @@ pub struct Intervention {
     pub decided_at_gen: u64,
 }
 
+/// Shared only with turns submitted while Auto is on. Disabling it
+/// revokes queued work, even if a new session enables Auto again.
+#[derive(Clone, Debug, Default)]
+pub struct AutoGrant(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl AutoGrant {
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))
+    }
+
+    pub fn active(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn revoke(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PartialEq for AutoGrant {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for AutoGrant {}
+
 /// Interactive grants belong to this editor process. Do not serialize a
 /// decision (or a draft awaiting one) into workspace or session files.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -194,11 +222,13 @@ pub enum WorkspaceAccess {
     Pending {
         root: PathBuf,
         draft: String,
+        recipient: Option<String>,
+        mission: Option<String>,
     },
     /// Session consent for the selected workspace, never unrestricted access.
     Auto(PathBuf),
-    /// Explicit operator opt-in at launch. Provider flags live in runner configs.
-    Unattended(PathBuf),
+    /// Explicit operator opt-in for the lifetime of this grant.
+    Unattended(PathBuf, AutoGrant),
     /// A CLI override is more specific than an interactive preset.
     Configured,
     ConfirmAuto {
@@ -219,12 +249,23 @@ impl WorkspaceAccess {
     }
 
     pub fn unattended(&self, cwd: &Path) -> bool {
-        matches!(self, Self::Unattended(root) if root == cwd)
+        self.grant_for(cwd).is_some()
+    }
+
+    pub fn enable_auto(root: PathBuf) -> Self {
+        Self::Unattended(root, AutoGrant::new())
+    }
+
+    pub fn grant_for(&self, cwd: &Path) -> Option<&AutoGrant> {
+        match self {
+            Self::Unattended(root, grant) if root == cwd && grant.active() => Some(grant),
+            _ => None,
+        }
     }
 
     pub fn for_root(self, root: &Path) -> Self {
-        if matches!(self, Self::Unattended(_)) {
-            Self::Unattended(root.to_path_buf())
+        if let Self::Unattended(_, grant) = self {
+            Self::Unattended(root.to_path_buf(), grant)
         } else {
             self
         }

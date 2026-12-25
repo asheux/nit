@@ -11,7 +11,7 @@ use crate::workspace::export_legacy_notes_snapshot;
 pub(crate) fn workspace_access(cli: &Cli) -> nit_core::state::WorkspaceAccess {
     use nit_core::state::WorkspaceAccess;
     if cli.auto {
-        WorkspaceAccess::Unattended(Default::default())
+        WorkspaceAccess::enable_auto(Default::default())
     } else if cli.codex_sandbox.is_some() || cli.codex_approval_policy.is_some() {
         WorkspaceAccess::Configured
     } else if cli.inherit_permissions {

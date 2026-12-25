@@ -50,10 +50,21 @@ fn workspace_grant_fills_only_an_unspecified_sandbox_and_keeps_the_approval_poli
 #[cfg(unix)]
 use super::super::{CodexCommand, CodexRunner, CodexRuntimeMode};
 #[cfg(unix)]
+use nit_core::state::AutoGrant;
+#[cfg(unix)]
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
 #[cfg(unix)]
 fn send_turn(runner: &CodexRunner, cwd: &Path, mode: &str, resume: bool) {
+    let auto = match mode {
+        "auto" | "review" => Some(AutoGrant::new()),
+        "revoked" => {
+            let grant = AutoGrant::new();
+            grant.revoke();
+            Some(grant)
+        }
+        _ => None,
+    };
     assert!(runner.send(CodexCommand::RunTurn {
         model: "test".into(),
         cwd: cwd.to_owned(),
@@ -63,8 +74,8 @@ fn send_turn(runner: &CodexRunner, cwd: &Path, mode: &str, resume: bool) {
         reasoning_effort: None,
         prompt: "continue".into(),
         read_only: mode == "review",
-        workspace_edits: mode != "default",
-        auto: matches!(mode, "auto" | "review"),
+        workspace_edits: mode == "workspace",
+        auto,
     }));
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -119,7 +130,7 @@ read -r next
         ("a", "workspace", true),
         ("b", "workspace", false),
         ("b", "auto", false),
-        ("b", "default", false),
+        ("b", "revoked", false),
         ("b", "review", false),
     ] {
         send_turn(&runner, &dir.path().join(workspace), mode, resume);
@@ -191,11 +202,38 @@ fn auto_exec_applies_both_options_before_resume() {
 #[test]
 fn exec_does_not_inherit_auto_permissions_when_switched_off() {
     let dir = tempfile::tempdir().unwrap();
-    let executable = dir.path().join("codex");
+    let runner = exec_fixture(dir.path());
+    for (mode, resume) in [
+        ("default", false),
+        ("default", true),
+        ("auto", true),
+        ("default", false),
+        ("default", true),
+        ("review", true),
+    ] {
+        send_turn(&runner, dir.path(), mode, resume);
+    }
+
+    let wire = fs::read_to_string(dir.path().join("codex.wire")).unwrap();
+    let calls: Vec<_> = wire.lines().collect();
+    assert!(calls[1].contains(" resume "));
+    assert!(calls[2].starts_with(r#"exec -s danger-full-access -c approval_policy="never" -C "#));
+    assert!(calls[2].contains(" resume "));
+    assert!(!calls[3].contains(" resume "));
+    assert!(!calls[3].contains("danger-full-access"));
+    assert!(calls[4].contains(" resume "));
+    assert!(calls[5].starts_with(r#"exec -s read-only -c approval_policy="never" -C "#));
+    assert!(calls[5].contains(" resume "));
+}
+
+#[cfg(unix)]
+fn exec_fixture(dir: &Path) -> CodexRunner {
+    let executable = dir.join("codex");
     fs::write(
         &executable,
         r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.wire"
+while [ -f "$0.hold" ]; do sleep 0.02; done
 echo '{"type":"thread.started","thread_id":"thread"}'
 echo '{"type":"turn.started"}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
@@ -208,25 +246,54 @@ echo '{"type":"turn.completed"}'
         executable: Some(executable),
         ..Default::default()
     };
-    let runner = CodexRunner::spawn(CodexRuntimeMode::Exec, config, None);
-    for (mode, resume) in [
-        ("default", false),
-        ("default", true),
-        ("auto", true),
-        ("default", false),
-        ("default", true),
-        ("review", true),
-    ] {
-        send_turn(&runner, dir.path(), mode, resume);
+    CodexRunner::spawn(CodexRuntimeMode::Exec, config, None)
+}
+
+#[cfg(unix)]
+#[test]
+fn revoking_auto_downgrades_a_waiting_turn_while_the_running_turn_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let hold = dir.path().join("codex.hold");
+    fs::write(&hold, "").unwrap();
+    let runner = exec_fixture(dir.path());
+    let grant = AutoGrant::new();
+    let turn = |resume| CodexCommand::RunTurn {
+        model: "writer".into(),
+        cwd: dir.path().to_owned(),
+        mission_id: None,
+        resume_thread_id: resume,
+        persist_session: true,
+        reasoning_effort: None,
+        prompt: "edit".into(),
+        read_only: false,
+        workspace_edits: false,
+        auto: Some(grant.clone()),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let next = || {
+        runner
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+    };
+    assert!(runner.send(turn(None)));
+    while !matches!(next(), AgentBusEvent::TurnStarted { .. }) {}
+    // This lane cannot start a second turn until we release the first.
+    assert!(runner.send(turn(Some("thread".into()))));
+    grant.revoke();
+    fs::remove_file(hold).unwrap();
+    let mut completed = 0;
+    while completed < 2 {
+        match next() {
+            AgentBusEvent::TurnCompleted { .. } => completed += 1,
+            AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
+            _ => {}
+        }
     }
     let wire = fs::read_to_string(dir.path().join("codex.wire")).unwrap();
     let calls: Vec<_> = wire.lines().collect();
-    assert!(calls[1].contains(" resume "));
-    assert!(calls[2].starts_with(r#"exec -s danger-full-access -c approval_policy="never" -C "#));
-    assert!(calls[2].contains(" resume "));
-    assert!(!calls[3].contains(" resume "));
-    assert!(!calls[3].contains("danger-full-access"));
-    assert!(calls[4].contains(" resume "));
-    assert!(calls[5].starts_with(r#"exec -s read-only -c approval_policy="never" -C "#));
-    assert!(calls[5].contains(" resume "));
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].contains("danger-full-access"));
+    assert!(!calls[1].contains("danger-full-access"));
+    assert!(!calls[1].contains(" resume "));
 }

@@ -122,8 +122,8 @@ pub enum CodexCommand {
         read_only: bool,
         /// Operator approved workspace edits when there is no explicit sandbox.
         workspace_edits: bool,
-        /// Explicit unattended access for this workspace and turn.
-        auto: bool,
+        /// Revocable until the runner dequeues this turn for execution.
+        auto: Option<nit_core::state::AutoGrant>,
     },
     McpStart,
     McpStop,
@@ -519,6 +519,7 @@ fn runner_loop_process(
                 else {
                     continue;
                 };
+                let auto = auto.is_some_and(|grant| grant.active());
                 let config = config.for_turn(read_only, workspace_edits, auto);
                 default_threads.extend(default_rx.try_iter());
                 let resume_thread_id = resume_thread_id.filter(|id| {
@@ -1515,6 +1516,7 @@ fn runner_loop_mcp(
                     break;
                 };
 
+                let auto = auto.is_some_and(|grant| grant.active());
                 let config = config.for_turn(read_only, workspace_edits, auto);
                 let resume_thread_id = resume_thread_id.filter(|id| {
                     !read_only
