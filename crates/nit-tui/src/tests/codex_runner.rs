@@ -353,6 +353,53 @@ fn extracts_token_count_from_turn_completed_usage() {
 }
 
 #[test]
+fn mcp_read_and_output_paths_never_trigger_agent_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["target.rs", "other.rs"] {
+        std::fs::write(root.join(name), "fn f() {}").unwrap();
+    }
+    let (tx, rx) = mpsc::channel();
+    let notify = |item| {
+        let message = json!({"method":"codex/event", "params":{"msg":{
+            "type":"item_completed", "item":item
+        }}});
+        assert!(handle_codex_mcp_notification(
+            &tx,
+            "writer",
+            None,
+            1,
+            &root,
+            &message,
+            &mut None,
+            &mut Instant::now(),
+            &mut None
+        ));
+        rx.try_iter()
+            .filter_map(|event| match event {
+                AgentBusEvent::FileWrite { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for item in [
+        json!({"type":"tool_use","name":"Read","input":{"file_path":"target.rs"}}),
+        json!({"type":"tool_use","name":"Edit","status":"failed","input":{"path":"target.rs"}}),
+        json!({"type":"tool_use","name":"str_replace_editor","input":{"command":"view", "path":"target.rs"}}),
+        json!({"type":"command_execution","output":{"path":"target.rs"}}),
+        json!({"type":"file_change","status":"failed","changes":[{"path":"target.rs"}]}),
+    ] {
+        assert!(notify(item).is_empty());
+    }
+    for item in [
+        json!({"type":"tool_use","name":"Edit","input":{"file_path":"target.rs"},"result":{"path":"other.rs"}}),
+        json!({"type":"file_change","status":"completed","changes":[{"path":"target.rs"}]}),
+    ] {
+        assert_eq!(notify(item), [root.join("target.rs")]);
+    }
+}
+
+#[test]
 fn mcp_token_count_notifications_emit_agent_bus_token_count() {
     let (tx, rx) = mpsc::channel::<AgentBusEvent>();
     let value = serde_json::json!({

@@ -551,7 +551,7 @@ fn activate(state: &mut AppState, action: Action) {
             // background check completes between keystrokes.
             if !p.expanded {
                 p.selected = selected(p).map(|r| r.id);
-            } else if p.selected == p.current {
+            } else if p.selected == p.live_id() {
                 p.selected = None;
             }
             p.expanded = !p.expanded;
@@ -789,7 +789,13 @@ mod tests {
         assert!(live.contains("CONSTANT IF") && !live.contains("PROOF PASSED"));
         assert_eq!(selected(&s.verification).unwrap().id, 2);
         assert_eq!(s.verification.current, Some(1));
+        activate(&mut s, Action::Detail);
+        activate(&mut s, Action::Detail);
+        assert_eq!(s.verification.selected, None);
         s.verification.step(1);
+        activate(&mut s, Action::Detail);
+        activate(&mut s, Action::Detail);
+        assert_eq!(s.verification.selected, Some(1));
         assert!(draw(&mut s, 80, 16).contains("PAST RUN"));
     }
 

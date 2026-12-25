@@ -1556,10 +1556,6 @@ fn handle_codex_mcp_notification(
         }
     }
 
-    // Detect file writes from tool_use events for per-agent genome attribution.
-    // Agents write files via tools (edit, write, str_replace_editor, bash);
-    // pulling paths from item events lets the genome system know which agent
-    // modified which file without filesystem-level guessing.
     if kind == "item_completed" || kind == "item.completed" {
         if let Some(item) = msg.get("item").or_else(|| msg.get("info")) {
             extract_file_write_paths(item, cwd)
@@ -1577,69 +1573,61 @@ fn handle_codex_mcp_notification(
     true
 }
 
-// Scan a tool_use/item event for filesystem write targets. Handles Codex,
-// Claude, and generic agent formats by checking several nested locations and
-// common path field aliases, deduplicating overlapping matches.
-fn extract_file_write_paths(
-    item: &serde_json::Value,
-    cwd: &std::path::Path,
-) -> Vec<std::path::PathBuf> {
-    let mut paths = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    let path_keys = [
-        "file_path",
-        "path",
-        "file",
-        "filename",
-        "file_name",
-        "target_file",
-        "old_str_file",
-        "new_file_path",
-    ];
-
-    fn extract_paths_recursive(
-        value: &serde_json::Value,
-        keys: &[&str],
-        cwd: &std::path::Path,
-        paths: &mut Vec<std::path::PathBuf>,
-        seen: &mut std::collections::HashSet<std::path::PathBuf>,
-        depth: usize,
-    ) {
-        if depth > 5 {
-            return; // Bound recursion against pathological JSON.
-        }
-        match value {
-            serde_json::Value::Object(map) => {
-                for (k, v) in map {
-                    if keys.contains(&k.as_str()) {
-                        if let Some(p) = v.as_str() {
-                            if !p.is_empty() && !p.contains('\n') {
-                                let path = if std::path::Path::new(p).is_absolute() {
-                                    std::path::PathBuf::from(p)
-                                } else {
-                                    cwd.join(p)
-                                };
-                                if path.exists() && seen.insert(path.clone()) {
-                                    paths.push(path);
-                                }
-                            }
-                        }
-                    }
-                    extract_paths_recursive(v, keys, cwd, paths, seen, depth + 1);
-                }
-            }
-            serde_json::Value::Array(arr) => {
-                for v in arr {
-                    extract_paths_recursive(v, keys, cwd, paths, seen, depth + 1);
-                }
-            }
-            _ => {}
-        }
+// A path in a tool's result, a shell command, or a Read request is not
+// evidence of a write. Only use the targets of a completed edit.
+fn extract_file_write_paths(item: &serde_json::Value, cwd: &std::path::Path) -> Vec<PathBuf> {
+    if item.get("status").is_some_and(|s| s != "completed")
+        || item["is_error"] == true
+        || item["success"] == false
+        || !item["error"].is_null()
+    {
+        return Vec::new();
     }
-
-    extract_paths_recursive(item, &path_keys, cwd, &mut paths, &mut seen, 0);
-    paths
+    let mut paths = std::collections::BTreeSet::new();
+    let mut add = |raw: &str| {
+        if let Some(path) = app_server::workspace_change(cwd, raw) {
+            paths.insert(path);
+        }
+    };
+    match item["type"].as_str() {
+        Some("file_change" | "fileChange") if item["status"] == "completed" => {
+            for change in item["changes"].as_array().into_iter().flatten() {
+                for raw in [
+                    change["path"].as_str(),
+                    change.pointer("/kind/move_path").and_then(|v| v.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    add(raw);
+                }
+            }
+        }
+        Some("tool_use" | "tool_call") => {
+            let input = item.get("input").unwrap_or(&item["arguments"]);
+            let name = item["name"].as_str().unwrap_or_default();
+            let writes = match name {
+                "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "write_file" | "edit_file" => {
+                    true
+                }
+                "str_replace_editor" => matches!(
+                    input["command"].as_str(),
+                    Some("create" | "str_replace" | "insert" | "undo_edit")
+                ),
+                _ => false,
+            };
+            if writes {
+                if let Some(raw) = ["file_path", "path", "file", "notebook_path"]
+                    .iter()
+                    .find_map(|key| input[*key].as_str())
+                {
+                    add(raw);
+                }
+            }
+        }
+        _ => {}
+    }
+    paths.into_iter().collect()
 }
 
 fn token_count_from_mcp_msg(msg: &serde_json::Value) -> Option<AgentTokenCount> {

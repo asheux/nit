@@ -234,11 +234,14 @@ impl SourceWatch {
 
     fn retire(&mut self, state: &mut AppState) -> String {
         self.active = None;
-        state.verification.agent_only = false;
+        let was_agent_only = std::mem::take(&mut state.verification.agent_only);
         Self::reset(state, WorkspaceCoverage::default());
         state.verification.finish_pending_scan_view();
         let label = "Saved source changed · verify on demand".to_owned();
-        if state.verification.harness.is_none() {
+        if was_agent_only
+            || state.verification.harness.is_none()
+            || state.verification.proof_waiting
+        {
             state.verification_status = Some(label.clone());
         }
         label
@@ -746,6 +749,23 @@ mod tests {
         assert!(watch.active.is_none());
         assert!(watch.tick(&mut state).is_none());
         assert_eq!(state.verification.history.len(), 2);
+    }
+
+    #[test]
+    fn unrelated_agent_result_retires_without_leaving_a_stale_title() {
+        use nit_core::Buffer;
+        let mut state = AppState::new(
+            ".".into(),
+            Buffer::empty("editor", None),
+            Buffer::empty("notes", None),
+        );
+        state.verification.harness = Some("proof.rs".into());
+        state.verification.agent_only = true;
+        state.verification_status = Some("1 condition".into());
+        let mut watch = SourceWatch::start(None);
+        let label = watch.retire(&mut state);
+        assert_eq!(state.verification_status, Some(label));
+        assert!(!state.verification.agent_only);
     }
 
     #[test]
