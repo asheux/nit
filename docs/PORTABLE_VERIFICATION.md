@@ -43,6 +43,25 @@ A version 1 model is a JSON object with integer `version` equal to 1, lists of d
 
 Breadth-first search starts at the initial state and visits each reachable state once. If a forbidden state is reachable, the first visit has a shortest event sequence. If the queue empties without a violation, the visited set contains the initial state, is closed under every event, and excludes the forbidden states. Induction on sequence length gives safety for this model. This says nothing about eventual progress, fairness, real time or hidden state. The traversal uses a dense transition table and predecessor links. Its work after indexing is linear in states plus transitions.
 
+### Detect stale observations on replay
+
+An unchanged set of rows can still agree after a source edit. To guard a replay, generate the rows and capture a reference from the **same stable checkout**. Include the emitter, its implementation and any local dependencies that affect the rows. In the order example one file contains both the emitter and the implementation.
+
+```sh
+python3 order.py > observed.json
+nit verify --model order.nit-model.json --observations observed.json \
+  --observation-input order.py --json > reference.json || exit $?
+pin=$(python3 -c 'import json; print(json.load(open("reference.json"))["snapshot"]["blake3"])')
+nit verify --model order.nit-model.json --observations observed.json \
+  --observation-input order.py --expect-snapshot-blake3 "$pin"
+```
+
+Keep the reference digest with the reviewer. The first command with `--observation-input` captures a digest and reports `snapshot.pin_checked=false`. Requiring the saved digest on replay reports `true` on a match. Any change to model bytes, row bytes, input names or input contents invalidates the pin, even whitespace. A stale pin leaves the observation verdict inconclusive with zero rows compared. An independent model counterexample still fails the check. Regenerate and review changed inputs before replacing a pin.
+
+Repeat `--observation-input` for up to 128 regular files totaling at most 8 MiB. Use workspace-relative UTF-8 names without parent traversal, links, colons or control characters. Path components are joined with a forward slash. Argument order does not matter. Input names come only from the operator. Nit never executes an emitter.
+
+Reads are sequential. A digest cannot establish who generated the rows, ensure stable inputs during capture, cover omitted files or detect behavior outside the model. For example, a dispatcher may pass every signal transition while its UI routes a cancellation to the wrong train. Test the actual controls separately.
+
 ### Can every reachable state recover?
 
 Add `"recover_to": "free"` to a version 1 model to ask whether some finite sequence of events can return every reachable state to `free`. Use a declared state name. Omitting this field keeps the original safety check. A null or unknown goal makes the check inconclusive. For example, a train can hold a track forever if its release operation stops working. Such a system might never collide. Recovery finds the stuck reservation.

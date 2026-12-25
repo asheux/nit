@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 #[derive(Debug, Args)]
 pub(crate) struct Verify {
     /// Trusted standalone C/C++ or Rust proof harness
-    #[arg(required_unless_present_any = ["inspect_certificate", "model", "trusted_lean", "claim_policy", "workspace", "branch_certificate", "observations", "theorem", "expect_source_blake3"])]
+    #[arg(required_unless_present_any = ["inspect_certificate", "model", "trusted_lean", "claim_policy", "workspace", "branch_certificate", "observations", "theorem", "expect_source_blake3", "observation_input", "expect_snapshot_blake3"])]
     harness: Option<PathBuf>,
     /// Implementation files copied alongside the harness, with distinct filenames
     sources: Vec<PathBuf>,
@@ -42,6 +42,18 @@ pub(crate) struct Verify {
         "trusted_lean", "theorem", "claim_policy", "workspace", "branch_certificate"
     ])]
     observations: Option<PathBuf>,
+    /// Bind a comparison to a local implementation or exporter file. Repeat for more files
+    #[arg(long, value_name = "FILE", requires_all = ["model", "observations"], conflicts_with_all = [
+        "harness", "sources", "reject", "property", "unwind", "timeout", "inspect_certificate",
+        "trusted_lean", "theorem", "claim_policy", "workspace", "branch_certificate", "expect_source_blake3"
+    ])]
+    observation_input: Vec<PathBuf>,
+    /// Require a prior digest of the exact model, rows and named observation inputs
+    #[arg(long, value_name = "HEX", requires_all = ["model", "observations", "observation_input"], conflicts_with_all = [
+        "harness", "sources", "reject", "property", "unwind", "timeout", "inspect_certificate",
+        "trusted_lean", "theorem", "claim_policy", "workspace", "branch_certificate", "expect_source_blake3"
+    ])]
+    expect_snapshot_blake3: Option<model::SnapshotPin>,
     /// Check a reviewed standalone Lean file. Lean can execute arbitrary code as you
     #[arg(long, value_name="FILE", requires="theorem", conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "inspect_certificate", "model"])]
     trusted_lean: Option<PathBuf>,
@@ -156,7 +168,18 @@ impl Verify {
                 .as_ref()
                 .map(|f| read_input(&root.join(f)))
                 .transpose()?;
-            let report = model::check(&data, observations.as_deref())?;
+            let report =
+                if self.observation_input.is_empty() && self.expect_snapshot_blake3.is_none() {
+                    model::check(&data, observations.as_deref())?
+                } else {
+                    model::check_with_snapshot(
+                        &data,
+                        observations.as_deref().context("missing observations")?,
+                        root,
+                        &self.observation_input,
+                        self.expect_snapshot_blake3,
+                    )?
+                };
             if self.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

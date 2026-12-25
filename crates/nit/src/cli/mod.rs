@@ -77,7 +77,7 @@ pub(crate) struct Cli {
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
     /// Scan sources or check a model, Lean theorem, CBMC or Kani harness
-    Verify(crate::verify::Verify),
+    Verify(Box<crate::verify::Verify>),
     /// Prioritize functions for review in the working tree or named files
     Quality(crate::quality::Quality),
     /// List saved swarm follow-ups in this workspace, or read one by receipt ID
