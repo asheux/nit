@@ -236,7 +236,6 @@ pub(crate) use limits::{
     current_fd_soft_limit, is_light_planner, large_swarm_warn_threshold, BULK_PRACTICAL_MAX,
     LIGHT_PLANNER_SWARM_THRESHOLD,
 };
-pub(crate) use mission::push_system_alert;
 use mission::{
     abort_swarm_plan_preflight, is_priority_agent, next_mission_id, swarm_mission_title,
     tag_last_agent_message_kind, timestamp_label, update_mission_final, update_mission_phase,
@@ -247,6 +246,7 @@ pub use mission::{
     push_system_message_to_mission, resolve_base_agent_id, select_swarm_agents,
     swarm_intended_size, SYSTEM_ALERT_KIND,
 };
+pub(crate) use mission::{is_agent_in_flight, push_system_alert};
 #[cfg(test)]
 use plan_parser::recommended_writer_count;
 use plan_parser::{

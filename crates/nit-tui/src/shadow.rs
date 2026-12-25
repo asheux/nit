@@ -366,7 +366,9 @@ impl ShadowRuntime {
             }
             ShadowStage::Reviewing => {
                 if run.outputs.contains_key("review") {
-                    if crate::swarm::is_agent_busy(state, &run.main_agent_id) {
+                    // Only an in-flight turn will emit an idle notification.
+                    // Later queued prompts must wait for this writer.
+                    if crate::swarm::is_agent_in_flight(state, &run.main_agent_id) {
                         run.stage = ShadowStage::AwaitingMainIdle;
                         return Vec::new();
                     }
