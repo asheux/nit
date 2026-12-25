@@ -294,6 +294,58 @@ fn composer_title(
     agent.map_or_else(|| "CHAT BOX".into(), |id| format!("To {id}"))
 }
 
+/// Keep the mission setting distinct from the Auto permissions switch.
+/// Reserve space for the queue and only draw complete badges.
+fn composer_badges(
+    spans: &mut Vec<Span<'_>>,
+    width: u16,
+    template: &str,
+    mission: &str,
+    queued: usize,
+    theme: &Theme,
+) {
+    let available = usize::from(width).saturating_sub(spans.iter().map(Span::width).sum());
+    let queue = match queued {
+        0 => String::new(),
+        1 => "Queued".into(),
+        n => format!("Queued {n}"),
+    };
+    // Two cells before a badge, one on either side inside it.
+    let cost = |text: &str| if text.is_empty() { 0 } else { text.width() + 4 };
+    let mut badge = |prefix: &str, label: &str, color| {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            format!(" {prefix}{label} "),
+            Style::default()
+                .fg(theme.background)
+                .bg(color)
+                .add_modifier(Modifier::BOLD),
+        ));
+    };
+    let room = available.saturating_sub(cost(&queue));
+    let mission_width = cost(mission) + "Mission ".len();
+    let show_mission = !mission.is_empty() && mission_width <= room;
+    let remaining = if show_mission {
+        room - mission_width
+    } else {
+        room
+    };
+    if !template.is_empty() && cost(template) <= remaining {
+        let prefix = if "Template ".len() + cost(template) <= remaining {
+            "Template "
+        } else {
+            ""
+        };
+        badge(prefix, template, theme.accent);
+    }
+    if show_mission {
+        badge("Mission ", mission, theme.hl.operator);
+    }
+    if !queue.is_empty() && cost(&queue) <= available {
+        badge("", &queue, theme.accent_2);
+    }
+}
+
 /// An accepted chat prompt remains in its provider's FIFO until dispatch.
 fn queued_prompt_receipt(state: &AppState, width: usize) -> Option<String> {
     let id = crate::app::chat_recipient(state)?;
@@ -756,41 +808,18 @@ pub fn render(
                     state.agents.swarm_default_mission.trim(),
                 )
             });
-        if !swarm_template.is_empty() {
-            title_spans.push(Span::raw("  "));
-            title_spans.push(Span::styled(
-                format!(" t={swarm_template} "),
-                Style::default()
-                    .fg(theme.background)
-                    .bg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        if !swarm_mission.is_empty() {
-            title_spans.push(Span::raw("  "));
-            title_spans.push(Span::styled(
-                format!(" m={swarm_mission} "),
-                Style::default()
-                    .fg(theme.background)
-                    .bg(theme.hl.operator)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        if queued_count > 0 && queued_receipt.is_none() {
-            title_spans.push(Span::raw("  "));
-            let label = if queued_count > 1 {
-                format!(" Queued {queued_count} ")
+        composer_badges(
+            &mut title_spans,
+            layout.input_chunk.width.saturating_sub(2),
+            swarm_template,
+            swarm_mission,
+            if queued_receipt.is_some() {
+                0
             } else {
-                " Queued ".to_string()
-            };
-            title_spans.push(Span::styled(
-                label,
-                Style::default()
-                    .fg(theme.background)
-                    .bg(theme.accent_2)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
+                queued_count
+            },
+            theme,
+        );
         let input_block = Block::default()
             .borders(Borders::ALL)
             .title(Line::from(title_spans))

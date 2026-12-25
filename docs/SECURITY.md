@@ -51,7 +51,9 @@ With **Auto off**, Nit can display a live request from the provider during a tur
 - Claude uses its native tool permission requests for interactive writers. Each gets a dedicated process, so live notes that need a pooled worker queue for the next turn.
 - Read-only roles cannot ask to become writers. Nit declines unsupported requests, lasting policy changes and requests too large to review. Provider and organization policy still applies. Turning Auto off cannot revoke access from an already running process.
 
-For unattended work, click **Auto** or type `/auto on` and confirm. You can also start with `nit --auto .`. This grants permission immediately, so use it only in a trusted environment. Explicit Codex policy flags take precedence and disable the switch.
+For unattended work, click **Auto** or type `/auto on` and confirm. The switch applies to both Claude and Codex writers for this workspace session, even if you switch models. The dialog lists the selected backend first. Enabling Auto keeps the current recipient and draft. **Mission auto** separately lets Nit choose a mission type.
+
+Starting with `nit --auto .` grants permission immediately. Use it only in a trusted environment. Explicit Codex policy flags take precedence and disable the switch.
 
 * **Codex** receives `danger-full-access` and `never`. Commands can change files outside the checkout and run without asking. Use an isolated development machine when working with unfamiliar code.
 * **Claude Code** receives `--permission-mode auto`. Claude can still decline actions or fall back to manual review if the account does not support automatic review.

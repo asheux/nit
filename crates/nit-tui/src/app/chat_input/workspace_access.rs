@@ -206,8 +206,10 @@ pub(in crate::app) fn key(
                 if from_command {
                     reset_chat_input_and_history_nav(state);
                 }
-                state.status =
-                    Some("Auto on for this workspace session. Use /auto off to disable it.".into());
+                state.status = Some(
+                    "Auto on for Claude and Codex this session. Use /auto off to disable it."
+                        .into(),
+                );
             } else {
                 state.workspace_access = WorkspaceAccess::Auto(state.workspace_root.clone());
                 return Some(Decision::Send);

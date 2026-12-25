@@ -186,9 +186,10 @@ fn full_auto_is_a_separate_local_choice_and_can_be_disabled_while_busy() {
     let screen = chat.render(84);
     for label in [
         "Enable Auto?",
-        "full access",
+        "Both backends · This session only",
+        "Full access · No prompts",
         "outside this workspace",
-        "Claude uses automatic review",
+        "Auto mode · Can still deny actions",
         "Ctrl+Y",
         "Esc",
     ] {
@@ -212,6 +213,42 @@ fn full_auto_is_a_separate_local_choice_and_can_be_disabled_while_busy() {
     chat.state.agents.chat_input = "/auto on".into();
     chat.enter();
     assert_eq!(chat.state.workspace_access, WorkspaceAccess::Ask);
+}
+
+#[test]
+fn auto_explains_both_backends_starting_with_the_selected_writer() {
+    use nit_core::AgentLaneKind::{Claude, Codex};
+    for kind in [Claude, Codex] {
+        let mut chat = Chat::new("/auto on");
+        // Keep the model ID identical. Only the selected lane determines the provider.
+        chat.state.agents.claude_cli_available = true;
+        chat.state.agents.agents[0].kind = kind;
+        chat.enter();
+        let screen = chat.render(92);
+        let claude = screen.find("Claude  Auto mode").expect("Claude policy");
+        let codex = screen.find("Codex   Full access").expect("Codex policy");
+        assert_eq!(claude < codex, kind == Claude, "{screen}");
+        assert!(screen.contains("Both backends · This session only"));
+        assert!(screen.contains("outside this workspace"));
+        assert!(
+            screen.contains("Template lab") && screen.contains("Mission auto"),
+            "{screen}"
+        );
+        assert!(chat.commands.try_recv().is_err());
+        chat.ctrl('y');
+        assert_eq!(chat.state.agents.agents[0].kind, kind);
+        assert!(chat
+            .state
+            .status
+            .as_deref()
+            .unwrap()
+            .contains("Claude and Codex"));
+        assert!(chat
+            .state
+            .workspace_access
+            .unattended(&chat.state.workspace_root));
+        assert!(chat.commands.try_recv().is_err());
+    }
 }
 
 #[test]
