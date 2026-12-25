@@ -656,12 +656,8 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
     } else {
         None
     };
-    let progress = progress_goal
-        .map(|goal| progress::check(&model, &next, start, goal))
-        .transpose()?;
-    let recurrence = recurrent_goal
-        .map(|goal| progress::recurrence(&model, &next, start, goal))
-        .transpose()?;
+    let (progress, recurrence) =
+        progress::check(&model, &next, start, progress_goal, recurrent_goal)?;
     let view = model
         .visibility
         .as_ref()
@@ -1071,6 +1067,40 @@ mod tests {
                         }
                         assert_eq!(at, head);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_arrival_and_return_checks_match_separate_runs() {
+        // Includes different goals, first-visit failure and a missed return
+        // after step zero. The latter must not change the arrival verdict.
+        for mut code in 0..16 {
+            let mut m = json!({"version":1, "initial":"s", "states":["s","g"],
+                "events":["a","b"], "forbidden":["g"], "transitions":[]});
+            for state in ["s", "g"] {
+                for event in ["a", "b"] {
+                    let to = ["s", "g"][code % 2];
+                    code /= 2;
+                    m["transitions"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"from":state,"event":event,"to":to}));
+                }
+            }
+            let compare = |model: &Value| serde_json::to_value(run(model, None)).unwrap();
+            for first in ["s", "g"] {
+                for repeat in ["s", "g"] {
+                    let mut arrival = m.clone();
+                    arrival["must_reach"] = json!(first);
+                    let mut returns = m.clone();
+                    returns["must_recur"] = json!(repeat);
+                    let mut both = arrival.clone();
+                    both["must_recur"] = json!(repeat);
+                    let actual = compare(&both);
+                    assert_eq!(actual["progress"], compare(&arrival)["progress"]);
+                    assert_eq!(actual["recurrence"], compare(&returns)["recurrence"]);
                 }
             }
         }

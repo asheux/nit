@@ -5,7 +5,7 @@ use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use std::collections::VecDeque;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Progress {
     pub goal: String,
     /// Tight worst-case number of events to first visit the goal.
@@ -15,7 +15,7 @@ pub struct Progress {
     pub witness: Option<Avoidance>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Avoidance {
     /// Follow the prefix once to this state, then repeat the cycle forever.
     pub state: String,
@@ -37,19 +37,40 @@ pub struct Recurrence {
     pub witness: Option<Avoidance>,
 }
 
-pub(super) fn check(model: &Model, next: &[usize], start: usize, goal: usize) -> Result<Progress> {
-    let ranks = ranks(model, next, goal)?;
-    trace(model, next, &ranks, start, goal)
-}
-
-pub(super) fn recurrence(
+/// A first visit and a recurring visit to the same goal have the same
+/// first segment. Compute its ranks and trace once, before adding the
+/// return segment. A separate goal still needs its own certificate.
+pub(super) fn check(
     model: &Model,
     next: &[usize],
     start: usize,
+    first_goal: Option<usize>,
+    repeat_goal: Option<usize>,
+) -> Result<(Option<Progress>, Option<Recurrence>)> {
+    let mut progress = None;
+    let mut recurrent = None;
+    if let Some(goal) = repeat_goal {
+        let ranks = ranks(model, next, goal)?;
+        let first = trace(model, next, &ranks, start, goal)?;
+        if first_goal == Some(goal) {
+            progress = Some(first.clone());
+        }
+        recurrent = Some(recurrence(model, next, &ranks, goal, first)?);
+    }
+    if let Some(goal) = first_goal.filter(|_| progress.is_none()) {
+        let ranks = ranks(model, next, goal)?;
+        progress = Some(trace(model, next, &ranks, start, goal)?);
+    }
+    Ok((progress, recurrent))
+}
+
+fn recurrence(
+    model: &Model,
+    next: &[usize],
+    ranks: &[Option<usize>],
     goal: usize,
+    first: Progress,
 ) -> Result<Recurrence> {
-    let ranks = ranks(model, next, goal)?;
-    let first = trace(model, next, &ranks, start, goal)?;
     let mut result = Recurrence {
         goal: first.goal,
         first_max_steps: first.max_steps,
@@ -74,7 +95,7 @@ pub(super) fn recurrence(
             event = i;
         }
     }
-    let segment = trace(model, next, &ranks, row[event], goal)?;
+    let segment = trace(model, next, ranks, row[event], goal)?;
     let step = model.events[event].clone();
     if let Some(mut stall) = segment.witness {
         let mut prefix = arrival.clone();

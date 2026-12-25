@@ -113,7 +113,11 @@ Nit checks the initial arrival, then considers every outgoing event at the targe
 - On failure, follow `recurrence.witness.prefix` from the initial state and repeat the nonempty `cycle` forever. The prefix includes a visit to the target if only the return failed.
 - The optional properties are independent. A workspace scan lists `recurrence` in `failed_properties` even if a separate first-arrival check passed.
 
+When both checks name the same goal, Nit computes the ranks and first trace once. Each check still has its own verdict and witness. [Progress.lean](../crates/nit-verify/proofs/Progress.lean) proves that valid ranks bound the first visit tightly and that a closed set avoiding the goal permits an infinite stall. If the first bound is A and the positive return bound is R, every window of `max(A, R - 1) + 1` consecutive states contains a visit. The theorem `Renewal.ofRanks` derives this from the rank conditions. These are proofs about certificates under their stated assumptions. The Rust code that reads the model and validates them is tested separately.
+
 ### Can a public signal reveal a private choice?
+
+[Visible.lean](../crates/nit-verify/proofs/Visible.lean) formalizes why comparing each state to a representative suffices. If their outputs agree and each event leads to states with the same representative, then starting states in the same class produce identical public traces. A differing observation after one shared sequence rules out such a certificate.
 
 Use `visibility` to compare two distinct starting states in a deterministic version 1 model. Nit checks the output before any event, then after every prefix of every sequence of shared events. Choose starts that differ only in the fact intended to stay private. Describe everything an observer can see in the output labels.
 
