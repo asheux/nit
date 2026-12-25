@@ -1,5 +1,5 @@
 //! Live, workspace-local proof view. The radial pattern identifies a specific
-//! record. Only a checker verdict controls the center symbol and color.
+//! record. The overview can flag a failed scan alongside a passing guard.
 mod detail;
 mod export;
 mod overview;
@@ -251,8 +251,26 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
         ScanScope::Agent(_) => "AGENT REPORT",
         ScanScope::Workspace => "WORKSPACE",
     };
+    // A successful branch certificate covers only the guards. When showing
+    // the scan, do not let it mask a counterexample or an unreadable model.
+    // A pinned scan owns its own coverage. Individual certificates (including
+    // the timeline, expanded evidence and harnesses) retain their verdict.
+    let historical = record.is_some_and(|r| historical(panel, r));
+    let shows_scan = panel.workspace_snapshot.is_some() || (!panel.expanded && !historical);
+    let review_models = shows_scan
+        && panel.enabled
+        && !scan.unavailable
+        && scan.running_since.is_none()
+        && scan.scope != ScanScope::Watching
+        && record.is_some_and(|r| {
+            r.checker == nit_verify::certificate::GUARD_CHECKER
+                && r.verdict == VerificationVerdict::Verified
+        })
+        && scan.model_problems() > 0;
     let (symbol, label, color) = if sweeping {
         ('◇', "CHECKING", theme.accent)
+    } else if review_models {
+        ('!', "REVIEW MODELS", theme.warning)
     } else if let Some(r) = record {
         badge(r, theme)
     } else if scan.running_since.is_some() || (live && panel.workspace_snapshot.is_none()) {
@@ -287,7 +305,8 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
     let context = match record {
         _ if sweeping && scan.running_since.is_some() => scope,
         Some(r) if r.mission.is_some() => "SWARM RUN",
-        Some(r) if historical(panel, r) => "PAST RUN",
+        Some(_) if historical => "PAST RUN",
+        _ if review_models => scope,
         _ if panel.workspace_snapshot.is_some() => scope,
         Some(r) if r.checker == nit_verify::certificate::GUARD_CHECKER => {
             if area.width < 34 {
@@ -322,7 +341,6 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
         None if live && panel.workspace_snapshot.is_none() => format!(" {} ", panel.checker),
         _ => String::new(),
     };
-    let historical = record.is_some_and(|r| historical(panel, r));
     let tag = if historical && area.width < 32 {
         if area.width >= (label.len() + 7) as u16 {
             format!(" PAST {label} ")
@@ -458,7 +476,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             .min((body.width.saturating_sub(41)) / 2)
             .min(15);
         let fingerprint = record
-            .filter(|_| !sweeping)
+            .filter(|_| !sweeping && !review_models)
             .and_then(|r| r.digest.as_deref());
         let offset = if size >= 4 {
             let w = 2 * size + 1;
@@ -954,6 +972,63 @@ mod tests {
         assert!(s.verification.requested);
         s.focus = PaneId::Editor;
         assert!(!handle_key(&mut s, key, gate));
+    }
+
+    #[test]
+    fn mixed_scan_does_not_hide_a_model_failure_behind_a_branch_pass() {
+        use nit_core::verification::ModelEvidence;
+        use VerificationVerdict::{Counterexample, Inconclusive, Verified};
+
+        let mut s = state();
+        s.verification.agent_only = true;
+        s.verification.coverage.scope = ScanScope::Agent("Ada".into());
+        s.verification.coverage.visited = 2;
+        s.verification.coverage.guards = 1;
+        s.verification.coverage.guard_files = 1;
+        s.verification.coverage.models.push(ModelEvidence {
+            path: "loop.nit-model.json".into(),
+            digest: String::new(),
+            verdict: Counterexample,
+            detail: "Can avoid done forever".into(),
+            additional_details: vec![],
+            failed_properties: vec!["progress"],
+            progress_bound: None,
+        });
+        let mut guard = result(None);
+        guard.checker = nit_verify::certificate::GUARD_CHECKER.into();
+        s.verification.push_source(guard);
+        for verdict in [Counterexample, Inconclusive] {
+            s.verification.coverage.models[0].verdict = verdict;
+            for (width, height) in [(26, 6), (100, 28)] {
+                let page = draw(&mut s, width, height);
+                for expected in ["REVIEW MODELS", "Reported by Ada", "1 model · 0 passed"] {
+                    assert!(page.contains(expected), "{expected}: {page}");
+                }
+                assert!(!page.contains("BOTH OUTCOMES"));
+            }
+        }
+        s.verification.step(-1);
+        assert_eq!(s.verification.selected, s.verification.live_id());
+        assert!(draw(&mut s, 26, 6).contains("REVIEW MODELS"));
+        activate(&mut s, Action::Detail);
+        assert!(draw(&mut s, 100, 28).contains("BOTH OUTCOMES"));
+        activate(&mut s, Action::Live);
+        s.verification.coverage.scope = ScanScope::Workspace;
+        activate(&mut s, Action::Workspace);
+        s.verification.coverage.models[0].verdict = Verified;
+        assert!(draw(&mut s, 100, 28).contains("REVIEW MODELS"));
+        activate(&mut s, Action::Live);
+        assert!(draw(&mut s, 100, 28).contains("BOTH OUTCOMES"));
+        activate(&mut s, Action::Workspace);
+        s.verification.coverage.models[0].verdict = Counterexample;
+        assert!(!draw(&mut s, 100, 28).contains("REVIEW MODELS"));
+        activate(&mut s, Action::Live);
+        s.verification.agent_only = false;
+        s.verification.push(result(None));
+        assert!(draw(&mut s, 100, 28).contains("PROOF PASSED"));
+        s.verification.step(1);
+        let past = draw(&mut s, 100, 28);
+        assert!(past.contains("PAST RUN") && past.contains("BOTH OUTCOMES"));
     }
 
     #[test]

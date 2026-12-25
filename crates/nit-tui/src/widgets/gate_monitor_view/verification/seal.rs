@@ -170,6 +170,7 @@ fn dot(x: f32, y: f32, radius: f32, symbol: char, pattern: Option<&[u8]>) -> Opt
         let mark = match symbol {
             '✓' => line(-0.35, -0.015, -0.10, 0.24) || line(-0.10, 0.24, 0.35, -0.25),
             '×' => line(-0.28, -0.28, 0.28, 0.28) || line(0.28, -0.28, -0.28, 0.28),
+            '!' => line(0.0, -0.35, 0.0, 0.09) || x.hypot(y - 0.34) < weight,
             '?' => {
                 ((x.hypot(y + 0.17) - 0.19).abs() < stroke * 1.4 && (y < -0.17 || x > 0.0))
                     || line(0.0, 0.0, 0.0, 0.09)
