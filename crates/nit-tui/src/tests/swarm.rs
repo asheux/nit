@@ -208,6 +208,27 @@ fn make_lane(id: &str, role: &str) -> AgentLane {
     }
 }
 
+// A timed-out scope walk can still have a Git subprocess in this cwd.
+// Windows holds the directory open until that child exits. Retry only
+// sharing violations and fail if the handle remains open.
+fn remove_chat_workspace(root: PathBuf) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match std::fs::remove_dir_all(&root) {
+            Ok(()) => break,
+            Err(err)
+                if cfg!(windows)
+                    && err.raw_os_error() == Some(32)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(err) => panic!("cannot remove {}: {err}", root.display()),
+        }
+    }
+    std::fs::remove_dir(root.parent().unwrap()).unwrap();
+}
+
 fn submit_from_chat(
     state: &mut AppState,
     swarm: &mut SwarmRuntime,
@@ -253,7 +274,7 @@ fn direct_conversation_preserves_context_and_resets_only_its_intervention_budget
     );
     assert!(!state.genome_retry_counts.contains_key("planner"));
     assert_eq!(state.genome_retry_counts["other"], 2);
-    std::fs::remove_dir_all(state.workspace_root).unwrap();
+    remove_chat_workspace(state.workspace_root);
 }
 
 #[test]
@@ -310,7 +331,7 @@ fn auto_swarm_keeps_one_provider_and_skips_project_commands_even_on_followup() {
     assert!(swarm.is_inferred_mission(&mid));
     assert!(swarm.reactivate_for_followup(&mut state, &mid, Some("try once more")));
     assert!(swarm.is_inferred_mission(&mid));
-    std::fs::remove_dir_all(state.workspace_root).unwrap();
+    remove_chat_workspace(state.workspace_root);
 }
 
 #[test]
@@ -360,7 +381,7 @@ fn auto_swarm_with_required_proof_routes_a_single_edit_and_keeps_draft_on_launch
             assert_eq!(swarm.session_config(mid).unwrap().size, 3);
             assert!(swarm.is_inferred_mission(mid));
         }
-        std::fs::remove_dir_all(state.workspace_root).unwrap();
+        remove_chat_workspace(state.workspace_root);
     }
 }
 
@@ -378,7 +399,7 @@ fn explicit_swarm_chat_preserves_budget_override_and_gates() {
     assert_eq!(run.prompt_budgets.get("review"), Some(&8192));
     assert_eq!(run.launch, SwarmLaunch::Requested);
     assert!(matches!(run.gate_bundle, Some(GateBundle::Rust)));
-    std::fs::remove_dir_all(state.workspace_root).unwrap();
+    remove_chat_workspace(state.workspace_root);
 }
 
 #[test]
@@ -6771,16 +6792,16 @@ fn bulk_template_keeps_single_writer_constraint() {
 
 // Helper: build a temp workspace path that's unique per test run.
 fn make_temp_workspace(label: &str) -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    // Tests may start on the same clock tick. Reserve a unique parent
+    // atomically before creating the workspace and any sibling worktrees.
+    let parent = tempfile::Builder::new()
+        .prefix(&format!("nit-test-{label}-"))
+        .tempdir()
         .unwrap()
-        .as_nanos();
-    let mut p = std::env::temp_dir();
-    p.push(format!("nit-test-{label}-{}-{nanos}", std::process::id()));
-    p.push("ws");
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
-    p
+        .keep();
+    let ws = parent.join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    ws
 }
 
 // Stub detection: a newly-created declared file with < 20 lines is a stub.
