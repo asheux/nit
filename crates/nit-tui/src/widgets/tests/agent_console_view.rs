@@ -1154,11 +1154,12 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
     assert!(updates(&state, 80).is_empty());
     progress(None, "Checking\ncarriers\u{202e} now.").apply(&mut state);
     assert_eq!(updates(&state, 80), ["  │ Checking carriers now."]);
+    let panel = super::breather::inline_breather_rows(&state, &["a".into()], false, 80, None);
+    assert!(panel.iter().any(|row| row.text.trim() == "↳ Working"));
     progress(None, &"風 ".repeat(700)).apply(&mut state);
     assert!(
         state.agents.active_turns["a"]
-            .progress
-            .as_deref()
+            .progress_for(None)
             .unwrap()
             .chars()
             .count()
@@ -1171,19 +1172,29 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
         assert!(lines.iter().all(|line| line.width() <= width));
     }
     assert_eq!(messages, state.agents.messages.len());
-    state.agents.agents[0].current_mission = Some("mp-pane-01-chat".into());
+    AgentBusEvent::TurnHeartbeat {
+        agent_id: "a".into(),
+        mission_id: Some("mp-pane-01-chat".into()),
+    }
+    .apply(&mut state);
+    let pane_rows = |state: &AppState| {
+        super::breather::inline_breather_rows(
+            state,
+            &["a".into()],
+            false,
+            80,
+            Some("mp-pane-01-chat"),
+        )
+    };
+    assert!(pane_rows(&state).iter().all(|row| !row.text.contains('風')));
+    assert!(updates(&state, 80).is_empty());
     progress(Some("mp-pane-01-chat".into()), "Checking this pane.").apply(&mut state);
     assert!(updates(&state, 80).is_empty());
-    let scoped = super::breather::inline_breather_rows(
-        &state,
-        &["a".into()],
-        false,
-        80,
-        Some("mp-pane-01-chat"),
-    );
-    assert!(scoped
+    assert!(pane_rows(&state)
         .iter()
         .any(|r| r.text.contains("Checking this pane.")));
+    state.agents.agents[0].current_mission = None;
+    assert!(updates(&state, 80).is_empty());
     start.apply(&mut state);
     assert!(updates(&state, 80).is_empty());
 }

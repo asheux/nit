@@ -54,17 +54,7 @@ pub(crate) fn prepare_swarm_followup_draft(
 fn follows_selection(raw: &str) -> bool {
     !matches!(
         raw.split_whitespace().next(),
-        Some(
-            "@all"
-                | "@new"
-                | "@queue"
-                | "@q"
-                | "@swarm"
-                | "@shadow"
-                | "@multiway"
-                | "@abort"
-                | "/abort"
-        )
+        Some("@all" | "@new" | "@swarm" | "@shadow" | "@multiway" | "@abort" | "/abort")
     )
 }
 

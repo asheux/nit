@@ -204,6 +204,12 @@ pub struct ShadowRuntime {
 }
 
 impl ShadowRuntime {
+    pub(crate) fn remap_prompts(&mut self, remap: impl Fn(usize) -> Option<usize>) {
+        for run in self.runs.values_mut() {
+            run.prompt_msg_idx = run.prompt_msg_idx.and_then(&remap);
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

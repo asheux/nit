@@ -83,16 +83,22 @@ fn started_item_stage(item: &serde_json::Value) -> Option<&'static str> {
 // restoring the previous one when it finishes, regardless of exit status.
 #[derive(Default)]
 struct ToolStages {
+    seen_activity: bool,
     active: Vec<(String, &'static str)>,
 }
 
 impl ToolStages {
     fn observe(&mut self, method: &str, item: &serde_json::Value) -> Option<&'static str> {
         let started = match method {
+            "turn.started" | "turn/started" if !self.seen_activity => {
+                self.seen_activity = true;
+                return Some("Turn started");
+            }
             "item/started" | "item.started" => true,
             "item/completed" | "item.completed" => false,
             _ => return None,
         };
+        self.seen_activity = true;
         let label = started_item_stage(item)?;
         // Older streams can omit the ID. Keep one entry per kind in that case.
         let key = item["id"].as_str().unwrap_or(item["type"].as_str()?);

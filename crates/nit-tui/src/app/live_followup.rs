@@ -369,6 +369,39 @@ fn prioritize_fallback<T>(
 }
 
 impl PendingSteers {
+    pub(super) fn remap_prompts(
+        &mut self,
+        state: &mut AppState,
+        remap: impl Fn(usize) -> Option<usize>,
+    ) {
+        for entry in &mut self.0 {
+            entry.parent = entry.parent.and_then(&remap);
+            entry.notice = entry.notice.and_then(&remap);
+            if let Some(prompt) = remap(entry.prompt) {
+                entry.prompt = prompt;
+                continue;
+            }
+            // The operator cleared this very prompt. Its slot may be reused
+            // immediately. Never replay a late rejection against the new chat.
+            entry.reply = None;
+            entry.notice = None;
+            entry.fallback_blocked = true;
+            match entry.note.status {
+                Status::Pending => {
+                    entry.transition(state, Status::Failed, "Queue cleared by context reset")
+                }
+                Status::Submitted | Status::Steering | Status::Accepted | Status::Received => entry
+                    .transition(
+                        state,
+                        Status::Unknown,
+                        "Context reset before delivery was confirmed",
+                    ),
+                _ => {}
+            }
+            entry.persist(state);
+        }
+    }
+
     pub(super) fn cancel(&mut self, target: &str) {
         for note in &mut self.0 {
             if note.note.agent_id == target {

@@ -1,7 +1,8 @@
 use std::time::Instant;
 
 use crate::state::{
-    AgentAlertSeverity, AgentDiagnosticEvent, AgentStatus, AgentTurnState, AppState,
+    AgentAlertSeverity, AgentDiagnosticEvent, AgentStatus, AgentTurnProgress, AgentTurnState,
+    AppState,
 };
 
 use super::helpers::{backend_source_for_agent, timestamp_label};
@@ -101,6 +102,9 @@ pub(super) fn handle_progress(
     let Some(turn) = state.agents.active_turns.get_mut(id) else {
         return;
     };
+    if turn.stage.as_deref() == Some("queued") {
+        return;
+    }
     // One line of plain text. Keep direction overrides and terminal controls
     // out of the display, and bound work even for a very large provider item.
     let clean: String = message
@@ -113,8 +117,17 @@ pub(super) fn handle_progress(
         })
         .collect();
     let text = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !text.is_empty() && turn.progress.as_deref() != Some(&text) {
-        turn.progress = Some(text);
+    if !text.is_empty() && turn.progress_for(mission) != Some(text.as_str()) {
+        turn.progress = Some(AgentTurnProgress {
+            mission_id: mission.map(str::to_owned),
+            text,
+        });
+        if matches!(
+            turn.stage.as_deref(),
+            None | Some("starting" | "Starting" | "Turn started")
+        ) {
+            turn.stage = Some("Working".into());
+        }
         turn.last_output_at = Instant::now();
     }
 }
@@ -141,6 +154,48 @@ pub(super) fn handle_turn_log(state: &mut AppState, agent_id: &str, message: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_progress_advances_startup_without_replacing_tool_activity() {
+        let mut state = crate::test_helpers::test_state();
+        let lane = "codex-test";
+        crate::test_helpers::add_codex_agent(&mut state, lane);
+        handle_turn_started(&mut state, lane, &None);
+        handle_progress(&mut state, lane, None, " \n\t");
+        assert_eq!(state.agents.active_turns[lane].stage, None);
+        handle_progress(&mut state, lane, None, "Checking the build.");
+        assert_eq!(
+            state.agents.active_turns[lane].stage.as_deref(),
+            Some("Working")
+        );
+        handle_turn_stage(&mut state, lane, &None, "Running a command");
+        handle_progress(&mut state, lane, None, "Testing the fix.");
+        let turn = &state.agents.active_turns[lane];
+        assert_eq!(turn.stage.as_deref(), Some("Running a command"));
+        assert_eq!(turn.progress_for(None), Some("Testing the fix."));
+
+        handle_turn_started(&mut state, lane, &None);
+        handle_turn_stage(&mut state, lane, &None, "queued");
+        handle_progress(&mut state, lane, None, "Late update");
+        assert!(state.agents.active_turns[lane].progress.is_none());
+    }
+
+    #[test]
+    fn progress_stays_with_its_mission_when_the_lane_moves() {
+        let mut state = crate::test_helpers::test_state();
+        let lane = "codex-test";
+        crate::test_helpers::add_codex_agent(&mut state, lane);
+        handle_turn_started(&mut state, lane, &Some("alpha".into()));
+        handle_turn_stage(&mut state, lane, &Some("alpha".into()), "Turn started");
+        handle_progress(&mut state, lane, Some("alpha"), "Checking files.");
+        handle_turn_heartbeat(&mut state, lane, &Some("beta".into()));
+        let turn = &state.agents.active_turns[lane];
+        assert_eq!(turn.stage.as_deref(), Some("Working"));
+        assert!(turn.progress_for(Some("beta")).is_none());
+        assert_eq!(turn.progress_for(Some("alpha")), Some("Checking files."));
+        handle_turn_started(&mut state, lane, &Some("beta".into()));
+        assert!(state.agents.active_turns[lane].progress.is_none());
+    }
 
     #[test]
     fn previous_completion_marker_does_not_replace_the_new_turn_activity() {

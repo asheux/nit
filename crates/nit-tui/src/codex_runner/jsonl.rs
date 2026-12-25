@@ -16,10 +16,14 @@ impl ExecReply {
         value: &'a serde_json::Value,
     ) -> Option<(&'a str, &'a serde_json::Value)> {
         let kind = value["type"].as_str()?;
-        if self.unusable || !matches!(kind, "item.started" | "item.completed") {
+        if self.unusable {
             return None;
         }
-        Some((kind, value.get("item")?))
+        match kind {
+            "turn.started" => Some((kind, &serde_json::Value::Null)),
+            "item.started" | "item.completed" => Some((kind, value.get("item")?)),
+            _ => None,
+        }
     }
 
     pub(super) fn observe(

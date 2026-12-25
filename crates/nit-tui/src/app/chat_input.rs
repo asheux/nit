@@ -1170,7 +1170,7 @@ pub(crate) fn handle_abort(
     cancel_targets(codex, claude, swarm, &targets)
 }
 
-fn cancel_targets(
+pub(super) fn cancel_targets(
     codex: Option<&CodexRunner>,
     claude: Option<&ClaudeRunner>,
     swarm: &mut SwarmRuntime,

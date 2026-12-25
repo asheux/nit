@@ -116,11 +116,7 @@ impl SwarmRuntime {
             return Ok(None);
         }
         if text.len() > 16 * 1024 {
-            return if live.len() == 1 {
-                Ok(None)
-            } else {
-                Err(clarify(&live))
-            };
+            return Err(clarify(&live));
         }
         let tokens: Vec<_> = text
             .split_whitespace()
@@ -144,11 +140,12 @@ impl SwarmRuntime {
             )
         });
         let lead = terms.next().unwrap_or("");
-        let continuing = matches!(
+        let prefix = matches!(
             lead,
             "also" | "instead" | "yes" | "no" | "same" | "continue" | "that"
         );
-        let first = if continuing {
+        let continuing = prefix || words(&lower).last() == Some("too");
+        let first = if prefix {
             terms.next().unwrap_or("")
         } else {
             lead
@@ -235,7 +232,9 @@ impl SwarmRuntime {
             // Intersect hits by word. A common term cannot override a more
             // specific match, and two disjoint subjects require a choice.
             let mut topics: HashMap<String, HashSet<&str>> = HashMap::new();
-            for task in &live {
+            // Keep completed titles in the index. If the named component's
+            // writer finished, the remaining writer is not a substitute.
+            for task in &run.tasks {
                 let label = format!("{} {}", task.id, task.title).to_lowercase();
                 for word in words(&label).filter(|w| query.contains(w)) {
                     topics
@@ -248,30 +247,30 @@ impl SwarmRuntime {
                 narrow(&|t| matches.contains(t.id.as_str()), "task topic")?;
             }
         }
-        if let Some(reason) = why {
-            return choose(&candidates, reason);
-        }
         if continuing {
             if let Some(previous) = self
                 .followups
                 .get(mid)
                 .and_then(|inbox| inbox.entries.last())
             {
-                if matches!(
+                if !matches!(
                     previous.status,
                     Status::Pending
                         | Status::Steering
                         | Status::Accepted
                         | Status::Submitted
                         | Status::Delivered
-                ) && live
-                    .iter()
-                    .any(|t| t.id == previous.task_id && t.agent_id == previous.agent_id)
-                {
-                    return Ok(Some((previous.task_id.clone(), "same task")));
+                ) {
+                    return Err(clarify(&live));
                 }
-                return Err(clarify(&live));
+                narrow(
+                    &|t| t.id == previous.task_id && t.agent_id == previous.agent_id,
+                    "same task",
+                )?;
             }
+        }
+        if let Some(reason) = why {
+            return choose(&candidates, reason);
         }
         if live.len() == 1 {
             Ok(None)

@@ -294,7 +294,7 @@ fn append_progress(
         .agents
         .active_turns
         .get(agent_id)
-        .and_then(|turn| turn.progress.as_deref())
+        .and_then(|turn| turn.progress_for(mission))
     else {
         return;
     };

@@ -1501,7 +1501,9 @@ fn exec_tool_completions_do_not_clear_newer_work_or_update_a_closed_turn() {
     let mut displayed = Vec::new();
     for value in [
         json!({"type":"thread.started","thread_id":"expected"}),
+        json!({"type":"turn.started"}),
         json!({"type":"item.started","item":{"id":"a","type":"command_execution"}}),
+        json!({"type":"turn.started"}),
         json!({"type":"item.started","item":{"id":"b","type":"file_change"}}),
         json!({"type":"item.completed","item":{"id":"a","type":"command_execution"}}),
         json!({"type":"item.completed","item":{"id":"b","type":"file_change"}}),
@@ -1513,5 +1515,13 @@ fn exec_tool_completions_do_not_clear_newer_work_or_update_a_closed_turn() {
             displayed.extend(stages.observe(kind, item));
         }
     }
-    assert_eq!(displayed, ["Running a command", "Editing files", "Working"]);
+    assert_eq!(
+        displayed,
+        [
+            "Turn started",
+            "Running a command",
+            "Editing files",
+            "Working"
+        ]
+    );
 }

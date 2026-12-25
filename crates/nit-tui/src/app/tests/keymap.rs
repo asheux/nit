@@ -467,6 +467,7 @@ fn roster_enter_toggles_selected_backend() {
         None,
         None,
         &mut swarm,
+        &mut crate::shadow::ShadowRuntime::default(),
     ));
     assert!(state
         .agents
@@ -484,6 +485,7 @@ fn roster_enter_toggles_selected_backend() {
         None,
         None,
         &mut swarm,
+        &mut crate::shadow::ShadowRuntime::default(),
     ));
     assert!(!state
         .agents

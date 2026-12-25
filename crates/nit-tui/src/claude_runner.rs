@@ -2047,7 +2047,8 @@ struct TurnStream {
     pending_writes: HashMap<String, Option<String>>,
     stdout_buf: Vec<u8>,
     json_errors: Vec<String>,
-    last_stage: Option<String>,
+    active_tools: VecDeque<(String, &'static str)>,
+    last_stage: Option<&'static str>,
     last_stage_sent_at: Instant,
 }
 
@@ -2062,6 +2063,7 @@ impl TurnStream {
             pending_writes: HashMap::new(),
             stdout_buf: Vec::new(),
             json_errors: Vec::new(),
+            active_tools: VecDeque::new(),
             last_stage: None,
             last_stage_sent_at: Instant::now(),
         }
@@ -2123,15 +2125,7 @@ impl TurnStream {
         if let Some(kind) =
             kind.filter(|_| value["isReplay"] != true && value["parent_tool_use_id"].is_null())
         {
-            emit_stage_event_if_changed(
-                kind,
-                &value,
-                &mut self.last_stage,
-                &mut self.last_stage_sent_at,
-                event_tx,
-                model,
-                mission_id,
-            );
+            self.observe_stage(kind, &value, event_tx, model, mission_id);
         }
 
         if kind == Some("error") && self.host.is_none() {
@@ -2235,76 +2229,92 @@ impl TurnStream {
             }
         }
     }
-}
 
-fn emit_stage_event_if_changed(
-    kind: &str,
-    value: &serde_json::Value,
-    last_stage: &mut Option<String>,
-    last_stage_sent_at: &mut Instant,
-    event_tx: &Sender<AgentBusEvent>,
-    model: &str,
-    mission_id: &Option<String>,
-) {
-    let is_interesting = matches!(
-        kind,
-        "system"
-            | "assistant"
-            | "content_block_start"
-            | "tool_use"
-            | "tool_result"
-            | "result"
-            | "error"
-    );
-    if !is_interesting {
-        return;
-    }
-    let stage = derive_stage_label(kind, value);
-    let stage_changed = last_stage.as_deref() != Some(stage.as_str());
-    if !stage_changed && last_stage_sent_at.elapsed() < Duration::from_secs(1) {
-        return;
-    }
-    *last_stage = Some(stage.clone());
-    *last_stage_sent_at = Instant::now();
-    let _ = event_tx.send(AgentBusEvent::TurnStage {
-        agent_id: model.to_string(),
-        mission_id: mission_id.clone(),
-        stage,
-    });
-}
-
-// Provider metadata (including custom tool names) is not a display label.
-fn derive_stage_label(kind: &str, value: &serde_json::Value) -> String {
-    let tool = match kind {
-        "assistant" => value["message"]["content"].as_array().and_then(|blocks| {
-            blocks
-                .iter()
-                .rev()
-                .find(|block| block["type"] == "tool_use")
-        }),
-        "content_block_start" if value["content_block"]["type"] == "tool_use" => {
-            Some(&value["content_block"])
+    // Track only the most recent concurrent calls for display. This never
+    // affects pending_writes, which has separate, stricter success checks.
+    fn start_tool(&mut self, tool: &serde_json::Value) {
+        let id = tool["id"].as_str().unwrap_or_default();
+        if id.len() > 128 {
+            return;
         }
-        "tool_use" => Some(value),
-        _ => None,
-    };
-    if let Some(tool) = tool {
-        return match tool["name"].as_str().or_else(|| tool["tool"].as_str()) {
+        let label = match tool["name"].as_str().or_else(|| tool["tool"].as_str()) {
             Some("Read") => "Reading a file",
             Some("Grep" | "Glob") => "Searching files",
             Some("Edit" | "MultiEdit" | "Write" | "NotebookEdit") => "Editing a file",
             Some("Bash") => "Running a command",
             _ => "Using a tool",
+        };
+        // A streamed block and a later assistant record can repeat one ID.
+        self.active_tools.retain(|(key, _)| key != id);
+        if self.active_tools.len() == 32 {
+            self.active_tools.pop_front();
         }
-        .into();
+        self.active_tools.push_back((id.into(), label));
     }
-    match kind {
-        "system" => "Starting",
-        "error" => "Error",
-        "result" => "Finishing",
-        _ => "Working",
+
+    fn finish_tool(&mut self, result: &serde_json::Value) {
+        let id = result["tool_use_id"].as_str().unwrap_or_default();
+        self.active_tools.retain(|(key, _)| key != id);
     }
-    .into()
+
+    fn observe_stage(
+        &mut self,
+        kind: &str,
+        value: &serde_json::Value,
+        event_tx: &Sender<AgentBusEvent>,
+        model: &str,
+        mission_id: &Option<String>,
+    ) {
+        let blocks = value["message"]["content"].as_array().into_iter().flatten();
+        let before = self.active_tools.len();
+        match kind {
+            "assistant" => {
+                for tool in blocks.filter(|b| b["type"] == "tool_use") {
+                    self.start_tool(tool);
+                }
+            }
+            "user" => {
+                for result in blocks.filter(|b| b["type"] == "tool_result") {
+                    self.finish_tool(result);
+                }
+            }
+            "content_block_start" => {
+                let block = &value["content_block"];
+                if block["type"] == "tool_use" {
+                    self.start_tool(block);
+                }
+            }
+            "tool_use" => self.start_tool(value),
+            "tool_result" => self.finish_tool(value),
+            "system" if value["subtype"] == "init" && self.last_stage.is_none() => {}
+            "result" | "error" => {}
+            _ => return,
+        }
+        if matches!(kind, "user" | "tool_result") && self.active_tools.len() == before {
+            return;
+        }
+        let stage = match kind {
+            "system" => "Starting",
+            "error" => "Error",
+            "result" => "Finishing",
+            _ => self
+                .active_tools
+                .back()
+                .map_or("Working", |(_, label)| *label),
+        };
+        if self.last_stage == Some(stage)
+            && self.last_stage_sent_at.elapsed() < Duration::from_secs(1)
+        {
+            return;
+        }
+        self.last_stage = Some(stage);
+        self.last_stage_sent_at = Instant::now();
+        let _ = event_tx.send(AgentBusEvent::TurnStage {
+            agent_id: model.to_string(),
+            mission_id: mission_id.clone(),
+            stage: stage.into(),
+        });
+    }
 }
 
 #[cfg(test)]

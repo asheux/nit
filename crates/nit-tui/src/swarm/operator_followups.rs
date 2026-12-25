@@ -289,6 +289,20 @@ impl SwarmRuntime {
         }
     }
 
+    pub(crate) fn remap_followup_notices(&mut self, remap: impl Fn(usize) -> Option<usize>) {
+        for inbox in self.followups.values_mut() {
+            inbox.notices.retain(|_, link| {
+                let (Some(prompt), Some(message)) = (remap(link.prompt), remap(link.message))
+                else {
+                    return false;
+                };
+                link.prompt = prompt;
+                link.message = message;
+                true
+            });
+        }
+    }
+
     /// Called synchronously after the operator prompt is added to chat.
     pub(crate) fn link_followup_notice(
         &mut self,

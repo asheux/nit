@@ -541,7 +541,21 @@ pub struct AgentTurnState {
     pub last_output_at: Instant,
     pub stage: Option<String>,
     /// Latest public update, dropped with the turn. Never a transcript entry.
-    pub progress: Option<String>,
+    pub progress: Option<AgentTurnProgress>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentTurnProgress {
+    pub(crate) mission_id: Option<String>,
+    pub(crate) text: String,
+}
+
+impl AgentTurnState {
+    /// A heartbeat or pane selection can reassign a lane before the next turn.
+    pub fn progress_for(&self, mission: Option<&str>) -> Option<&str> {
+        let update = self.progress.as_ref()?;
+        (update.mission_id.as_deref() == mission).then_some(update.text.as_str())
+    }
 }
 
 /// Per-agent worker counts and attribution for completed turns.

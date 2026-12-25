@@ -921,6 +921,68 @@ fn claude_stage_ignores_replays_children_and_custom_metadata() {
 }
 
 #[test]
+fn claude_stage_restores_other_active_tools_then_returns_to_working() {
+    use serde_json::json;
+    let (tx, rx) = mpsc::channel();
+    let mut stream = TurnStream::new();
+    for item in [
+        json!({"type":"system","subtype":"init"}),
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","id":"a"}]}}),
+        json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","name":"Bash","id":"b"},
+            {"type":"tool_use","name":"Edit","id":"c"}
+        ]}}),
+        json!({"type":"system","subtype":"status"}),
+        json!({"type":"user","isReplay":true,"message":{"content":[{"type":"tool_result","tool_use_id":"c"}]}}),
+        json!({"type":"user","parent_tool_use_id":"nested","message":{"content":[{"type":"tool_result","tool_use_id":"c"}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"unknown"}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c","is_error":true}]}}),
+        json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"a"},
+            {"type":"tool_result","tool_use_id":"b","is_error":false}
+        ]}}),
+        json!({"type":"system","subtype":"task_notification"}),
+    ] {
+        stream.observe(&item.to_string(), &tx, "sonnet", &None, Path::new("."));
+        if item["isReplay"] == true || !item["parent_tool_use_id"].is_null() {
+            assert_eq!(stream.last_stage, Some("Editing a file"));
+        }
+    }
+    let stages: Vec<_> = rx
+        .try_iter()
+        .filter_map(|event| match event {
+            AgentBusEvent::TurnStage { stage, .. } => Some(stage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "Starting",
+            "Reading a file",
+            "Editing a file",
+            "Running a command",
+            "Working"
+        ]
+    );
+}
+
+#[test]
+fn claude_stage_bounds_tracking_and_deduplicates_streamed_calls() {
+    use serde_json::json;
+    let mut stream = TurnStream::new();
+    for id in 0..64 {
+        stream.start_tool(&json!({"name":"Read","id":id.to_string()}));
+    }
+    stream.start_tool(&json!({"name":"Bash","id":"63"}));
+    stream.start_tool(&json!({"name":"Write","id":"x".repeat(1024)}));
+    assert_eq!(stream.active_tools.len(), 32);
+    stream.finish_tool(&json!({"tool_use_id":"63"}));
+    assert_eq!(stream.active_tools.len(), 31);
+    assert_eq!(stream.active_tools.back().unwrap().1, "Reading a file");
+}
+
+#[test]
 fn claude_only_shares_public_text_when_followed_by_a_tool() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();

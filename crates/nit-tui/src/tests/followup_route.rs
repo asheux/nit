@@ -185,3 +185,56 @@ fn a_continuation_never_follows_another_runs_matching_lane_and_task_ids() {
         .infer_followup(&state, MID, "Also keep it compact")
         .is_err());
 }
+
+#[test]
+fn a_finished_component_or_continuation_cannot_be_redirected_to_another_writer() {
+    let (mut swarm, mut state, _dir) = fixture();
+    swarm
+        .queue_operator_followup(&state, MID, Some("task-01"), "Add undo", None)
+        .unwrap();
+    let followup = "Make sure undo restores fuel and passengers too.";
+    assert_eq!(
+        swarm.infer_followup(&state, MID, followup).unwrap(),
+        Some(("task-01".into(), "same task"))
+    );
+    assert!(swarm
+        .infer_followup(&state, MID, "Also fix the simulation")
+        .is_err());
+    swarm.runs.get_mut(MID).unwrap().tasks[1].state = crate::swarm::SwarmTaskState::Done;
+    for text in ["Fix the terminal", "Also use C17", followup] {
+        state.agents.chat_input = text.into();
+        assert!(!send(&mut swarm, &mut state), "{text}");
+        assert_eq!(state.agents.chat_input, text);
+        assert_eq!(swarm.followups[MID].entries.len(), 1);
+    }
+    assert_eq!(
+        swarm
+            .infer_followup(&state, MID, "Fix the simulation")
+            .unwrap()
+            .unwrap()
+            .0,
+        "task-00"
+    );
+}
+
+#[test]
+fn pasted_queue_keeps_its_mission_when_an_ambiguous_draft_is_addressed() {
+    for prefix in ["@queue", "@q"] {
+        let (mut swarm, mut state, dir) = fixture();
+        merge_single_mission_runtime(&mut swarm, mission("mis-002", dir.path()));
+        state.agents.chat_input = format!("{prefix} Use C17");
+        assert!(!send(&mut swarm, &mut state));
+        assert_eq!(
+            state.agents.swarm_draft_target.as_ref().unwrap().mission_id,
+            MID
+        );
+        state.agents.selected_mission = Some("mis-002".into());
+        state.agents.chat_input = format!("{prefix} @task task-00 Use C17");
+        assert!(send(&mut swarm, &mut state));
+        let note = &swarm.followups[MID].entries[0];
+        assert_eq!(note.task_id, "task-00");
+        assert_eq!(note.status, Status::Pending);
+        assert_eq!(note.text, "Use C17");
+        assert!(!swarm.followups.contains_key("mis-002"));
+    }
+}
