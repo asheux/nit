@@ -1,6 +1,6 @@
 use super::{
-    compute_console_layout, lane_kind_for, wrap_visual_line, AgentLaneKind, AppState, Block,
-    BorderType, Borders, Frame, Line, Modifier, Paragraph, Rect, Span, Style, Theme,
+    compute_console_layout, wrap_visual_line, AppState, Block, BorderType, Borders, Frame, Line,
+    Modifier, Paragraph, Rect, Span, Style, Theme,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nit_core::state::WorkspaceAccess;
@@ -114,8 +114,9 @@ fn prompt(inner: Rect, composer: Rect, state: &AppState, theme: &Theme) -> Optio
             ("Claude", "Auto mode · Can still deny actions"),
         ];
         if state.agents.swarm_draft_target.is_none()
-            && crate::app::chat_recipient(state).and_then(|id| lane_kind_for(state, id))
-                == Some(AgentLaneKind::Claude)
+            && crate::app::chat_recipient(state)
+                .and_then(|id| state.agents.agents_get(id))
+                .is_some_and(|lane| lane.is_claude())
         {
             policies.reverse();
         }
