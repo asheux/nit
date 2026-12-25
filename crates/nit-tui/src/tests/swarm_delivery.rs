@@ -134,6 +134,53 @@ fn blocked_writer_stops_dependents_and_retains_failure_after_an_independent_turn
 }
 
 #[test]
+fn reviewer_finishing_first_defers_repair_until_the_writer_delivers() {
+    for blocked in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(
+            dir.path().into(),
+            Buffer::empty("editor", None),
+            Buffer::empty("notes", None),
+        );
+        let mut rt = test_runtime_with_running_tasks(
+            MID,
+            &[("writer", "integrate"), ("independent", "review")],
+        );
+        let run = rt.runs.get_mut(MID).unwrap();
+        run.spawn_cwd = dir.path().into();
+        run.tasks[0].writes = true;
+        run.integrator_agent_id = Some("writer".into());
+        run.verifier_retry_budget = 1;
+        let review = completed(
+            "independent",
+            r#"{"type":"swarm_artifacts","artifacts":{"findings":[{"file":"src/main.rs","issue":"fix this"}]}}
+<SWARM_TASK_COMPLETE>"#,
+        );
+        assert!(rt.handle_event(&mut state, &review).is_empty());
+        let repair = &rt.runs[MID].tasks[2];
+        assert_eq!(repair.id, "verifier-retry-task-01");
+        assert_eq!(repair.state, SwarmTaskState::Pending);
+        assert_eq!(repair.deps, ["task-00"]);
+
+        if blocked {
+            assert!(rt
+                .handle_event(&mut state, &completed("writer", BLOCKED))
+                .is_empty());
+            let run = &rt.completed_runs[MID];
+            assert_eq!(run.tasks[2].state, SwarmTaskState::Skipped);
+            assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+        } else {
+            let done = completed("writer", "done\n<SWARM_TASK_COMPLETE>");
+            let dispatches = rt.handle_event(&mut state, &done);
+            assert_eq!(dispatches.len(), 1);
+            assert_eq!(dispatches[0].agent_id, "writer");
+            assert!(dispatches[0].prompt.contains("fix this"));
+            assert!(!dispatches[0].read_only);
+        }
+    }
+}
+
+#[test]
 fn queued_followup_cannot_consume_a_blocked_or_incomplete_delivery() {
     for message in [
         BLOCKED,
