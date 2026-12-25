@@ -291,6 +291,19 @@ fn auto_feedback_expires_in_chat_and_preserves_global_status() {
 }
 
 #[test]
+fn workspace_consent_replaces_an_auto_off_notice() {
+    let mut chat = Chat::new("/auto off");
+    chat.enter();
+    assert!(chat.render(80).contains("Auto off"));
+    chat.state.agents.chat_input = "@agent codex-test Fix the typo".into();
+    chat.enter();
+    chat.ctrl('y');
+    let screen = chat.render(80);
+    assert!(screen.contains("Workspace edits"), "{screen}");
+    assert!(!screen.contains("New turns use default permissions"));
+}
+
+#[test]
 fn full_auto_preserves_explicit_configuration_and_rechecks_queued_work() {
     let mut chat = Chat::new("/auto on");
     chat.state.workspace_access = WorkspaceAccess::Configured;

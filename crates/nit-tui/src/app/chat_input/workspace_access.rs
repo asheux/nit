@@ -52,6 +52,8 @@ pub(super) fn ask(state: &mut AppState, swarm: &SwarmRuntime, prompt: &str) -> b
         return true;
     }
     clear_chat_esc_state();
+    // A new permission decision supersedes the last toggle receipt.
+    state.auto_notice = None;
     state.workspace_access = WorkspaceAccess::Pending {
         recipient: state.agents.selected_agent.clone(),
         mission: state.agents.selected_mission.clone(),
@@ -125,6 +127,7 @@ fn set_auto(state: &mut AppState, swarm: &SwarmRuntime, enable: bool, from_comma
         return false;
     } else {
         clear_chat_esc_state();
+        state.auto_notice = None;
         state.workspace_access = WorkspaceAccess::ConfirmAuto {
             root: state.workspace_root.clone(),
             draft: state.agents.chat_input.clone(),
