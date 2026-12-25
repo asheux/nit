@@ -104,10 +104,24 @@ fn validate_theorem(theorem: Theorem, name: &str) -> Result<Theorem> {
     Ok(theorem)
 }
 
+/// Digest of one reviewed Lean source file, parsed from 64 hexadecimal digits.
+pub type SourcePin = blake3::Hash;
+
 /// Check a named theorem in a trusted single-file model. Lean elaboration
 /// may execute arbitrary code as the operator. The private directory and
 /// cleared environment are for reproducibility, not an execution sandbox.
 pub fn verify_trusted(source: &[u8], name: &str, seconds: u64) -> Result<Report> {
+    verify_trusted_with_pin(source, name, seconds, None)
+}
+
+/// Like [`verify_trusted`], checking any reviewed source pin before even
+/// querying the toolchain. The pin covers this file only, not its imports.
+pub fn verify_trusted_with_pin(
+    source: &[u8],
+    name: &str,
+    seconds: u64,
+    expected: Option<SourcePin>,
+) -> Result<Report> {
     ensure!(
         !source.is_empty() && source.len() <= crate::MAX_BYTES as usize,
         "expected a Lean file up to 8 MiB"
@@ -118,6 +132,11 @@ pub fn verify_trusted(source: &[u8], name: &str, seconds: u64) -> Result<Report>
             && !name.starts_with('-')
             && !name.chars().any(|c| c.is_control() || c.is_whitespace()),
         "invalid theorem name"
+    );
+    let digest = blake3::hash(source);
+    ensure!(
+        expected.is_none_or(|pin| pin == digest),
+        "Lean source BLAKE3 mismatch. Review the changed file before running Lean."
     );
     let lean = Lean::new(seconds)?;
     let dir = lean.scratch.path();
@@ -144,7 +163,7 @@ pub fn verify_trusted(source: &[u8], name: &str, seconds: u64) -> Result<Report>
         verdict: Verdict::Verified,
         checker: CHECKER,
         scope: "Lean theorem only",
-        source_blake3: blake3::hash(source).to_string(),
+        source_blake3: digest.to_string(),
         result,
     })
 }

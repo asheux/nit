@@ -407,3 +407,139 @@ def program := 1
     fs::write(input, "theorem valid : False := by sorry").unwrap();
     run("valid", 2);
 }
+
+#[test]
+fn lean_pin_requires_both_lean_flags_and_rejects_other_modes() {
+    let pin = "a".repeat(64);
+    for flags in [
+        vec![],
+        vec!["--theorem", "example"],
+        vec!["--trusted-lean", "input.lean"],
+        vec!["--claim-policy"],
+        vec!["--workspace"],
+        vec!["--workspace", "--branch-certificate"],
+        vec!["--model", "m.json"],
+        vec!["--observations", "rows.json"],
+        vec!["--inspect-certificate", "c"],
+        vec!["proof.c"],
+        vec!["proof.rs", "impl.rs"],
+        vec!["--reject", "bad.c", "--property", "id"],
+        vec![
+            "--trusted-lean",
+            "input.lean",
+            "--theorem",
+            "example",
+            "--unwind",
+            "2",
+        ],
+    ] {
+        let out = nit()
+            .arg("verify")
+            .args(&flags)
+            .args(["--expect-source-blake3", &pin])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{flags:?}");
+        assert!(
+            out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("Usage:"),
+            "{flags:?}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn lean_pin_format_and_mismatch_are_checked_before_toolchain_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("input.lean"),
+        "theorem ok : True := True.intro\n",
+    )
+    .unwrap();
+    let verify = |pin: &str| {
+        let mut cmd = nit();
+        cmd.current_dir(dir.path())
+            .env("ELAN_HOME", dir.path())
+            .args([
+                "verify",
+                "--trusted-lean",
+                "input.lean",
+                "--theorem",
+                "ok",
+                "--expect-source-blake3",
+                pin,
+            ]);
+        cmd
+    };
+    for bad in [
+        "a".repeat(63),
+        "a".repeat(65),
+        "g".repeat(64),
+        format!(" {}", "a".repeat(63)),
+    ] {
+        let out = verify(&bad).arg("--json").output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("invalid value"),
+            "{out:?}"
+        );
+    }
+    let mut cmd = verify(&"0".repeat(64));
+    let plain = cmd.output().unwrap();
+    assert_eq!(plain.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("Lean source BLAKE3 mismatch"));
+    let report = expect_report(cmd.arg("--json"), 2, "inconclusive");
+    assert!(
+        report["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Lean source BLAKE3 mismatch"),
+        "{report}"
+    );
+}
+
+#[test]
+#[ignore = "requires Lean 4.36.0"]
+fn lean_pin_catches_changed_definitions_behind_the_same_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.lean");
+    let src =
+        "def Allowed (x : Nat) : Prop := x ≤ 8\ntheorem admits : Allowed 1 := by simp [Allowed]\n";
+    fs::write(&path, src).unwrap();
+    let verify = || {
+        let mut cmd = nit();
+        cmd.current_dir(dir.path()).args([
+            "verify",
+            "--trusted-lean",
+            "input.lean",
+            "--theorem",
+            "admits",
+            "--timeout",
+            "30",
+            "--json",
+        ]);
+        cmd
+    };
+    let reviewed = expect_report(&mut verify(), 0, "verified");
+    let pin = reviewed["source_blake3"]
+        .as_str()
+        .unwrap()
+        .to_ascii_uppercase();
+    let pinned = || {
+        let mut cmd = verify();
+        cmd.args(["--expect-source-blake3", &pin]);
+        cmd
+    };
+    assert_eq!(expect_report(&mut pinned(), 0, "verified"), reviewed);
+    for edit in [src.replace("≤ 8", "≤ 1000"), src.replace('\n', "\r\n")] {
+        fs::write(&path, edit).unwrap();
+        let mismatch = expect_report(&mut pinned(), 2, "inconclusive");
+        assert!(mismatch["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Lean source BLAKE3 mismatch"));
+    }
+    fs::write(path, src.replace("≤ 8", "≤ 1000")).unwrap();
+    let changed = expect_report(&mut verify(), 0, "verified");
+    assert_eq!(reviewed["statement"], changed["statement"]);
+    assert_ne!(reviewed["source_blake3"], changed["source_blake3"]);
+}
