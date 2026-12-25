@@ -84,6 +84,43 @@ fn missing_or_wrong_acknowledgement_never_implies_delivery() {
 
 #[cfg(unix)]
 #[test]
+fn pending_initialization_reports_liveness_and_still_honors_cancellation() {
+    let mut cmd = Command::new("sh");
+    // Wait for EOF without answering initialize.
+    cmd.args(["-c", "read -r request && read -r more"]);
+    let mut rpc = Rpc::connect(cmd).unwrap();
+    let stop = ExecStop::default();
+    let (events, pulses) = mpsc::channel();
+    let task = Task {
+        events: &events,
+        agent: "writer",
+        mission: &Some("mission".into()),
+        cwd: Path::new("/work"),
+        resume: None,
+        persist: false,
+        effort: None,
+        prompt: "question",
+        read_only: true,
+        config: &CodexRunnerConfig::default(),
+    };
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| task.open(&mut rpc, &stop));
+        let pulse = pulses.recv_timeout(Duration::from_secs(5));
+        stop.cancelled.store(true, Ordering::Release);
+        assert!(matches!(
+            pulse.unwrap(),
+            AgentBusEvent::TurnHeartbeat { agent_id, mission_id }
+                if agent_id == "writer" && mission_id.as_deref() == Some("mission")
+        ));
+        assert_eq!(
+            pending.join().unwrap().unwrap_err(),
+            nit_core::OPERATOR_CANCEL_TURN_MESSAGE
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn process_negotiates_explicit_settings_then_steers_only_the_running_turn() {
     use std::fs;
     let dir = tempfile::tempdir().unwrap();
@@ -117,7 +154,9 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"tur
         approval_policy: Some("on-request".into()),
         ..Default::default()
     };
+    let (events, _) = mpsc::channel();
     let task = Task {
+        events: &events,
         agent: "model#swarm-1",
         mission: &mission,
         cwd: dir.path(),
@@ -137,7 +176,6 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"tur
         reply: out,
     })
     .unwrap();
-    let (events, _) = mpsc::channel();
     let mut session = Session {
         target: &target,
         events: &events,
@@ -248,7 +286,9 @@ fn missing_sandbox_confirmation_stops_before_any_model_input() {
     let mut rpc = Rpc::connect(cmd).unwrap();
     let config = CodexRunnerConfig::default();
     let stop = ExecStop::default();
+    let (events, _) = mpsc::channel();
     let task = Task {
+        events: &events,
         agent: "test",
         mission: &None,
         cwd: dir.path(),

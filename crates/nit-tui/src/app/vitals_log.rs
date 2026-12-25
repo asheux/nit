@@ -174,7 +174,7 @@ fn log_diagnostic(line: &str) -> (Option<DiagSeverity>, bool) {
         "ERROR" => {
             let target = fields.next().unwrap_or_default();
             let fatal =
-                target.ends_with(':') && matches!(fields.next(), Some("PANIC:" | "BACKTRACE:"));
+                target == "nit::logging:" && matches!(fields.next(), Some("PANIC:" | "BACKTRACE:"));
             (Some(DiagSeverity::Error), fatal)
         }
         "WARN" => (Some(DiagSeverity::Warn), false),

@@ -192,7 +192,7 @@ def exercise(terminal, workspace, home):
         terminal.send("ReadOnly\r")
         terminal.wait("LAB OK", chat=("Fixture create complete", "ReadOnly", "Working", "ELAP", "HB", "OUT"), steady=0.4)
         header = next(row for row in terminal.screen.display if "LAB OK" in row)
-        assert "HB " in header and "HB idle" not in header and "AG --" not in header, header
+        assert "HB " in header and "HB idle" not in header and " AG " in header and "AG --" not in header, header
     finally:
         hold.unlink()
     conversation = (
