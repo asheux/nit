@@ -26,18 +26,21 @@ fn scope_name(scope: &ScanScope) -> Cow<'_, str> {
 
 // A report may stay visible across later turns with no eligible edits. Name
 // its scope, including any unlisted paths, without claiming who wrote them.
-pub(super) fn agent_path(c: &WorkspaceCoverage, width: usize) -> Option<String> {
+pub(super) fn agent_path(c: &WorkspaceCoverage, width: usize, short_proof: bool) -> Option<String> {
     if !matches!(c.scope, ScanScope::Agent(_)) || c.unavailable || c.running_since.is_some() {
         return None;
     }
-    // Model failures already name the failing path in the warning below.
-    if c.model_problems() > 0 {
+    // The full layout names a failing path in its warning. The compact
+    // proof layout instead counts warnings, so prefer that path here.
+    let failure = c
+        .models
+        .iter()
+        .find(|m| m.verdict != VerificationVerdict::Verified);
+    if !short_proof && failure.is_some() {
         return None;
     }
-    // A model may follow source files, even beyond the reported path preview.
-    let path = c
-        .models
-        .first()
+    let path = failure
+        .or_else(|| c.models.first())
         .map(|m| &m.path)
         .or_else(|| c.paths.first())?;
     let more = match c.visited.saturating_sub(1) {
@@ -50,6 +53,9 @@ pub(super) fn agent_path(c: &WorkspaceCoverage, width: usize) -> Option<String> 
         if path.width() <= room {
             return Some(format!("{prefix}{path}{more}"));
         }
+    }
+    for prefix in ["Last scan · ", "Last · ", ""] {
+        let room = width.saturating_sub(prefix.width() + more.width());
         if file != path && file.width() + 2 <= room {
             return Some(format!("{prefix}…/{file}{more}"));
         }
@@ -543,28 +549,28 @@ mod tests {
     fn agent_path_fits_narrow_columns_and_counts_unlisted_paths() {
         let mut c = sample(0);
         c.scope = ScanScope::Agent("Codex".into());
-        assert_eq!(agent_path(&c, 60), None);
+        assert_eq!(agent_path(&c, 60, false), None);
         c.visited = 35;
         c.paths = vec!["very/deep/tree/海図.rs".into(), "notes.py".into()];
         assert_eq!(
-            agent_path(&c, 50).unwrap(),
+            agent_path(&c, 50, false).unwrap(),
             "Last scan · very/deep/tree/海図.rs +34"
         );
-        assert_eq!(agent_path(&c, 13).unwrap(), "…/海図.rs +34");
+        assert_eq!(agent_path(&c, 13, false).unwrap(), "…/海図.rs +34");
         for width in 0..60 {
-            if let Some(label) = agent_path(&c, width) {
+            if let Some(label) = agent_path(&c, width, false) {
                 assert!(label.width() <= width, "{width} {label}");
                 assert!(label.ends_with(" +34"));
             }
         }
         c.running_since = Some(std::time::Instant::now());
-        assert_eq!(agent_path(&c, 60), None);
+        assert_eq!(agent_path(&c, 60, false), None);
         c.running_since = None;
         c.unavailable = true;
-        assert_eq!(agent_path(&c, 60), None);
+        assert_eq!(agent_path(&c, 60, false), None);
         c.unavailable = false;
         c.scope = ScanScope::Workspace;
-        assert_eq!(agent_path(&c, 60), None);
+        assert_eq!(agent_path(&c, 60, false), None);
     }
 
     #[test]

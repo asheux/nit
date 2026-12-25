@@ -505,7 +505,9 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
         // Preserve all existing scan, warning and proof rows in a short pane.
         // Only the short proof summary puts a harness before the reporter.
         if panel.enabled && !historical && info.len() < usize::from(info_area.height) {
-            if let Some(path) = overview::agent_path(scan, usize::from(info_area.width)) {
+            if let Some(path) =
+                overview::agent_path(scan, usize::from(info_area.width), short_proof)
+            {
                 let after_reporter = 1 + usize::from(short_proof);
                 info.insert(after_reporter.min(info.len()), (path, muted));
             }
@@ -962,6 +964,23 @@ mod tests {
         let first = draw(&mut s, 85, 20);
         assert!(first.contains("REVIEW") && first.contains("1 model · 0 passed"));
         assert_eq!(first.matches("service.nit-model.json").count(), 1);
+
+        let mut with_proof = state();
+        with_proof.verification.push(result(None));
+        let mixed = &mut with_proof.verification.coverage;
+        mixed.scope = ScanScope::Agent("Ada".into());
+        mixed.visited = 2;
+        mixed.models = vec![
+            ModelEvidence {
+                path: "other.nit-model.json".into(),
+                verdict: VerificationVerdict::Verified,
+                ..s.verification.coverage.models[0].clone()
+            },
+            s.verification.coverage.models[0].clone(),
+        ];
+        let short = draw(&mut with_proof, 58, 9);
+        assert!(short.contains("service.nit-model.json +1"), "{short}");
+        assert!(short.contains("1 warning"), "{short}");
 
         let c = &mut s.verification.coverage;
         c.paths[0] = "other.nit-model.json".into();
