@@ -183,6 +183,52 @@ fn only_opted_in_model_files_affect_the_workspace_result() {
 }
 
 #[test]
+fn workspace_reports_every_model_independently_of_the_diagnostic_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = |forbidden: &str| {
+        json!({
+            "version":1, "initial":"a", "states":["a","b"],
+            "events":["wait"], "forbidden":[forbidden],
+            "transitions":[
+                {"from":"a","event":"wait","to":"a"},
+                {"from":"b","event":"wait","to":"b"}
+            ]
+        })
+        .to_string()
+    };
+    let files: Vec<_> = (0..64)
+        .map(|i| dir.path().join(format!("case-{i}.nit-model.json")))
+        .collect();
+    for path in &files {
+        fs::write(path, model("b")).unwrap();
+    }
+    let result = scan(dir.path(), 0, "checked");
+    let c = &result["coverage"];
+    assert_eq!(c["models"].as_array().unwrap().len(), files.len());
+    assert_eq!(c["skipped"], 0);
+    assert_eq!(c["truncated"], false);
+    fs::write(&files[63], "{}").unwrap();
+    let invalid = scan(dir.path(), 2, "incomplete");
+    assert_eq!(
+        invalid["coverage"]["models"].as_array().unwrap().len(),
+        files.len()
+    );
+
+    fs::write(&files[62], model("a")).unwrap();
+    let mixed = scan(dir.path(), 1, "findings");
+    let rows = mixed["coverage"]["models"].as_array().unwrap();
+    assert_eq!(rows.len(), files.len());
+    for (i, expected) in [(62, "counterexample"), (63, "inconclusive")] {
+        let row = rows
+            .iter()
+            .find(|r| r["path"] == format!("case-{i}.nit-model.json"))
+            .unwrap();
+        assert_eq!(row["verdict"], expected);
+    }
+    assert!(mixed["branch_certificate"].is_null());
+}
+
+#[test]
 fn recoverability_is_distinct_from_collision_safety_in_the_editor_scan() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("track.nit-model.json");
