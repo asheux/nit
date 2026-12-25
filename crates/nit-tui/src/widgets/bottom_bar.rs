@@ -23,13 +23,11 @@ pub fn render(
         PaneId::FileTree => "NITTREE",
         PaneId::Editor if !state.station_chat_center() && state.file_tree.open => "NITTREE",
         PaneId::Visualizer if state.change_review_active() => "CHANGES",
-        PaneId::GateMonitor => {
-            if state.gate_monitor_sub_view == GateMonitorSubView::Skills {
-                "NITSKILLS"
-            } else {
-                "CODE STRUCTURAL QUALITY"
-            }
-        }
+        PaneId::GateMonitor => match state.gate_monitor_sub_view {
+            GateMonitorSubView::Verification => "VERIFICATION",
+            GateMonitorSubView::Skills => "NITSKILLS",
+            _ => "STRUCTURAL REVIEW",
+        },
         pane => pane.title(),
     };
     let focus = format!("FOCUS: {pane_title}");

@@ -8093,6 +8093,7 @@ fn role_prompts_link_to_on_demand_playbooks() {
 
 mod local_proof_tests {
     use super::*;
+    use nit_core::VerificationVerdict;
     const ID: &str = "mis-proof";
 
     fn setup(dir: &std::path::Path, writer: bool) -> (SwarmRuntime, AppState) {
@@ -8246,6 +8247,7 @@ mod local_proof_tests {
         std::fs::write(dir.path().join("reserve.c"), "int main() {return 0;}").unwrap();
         runtime.handle_event(&mut state, &completed("planner"));
         assert_eq!(runtime.swarm_stage_label(ID), Some("PROOF"));
+        assert_eq!(state.verification.missions, [ID]);
         let pending = runtime.swarm_persistence(ID).unwrap();
         assert_eq!(pending.verify_status(), "PENDING");
         assert!(pending.report_output.is_none());
@@ -8256,6 +8258,11 @@ mod local_proof_tests {
             Some("ERROR")
         );
         assert!(runtime.proof_reports[ID].reason.contains("harness changed"));
+        assert!(state.verification.missions.is_empty());
+        assert!(state.verification.current.is_none());
+        let attempt = &state.verification.history[0];
+        assert_eq!(attempt.mission.as_deref(), Some(ID));
+        assert_eq!(attempt.verdict, VerificationVerdict::Inconclusive);
         assert_eq!(
             runtime.swarm_persistence(ID).unwrap().verify_status(),
             "ERROR"
@@ -8268,6 +8275,7 @@ mod local_proof_tests {
             .unwrap()
             .contains("reserve.c"));
         assert!(runtime.proof_reports.is_empty());
+        assert_eq!(state.verification.history.len(), 1);
     }
 
     #[test]
@@ -8276,9 +8284,59 @@ mod local_proof_tests {
         let (mut runtime, mut state) = setup(dir.path(), true);
         std::fs::remove_file(dir.path().join("reserve.c")).unwrap();
         runtime.handle_event(&mut state, &completed("planner"));
+        assert_eq!(state.verification.missions, [ID]);
         runtime.abort_mission(&mut state, ID);
         assert!(runtime.poll_proofs(&mut state).is_empty());
+        assert!(state.verification.missions.is_empty());
+        assert!(state.verification.history.is_empty());
         assert!(runtime.mission_was_aborted(ID));
+    }
+
+    #[test]
+    fn proof_history_records_repair_then_revalidates_before_certifying() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut runtime, mut state) = setup(dir.path(), true);
+        state.settings.swarm.gate_retry_limit = 1;
+        let plan = runtime.proof.clone().unwrap();
+        let attempt = |verdict| {
+            proof::Pending::completed(nit_verify::Report {
+                verdict,
+                checker: "CBMC".into(),
+                harness: plan.harness().into(),
+                unwind: plan.unwind(),
+                inputs_blake3: plan.input_fingerprint().unwrap(),
+                checks: Vec::new(),
+                reason: String::new(),
+            })
+        };
+        runtime
+            .proofs_pending
+            .insert(ID.into(), attempt(nit_verify::Verdict::Counterexample));
+        assert!(wait(&mut runtime, &mut state).is_some());
+        assert_eq!(
+            state.verification.history[0].verdict,
+            VerificationVerdict::Counterexample
+        );
+
+        runtime
+            .proofs_pending
+            .insert(ID.into(), attempt(nit_verify::Verdict::Verified));
+        std::fs::write(
+            dir.path().join("implementation.c"),
+            "changed after checking",
+        )
+        .unwrap();
+        assert!(wait(&mut runtime, &mut state).is_none());
+        assert_eq!(state.verification.history.len(), 2);
+        assert!(state.verification.current.is_none());
+        let latest = &state.verification.history[0];
+        assert_eq!(latest.verdict, VerificationVerdict::Inconclusive);
+        assert_eq!(latest.mission.as_deref(), Some(ID));
+        assert_eq!(latest.timeout_secs, plan.timeout_secs());
+        assert_eq!(latest.elapsed_ms, 45);
+        let digest =
+            nit_verify::certificate::inspect(latest.certificate.as_deref().unwrap()).unwrap();
+        assert_eq!(latest.digest.as_deref(), Some(digest.as_str()));
     }
 
     #[test]
@@ -8288,6 +8346,11 @@ mod local_proof_tests {
         let (mut runtime, mut state) = setup(dir.path(), true);
         runtime.handle_event(&mut state, &completed("planner"));
         let fix = wait(&mut runtime, &mut state).unwrap();
+        assert!(state.verification.missions.is_empty());
+        assert_eq!(
+            state.verification.history[0].verdict,
+            VerificationVerdict::Counterexample
+        );
         assert!(fix.prompt.contains("main.assertion.1"));
         let nonce = fix
             .prompt
@@ -8311,7 +8374,19 @@ mod local_proof_tests {
         let next = runtime.handle_event(&mut state, &completed("integ"));
         assert_eq!(next[0].agent_id, "planner");
         runtime.handle_event(&mut state, &completed("planner"));
+        assert_eq!(state.verification.missions, [ID]);
         assert!(wait(&mut runtime, &mut state).is_none());
+        assert!(state.verification.missions.is_empty());
+        assert!(state.verification.current.is_none());
+        assert_eq!(state.verification.history.len(), 2);
+        assert_eq!(
+            state.verification.history[0].verdict,
+            VerificationVerdict::Verified
+        );
+        assert_eq!(
+            state.verification.history[1].verdict,
+            VerificationVerdict::Counterexample
+        );
         assert_eq!(
             runtime.completed_runs[ID].report_status.as_deref(),
             Some("DONE")

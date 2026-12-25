@@ -405,8 +405,12 @@ pub(super) fn drain_file_watcher(
     syntax: &mut SyntaxRuntime,
     watcher: &FileWatcher,
     workspace_scan: &mut crate::workspace_scan::WorkspaceScanRuntime,
+    mut source_watch: Option<&mut super::startup_source::SourceWatch>,
 ) {
     while let Ok(changed_path) = watcher.events.try_recv() {
+        if let Some(watch) = source_watch.as_deref_mut() {
+            watch.changed(state, &changed_path);
+        }
         // Reload any open editor buffer that matches.
         for buf_idx in 0..state.buffers.len() {
             let matches = state.buffers[buf_idx]

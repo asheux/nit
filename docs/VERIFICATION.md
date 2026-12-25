@@ -81,11 +81,57 @@ Nit can automatically start a team on this request. [Routing rules and overrides
 
 While that mission is active, Nit keeps direct commands such as `@all`, `@new` and `@shadow` in the draft so they cannot start an untracked writer on the mission. Send a task follow-up during execution instead. Other missions and programs can still edit the same files. Nit checks both the requested paths and file contents again before accepting a result.
 
-## Check saved inputs on launch
+## Choose what to verify
 
-Plain `nit` starts a background check in the single-pane editor. When there is no saved proof, Nit samples up to 32 code files once, with limits of 512 KiB per file and 4 MiB in total. The title shows how many parsed, had syntax errors or were skipped. This sample cannot establish correctness. It launches no checker and takes no verification instructions from the checkout.
+Open the workspace with `nit .`. The single-pane editor starts at **Ready**. Opening the editor and saving your own edits leave the verification engine idle. The ring moves during a check. A cyan check mark uses your theme’s accent and applies to the named result.
 
-To run a formal check on every launch, first review the harness and implementation. From this repository, with CBMC installed, try a disposable workspace.
+| Trigger | What Nit checks |
+| --- | --- |
+| Click **Verify workspace** or press `v` in the pane | Scan saved workspace code and run the selected proof if available. Repeated clicks during a run do not launch extra workers. |
+| An agent finishes a turn and reports file writes | Check the reported source files as a separate batch for that turn. A matching proof runs when a reported path is one of its inputs. |
+| A swarm with a required proof reaches completion | Run the required proof independently of the pane. A previous result cannot authorize completion. |
+| A file on disk changes | Retire affected live evidence. Keep earlier records in history. |
+
+**Agent checks** use deduplicated paths reported by the provider for a turn, including writes reported before a failure. Canceled turns and turns without reported writes submit no batch. Nit checks the saved file contents when the worker runs. It cannot establish authorship, isolate individual hunks or detect every shell write. Some tools can report an attempted edit. Use **Verify workspace** for changes outside the reported paths. The queue holds up to 32 pending turns. Overload drops the oldest pending batch and marks the newest partial.
+
+Press **Scan report** (`w`) to see counts, up to 32 reported paths for agent work, up to 32 parser warnings or reasons for skipping, and the conditions Nit could model. A parser warning means Tree-sitter could not parse a file. The compiler may still accept it. **Evidence** (Enter) explains the selected result. With a separate proof, press `w` then `e` to export the condition checks, or `e` from the proof to export that result.
+
+The manual workspace scan walks recognized code files. It excludes hidden directories, links, `vendor`, `node_modules`, `target`, `__pycache__` and bare directory names from the root `.gitignore`. Globs, negations and nested ignore files do not affect this walk. Nit reads up to 4,096 files, 512 KiB each and 64 MiB combined. A partial scan label identifies a file, byte, timeout or 512-condition limit. Individual expressions outside the supported model or its per-condition budgets receive no result. Files with no matching property receive syntax checks only. Neither a clean parse nor a passing proof for one property establishes the correctness of an entire workspace. The scanner executes no project code.
+
+Nit chooses one local proof when available.
+
+- An explicit `--require-proof` plan takes priority over the workspace's remembered plan. If a saved harness changed, Nit stops and reports it. Only these plans require a separate fresh proof to finish a swarm.
+- In a Nit checkout, the installed Kani 0.69.0 bundle can check the swarm-sizing property with no profile. One file defines the property and the other provides the implementation. Both must match reviewed digests at discovery and on each run. Editing either invalidates the result. Use `NIT_BUILTIN_KANI=0` to skip this check.
+
+Nit reuses parsed results only for identical bytes and revalidates the inputs before displaying results. While evidence is live, Nit audits proof and condition input digests every five seconds and cycles through the other analyzed files in about a minute to catch edits that preserve timestamps. A mismatch invalidates the result without starting another check. Unsaved changes are outside every result.
+
+### What a branch condition result means
+
+For example, `if x > 0 && x < 1` is always false over integers. Replacing 1 with 2 admits both outcomes. Nit can show `x = 1` for true and `x = 0` for false. **CONSTANT IF** identifies a condition with only one possible outcome. **BOTH OUTCOMES** means each listed expression admits both outcomes. A constant condition may be intentional.
+
+Nit models supported conditions in Rust, C, C++, Go, Java, JavaScript, TypeScript, TSX and Python. For each condition, names and simple field paths represent independent, stable mathematical integers or booleans. Repeated references to the same name have the same value. Rust integer range membership assumes standard library semantics. A Python chain such as `0 <= x < 10` is the conjunction of its comparisons. A Rust match-arm guard is checked independently of the pattern and other arms.
+
+For a single integer compared to decimal signed 32-bit literals, testing each boundary and its two integer neighbors covers each nonempty interval and both tails. When ordering comparisons link a group of *n* names, up to *n* distinct values in each interval suffice to represent every order and tie. Nit tries the literal boundaries and their first *n* neighbors on both sides. With no boundaries, it uses ranks from 0 through *n* − 1. Boolean inputs take both values. A pair of witnesses suffices to show both outcomes. A constant result requires exhausting the representative assignments.
+
+Analysis is limited to six names, 1,024 assignments and 128 syntax nodes per condition, with a cooperative 200 ms budget per file. Nit skips unsupported expressions, parser failures and conditions exceeding those limits. It never concludes a condition is constant from a partial search.
+
+Types, conversions, overloaded operators, macros, input restrictions and prior branches can change what happens in the program. These checks cannot establish path reachability, security or correctness of a whole file. The model is independent of any agent's judgment.
+
+### Read or export a certificate
+
+Select a timeline mark or press Left/Right to inspect a past run. Press `l` or Home to return to live checks. The pane keeps up to 32 records during the session, preserving the current workspace result. A mission report is a separate snapshot. The outer ring pattern helps distinguish records. Compare the full ID in Evidence when identity matters.
+
+Press `e` to write a new JSON file under Nit's local state directory outside the workspace. The pane displays its path. Records larger than 1 MiB cannot be exported. The unsigned `nit.verification.v1` payload binds the checker, procedure, input digests, reported checks and witnesses, host, origin and time. Condition records use `branch_condition_partition_v1`, use the primary source filename in the harness field, and have no unwind or timeout setting. Model checker records use `local_bounded_model_checking`.
+
+```sh
+nit verify --inspect-certificate PATH --json
+```
+
+This checks the exact encoding and BLAKE3 digest offline. Compare the ID with one retained separately. Inspection neither authenticates the issuer nor checks current files or reruns the proof. [Review before sharing](SECURITY.md#automatic-proof-checks).
+
+### Remember a custom property
+
+Review the harness and implementation before enabling automatic compiler runs. From this repository, with CBMC installed, try a disposable workspace.
 
 ```sh
 demo=$(mktemp -d)
@@ -95,7 +141,7 @@ cp examples/verification/fits.c "$demo/code.c"
   --require-proof "$demo/reserve.c" --proof-source "$demo/code.c" "$demo"
 ```
 
-Quit with Ctrl+Q. Run `./target/release/nit "$demo"` to open it again, or run `nit` from that directory with an installed build. In another terminal replace `code.c` with the contents of `overflow.c` from the examples and save. The title changes from **Proof verified on disk** to **Proof failed on disk**. Restore the contents of `fits.c` and watch the check run again. Unsaved buffers are outside the proof. Nit polls for changes and rechecks content every five seconds even when timestamps are preserved. A missing checker, timeout or insufficient bound leaves the result **inconclusive**. Run `nit verify` on the same inputs to inspect the details.
+Click **Verify workspace** and wait for the proof to pass. Quit with Ctrl+Q and reopen with `./target/release/nit "$demo"`. The pane stays ready. In another terminal replace `code.c` with the contents of `overflow.c` from the examples and save. Press `v` in the pane to see the counterexample. Restore `fits.c` and repeat the manual check. A missing checker, timeout or insufficient bound leaves the result **inconclusive**. Run `nit verify` on the same inputs to inspect the details.
 
 - `--require-proof` alone with its sources applies to one session and overrides any saved choice. Add `--remember-proof` to save the choice for that exact workspace root. Use direct paths inside the workspace.
 - The saved profile pins the reviewed harness by digest. Changing the harness blocks reuse. Review the replacement and save it again, or run `./target/release/nit --forget-proof "$demo"` to remove the profile. The selected implementation files can change. [Review the trust implications](SECURITY.md#automatic-proof-checks) before changing branches.

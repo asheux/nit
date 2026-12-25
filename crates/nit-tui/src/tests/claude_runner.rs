@@ -192,6 +192,36 @@ fn test_token_count_from_assistant_event() {
     assert_eq!(count.context_window, 0);
 }
 
+#[test]
+fn claude_commands_use_discovered_executable_independently_of_pane_directory() {
+    let cwd = std::env::temp_dir().join("different pane");
+    let discovered = std::env::temp_dir().join("custom tools").join("claude");
+    for executable in [Some(discovered), None] {
+        let config = ClaudeRunnerConfig {
+            search_path: executable
+                .as_ref()
+                .and_then(|exe| exe.parent())
+                .map(|p| p.as_os_str().to_owned()),
+            executable,
+            ..ClaudeRunnerConfig::default()
+        };
+        let expected = config.executable.as_deref().unwrap_or(Path::new("claude"));
+        let cold = prepare_claude_command("opus", &cwd, true, None, None, false, None, &config);
+        let spawner = ClaudeCliSpawner::new(config.clone());
+        let pooled = spawner.worker_command(&WorkerKey::new("opus", &cwd, false));
+        assert_eq!(spawner.config.command().get_program(), expected.as_os_str());
+        for cmd in [cold, pooled] {
+            assert_eq!(cmd.get_program(), expected.as_os_str());
+            let child_path = cmd
+                .get_envs()
+                .find(|(key, _)| *key == "PATH")
+                .and_then(|(_, v)| v);
+            assert_eq!(child_path, config.search_path.as_deref());
+            assert_eq!(cmd.get_current_dir(), Some(cwd.as_path()));
+        }
+    }
+}
+
 // Pin the Lens-E spawn-site invariant: prepare_claude_command must bind
 // current_dir to the per-pane cwd. Without it, --add-dir updates only the
 // allow-list and the subprocess inherits nit's parent cwd.
@@ -260,6 +290,51 @@ fn test_build_claude_args_basic() {
         &args,
         "Read,Edit,Write,Bash,Glob,Grep,WebSearch,WebFetch"
     ));
+}
+
+#[test]
+fn default_lane_and_aliases_use_the_same_model_selection_in_both_runners() {
+    let config = ClaudeRunnerConfig::default();
+    let cwd = Path::new("/tmp/project");
+    for base in [
+        "claude",
+        "opus",
+        "fable",
+        "sonnet",
+        "haiku",
+        "claude-opus-4-7",
+    ] {
+        for suffix in ["", "#mp-pane-01#swarm-mis-001-clone-01"] {
+            let agent = format!("{base}{suffix}");
+            let cold = build_claude_args(&agent, cwd, true, None, None, false, None, &config);
+            let key = WorkerKey::new(claude_model_slug_for_agent_id(&agent), cwd, false);
+            let pooled = build_pool_worker_args(&key, &config);
+            for args in [cold, pooled] {
+                if base == "claude" {
+                    assert!(!has_arg(&args, "--model"), "{agent}");
+                    assert!(!has_arg(&args, base), "{agent}");
+                } else {
+                    assert!(
+                        args.windows(2).any(|pair| pair == ["--model", base]),
+                        "{agent}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn endpoint_label_matches_default_and_explicit_model_selection() {
+    assert_eq!(claude_endpoint_label("claude", None), "claude -p");
+    assert_eq!(
+        claude_endpoint_label("claude#chat-clone-02", Some("session")),
+        "claude -p resume session (agent claude#chat-clone-02)"
+    );
+    assert_eq!(
+        claude_endpoint_label("opus#mp-pane-01", None),
+        "claude -p --model opus (agent opus#mp-pane-01)"
+    );
 }
 
 #[test]

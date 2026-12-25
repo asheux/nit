@@ -124,7 +124,8 @@ fn main() -> anyhow::Result<()> {
 
     let proof = if review_on_launch {
         let root = &app_state.workspace_root;
-        app_state.verification_status = Some("Checking source · no proof configured".into());
+        app_state.verification_status = Some("Verification ready".into());
+        app_state.verification.enabled = true;
         if let Some(plan) = proof {
             anyhow::ensure!(plan.within(root), "proof inputs must be in this workspace");
             if cli.remember_proof {
@@ -134,9 +135,20 @@ fn main() -> anyhow::Result<()> {
             Some(plan)
         } else {
             use anyhow::Context;
-            proof_profile::load(root).context(
+            let saved = proof_profile::load(root).context(
                 "Cannot use the saved proof. Review the harness and use --require-proof with --remember-proof again, or run nit --forget-proof in this workspace"
-            )?
+            )?;
+            saved.or_else(|| {
+                if std::env::var_os("NIT_BUILTIN_KANI").as_deref()
+                    == Some(std::ffi::OsStr::new("0"))
+                {
+                    return None;
+                }
+                let plan = nit_verify::Plan::discover_builtin(root)
+                    .filter(nit_verify::Plan::builtin_available)?;
+                app_state.verification.builtin = true;
+                Some(plan)
+            })
         }
     } else {
         None

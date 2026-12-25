@@ -178,6 +178,52 @@ fn agent_context_shows_source_ranges_without_presets_or_other_agents_results() {
 }
 
 #[test]
+fn queued_claude_turns_only_send_selected_or_configured_effort() {
+    use crate::claude_runner::ClaudeCommand;
+
+    let mut state = state_for_test();
+    let mut vitals = VitalsState::default();
+    let (claude, commands) = ClaudeRunner::test_channel();
+    for (id, default, selected, expected) in [
+        ("claude", None, None, None),
+        ("claude-novel-6", None, None, None),
+        ("sonnet", Some("medium"), None, Some("medium")),
+        ("opus", Some("high"), Some("low"), Some("low")),
+    ] {
+        state
+            .agents
+            .agents
+            .push(fresh_lane(id, nit_core::AgentLaneKind::Claude));
+        if let Some(value) = default {
+            state
+                .agents
+                .claude_default_effort
+                .insert(id.into(), value.into());
+        }
+        if let Some(value) = selected {
+            state
+                .agents
+                .claude_selected_effort
+                .insert(id.into(), value.into());
+        }
+        enqueue_claude_turn(
+            &mut state,
+            &mut vitals,
+            Some(id.into()),
+            None,
+            "hello".into(),
+            None,
+        );
+        maybe_dispatch_next_queued_claude_turn(&mut state, &mut vitals, Some(&claude));
+        let ClaudeCommand::RunTurn { model, effort, .. } = commands.try_recv().unwrap() else {
+            panic!("expected Claude turn");
+        };
+        assert_eq!(model, id);
+        assert_eq!(effort.as_deref(), expected, "{id}");
+    }
+}
+
+#[test]
 fn swarm_dispatch_keeps_per_task_permissions_when_a_lane_is_reused() {
     use crate::claude_runner::ClaudeCommand;
     use crate::codex_runner::CodexCommand;

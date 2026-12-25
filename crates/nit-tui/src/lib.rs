@@ -9,6 +9,7 @@
 pub mod app;
 pub mod layout;
 pub mod theme;
+mod verification;
 pub mod widgets;
 
 mod change_review;

@@ -15,13 +15,15 @@ From a Git checkout, run `nit .`. Agent Chat opens in the center, with NITTree o
 
 Install and sign in to the Codex or Claude CLI you want to use. Launch `nit --agents codex .` or `nit --agents claude .`, select a model in **Agent Ops** and press Enter to open **Agent Chat**. Give the agent a bounded question, such as “Read the permission check in this file. Which test covers a denied request? Cite the file and line.” Include the actual filename in your prompt. When the turn finishes, click **Artifacts** in its activity panel to read the reply. Follow the cited code and run the test yourself.
 
+Expand **Claude** in the **Agent Ops** roster to select a model. Nit reads model IDs and supported effort levels from the installed Claude CLI without sending a chat prompt. **CLI default only** means discovery failed. You can still use your configured Claude default, and Nit will retry on the next launch. The CLI catalog does not guarantee account access. [How discovery works](docs/SECURITY.md#model-discovery)
+
 For independent reviews, `nit multipane --panes 4` opens four conversations. For a change with dependencies, a swarm can assign tasks, pass their results to another agent and collect verification evidence. Give it an acceptance criterion you can check. [Work with a team of agents](docs/SWARM.md) · [Use independent panes](docs/MULTIPANE.md)
 
 ### Start a team and check a property
 
 In a fresh chat, try “Fix the parser offset, add regression tests and update the documentation.” Nit can choose a small team automatically, explain its choice and assign one writer. Use `@queue` to keep a request on one lane or `NIT_AUTO_SWARM=0` to disable inference. [How routing works](docs/SWARM.md#start-from-one-prompt)
 
-The single-pane editor starts checking on launch. Without a saved proof, the title shows a small local syntax sample. To check a specific property automatically, review a C/C++ or standalone Rust harness and run `nit --remember-proof --require-proof HARNESS --proof-source FILE .` once in a trusted workspace. Future launches run CBMC or Kani in the background and recheck saved changes. Swarms must pass a fresh proof to finish. Use `nit verify` for a one-off check. [Try a failing example and verify the fix](docs/VERIFICATION.md)
+The **Verification** pane starts ready. After an agent turn, Nit checks the saved code files the agent reported. For a workspace scan, click **Verify workspace** or focus the pane and press `v`. Press `w` for the scope, warnings and branch conditions. Enter opens evidence. Local CBMC and Kani proofs run on request or after matching agent edits. Only an explicit or remembered proof gates a swarm. [See what Nit checks and try a failing example](docs/VERIFICATION.md)
 
 ### Review a change
 
@@ -41,7 +43,7 @@ This option requires a Codex CLI with `codex app-server` and a model your provid
 
 ### Give agents only the guidance they need
 
-The **NitSkills** pane opens with the editor. Its 17 playbooks cover code structure, swarm work, research and shared-workspace decisions. Select a playbook to preview it, or press Enter to read it in full. Click **Use skill** or press `a` to add a reference to your chat draft. When you send the draft, the agent can fetch that playbook. Swarm tasks receive their required instructions automatically. Use `:skills` to focus the pane, `/skills` in chat, or `nit skills NAME` from a shell. [Measured effect on prompt size](docs/PERF.md)
+Open **NitSkills** with `:skills`. Its 17 playbooks cover code structure, swarm work, research and shared-workspace decisions. Select a playbook to preview it, or press Enter to read it in full. Click **Use skill** or press `a` to add a reference to your chat draft. When you send the draft, the agent can fetch that playbook. Swarm tasks receive their required instructions automatically. Use `:skills` to focus the pane, `/skills` in chat, or `nit skills NAME` from a shell. [Measured effect on prompt size](docs/PERF.md)
 
 ## Install
 

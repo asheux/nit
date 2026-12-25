@@ -1100,6 +1100,53 @@ fn model_discovery_keeps_running_turns_clones_and_mission_assignments() {
 }
 
 #[test]
+fn model_discovery_keeps_selected_backend_when_local_is_first() {
+    for (backend, kind, id, first) in [
+        (
+            BackendKind::Claude,
+            AgentLaneKind::Claude,
+            "claude",
+            "claude-sonnet",
+        ),
+        (
+            BackendKind::Gemini,
+            AgentLaneKind::Gemini,
+            "gemini",
+            "gemini-pro",
+        ),
+    ] {
+        let mut state = test_state();
+        for (name, kind) in [("local", AgentLaneKind::Mock), (id, kind)] {
+            state.agents.agents.push(AgentLane {
+                id: name.into(),
+                role: name.into(),
+                lane: name.into(),
+                kind,
+                status: AgentStatus::Idle,
+                heartbeat_age_secs: 0,
+                queue_len: 0,
+                current_mission: None,
+                last_message: String::new(),
+                shadow: false,
+            });
+        }
+        state.agents.rebuild_agents_index();
+        state.agents.selected_agent = Some(id.into());
+        state.agents.roster_selected = 1;
+        AgentBusEvent::BackendModelsLoaded {
+            backend,
+            models: vec![first.into(), format!("{id}-other")],
+            error: None,
+            metadata: None,
+        }
+        .apply(&mut state);
+        assert_eq!(state.agents.agents[0].id, "local");
+        assert_eq!(state.agents.selected_agent.as_deref(), Some(first));
+        assert_eq!(state.agents.agents[state.agents.roster_selected].id, first);
+    }
+}
+
+#[test]
 fn model_discovery_replaces_unused_placeholder_only_when_models_available() {
     let mut state = test_state();
     add_claude_agent(&mut state, "claude");

@@ -35,7 +35,7 @@ tree-sitter-javascript = "0.23"
 tree-sitter-json = "0.24"
 tree-sitter-md = "0.3"
 tree-sitter-python = "0.23"
-tree-sitter-rust = "0.23"
+tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23"
 # TOML and YAML stay on their older crates — neither has a 0.21+ release
 # yet; they still expose `fn language()` and work with tree-sitter 0.22

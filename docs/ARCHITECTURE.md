@@ -17,10 +17,11 @@ If your draft has no recipient, press Enter or click **Select agent** to choose 
 | --- | --- |
 | Which agent is running, and what did it say? | **Roster**, then **Agent Chat** or the full **REPLY** in **Artifacts** |
 | What is blocking a team task? | **Missions** and **DAG**. A dependency is a task that must finish before another starts. |
+| What has Nit checked locally? | **Verification** opens by default. Press Enter for the saved inputs, properties and evidence. |
 | Did the requested check actually run? | **DAG** for the verification result and **Artifacts** for the gate report or command output |
 | What changed on disk? | **Changes** for the Git patch, then Enter to read the file |
 | Why did the provider turn fail? | **Diag** and **Alerts** for the provider error. With Codex MCP, the **MCP** tab also shows the connection state. |
-| What guidance can the agent read? | **NitSkills** opens by default. Focus it with `:skills`, filter with `/`, then click **Use skill** or press `a` to add that reference to your draft. |
+| What guidance can the agent read? | Open **NitSkills** with `:skills`, filter with `/`, then click **Use skill** or press `a` to add that reference to your draft. |
 
 You can inspect a playbook yourself with `/skills NAME` in chat or `nit skills NAME` in a shell. The chat command displays the playbook locally. When you send a task, Codex and Claude receive a hint telling them where to read the built-in references on demand. Choosing **Use skill** names a particular playbook in your request. Include any requirement you need the agent to follow in the task itself.
 

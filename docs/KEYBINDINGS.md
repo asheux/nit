@@ -75,9 +75,13 @@ Drag across a patch to select its text. Selection copies to the yank register an
 | Close a file | After a directory launch, `:q` closes the current file, then returns to another open file or the tree. `:wq` saves first. |
 | Quit the station | `Ctrl+Q`, or `:q` after a file launch. Confirm with `Y` to discard unsaved changes or `N` to stay. `:wq` saves the active file and checks for other unsaved buffers. |
 
+## Verify saved code
+
+**Verification** opens in the lower-right pane. Use `:verification` to return. Click **Verify workspace** or press `v` with this pane focused to scan saved workspace files. Only agent work triggers automatic checks. Press `w` to inspect the latest agent or workspace scan, parser warnings, skipped files and modeled conditions. Select a run with Left/Right or click its timeline mark. Enter toggles its evidence. Scroll with the wheel, arrows or PageUp/PageDown, press `e` to export a record and `l` or Home to follow live results. [What the results cover](VERIFICATION.md#choose-what-to-verify)
+
 ## Read a built-in reference
 
-The **NitSkills** catalog opens in the lower-right pane. Click it, or run `:skills` from the editor to focus it. Choose a reference with Up/Down, `k`/`j`, a click, or the wheel over the list. Press `/` to filter by title, skill ID, group, or description. `Enter` keeps the results, and `Esc` clears the filter. The selected preview appears beside or below the list when space permits. Press `Enter` or click **Open** to read it in the full pane. Scroll the document with the wheel or, in the full reader, the arrows and `PageUp`/`PageDown`. Press `Esc`, Left, or Backspace, or click **Back**, to return to the catalog. Click **Use skill** or press `a` to add a reference to your Agent Chat draft. Nit focuses the draft and preserves your text. Add your question and press Enter when you want to send it. The command at the top of each document prints the playbook in your shell.
+Use `:skills` to open the **NitSkills** catalog. Choose a reference with Up/Down, `k`/`j`, a click, or the wheel over the list. Press `/` to filter by title, skill ID, group, or description. `Enter` keeps the results, and `Esc` clears the filter. The selected preview appears beside or below the list when space permits. Press `Enter` or click **Open** to read it in the full pane. Scroll the document with the wheel or, in the full reader, the arrows and `PageUp`/`PageDown`. Press `Esc`, Left, or Backspace, or click **Back**, to return to the catalog. Click **Use skill** or press `a` to add a reference to your Agent Chat draft. Nit focuses the draft and preserves your text. Add your question and press Enter when you want to send it. The command at the top of each document prints the playbook in your shell.
 
 ## Work with agents
 

@@ -1,6 +1,6 @@
 //! Read-only, independent of swarm gating and repair. Keep only the latest
 //! status so a slow frame cannot replay a queue of superseded verdicts.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -8,94 +8,229 @@ use std::sync::{
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use crossbeam_channel::{bounded, RecvTimeoutError, Sender};
+use crossbeam_channel::{bounded, RecvTimeoutError, Sender, TrySendError};
+use nit_core::{verification::HISTORY_LIMIT, AppState, VerificationRecord};
 use nit_verify::{Plan, Report, Verdict};
 
 const POLL: Duration = Duration::from_millis(300);
 const AUDIT: Duration = Duration::from_secs(5);
 
 pub(super) struct StartupProof {
-    status: Arc<Mutex<String>>,
-    shown: String,
-    stop: Sender<()>,
+    status: Arc<Mutex<Mailbox>>,
+    command: Sender<Command>,
     worker: Option<JoinHandle<()>>,
 }
 
+enum Command {
+    Verify,
+    Stop,
+}
+
+// Only the latest update may supply the current verdict. Keep earlier
+// accepted reports for history if a frame spans more than one check.
+#[derive(Default)]
+struct Mailbox {
+    latest: Option<Update>,
+    history: VecDeque<VerificationRecord>,
+}
+
+impl Mailbox {
+    fn publish(&mut self, update: Update) {
+        if let Some(record) = self.latest.replace(update).and_then(|old| old.record) {
+            if self.history.len() == HISTORY_LIMIT {
+                self.history.pop_front();
+            }
+            self.history.push_back(record);
+        }
+    }
+
+    fn apply(self, state: &mut AppState) -> Option<String> {
+        let latest = self.latest?;
+        for record in self.history {
+            state.verification.push(record);
+        }
+        Some(latest.apply(state))
+    }
+}
+
+#[derive(Default)]
+struct Update {
+    label: String,
+    waiting: bool,
+    running_since: Option<Instant>,
+    record: Option<VerificationRecord>,
+}
+
+impl Update {
+    fn ready(name: &str) -> Self {
+        Self {
+            label: format!("Proof ready · {name}"),
+            waiting: true,
+            ..Self::default()
+        }
+    }
+
+    fn running(name: &str) -> Self {
+        Self {
+            label: format!("Proof running · {name}"),
+            running_since: Some(Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    fn failed(label: String) -> Self {
+        Self {
+            label,
+            ..Self::default()
+        }
+    }
+
+    fn apply(self, state: &mut AppState) -> String {
+        state.verification.proof_waiting = self.waiting;
+        state.verification.running_since = self.running_since;
+        state.verification.current = None;
+        if let Some(record) = self.record {
+            state.verification.push(record);
+        }
+        if state.verification.builtin {
+            self.label.replace("swarm_size.rs", "swarm size")
+        } else {
+            self.label
+        }
+    }
+}
+
 impl StartupProof {
-    pub(super) fn start(plan: Plan) -> Self {
-        let status = Arc::new(Mutex::new(format!("Proof running · {}", plan.harness())));
+    pub(super) fn start(state: &mut AppState, plan: Plan) -> Self {
+        state.verification.harness = Some(plan.harness().to_owned());
+        state.verification.checker = if plan.harness().ends_with(".rs") {
+            "Kani"
+        } else {
+            "CBMC"
+        }
+        .into();
+        state.verification.unwind = plan.unwind();
+        state.verification.timeout_secs = plan.timeout_secs();
+        state.verification.inputs = plan.sources().map(str::to_owned).collect();
+        state.verification_status = Some(Update::ready(plan.harness()).apply(state));
+        let status = Arc::new(Mutex::new(Mailbox::default()));
         let output = Arc::clone(&status);
-        let (stop, rx) = bounded(1);
+        let (command, rx) = bounded(1);
         let worker = Builder::new()
             .name("nit-proof-watch".into())
             .spawn(move || {
                 let mut watch = Watch::default();
                 let mut active: Option<Check> = None;
+                // tick queues requests under this same lock. A newer request
+                // can supersede a result even during the final fingerprint.
+                let publish = |update| {
+                    let mut status = output.lock().unwrap();
+                    if rx.is_empty() {
+                        status.publish(update);
+                    }
+                };
                 loop {
-                    let finished = active
-                        .as_ref()
-                        .is_some_and(|c| c.worker.as_ref().is_some_and(JoinHandle::is_finished));
-                    let action = watch.poll(&plan, finished, Instant::now());
+                    let run = match active.as_ref() {
+                        None => Run::Idle,
+                        Some(c) if c.worker.as_ref().is_some_and(JoinHandle::is_finished) => {
+                            Run::Finished
+                        }
+                        Some(_) => Run::Active,
+                    };
+                    let action = watch.poll(&plan, run, Instant::now());
                     let name = plan.harness();
                     match action {
                         Action::Idle => {}
                         Action::Changed => {
-                            *output.lock().unwrap() = format!("Proof running · {name}");
+                            if !watch.requested {
+                                publish(Update::ready(name));
+                            }
                             drop(active.take());
                         }
                         Action::Start => {
                             active = Check::start(plan.clone());
-                            if active.is_none() {
-                                *output.lock().unwrap() =
-                                    format!("Proof inconclusive · {name} · cannot start worker");
-                            }
+                            publish(if active.is_some() {
+                                Update::running(name)
+                            } else {
+                                Update::failed(format!(
+                                    "Proof inconclusive · {name} · cannot start worker"
+                                ))
+                            });
                         }
                         Action::Invalid => {
-                            *output.lock().unwrap() = format!(
+                            publish(Update::failed(format!(
                                 "Proof inconclusive · {name} · check pinned harness and sources"
-                            );
+                            )));
                             drop(active.take());
                         }
                         Action::Finish => {
                             let check = active.take().unwrap();
-                            let message = match check.finish() {
-                                Some(report) => watch.result(name, report),
-                                None => format!("Proof inconclusive · {name} · worker failed"),
+                            let update = match check.finish() {
+                                Some((report, elapsed)) => watch.result(&plan, report, elapsed),
+                                None => Update::failed(format!(
+                                    "Proof inconclusive · {name} · worker failed"
+                                )),
                             };
-                            *output.lock().unwrap() = message;
+                            publish(update);
                         }
                     }
-                    if rx.recv_timeout(POLL) != Err(RecvTimeoutError::Timeout) {
-                        break;
+                    if watch.requested && active.is_none() && rx.is_empty() {
+                        continue;
+                    }
+                    // Sleep until a request when there is no live evidence to
+                    // invalidate. In particular startup does no input reads.
+                    let command = if watch.inputs.is_none() {
+                        rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    } else {
+                        rx.recv_timeout(POLL)
+                    };
+                    match command {
+                        Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                        Ok(Command::Verify) => watch.requested = true,
+                        Err(RecvTimeoutError::Timeout) => {}
                     }
                 }
             })
             .ok();
         if worker.is_none() {
-            *status.lock().unwrap() = "Proof inconclusive · cannot start watcher".into();
+            state.verification_status = Some(
+                Update::failed("Proof inconclusive · cannot start watcher".into()).apply(state),
+            );
         }
         Self {
             status,
-            shown: String::new(),
-            stop,
+            command,
             worker,
         }
     }
 
-    pub(super) fn tick(&mut self) -> Option<String> {
-        let status = self.status.try_lock().ok()?;
-        if *status == self.shown {
-            return None;
+    pub(super) fn tick(&mut self, state: &mut AppState) -> Option<String> {
+        let mut status = self.status.try_lock().ok()?;
+        let updates = std::mem::take(&mut *status);
+        let manual = std::mem::take(&mut state.verification.requested);
+        let agent = std::mem::take(&mut state.verification.agent_proof_requested);
+        let queued = (manual || agent).then(|| self.command.try_send(Command::Verify));
+        drop(status);
+        let label = updates.apply(state);
+        if let Some(queued) = queued {
+            let name = state.verification.harness.as_deref()?;
+            let update = match queued {
+                // The one-slot queue already contains the same request.
+                Ok(()) | Err(TrySendError::Full(_)) => Update::running(name),
+                Err(TrySendError::Disconnected(_)) => {
+                    Update::failed("Proof inconclusive · checker unavailable".into())
+                }
+            };
+            return Some(update.apply(state));
         }
-        self.shown.clone_from(&status);
-        Some(self.shown.clone())
+        label
     }
 }
 
 impl Drop for StartupProof {
     fn drop(&mut self) {
-        let _ = self.stop.try_send(());
         if let Some(worker) = self.worker.take() {
+            let _ = self.command.send(Command::Stop);
             let _ = worker.join();
         }
     }
@@ -103,7 +238,7 @@ impl Drop for StartupProof {
 
 struct Check {
     cancel: Arc<AtomicBool>,
-    worker: Option<JoinHandle<Report>>,
+    worker: Option<JoinHandle<(Report, Duration)>>,
 }
 
 impl Check {
@@ -112,7 +247,10 @@ impl Check {
         let stop = Arc::clone(&cancel);
         let worker = Builder::new()
             .name("nit-startup-proof".into())
-            .spawn(move || plan.verify(&stop))
+            .spawn(move || {
+                let started = Instant::now();
+                (plan.verify(&stop), started.elapsed())
+            })
             .ok()?;
         Some(Self {
             cancel,
@@ -120,7 +258,7 @@ impl Check {
         })
     }
 
-    fn finish(mut self) -> Option<Report> {
+    fn finish(mut self) -> Option<(Report, Duration)> {
         self.worker.take()?.join().ok()
     }
 }
@@ -132,6 +270,13 @@ impl Drop for Check {
             let _ = worker.join();
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Run {
+    Idle,
+    Active,
+    Finished,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -148,11 +293,20 @@ struct Watch {
     stamps: Vec<Option<(u64, SystemTime)>>,
     inputs: Option<BTreeMap<String, String>>,
     audited: Option<Instant>,
-    pending: bool,
+    requested: bool,
 }
 
 impl Watch {
-    fn poll(&mut self, plan: &Plan, finished: bool, now: Instant) -> Action {
+    fn poll(&mut self, plan: &Plan, run: Run, now: Instant) -> Action {
+        // One request may wait behind a running check. Discard a superseded
+        // result and join the old worker before starting its replacement.
+        if run == Run::Finished && self.requested {
+            return Action::Changed;
+        }
+        let start = run == Run::Idle && std::mem::take(&mut self.requested);
+        if !start && self.inputs.is_none() {
+            return Action::Idle;
+        }
         let stamps = plan
             .input_paths()
             .map(|path| {
@@ -160,11 +314,10 @@ impl Watch {
                 Some((meta.len(), meta.modified().ok()?))
             })
             .collect::<Vec<_>>();
-        let first = self.audited.is_none();
         // Rehash periodically even if metadata is unchanged. This catches
         // preserved timestamps and redirected parents of canonical paths.
-        if !finished
-            && !self.pending
+        if !start
+            && run != Run::Finished
             && stamps == self.stamps
             && self.audited.is_some_and(|t| now.duration_since(t) < AUDIT)
         {
@@ -173,36 +326,37 @@ impl Watch {
         self.audited = Some(now);
         self.stamps = stamps;
         let inputs = plan.input_fingerprint().ok();
-        if first || inputs != self.inputs {
+        if start {
             self.inputs = inputs;
-            self.pending = !first && self.inputs.is_some();
-            if self.inputs.is_none() {
-                return Action::Invalid;
-            }
-            if !first {
-                return Action::Changed;
-            }
-            return Action::Start;
+            return if self.inputs.is_some() {
+                Action::Start
+            } else {
+                Action::Invalid
+            };
         }
-        if std::mem::take(&mut self.pending) {
-            return Action::Start;
+        if inputs != self.inputs {
+            // An edit invalidates evidence. Only an explicit or agent request
+            // can launch another worker, even if the input is later restored.
+            self.inputs = None;
+            return Action::Changed;
         }
-        if finished {
+        if run == Run::Finished {
             return Action::Finish;
         }
         Action::Idle
     }
 
-    fn result(&mut self, name: &str, report: Report) -> String {
+    fn result(&mut self, plan: &Plan, report: Report, elapsed: Duration) -> Update {
+        let name = plan.harness();
         // poll always took a fresh, pinned snapshot on completion. Compare
         // against the exact bytes the checker saw, including for A→B→A edits.
         if (report.verdict != Verdict::Inconclusive || !report.inputs_blake3.is_empty())
             && Some(&report.inputs_blake3) != self.inputs.as_ref()
         {
-            self.pending = true;
-            return format!("Proof running · {name}");
+            self.inputs = None;
+            return Update::ready(name);
         }
-        match report.verdict {
+        let label = match report.verdict {
             Verdict::Verified => format!("Proof verified on disk · {name}"),
             Verdict::Counterexample => format!("Proof failed on disk · {name}"),
             Verdict::Inconclusive => {
@@ -210,6 +364,9 @@ impl Watch {
                 let reason = match report.reason.as_str() {
                     s if s.starts_with("could not start cbmc from PATH") => {
                         "CBMC unavailable on PATH"
+                    }
+                    s if s.starts_with("Kani 0.69.0 bundle unavailable") => {
+                        "Kani bundle unavailable"
                     }
                     s if s.starts_with("could not start kani from PATH") => {
                         "Kani unavailable on PATH"
@@ -222,6 +379,16 @@ impl Watch {
                 };
                 format!("Proof inconclusive · {name} · {reason}")
             }
+        };
+        Update {
+            label,
+            record: Some(crate::verification::summarize(
+                &report,
+                None,
+                elapsed,
+                plan.timeout_secs(),
+            )),
+            ..Update::default()
         }
     }
 }
@@ -229,6 +396,15 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nit_core::{Buffer, VerificationVerdict};
+
+    fn state() -> AppState {
+        AppState::new(
+            ".".into(),
+            Buffer::from_str("editor", "", None),
+            Buffer::from_str("notes", "", None),
+        )
+    }
 
     fn fixture() -> (tempfile::TempDir, Plan) {
         let dir = tempfile::tempdir().unwrap();
@@ -253,66 +429,220 @@ mod tests {
     }
 
     #[test]
-    fn starts_once_coalesces_edits_and_rejects_superseded_results() {
-        let (dir, plan) = fixture();
-        let mut watch = Watch::default();
-        let now = Instant::now();
-        assert_eq!(watch.poll(&plan, false, now), Action::Start);
-        let stale = report(&plan);
-        std::fs::write(dir.path().join("other.c"), "unrelated").unwrap();
-        assert_eq!(watch.poll(&plan, false, now), Action::Idle);
-        std::fs::write(dir.path().join("src.c"), "BB").unwrap();
-        assert_eq!(watch.poll(&plan, true, now), Action::Changed);
-        std::fs::write(dir.path().join("src.c"), "CCC").unwrap();
-        assert_eq!(watch.poll(&plan, false, now), Action::Changed);
-        assert_eq!(watch.poll(&plan, false, now), Action::Start);
-        assert_eq!(watch.poll(&plan, true, now), Action::Finish);
-        assert_eq!(
-            watch.result(plan.harness(), stale),
-            "Proof running · proof.c"
-        );
-        assert_eq!(watch.poll(&plan, false, now), Action::Start);
-        assert_eq!(watch.poll(&plan, true, now), Action::Finish);
-        assert_eq!(
-            watch.result(plan.harness(), report(&plan)),
-            "Proof verified on disk · proof.c"
-        );
-        assert_eq!(watch.poll(&plan, false, now + AUDIT), Action::Idle);
+    fn all_plans_start_ready_without_reading_inputs() {
+        for builtin in [false, true] {
+            let (dir, plan) = fixture();
+            std::fs::remove_file(dir.path().join("proof.c")).unwrap();
+            let mut watch = Watch::default();
+            assert_eq!(watch.poll(&plan, Run::Idle, Instant::now()), Action::Idle);
+            assert!(watch.audited.is_none() && watch.stamps.is_empty());
+            let mut state = state();
+            state.verification.builtin = builtin;
+            let _proof = StartupProof::start(&mut state, plan);
+            assert_eq!(state.verification.harness.as_deref(), Some("proof.c"));
+            assert_eq!(state.verification.inputs, ["src.c"]);
+            assert_eq!(state.verification.checker, "CBMC");
+            assert_eq!(state.verification.unwind, 4);
+            assert_eq!(state.verification.timeout_secs, 10);
+            assert!(state.verification.proof_waiting);
+            assert!(state.verification.running_since.is_none());
+            assert!(state.verification.current.is_none());
+        }
     }
 
     #[test]
-    fn invalid_harness_clears_verdict_until_restored() {
-        let (dir, plan) = fixture();
-        let mut watch = Watch::default();
+    fn manual_and_agent_requests_share_one_queue_slot() {
+        let mut state = state();
+        state.verification.builtin = true;
+        state.verification.harness = Some("swarm_size.rs".into());
+        let (command, rx) = bounded(1);
+        let mut proof = StartupProof {
+            status: Arc::new(Mutex::new(Mailbox::default())),
+            command,
+            worker: None,
+        };
+        proof
+            .status
+            .lock()
+            .unwrap()
+            .publish(Update::ready("swarm_size.rs"));
+        assert_eq!(
+            proof.tick(&mut state).as_deref(),
+            Some("Proof ready · swarm size")
+        );
+        assert!(state.verification.proof_waiting);
+        assert!(rx.is_empty());
+        state.verification.requested = true;
+        assert_eq!(
+            proof.tick(&mut state).as_deref(),
+            Some("Proof running · swarm size")
+        );
+        assert!(!state.verification.proof_waiting);
+        assert!(state.verification.running_since.is_some());
+        assert!(matches!(rx.try_recv(), Ok(Command::Verify)));
+        for _ in 0..2 {
+            state.verification.agent_proof_requested = true;
+            assert_eq!(
+                proof.tick(&mut state).as_deref(),
+                Some("Proof running · swarm size")
+            );
+            assert!(!state.verification.agent_proof_requested);
+        }
+        assert!(matches!(rx.try_recv(), Ok(Command::Verify)));
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn active_check_coalesces_requests_and_revalidates_before_restart() {
+        let (_dir, plan) = fixture();
         let now = Instant::now();
-        assert_eq!(watch.poll(&plan, false, now), Action::Start);
+        let mut watch = Watch {
+            requested: true,
+            ..Watch::default()
+        };
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Start);
+        for _ in 0..2 {
+            watch.requested = true;
+            assert_eq!(watch.poll(&plan, Run::Active, now), Action::Idle);
+        }
+        assert_eq!(watch.poll(&plan, Run::Finished, now), Action::Changed);
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Start);
+        assert_eq!(watch.poll(&plan, Run::Finished, now), Action::Finish);
+        assert_eq!(watch.poll(&plan, Run::Idle, now + AUDIT), Action::Idle);
+    }
+
+    #[test]
+    fn edits_invalidate_active_and_completed_checks_without_restarting() {
+        let (dir, plan) = fixture();
+        let mut watch = Watch {
+            requested: true,
+            ..Watch::default()
+        };
+        let now = Instant::now();
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Start);
+        let stale = report(&plan);
+        std::fs::write(dir.path().join("src.c"), "BB").unwrap();
+        assert_eq!(watch.poll(&plan, Run::Active, now), Action::Changed);
+        assert_eq!(watch.poll(&plan, Run::Idle, now + AUDIT), Action::Idle);
+        watch.requested = true;
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Start);
+        assert_eq!(watch.poll(&plan, Run::Finished, now), Action::Finish);
+        let update = watch.result(&plan, stale, POLL);
+        assert!(update.waiting && update.record.is_none());
+        assert_eq!(watch.poll(&plan, Run::Idle, now + AUDIT), Action::Idle);
+
+        watch.requested = true;
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Start);
+        assert_eq!(watch.poll(&plan, Run::Finished, now), Action::Finish);
+        let mut state = state();
+        watch.result(&plan, report(&plan), POLL).apply(&mut state);
+        assert!(state.verification.current.is_some());
+        std::fs::write(dir.path().join("src.c"), "CCC").unwrap();
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Changed);
+        Update::ready(plan.harness()).apply(&mut state);
+        assert!(state.verification.current.is_none());
+        assert!(state.verification.proof_waiting);
+        assert_eq!(watch.poll(&plan, Run::Idle, now + AUDIT), Action::Idle);
+    }
+
+    #[test]
+    fn slow_frame_retains_history_but_only_latest_valid_result_is_current() {
+        let (_dir, plan) = fixture();
+        let mut state = state();
+        let mut watch = Watch {
+            requested: true,
+            ..Watch::default()
+        };
+        watch.poll(&plan, Run::Idle, Instant::now());
+        let name = plan.harness();
+        let mut events = Mailbox::default();
+        events.publish(watch.result(&plan, report(&plan), POLL));
+        events.publish(Update::running(name));
+        assert_eq!(
+            events.apply(&mut state).as_deref(),
+            Some("Proof running · proof.c")
+        );
+        assert_eq!(state.verification.history.len(), 1);
+        assert!(state.verification.current.is_none());
+        assert!(state.verification.running_since.is_some());
+
+        let mut events = Mailbox::default();
+        events.publish(watch.result(&plan, report(&plan), POLL));
+        events.publish(watch.result(&plan, report(&plan), POLL));
+        events.apply(&mut state).unwrap();
+        assert_eq!(state.verification.history.len(), 3);
+        let latest = &state.verification.history[0];
+        assert_eq!(latest.verdict, VerificationVerdict::Verified);
+        assert_eq!(latest.timeout_secs, plan.timeout_secs());
+        assert_eq!(latest.elapsed_ms, POLL.as_millis() as u64);
+        let id = nit_verify::certificate::inspect(latest.certificate.as_deref().unwrap()).unwrap();
+        assert_eq!(latest.digest.as_deref(), Some(id.as_str()));
+        assert!(latest.mission.is_none());
+        assert_eq!(state.verification.current, Some(latest.id));
+        assert!(state.verification.running_since.is_none());
+
+        Update::failed("invalid".into()).apply(&mut state);
+        assert!(state.verification.current.is_none());
+        assert!(state.verification.running_since.is_none());
+        assert_eq!(state.verification.history.len(), 3);
+
+        let mut events = Mailbox::default();
+        for i in 0..HISTORY_LIMIT + 2 {
+            events.publish(watch.result(&plan, report(&plan), Duration::from_secs(i as u64)));
+        }
+        events.publish(Update::running(name));
+        assert_eq!(events.history.len(), HISTORY_LIMIT);
+        assert_eq!(events.history.front().unwrap().elapsed_ms, 2000);
+    }
+
+    #[test]
+    fn bad_pins_prevent_runs_and_restoring_them_does_not_trigger_one() {
+        let (dir, plan) = fixture();
+        let mut watch = Watch {
+            requested: true,
+            ..Watch::default()
+        };
+        let now = Instant::now();
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Start);
         std::fs::write(dir.path().join("proof.c"), "different").unwrap();
-        assert_eq!(watch.poll(&plan, true, now), Action::Invalid);
-        assert_eq!(watch.poll(&plan, false, now + AUDIT), Action::Idle);
+        assert_eq!(watch.poll(&plan, Run::Finished, now), Action::Changed);
+        watch.requested = true;
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Invalid);
         std::fs::write(dir.path().join("proof.c"), "reviewed").unwrap();
-        assert_eq!(watch.poll(&plan, false, now + AUDIT), Action::Changed);
-        assert_eq!(watch.poll(&plan, false, now + AUDIT), Action::Start);
+        assert_eq!(watch.poll(&plan, Run::Idle, now + AUDIT), Action::Idle);
+        watch.requested = true;
+        assert_eq!(watch.poll(&plan, Run::Idle, now + AUDIT), Action::Start);
     }
 
     #[test]
     fn shows_failure_and_checker_errors_without_diagnostics() {
         let (_dir, plan) = fixture();
-        let mut watch = Watch::default();
-        watch.poll(&plan, false, Instant::now());
+        let mut watch = Watch {
+            requested: true,
+            ..Watch::default()
+        };
+        watch.poll(&plan, Run::Idle, Instant::now());
         let mut failure = report(&plan);
         failure.verdict = Verdict::Counterexample;
+        let update = watch.result(&plan, failure, POLL);
+        assert_eq!(update.label, "Proof failed on disk · proof.c");
         assert_eq!(
-            watch.result(plan.harness(), failure),
-            "Proof failed on disk · proof.c"
+            update.record.unwrap().verdict,
+            VerificationVerdict::Counterexample
         );
         let mut error = report(&plan);
         error.verdict = Verdict::Inconclusive;
         error
             .reason
             .insert_str(0, "could not start cbmc from PATH: ");
+        let update = watch.result(&plan, error, POLL);
         assert_eq!(
-            watch.result(plan.harness(), error),
+            update.label,
             "Proof inconclusive · proof.c · CBMC unavailable on PATH"
+        );
+        assert_eq!(
+            update.record.unwrap().verdict,
+            VerificationVerdict::Inconclusive
         );
     }
 }

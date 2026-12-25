@@ -1,15 +1,18 @@
-//! Local model checking. The operator selects the harness and the input files.
+//! Local model checking with operator-selected inputs or a built-in property.
 //! Never take a command or a verdict from the project or from an agent.
 #![forbid(unsafe_code)]
 
+mod builtin;
+pub use builtin::is_capacity_proof;
 mod cbmc;
+pub mod certificate;
 mod control;
 pub use control::ControlReport;
 mod kani;
 mod process;
 
 use anyhow::{bail, ensure, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -17,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Verified,
@@ -25,7 +28,8 @@ pub enum Verdict {
     Inconclusive,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Check {
     pub property: String,
     /// Explicit CBMC assertion whose reported source file is the pinned harness.
@@ -33,11 +37,12 @@ pub struct Check {
     pub description: String,
     pub location: String,
     pub status: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub witness: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Report {
     pub verdict: Verdict,
     pub checker: String,
@@ -86,12 +91,13 @@ pub fn visible(message: &str, limit: usize) -> String {
         .collect()
 }
 
-/// A reviewable harness pinned before agents start. Only the explicitly
-/// listed implementation files may change between attempts.
+/// A reviewable harness pinned before agents start. Explicit plans allow
+/// implementation changes. Built-in plans pin every input.
 #[derive(Clone, Debug)]
 pub struct Plan {
     files: Vec<Input>,
     pinned: blake3::Hash,
+    builtin: Option<builtin::Builtin>,
     rust: bool,
     unwind: u32,
     timeout: Duration,
@@ -134,6 +140,15 @@ fn read(path: &Path, remaining: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn validate_bounds(unwind: u32, timeout_secs: u64) -> Result<()> {
+    ensure!((1..=1024).contains(&unwind), "unwind must be 1..=1024");
+    ensure!(
+        (1..=600).contains(&timeout_secs),
+        "timeout must be 1..=600 seconds"
+    );
+    Ok(())
+}
+
 impl Plan {
     pub fn new(
         harness: &Path,
@@ -141,11 +156,7 @@ impl Plan {
         unwind: u32,
         timeout_secs: u64,
     ) -> Result<Self> {
-        ensure!((1..=1024).contains(&unwind), "unwind must be 1..=1024");
-        ensure!(
-            (1..=600).contains(&timeout_secs),
-            "timeout must be 1..=600 seconds"
-        );
+        validate_bounds(unwind, timeout_secs)?;
         ensure!(sources.len() <= 128, "too many proof inputs");
         let rust = match harness.extension().and_then(|e| e.to_str()) {
             Some("rs") => true,
@@ -197,6 +208,7 @@ impl Plan {
         Ok(Self {
             files,
             pinned,
+            builtin: None,
             rust,
             unwind,
             timeout: Duration::from_secs(timeout_secs),
@@ -251,6 +263,10 @@ impl Plan {
         self.unwind
     }
 
+    pub fn timeout_secs(&self) -> u64 {
+        self.timeout.as_secs()
+    }
+
     /// Recheck the requested paths and the pinned harness without invoking a checker.
     pub fn input_fingerprint(&self) -> Result<BTreeMap<String, String>> {
         self.snapshot(None)
@@ -278,6 +294,10 @@ impl Plan {
             let hash = blake3::hash(&bytes);
             if name == self.harness() {
                 ensure!(hash == self.pinned, "harness changed after review: {name}");
+            } else if let Some(builtin) = &self.builtin {
+                // Compare the buffer we are about to stage, even if discovery
+                // or the watcher's most recent fingerprint saw approved bytes.
+                ensure!(hash == builtin.source, "built-in source changed: {name}");
             }
             if let Some(dir) = dest {
                 fs::write(dir.join(name), bytes)?;
@@ -322,10 +342,14 @@ impl Plan {
     }
 
     fn run(&self, cancel: &AtomicBool, deadline: Instant, report: &mut Report) -> Result<Verdict> {
-        let dir = tempfile::tempdir()?;
+        let dir = match &self.builtin {
+            Some(builtin) => builtin.scratch()?,
+            None => tempfile::tempdir()?,
+        };
         report.inputs_blake3 = self.snapshot(Some(dir.path()))?;
         let runner = process::Runner {
             dir: dir.path(),
+            builtin: self.builtin.as_ref(),
             deadline,
             cancel,
         };

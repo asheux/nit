@@ -19,7 +19,12 @@ pub(crate) fn build_runner_configs(
         max_parallel_turns: max_turns,
         mcp_backchannel_socket: None,
     };
+    let executable = agents::claude_executable();
     let claude = ClaudeRunnerConfig {
+        search_path: executable
+            .as_deref()
+            .and_then(agents::preferred_path_for_executable),
+        executable,
         max_parallel_turns: max_turns,
         permission_mode: None,
     };
@@ -43,9 +48,6 @@ pub(crate) fn configure_app_state(
     }
     state.mode = Mode::Normal;
     state.show_change_review = review_on_launch;
-    if review_on_launch {
-        state.gate_monitor_sub_view = nit_core::GateMonitorSubView::Skills;
-    }
 
     migrate_legacy_notes(state);
 

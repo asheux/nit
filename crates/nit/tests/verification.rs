@@ -219,3 +219,47 @@ fn weak_unreachable_and_unrelated_assertions_cannot_validate_a_control() {
         "verified",
     );
 }
+
+#[test]
+fn certificate_inspection_is_offline_and_separate_from_the_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("record.json");
+    let report = nit_verify::Report {
+        verdict: nit_verify::Verdict::Inconclusive,
+        checker: "CBMC".into(),
+        harness: "missing.c".into(),
+        unwind: 16,
+        inputs_blake3: Default::default(),
+        checks: Vec::new(),
+        reason: "Missing input".into(),
+    };
+    let (id, bytes) =
+        nit_verify::certificate::encode(&report, None, std::time::Duration::ZERO, 1, 60).unwrap();
+    fs::write(&path, bytes).unwrap();
+    let inspect = || {
+        let mut cmd = nit();
+        cmd.env("PATH", dir.path())
+            .args(["verify", "--json", "--inspect-certificate"])
+            .arg(&path);
+        cmd
+    };
+    let out = inspect().output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(info["id_blake3"], id);
+    assert_eq!(info["integrity"], "match");
+    assert_eq!(info["authenticated"], false);
+    assert_eq!(info["inputs_checked"], false);
+    assert!(info.get("verdict").is_none());
+    for extra in [&["reserve.c"][..], &["--timeout", "2"]] {
+        assert_eq!(
+            inspect().args(extra).output().unwrap().status.code(),
+            Some(2)
+        );
+    }
+    fs::write(&path, b"{}").unwrap();
+    let out = inspect().output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(info["integrity"], "error");
+}

@@ -1,5 +1,4 @@
-//! Gate Monitor pane with source review signals, live
-//! workspace scans, and agent playbooks.
+//! Verification pane. `:skills` and `:quality` open playbooks and source review.
 
 use nit_core::genome_report::GenomeReport;
 use nit_core::{Action, AppState, GateMonitorSubView, PaneId, UiSelectionPane};
@@ -16,13 +15,8 @@ use crate::widgets::text_utils::truncate_with_ellipsis;
 use crate::workspace_scan::{WorkspaceScanItemState, WorkspaceScanRuntime};
 
 pub(crate) mod skills;
+pub(crate) mod verification;
 
-const FOOTER_TABS: &[(GateMonitorSubView, &str)] = &[
-    (GateMonitorSubView::Stats, " STATS "),
-    (GateMonitorSubView::FileScores, " FILES "),
-    (GateMonitorSubView::Live, " LIVE "),
-    (GateMonitorSubView::Skills, " SKILLS "),
-];
 // EVAL button uses an explicit verb-noun label so the operator knows the
 // click triggers a full-project genome evaluation (not a tab switch).
 // Counts ("stale/total") trail the verb so the operator can see at a
@@ -35,39 +29,51 @@ const LOADING_PERIOD_MS: f64 = 1600.0;
 
 // Both the bottom-border title and mouse routing consume these exact cells.
 fn footer_controls(state: &AppState, width: u16) -> Vec<(Action, std::borrow::Cow<'static, str>)> {
-    let space = width.saturating_sub(2);
-    let padded: u16 = FOOTER_TABS
+    use GateMonitorSubView::{FileScores, Live, Skills, Stats, Verification};
+
+    let mut controls = Vec::new();
+    if state.gate_monitor_sub_view == Verification {
+        return controls;
+    }
+
+    let mut remaining = width.saturating_sub(2);
+    let skills = state.gate_monitor_sub_view == Skills;
+    // Reserve space for the source review tabs before expanding the back label.
+    let tabs = [
+        (Stats, " STATS "),
+        (FileScores, " FILES "),
+        (Live, " LIVE "),
+    ];
+    let tab_width = tabs
         .iter()
         .map(|(_, label)| display_width(label))
-        .sum();
-    let compact: u16 = FOOTER_TABS
-        .iter()
-        .map(|(_, label)| display_width(label.trim_end()))
-        .sum();
-    let mut controls = Vec::new();
-    let mut remaining = space;
-    for &(tab, padded_label) in FOOTER_TABS {
-        let label = if space >= padded + 4 {
-            padded_label
-        } else if space >= compact + 4 {
-            padded_label.trim_start()
-        } else if tab == state.gate_monitor_sub_view {
-            padded_label.trim()
-        } else {
-            continue;
-        };
-        let cells = display_width(label);
-        if cells <= remaining {
+        .sum::<u16>();
+    let reserve = if skills { 0 } else { tab_width + 4 };
+    let back = [" ‹ VERIFICATION ", " ‹ Back "]
+        .into_iter()
+        .find(|s| display_width(s) + reserve <= remaining)
+        .unwrap_or("‹");
+    if remaining >= display_width(back) {
+        controls.push((Action::GateMonitorSetSubView(Verification), back.into()));
+        remaining -= display_width(back);
+    }
+    if skills {
+        return controls;
+    }
+    let tabs = if remaining >= tab_width {
+        tabs
+    } else if remaining >= 9 {
+        [(Stats, " S "), (FileScores, " F "), (Live, " L ")]
+    } else {
+        [(Stats, "S"), (FileScores, "F"), (Live, "L")]
+    };
+    for (tab, label) in tabs {
+        if display_width(label) <= remaining {
             controls.push((Action::GateMonitorSetSubView(tab), label.into()));
-            remaining -= cells;
+            remaining -= display_width(label);
         }
     }
-    // Keep every tab reachable when the footer only fits one tab name.
-    if space < compact + 4 && remaining > 4 {
-        let label = if remaining >= 12 { " Next › " } else { "›" };
-        remaining -= display_width(label);
-        controls.push((Action::GateMonitorToggleSubView, label.into()));
-    }
+
     let full = eval_button_label(state);
     let compact = if state.agents.workspace_scan_progress.is_some() {
         " ⟳ EVAL "
@@ -160,13 +166,30 @@ pub fn render(
         theme.title
     };
 
+    let title_style = Style::default()
+        .fg(title_color)
+        .add_modifier(Modifier::BOLD);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .style(Style::default().bg(theme.background));
+    let inner = block.inner(area);
+    let sub_view = state.gate_monitor_sub_view;
+    if sub_view == GateMonitorSubView::Verification {
+        frame.render_widget(
+            block.title(Span::styled(" VERIFICATION ", title_style)),
+            area,
+        );
+        return verification::render(frame, inner, state, theme);
+    }
+
     let genome_report = state
         .editor_buffer()
         .path()
         .and_then(|p| state.genome_reports.get(p));
 
     let title_prefix = match genome_report {
-        _ if state.gate_monitor_sub_view == GateMonitorSubView::Skills => " NITSKILLS ".to_owned(),
+        _ if sub_view == GateMonitorSubView::Skills => " NITSKILLS ".to_owned(),
         Some(report) if report.has_measurements() => format!(
             " STRUCTURAL REVIEW [{}x{}] ",
             report.grid_size, report.grid_size,
@@ -174,15 +197,11 @@ pub fn render(
         _ => " STRUCTURAL REVIEW ".to_string(),
     };
 
-    let title_style = Style::default()
-        .fg(title_color)
-        .add_modifier(Modifier::BOLD);
     let btn_active = Style::default()
         .fg(theme.background)
         .bg(title_color)
         .add_modifier(Modifier::BOLD);
     let btn_inactive = theme.status_idle_style();
-    let sub_view = state.gate_monitor_sub_view;
     let scanning = state.agents.workspace_scan_progress.is_some();
     let clean = !scanning && state.agents.workspace_scan_clean;
     // EVAL button is intentionally distinct from the STATS / FILESCORES /
@@ -212,42 +231,31 @@ pub fn render(
         .map(|(action, label)| {
             let style = match action {
                 Action::GateMonitorSetSubView(tab) if tab == sub_view => btn_active,
-                Action::GateMonitorSetSubView(_) | Action::GateMonitorToggleSubView => btn_inactive,
+                Action::GateMonitorSetSubView(_) => btn_inactive,
                 _ => eval_style,
             };
             Span::styled(label, style)
         })
         .collect();
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .style(Style::default().bg(theme.background))
+    let block = block
         .title(Span::styled(title_prefix, title_style))
         .title_bottom(Line::from(buttons));
-    let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if sub_view == GateMonitorSubView::Stats && genome_report.is_none() && state.genome_computing {
-        draw_loading_bar(frame, inner, theme);
+    if sub_view == GateMonitorSubView::Skills {
+        return skills::render(frame, inner, state, theme);
+    }
+    if sub_view == GateMonitorSubView::Stats && genome_report.is_none() {
+        if state.genome_computing {
+            draw_loading_bar(frame, inner, theme);
+        } else {
+            draw_no_file_placeholder(frame, inner, theme);
+        }
         return;
     }
 
-    if genome_report.is_none() && state.gate_monitor_sub_view == GateMonitorSubView::Stats {
-        draw_no_file_placeholder(frame, inner, theme);
-        return;
-    }
-
-    let lines = match state.gate_monitor_sub_view {
-        GateMonitorSubView::Skills => return skills::render(frame, inner, state, theme),
-        GateMonitorSubView::Stats => build_lines_genome(genome_report, theme, inner.width as usize),
-        GateMonitorSubView::FileScores => {
-            build_lines_filescores(state, theme, inner.width as usize)
-        }
-        GateMonitorSubView::Live => {
-            build_lines_live(state, workspace_scan, theme, inner.width as usize)
-        }
-    };
+    let lines = build_lines(state, Some(workspace_scan), theme, inner.width as usize);
     let lines = apply_ui_selection(
         lines,
         state.ui_selection.as_ref(),
@@ -283,6 +291,8 @@ pub fn build_lines(
     width: usize,
 ) -> Vec<Line<'static>> {
     match state.gate_monitor_sub_view {
+        // Verification manages its own interactive rows and hit-testing.
+        GateMonitorSubView::Verification => Vec::new(),
         GateMonitorSubView::Skills => skills::lines(state, theme, width),
         GateMonitorSubView::Stats => {
             let report = state

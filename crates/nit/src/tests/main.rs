@@ -381,10 +381,7 @@ fn station_launch_shows_chat_for_directories_and_editor_for_files() {
     let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let file = directory.join("Cargo.toml");
     for (target, tree_open) in [(Some(&file), false), (Some(&directory), true), (None, true)] {
-        for (review, tab) in [
-            (true, GateMonitorSubView::Skills),
-            (false, GateMonitorSubView::Stats),
-        ] {
+        for review in [true, false] {
             let mut state = AppState::new(
                 directory.clone(),
                 Buffer::empty("editor", None),
@@ -396,7 +393,10 @@ fn station_launch_shows_chat_for_directories_and_editor_for_files() {
                 target.map(PathBuf::as_path),
                 review,
             );
-            assert_eq!(state.gate_monitor_sub_view, tab);
+            assert_eq!(
+                state.gate_monitor_sub_view,
+                GateMonitorSubView::Verification
+            );
             assert_eq!(state.show_change_review, review);
             let expects_chat = review && tree_open;
             assert_eq!(

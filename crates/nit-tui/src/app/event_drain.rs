@@ -8,6 +8,7 @@
 //! has dropped dominated heartbeats from the per-tick batch. The
 //! pipeline ordering is load-bearing — see inline comments. The
 //! `genome_worker` argument is `None` for multipane.
+use nit_core::verification::{MAX_TURN_PATHS, MAX_VERIFICATION_TURNS};
 use nit_core::{AgentBusEvent, AgentChannel, AppState};
 
 use super::dispatch::{
@@ -118,10 +119,17 @@ fn drain_event_inner(
 ) -> EventDrainOutcome {
     swarm.chat_steers.event(state, &event);
     record_agent_bus_vitals(vitals, &event);
-    let finished = matches!(
-        event,
-        AgentBusEvent::TurnCompleted { .. } | AgentBusEvent::TurnFailed { .. }
-    );
+    let terminal_agent = match &event {
+        AgentBusEvent::TurnCompleted { agent_id, .. }
+        | AgentBusEvent::TurnFailed { agent_id, .. } => Some(agent_id.as_str()),
+        _ => None,
+    };
+    let finished = terminal_agent.is_some();
+    // Applying a terminal removes the active turn. Ignore duplicate or
+    // unstarted terminals so they cannot replay a previous batch.
+    let verify_agent = terminal_agent.filter(|agent| {
+        state.verification.enabled && state.agents.active_turns.contains_key(*agent)
+    });
     let pinned_popup_ref = snapshot_pinned_popup_ref(state, swarm);
     let pending = pending_clear(&event);
 
@@ -146,6 +154,14 @@ fn drain_event_inner(
         }
         _ => false,
     };
+
+    // Take a copy before a follow-up or clone cleanup can reuse the lane.
+    if let Some(agent) = verify_agent.filter(|_| !cancelled) {
+        capture_verification_turn(state, agent);
+    }
+    if let Some(agent) = terminal_agent {
+        state.verification.turn_hints.remove(agent);
+    }
 
     if let Some((agent_id, mission_id)) = pending {
         do_clear(state, agent_id.as_str(), mission_id.as_deref());
@@ -180,6 +196,67 @@ fn drain_event_inner(
 
     re_resolve_pinned_popup_ref(state, swarm, pinned_popup_ref.as_ref());
     EventDrainOutcome { redraw: true }
+}
+
+fn capture_verification_turn(state: &mut AppState, agent: &str) {
+    // The bus also recognizes transport cancellations on TurnFailed.
+    if state.agents.messages.last().is_some_and(|message| {
+        message.agent_id.as_deref() == Some(agent)
+            && message
+                .turn
+                .is_some_and(|t| t.outcome == nit_core::state::TurnOutcome::Aborted)
+    }) {
+        return;
+    }
+    let writes = state.genome_turn_modified.get(agent).into_iter().flatten();
+    let hints = state.verification.turn_hints.get(agent);
+    let root = &state.workspace_root;
+    let mut paths = std::collections::BTreeSet::new();
+    let mut truncated = hints.is_some_and(|turn| turn.truncated);
+    for path in writes.chain(hints.into_iter().flat_map(|turn| &turn.paths)) {
+        let absolute = root.join(path);
+        let Ok(relative) = absolute.strip_prefix(root) else {
+            continue;
+        };
+        // Lexical checks only. The source worker validates physical paths
+        // and reads the saved bytes away from the UI thread.
+        if !crate::workspace_scan::is_code_file(relative)
+            || relative.parent().is_none_or(|parent| {
+                parent.iter().any(|part| {
+                    crate::file_watcher::is_excluded_directory(
+                        &part.to_string_lossy(),
+                        &state.gitignored_dirs,
+                    )
+                })
+            })
+        {
+            continue;
+        }
+        paths.insert(absolute);
+        if paths.len() > MAX_TURN_PATHS {
+            paths.pop_last();
+            truncated = true;
+            break;
+        }
+    }
+    if paths.is_empty() {
+        return;
+    }
+    let agent = crate::swarm::compact_agent_display_id(agent)
+        .chars()
+        .take(40)
+        .map(|c| if c.is_ascii_graphic() { c } else { '_' })
+        .collect();
+    let pending = &mut state.verification.pending_turns;
+    if pending.len() >= MAX_VERIFICATION_TURNS {
+        pending.pop_front();
+        truncated = true;
+    }
+    pending.push_back(nit_core::verification::VerificationTurn {
+        agent,
+        paths: paths.into_iter().collect(),
+        truncated,
+    });
 }
 
 fn snapshot_pinned_popup_ref(
@@ -441,3 +518,6 @@ fn maybe_dispatch_compile_check_on_event(
     }
     super::compile_gate::maybe_dispatch_compile_check(state, gate, agent_id, mission_id);
 }
+
+#[cfg(test)]
+mod tests;

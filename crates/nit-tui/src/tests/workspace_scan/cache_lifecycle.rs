@@ -112,106 +112,122 @@ fn fresh_runtime_starts_empty_after_prior_activity() {
 }
 
 #[test]
-fn gate_monitor_tab_clicks_set_target_sub_view_directly() {
-    // Regression: STATS / FILESCORES / LIVE tabs once shared a single cycle
-    // action, so clicking a non-adjacent tab from the current view stepped
-    // through the cycle rather than jumping to the target. Each button now
-    // returns the correct direct-set action, and applying it from any
-    // starting state lands on the requested tab.
-    use crate::widgets::gate_monitor_view::footer_hit;
-    use nit_core::{Action, GateMonitorSubView};
-
-    let root = temp_workspace();
-    let mut state = make_state(root.clone());
-    for width in [40, 60, 100] {
-        for (col, tab) in [
-            (3, GateMonitorSubView::Stats),
-            (10, GateMonitorSubView::FileScores),
-            (17, GateMonitorSubView::Live),
-            (24, GateMonitorSubView::Skills),
-        ] {
-            assert_eq!(
-                footer_hit(col, width, &state),
-                Some(Action::GateMonitorSetSubView(tab))
-            );
-        }
-        assert_eq!(
-            footer_hit(31, width, &state),
-            Some(Action::WorkspaceScanStart)
-        );
-        assert_eq!(footer_hit(width - 1, width, &state), None);
-    }
-
-    state.gate_monitor_sub_view = GateMonitorSubView::Stats;
-    nit_core::apply_action(
-        &mut state,
-        Action::GateMonitorSetSubView(GateMonitorSubView::Live),
-    );
-    assert_eq!(state.gate_monitor_sub_view, GateMonitorSubView::Live);
-
-    state.gate_monitor_sub_view = GateMonitorSubView::Live;
-    nit_core::apply_action(
-        &mut state,
-        Action::GateMonitorSetSubView(GateMonitorSubView::Stats),
-    );
-    assert_eq!(state.gate_monitor_sub_view, GateMonitorSubView::Stats);
-
-    state.gate_monitor_sub_view = GateMonitorSubView::Live;
-    nit_core::apply_action(
-        &mut state,
-        Action::GateMonitorSetSubView(GateMonitorSubView::FileScores),
-    );
-    assert_eq!(state.gate_monitor_sub_view, GateMonitorSubView::FileScores);
-    cleanup(&root);
-}
-
-#[test]
-fn genome_footer_only_draws_complete_clickable_controls_at_compact_widths() {
+fn verification_has_no_monitor_footer_or_source_scan_hit_targets() {
     use crate::{theme::Theme, widgets::gate_monitor_view};
-    use nit_core::{Action, GateMonitorSubView};
+    use nit_core::GateMonitorSubView;
     use ratatui::{backend::TestBackend, Terminal};
 
     let root = temp_workspace();
     let mut state = make_state(root.clone());
-    state.gate_monitor_sub_view = GateMonitorSubView::Skills;
+    assert_eq!(
+        state.gate_monitor_sub_view,
+        GateMonitorSubView::Verification
+    );
     let scan = WorkspaceScanRuntime::new();
-    for width in [12, 24, 30, 31, 32, 33, 34, 35, 40, 80] {
+    for width in [12, 24, 40, 80] {
         let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
         terminal
             .draw(|f| gate_monitor_view::render(f, f.size(), &mut state, &scan, &Theme::default()))
             .unwrap();
         let buf = terminal.backend().buffer();
-        let text_for = |action: Action| -> String {
+        let row = |y| {
             (0..width)
-                .filter(|&x| {
-                    gate_monitor_view::footer_hit(x, width, &state).as_ref() == Some(&action)
-                })
-                .map(|x| buf.get(x, 11).symbol())
-                .collect()
+                .map(|x| buf.get(x, y).symbol())
+                .collect::<String>()
         };
-        for (tab, title) in [
-            (GateMonitorSubView::Stats, "STATS"),
-            (GateMonitorSubView::FileScores, "FILES"),
-            (GateMonitorSubView::Live, "LIVE"),
-            (GateMonitorSubView::Skills, "SKILLS"),
-        ] {
-            let actual = text_for(Action::GateMonitorSetSubView(tab));
-            if !actual.is_empty() || tab == GateMonitorSubView::Skills || width >= 30 {
-                assert_eq!(actual.trim(), title, "width {width}");
+        if width >= 24 {
+            assert!(row(0).contains(" VERIFICATION "));
+        }
+        assert!(row(11).chars().all(|c| !c.is_alphanumeric()));
+        for x in 0..width {
+            assert_eq!(gate_monitor_view::footer_hit(x, width, &state), None);
+        }
+    }
+    cleanup(&root);
+}
+
+#[test]
+fn secondary_views_return_to_verification_and_review_tabs_jump_directly() {
+    use crate::widgets::gate_monitor_view::footer_hit;
+    use nit_core::{apply_action, Action, GateMonitorSubView::*};
+
+    let root = temp_workspace();
+    let mut state = make_state(root.clone());
+    for width in [12, 24, 40, 80] {
+        for view in [Stats, FileScores, Live, Skills] {
+            state.gate_monitor_sub_view = view;
+            let back = footer_hit(1, width, &state).unwrap();
+            assert_eq!(back, Action::GateMonitorSetSubView(Verification));
+            apply_action(&mut state, back);
+            assert_eq!(state.gate_monitor_sub_view, Verification);
+        }
+
+        state.gate_monitor_sub_view = Stats;
+        for target in [Live, Stats, FileScores] {
+            let action = (0..width)
+                .filter_map(|x| footer_hit(x, width, &state))
+                .find(|action| *action == Action::GateMonitorSetSubView(target))
+                .unwrap();
+            apply_action(&mut state, action);
+            assert_eq!(state.gate_monitor_sub_view, target);
+        }
+        assert!(!state.agents.workspace_scan_requested);
+    }
+    cleanup(&root);
+}
+
+#[test]
+fn secondary_footers_draw_complete_clickable_controls_at_compact_widths() {
+    use crate::{theme::Theme, widgets::gate_monitor_view};
+    use nit_core::{Action, GateMonitorSubView::*};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let root = temp_workspace();
+    let mut state = make_state(root.clone());
+    let scan = WorkspaceScanRuntime::new();
+    for view in [Skills, FileScores] {
+        state.gate_monitor_sub_view = view;
+        for width in [12, 24, 30, 31, 32, 33, 34, 35, 40, 80] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+            terminal
+                .draw(|f| {
+                    gate_monitor_view::render(f, f.size(), &mut state, &scan, &Theme::default())
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let text_for = |action: Action| -> String {
+                (0..width)
+                    .filter(|&x| {
+                        gate_monitor_view::footer_hit(x, width, &state).as_ref() == Some(&action)
+                    })
+                    .map(|x| buf.get(x, 11).symbol())
+                    .collect()
+            };
+            let back = text_for(Action::GateMonitorSetSubView(Verification));
+            assert!(matches!(back.trim(), "‹" | "‹ Back" | "‹ VERIFICATION"));
+            for (tab, title) in [(Stats, "STATS"), (FileScores, "FILES"), (Live, "LIVE")] {
+                let actual = text_for(Action::GateMonitorSetSubView(tab));
+                let expected = match (view, width) {
+                    (Skills, _) => "",
+                    (_, 12) => &title[..1],
+                    _ => title,
+                };
+                assert_eq!(actual.trim(), expected, "width {width}");
             }
+            let eval = text_for(Action::WorkspaceScanStart);
+            if view == Skills || width <= 24 {
+                assert!(eval.is_empty());
+            } else {
+                assert!(
+                    matches!(eval.trim(), "EVAL" | "▶ EVAL" | "▶ EVALUATE GENOME"),
+                    "width {width}: {eval:?}"
+                );
+            }
+            assert_eq!(
+                gate_monitor_view::footer_hit(width - 1, width, &state),
+                None
+            );
         }
-        if width == 24 {
-            assert_eq!(text_for(Action::GateMonitorToggleSubView).trim(), "Next ›");
-        }
-        let eval = text_for(Action::WorkspaceScanStart);
-        assert!(
-            matches!(eval.trim(), "EVAL" | "▶ EVAL" | "▶ EVALUATE GENOME"),
-            "width {width}: {eval:?}"
-        );
-        assert_eq!(
-            gate_monitor_view::footer_hit(width - 1, width, &state),
-            None
-        );
     }
     cleanup(&root);
 }

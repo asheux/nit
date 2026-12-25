@@ -1,0 +1,196 @@
+//! Bounded session summaries. Raw evidence is exported only on a user action.
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use nit_core::{AppState, PropertyEvidence, VerificationRecord, VerificationVerdict};
+use nit_verify::{Report, Verdict};
+
+pub(crate) fn record(
+    state: &mut AppState,
+    report: &Report,
+    mission: Option<&str>,
+    elapsed: Duration,
+    timeout_secs: u64,
+) {
+    state
+        .verification
+        .push(summarize(report, mission, elapsed, timeout_secs));
+}
+
+fn clean(text: &str, limit: usize) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars
+        .by_ref()
+        .take(limit)
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+pub(crate) fn summarize(
+    report: &Report,
+    mission: Option<&str>,
+    elapsed: Duration,
+    timeout_secs: u64,
+) -> VerificationRecord {
+    let completed_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let (digest, certificate) = match nit_verify::certificate::encode(
+        report,
+        mission,
+        elapsed,
+        completed_unix_ms,
+        timeout_secs,
+    ) {
+        Ok((id, bytes)) => (Some(id), Some(bytes.into())),
+        Err(_) => (None, None),
+    };
+    // Put failing obligations first, then the harness contract, then the
+    // remaining checks. Preserve original checker order inside each group.
+    let priority = |c: &nit_verify::Check| {
+        if !matches!(c.status.as_str(), "SUCCESS" | "SATISFIED") {
+            0
+        } else if c.harness_assertion {
+            1
+        } else {
+            2
+        }
+    };
+    let guard = report.checker == nit_verify::certificate::GUARD_CHECKER;
+    let properties = (0..=2)
+        .flat_map(|rank| report.checks.iter().filter(move |c| priority(c) == rank))
+        .take(if guard { 512 } else { 64 })
+        .map(|c| PropertyEvidence {
+            property: clean(&c.property, 120),
+            description: clean(&c.description, 280),
+            location: clean(&c.location, if guard { 288 } else { 180 }),
+            status: clean(&c.status, 32),
+            witness: c
+                .witness
+                .iter()
+                .take(16)
+                .map(|s| clean(s, if guard { 960 } else { 128 }))
+                .collect(),
+            harness_assertion: c.harness_assertion,
+        })
+        .collect();
+    VerificationRecord {
+        id: 0,
+        mission: mission.map(|s| clean(s, 100)),
+        digest,
+        certificate,
+        completed_unix_ms,
+        verdict: match report.verdict {
+            Verdict::Verified => VerificationVerdict::Verified,
+            Verdict::Counterexample => VerificationVerdict::Counterexample,
+            Verdict::Inconclusive => VerificationVerdict::Inconclusive,
+        },
+        checker: clean(&report.checker, 128),
+        harness: clean(&report.harness, 256),
+        unwind: report.unwind,
+        timeout_secs,
+        elapsed_ms: elapsed.as_millis() as u64,
+        inputs: report
+            .inputs_blake3
+            .iter()
+            .map(|(name, hash)| (clean(name, 256), clean(hash, 64)))
+            .collect(),
+        reason: clean(&report.reason, 800),
+        total_properties: report.checks.len(),
+        properties,
+    }
+}
+
+/// Use a private, non-overwriting file outside the checkout. Never trust a
+/// project-owned path to choose where a witness is stored.
+pub(crate) fn export(record: &VerificationRecord, root: &Path) -> io::Result<PathBuf> {
+    let base = nit_utils::paths::state_dir()
+        .or_else(nit_utils::paths::data_dir)
+        .ok_or_else(|| io::Error::other("No local state directory"))?;
+    export_into(record, root, &base)
+}
+
+fn export_into(record: &VerificationRecord, root: &Path, base: &Path) -> io::Result<PathBuf> {
+    let (Some(bytes), Some(digest)) = (&record.certificate, &record.digest) else {
+        return Err(io::Error::other("Full certificate unavailable"));
+    };
+    let root = root.canonicalize()?;
+    let dir = base.join("certificates");
+    if !dir.is_absolute()
+        || dir.starts_with(&root)
+        || dir
+            .ancestors()
+            .any(|a| a.canonicalize().is_ok_and(|p| p.starts_with(&root)))
+    {
+        return Err(io::Error::other("Choose a workspace outside Nit state"));
+    }
+    std::fs::create_dir_all(&dir)?;
+    let dir = dir.canonicalize()?;
+    if dir.starts_with(&root) {
+        return Err(io::Error::other("Refusing export into workspace"));
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!(
+            "nit-{}-",
+            digest.chars().take(12).collect::<String>()
+        ))
+        .suffix(".json")
+        .tempfile_in(dir)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    Ok(file.keep().map_err(|e| e.error)?.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exported_records_are_private_and_cannot_overwrite_an_earlier_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let report = Report {
+            checker: "CBMC".into(),
+            verdict: Verdict::Inconclusive,
+            harness: "limits.c".into(),
+            unwind: 16,
+            inputs_blake3: Default::default(),
+            checks: vec![],
+            reason: "No checker".into(),
+        };
+        let r = summarize(&report, None, Duration::from_millis(13), 60);
+        let base = dir.path().join("state");
+        let first = export_into(&r, &root, &base).unwrap();
+        let second = export_into(&r, &root, &base).unwrap();
+        assert_ne!(first, second);
+        let bytes = std::fs::read(&first).unwrap();
+        assert_eq!(bytes.as_slice(), r.certificate.as_deref().unwrap());
+        assert_eq!(
+            nit_verify::certificate::inspect(&bytes).unwrap(),
+            r.digest.as_deref().unwrap()
+        );
+        assert!(export_into(&r, &root, &root).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            assert_eq!(first.metadata().unwrap().permissions().mode() & 0o077, 0);
+            let external = dir.path().join("link");
+            symlink(&root, &external).unwrap();
+            assert!(export_into(&r, &root, &external).is_err());
+            assert!(!root.join("certificates").exists());
+        }
+    }
+}

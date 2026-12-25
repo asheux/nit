@@ -97,6 +97,12 @@ pub enum AgentBusEvent {
         mission_id: Option<String>,
         path: std::path::PathBuf,
     },
+    /// Local exec reports a single batch before its terminal event. These
+    /// paths never participate in claims, retries or compile gates.
+    #[serde(skip)]
+    VerificationHints {
+        turn: crate::verification::VerificationTurn,
+    },
     TokenCount {
         agent_id: String,
         mission_id: Option<String>,
@@ -246,6 +252,7 @@ impl AgentBusEvent {
                 mission_id,
                 resume_thread_id: _,
             } => {
+                state.verification.turn_hints.remove(agent_id);
                 turn_lifecycle::handle_turn_started(state, agent_id, mission_id);
             }
             AgentBusEvent::TurnHeartbeat {
@@ -267,6 +274,17 @@ impl AgentBusEvent {
                 path,
             } => {
                 file_ops::handle_file_write(state, agent_id, mission_id, path);
+            }
+            AgentBusEvent::VerificationHints { turn } => {
+                use crate::verification::{MAX_TURN_PATHS, MAX_VERIFICATION_TURNS};
+                let panel = &mut state.verification;
+                if panel.enabled
+                    && state.agents.active_turns.contains_key(&turn.agent)
+                    && panel.turn_hints.len() < MAX_VERIFICATION_TURNS
+                    && turn.paths.len() <= MAX_TURN_PATHS
+                {
+                    panel.turn_hints.insert(turn.agent.clone(), turn.clone());
+                }
             }
             AgentBusEvent::TurnLog { agent_id, message } => {
                 turn_lifecycle::handle_turn_log(state, agent_id, message);
@@ -467,8 +485,23 @@ fn apply_backend_models_loaded(
         if let Some(&index) = roster.agents_index.get(selected) {
             roster.roster_selected = index;
         } else {
-            roster.roster_selected = 0;
-            roster.selected_agent = roster.agents.first().map(|lane| lane.id.clone());
+            // A replaced placeholder should stay on its backend, even when
+            // Local is first or a retained clone precedes the new models.
+            let replacement = if selected.eq_ignore_ascii_case(display_name)
+                || previous_models.contains(selected)
+            {
+                models
+                    .iter()
+                    .filter_map(|id| roster.agents_index.get(id).copied())
+                    .find(|&index| roster.agents[index].kind == kind)
+            } else {
+                None
+            };
+            roster.roster_selected = replacement.unwrap_or(0);
+            roster.selected_agent = roster
+                .agents
+                .get(roster.roster_selected)
+                .map(|lane| lane.id.clone());
         }
     }
 }

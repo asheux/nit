@@ -557,6 +557,44 @@ fn roster_header_marks_detected_backends_active() {
 }
 
 #[test]
+fn claude_discovery_failure_labels_the_group_without_adding_rows() {
+    let mut state = AppState::new(
+        std::env::temp_dir(),
+        Buffer::empty("x", None),
+        Buffer::empty("n", None),
+    );
+    state.agents.dock_tab = AgentOpsTab::Roster;
+    state.agents.claude_cli_available = true;
+    state
+        .agents
+        .agents
+        .push(idle_lane("claude", "Claude", AgentLaneKind::Claude));
+    let group = roster_body_offset(&state);
+    for (width, note) in [(24, "Claude · default"), (36, "Claude · CLI default only")] {
+        state.agents.claude_models_error = None;
+        let before = current_lines_for_width(&state, width);
+        assert!(!before[group].contains("default"));
+        state.agents.claude_models_error = Some("private diagnostics".into());
+        let rows = current_lines_for_width(&state, width);
+        assert_eq!(rows.len(), before.len());
+        assert_eq!(rows[2], before[2]);
+        assert!(!rows.iter().any(|row| row.contains("private")));
+        let styled = roster_styled_line(&state, group, &rows[group], width, &Theme::default());
+        assert!(styled.to_string().contains(note), "{styled}");
+        assert!(styled.width() <= width);
+        state
+            .agents
+            .roster_expanded_backend_kinds
+            .insert(AgentLaneKind::Claude);
+    }
+    state.agents.claude_models_loading = true;
+    assert!(current_lines_for_width(&state, 72)[group].contains("loading models"));
+    state.agents.claude_models_loading = false;
+    state.agents.claude_models.push("claude-sonnet-5".into());
+    assert!(!current_lines_for_width(&state, 72)[group].contains("default"));
+}
+
+#[test]
 fn roster_backend_group_rows_render_plain_backend_labels() {
     let mut state = AppState::new(
         std::env::temp_dir(),

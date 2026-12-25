@@ -1,79 +1,860 @@
-//! One bounded, read-only syntax sample when the workspace has no proof.
-//! No checker or project program is started by this fallback.
-use nit_core::genome_report::{analyze_function_scores, delta::is_generated};
-use nit_core::AppState;
+//! Scan saved source without running project code. Only the guards and
+//! input bytes recorded in the certificate are part of the branch model.
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use nit_core::genome_report::delta::is_generated;
+use nit_core::guard_check::{self, GuardCheck};
+use nit_core::verification::{ScanScope, VerificationTurn, WorkspaceCoverage};
+use nit_core::{AppState, VerificationRecord};
+use nit_verify::{certificate::GUARD_CHECKER, Check, Report, Verdict};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-const MAX_FILES: usize = 32;
+const MAX_FILES: usize = 4096;
 const MAX_FILE: u64 = 512 * 1024;
-const MAX_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_GUARDS: usize = 512;
+const MAX_ISSUES: usize = 32;
+const AUDIT: Duration = Duration::from_secs(5);
+const AUDIT_GROUPS: usize = 12;
 
-pub(super) fn start(state: &AppState) -> Receiver<String> {
-    let root = state.workspace_root.clone();
-    let ignored = state.gitignored_dirs.clone();
-    let selected = state.editor_buffer().path().cloned();
-    let (tx, rx) = mpsc::channel();
-    let failure = tx.clone();
-    if std::thread::Builder::new()
-        .name("nit-startup-source".into())
-        .spawn(move || {
-            let paths = selected.iter().cloned().chain(
-                crate::file_watcher::startup_files(&root, ignored)
-                    .filter(|p| Some(p) != selected.as_ref()),
-            );
-            let _ = tx.send(check(&root, paths));
-        })
-        .is_err()
-    {
-        let _ = failure.send("Syntax check unavailable · no proof configured".into());
-    }
-    rx
+struct Sample {
+    coverage: WorkspaceCoverage,
+    label: String,
+    record: Option<VerificationRecord>,
 }
 
-fn check(root: &Path, paths: impl Iterator<Item = PathBuf>) -> String {
-    let mut remaining = MAX_BYTES;
-    let mut parsed = 0;
-    let mut errors = 0;
-    let mut skipped = 0;
-    for path in paths.take(MAX_FILES) {
-        let Some(text) = read_source(root, &path, &mut remaining) else {
-            skipped += 1;
-            continue;
+enum Update {
+    Progress(WorkspaceCoverage),
+    Done(Box<Sample>),
+    Invalidated,
+}
+
+struct Request {
+    root: PathBuf,
+    ignored: Vec<String>,
+    turn: Option<Arc<VerificationTurn>>,
+    updates: Sender<Update>,
+    quit: Receiver<()>,
+    changes: Receiver<PathBuf>,
+}
+
+impl Request {
+    fn scan(self, cache: &mut Cache) {
+        let Self {
+            root,
+            ignored,
+            turn,
+            updates,
+            quit,
+            changes,
+        } = self;
+        if quit.try_recv() != Err(TryRecvError::Empty) {
+            return;
+        }
+        let mut next = Instant::now();
+        let progress = |coverage: &WorkspaceCoverage| {
+            if quit.try_recv() != Err(TryRecvError::Empty) {
+                return false;
+            }
+            if coverage.visited > 0 && Instant::now() >= next {
+                next = Instant::now() + Duration::from_millis(80);
+                return updates.send(Update::Progress(coverage.clone())).is_ok();
+            }
+            true
         };
-        match analyze_function_scores(&text, &path) {
-            Ok(_) => parsed += 1,
-            Err("syntax error") => errors += 1,
-            Err(_) => skipped += 1,
+        // No open buffer, Git diff, workspace iterator or unrelated files
+        // enter a runner's batch. Only an operator can request the walk.
+        let result = if let Some(turn) = turn {
+            let coverage = WorkspaceCoverage {
+                scope: ScanScope::Agent(turn.agent.clone()),
+                truncated: turn.truncated,
+                ..Default::default()
+            };
+            check_scope(&root, turn.paths.iter().cloned(), cache, coverage, progress)
+        } else {
+            check(
+                &root,
+                crate::file_watcher::startup_files(&root, ignored),
+                cache,
+                progress,
+            )
+        };
+        let Some(result) = result else { return };
+        if !unchanged(&root, cache, None) {
+            let _ = updates.send(Update::Invalidated);
+            return;
+        }
+        if updates.send(Update::Done(Box::new(result))).is_err() {
+            return;
+        }
+        // A save can retire a result, never start a scan. Delayed mtime
+        // notifications for the bytes just checked are common after a turn.
+        let mut group = 0;
+        let audit = crossbeam_channel::tick(AUDIT);
+        loop {
+            let current = crossbeam_channel::select! {
+                recv(quit) -> _ => return,
+                recv(changes) -> event => {
+                    let Ok(path) = event else { return };
+                    let mut left = MAX_FILE;
+                    cache.get(&path).is_some_and(|old| matches_input(&root, &path, old, &mut left))
+                }
+                recv(audit) -> _ => {
+                    let current = unchanged(&root, cache, Some(group));
+                    group = (group + 1) % AUDIT_GROUPS;
+                    current
+                }
+            };
+            if !current {
+                let _ = updates.send(Update::Invalidated);
+                return;
+            }
         }
     }
-    format!("Syntax sample · {parsed} parsed · {errors} errors · {skipped} skipped · no proof configured")
 }
 
-fn read_source(root: &Path, path: &Path, remaining: &mut u64) -> Option<String> {
-    let meta = path.symlink_metadata().ok()?;
+struct Active {
+    turn: Option<Arc<VerificationTurn>>,
+    updates: Receiver<Update>,
+    _cancel: Sender<()>,
+    changes: Sender<PathBuf>,
+}
+
+pub(super) struct SourceWatch {
+    requests: Sender<Request>,
+    active: Option<Active>,
+    proof_inputs: std::collections::HashSet<PathBuf>,
+}
+
+impl SourceWatch {
+    pub(super) fn start(plan: Option<&nit_verify::Plan>) -> Self {
+        let (requests, rx) = crossbeam_channel::unbounded::<Request>();
+        // The worker starts idle. No startup verification or scheduling
+        // from file-watcher events, even for a remembered proof.
+        let _ = std::thread::Builder::new()
+            .name("nit-source-check".into())
+            .spawn(move || {
+                let mut cache = Cache::new();
+                for request in rx {
+                    request.scan(&mut cache);
+                }
+            });
+        Self {
+            requests,
+            active: None,
+            proof_inputs: plan
+                .into_iter()
+                .flat_map(|p| p.input_paths().map(Path::to_owned))
+                .collect(),
+        }
+    }
+
+    fn reset(state: &mut AppState, coverage: WorkspaceCoverage) {
+        let panel = &mut state.verification;
+        panel.source_record = None;
+        panel.coverage = coverage;
+        if panel.harness.is_none() {
+            panel.checker = GUARD_CHECKER.into();
+            panel.current = None;
+            panel.running_since = panel.coverage.running_since;
+        }
+    }
+
+    fn run(&mut self, state: &mut AppState, turn: Option<VerificationTurn>) -> String {
+        let (updates, rx) = crossbeam_channel::unbounded();
+        let (stop, quit) = crossbeam_channel::bounded(0);
+        let (changes, events) = crossbeam_channel::bounded(128);
+        let turn = turn.map(Arc::new);
+        self.active = Some(Active {
+            turn: turn.clone(),
+            updates: rx,
+            _cancel: stop,
+            changes,
+        });
+        state.verification.agent_only = false;
+        let (scope, label) = if let Some(turn) = &turn {
+            let matches = !self.proof_inputs.is_empty()
+                && turn.paths.iter().any(|p| self.proof_inputs.contains(p));
+            state.verification.agent_proof_requested |= matches;
+            state.verification.agent_only = !matches;
+            (
+                ScanScope::Agent(turn.agent.clone()),
+                format!("Checking files reported by {}", turn.agent),
+            )
+        } else {
+            (ScanScope::Workspace, "Checking workspace".to_owned())
+        };
+        Self::reset(
+            state,
+            WorkspaceCoverage {
+                scope,
+                running_since: Some(Instant::now()),
+                ..Default::default()
+            },
+        );
+        // A spawn failure or panic disconnects the receiver, handled in tick.
+        let _ = self.requests.send(Request {
+            root: state.workspace_root.clone(),
+            ignored: if turn.is_none() {
+                state.gitignored_dirs.clone()
+            } else {
+                Vec::new()
+            },
+            turn,
+            updates,
+            quit,
+            changes: events,
+        });
+        label
+    }
+
+    pub(super) fn changed(&mut self, state: &mut AppState, path: &Path) {
+        let Some(active) = &self.active else { return };
+        if !crate::workspace_scan::is_code_file(path) || !path.starts_with(&state.workspace_root) {
+            return;
+        }
+        // Turn paths arrive sorted and deduplicated. Unrelated edits never
+        // wake the worker or consume its bounded notification queue.
+        if active.turn.as_ref().is_some_and(|turn| {
+            turn.paths
+                .binary_search_by(|p| p.as_path().cmp(path))
+                .is_err()
+        }) {
+            return;
+        }
+        if active.changes.try_send(path.to_owned()).is_err() {
+            // On overload prefer losing a live indicator to dropping an
+            // invalidation. History remains inspectable as a snapshot.
+            self.retire(state);
+        }
+    }
+
+    fn retire(&mut self, state: &mut AppState) -> String {
+        self.active = None;
+        let was_agent_only = std::mem::take(&mut state.verification.agent_only);
+        Self::reset(state, WorkspaceCoverage::default());
+        state.verification.finish_pending_scan_view();
+        let label = "Saved source changed · verify on demand".to_owned();
+        if was_agent_only
+            || state.verification.harness.is_none()
+            || state.verification.proof_waiting
+        {
+            state.verification_status = Some(label.clone());
+        }
+        label
+    }
+
+    pub(super) fn tick(&mut self, state: &mut AppState) -> Option<String> {
+        if state.verification.coverage.running_since.is_none() {
+            if std::mem::take(&mut state.verification.scan_requested) {
+                return Some(self.run(state, None));
+            }
+            if let Some(turn) = state.verification.pending_turns.pop_front() {
+                return Some(self.run(state, Some(turn)));
+            }
+        }
+        let rx = &self.active.as_ref()?.updates;
+        let panel = &mut state.verification;
+        // An invalidation queued behind Done must supersede it.
+        match rx.try_iter().last().map_or_else(|| rx.try_recv(), Ok) {
+            Ok(Update::Progress(mut coverage)) => {
+                coverage.running_since = panel.coverage.running_since;
+                let label = format!("Checking saved source · {} files", coverage.visited);
+                panel.coverage = coverage;
+                Some(label)
+            }
+            Ok(Update::Done(result)) => {
+                panel.coverage = result.coverage;
+                if panel.harness.is_none() {
+                    panel.running_since = None;
+                }
+                if let Some(record) = result.record {
+                    if panel.harness.is_some() && panel.coverage.scope == ScanScope::Workspace {
+                        panel.source_record = Some(record.into());
+                    } else {
+                        panel.push_source(record);
+                    }
+                }
+                panel.finish_pending_scan_view();
+                Some(result.label)
+            }
+            Ok(Update::Invalidated) => Some(self.retire(state)),
+            Err(TryRecvError::Disconnected) => {
+                self.active = None;
+                panel.source_record = None;
+                panel.coverage.running_since = None;
+                panel.coverage.unavailable = true;
+                if panel.harness.is_none() {
+                    panel.current = None;
+                    panel.running_since = None;
+                }
+                panel.finish_pending_scan_view();
+                Some("Source check unavailable".into())
+            }
+            Err(TryRecvError::Empty) => None,
+        }
+    }
+}
+
+// The cache holds only the current pass's digests and bounded model results.
+// Never cache source text or infer freshness from a timestamp.
+type Cache = HashMap<PathBuf, Analysis>;
+
+struct Analysis {
+    digest: blake3::Hash,
+    guards: Result<Vec<GuardCheck>, &'static str>,
+    more: bool,
+}
+
+impl Analysis {
+    fn read(previous: Option<Self>, text: &str, path: &Path, limit: usize) -> Self {
+        let digest = blake3::hash(text.as_bytes());
+        let mut analysis = previous
+            .filter(|old| {
+                old.digest == digest
+                    && match &old.guards {
+                        Ok(found) => !old.more || found.len() >= limit,
+                        Err(reason) => *reason == "syntax error",
+                    }
+            })
+            .unwrap_or_else(|| Self {
+                digest,
+                // One extra match distinguishes a full report from a truncated
+                // one. Continue checking syntax after the evidence cap.
+                guards: guard_check::analyze(text, path, limit + 1),
+                more: false,
+            });
+        if let Ok(guards) = &mut analysis.guards {
+            if guards.len() > limit {
+                guards.truncate(limit);
+                guards.shrink_to_fit();
+                analysis.more = true;
+            }
+        }
+        analysis
+    }
+}
+
+// Revalidate every analyzed file before publishing. While idle, recheck
+// modeled inputs every five seconds and rotate through the rest in a minute.
+fn unchanged(root: &Path, cache: &Cache, group: Option<usize>) -> bool {
+    let mut remaining = MAX_BYTES;
+    cache.iter().enumerate().all(|(i, (path, analysis))| {
+        if group.is_some_and(|g| i % AUDIT_GROUPS != g)
+            && !analysis
+                .guards
+                .as_ref()
+                .is_ok_and(|guards| !guards.is_empty())
+        {
+            return true;
+        }
+        matches_input(root, path, analysis, &mut remaining)
+    })
+}
+
+fn matches_input(root: &Path, path: &Path, analysis: &Analysis, remaining: &mut u64) -> bool {
+    read_source(root, path, remaining)
+        .is_ok_and(|text| blake3::hash(text.as_bytes()) == analysis.digest)
+}
+
+fn check(
+    root: &Path,
+    paths: impl Iterator<Item = PathBuf>,
+    cache: &mut Cache,
+    progress: impl FnMut(&WorkspaceCoverage) -> bool,
+) -> Option<Sample> {
+    let coverage = WorkspaceCoverage {
+        scope: ScanScope::Workspace,
+        ..Default::default()
+    };
+    check_scope(root, paths, cache, coverage, progress)
+}
+
+fn check_scope(
+    root: &Path,
+    paths: impl Iterator<Item = PathBuf>,
+    cache: &mut Cache,
+    mut coverage: WorkspaceCoverage,
+    mut progress: impl FnMut(&WorkspaceCoverage) -> bool,
+) -> Option<Sample> {
+    let started = Instant::now();
+    let mut remaining = MAX_BYTES;
+    let mut previous = std::mem::take(cache);
+    let mut report = Report {
+        verdict: Verdict::Verified,
+        checker: GUARD_CHECKER.into(),
+        harness: String::new(),
+        inputs_blake3: Default::default(),
+        unwind: 0,
+        checks: Vec::new(),
+        reason: String::new(),
+    };
+    for path in paths {
+        if !progress(&coverage) {
+            // A burst of edits can interrupt a warm scan long before it
+            // reaches the unchanged files. Keep those results within budget.
+            let mut slots = MAX_GUARDS - coverage.guards;
+            for (path, old) in previous {
+                if cache.len() >= MAX_FILES {
+                    break;
+                }
+                let len = old.guards.as_ref().map_or(0, Vec::len);
+                if len <= slots {
+                    slots -= len;
+                    cache.insert(path, old);
+                }
+            }
+            return None;
+        }
+        if coverage.visited == MAX_FILES || remaining == 0 {
+            coverage.truncated = true;
+            break;
+        }
+        coverage.visited += 1;
+        let relative = path.strip_prefix(root).unwrap_or(Path::new("<external>"));
+        let Some(name) = relative.to_str().filter(|name| {
+            name.len() <= 256
+                && !name.chars().any(unsafe_char)
+                && name.as_bytes().get(1) != Some(&b':')
+                && (cfg!(windows) || !name.contains('\\'))
+        }) else {
+            issue(&mut coverage, relative, "unsupported path");
+            continue;
+        };
+        if matches!(coverage.scope, ScanScope::Agent(_)) && coverage.paths.len() < MAX_ISSUES {
+            coverage.paths.push(name.to_owned());
+        }
+        let text = match read_source(root, &path, &mut remaining) {
+            Ok(text) => text,
+            Err(reason) => {
+                issue(&mut coverage, relative, reason);
+                continue;
+            }
+        };
+        let analysis = Analysis::read(
+            previous.remove(&path),
+            &text,
+            &path,
+            MAX_GUARDS - coverage.guards,
+        );
+        coverage.truncated |= analysis.more;
+        let entry = cache.entry(path.clone()).or_insert(analysis);
+        let guards = match &entry.guards {
+            Ok(guards) => {
+                coverage.parsed += 1;
+                guards
+            }
+            Err(reason) => {
+                issue(&mut coverage, relative, reason);
+                continue;
+            }
+        };
+        if guards.is_empty() {
+            continue;
+        }
+        coverage.guards += guards.len();
+        coverage.guard_files += 1;
+        report
+            .inputs_blake3
+            .insert(name.into(), entry.digest.to_string());
+        for guard in guards {
+            let mut witness = Vec::new();
+            if let Some((yes, no)) = &guard.assignments {
+                for (outcome, values) in [(true, yes), (false, no)] {
+                    if let Some(values) = values {
+                        witness.push(format!("{values} → {outcome}"));
+                    }
+                }
+            } else {
+                for (outcome, value) in [(true, guard.when_true), (false, guard.when_false)] {
+                    if let Some(x) = value {
+                        witness.push(format!("{} = {x} → {outcome}", guard.variable));
+                    }
+                }
+            }
+            let passes = witness.len() == 2;
+            if report.checks.is_empty() || (!passes && report.verdict == Verdict::Verified) {
+                report.harness = name.into();
+            }
+            if !passes {
+                report.verdict = Verdict::Counterexample;
+                coverage.constant += 1;
+            }
+            report.checks.push(Check {
+                property: format!("if #{} · both outcomes possible", report.checks.len() + 1),
+                description: if passes {
+                    "True and false are both possible".into()
+                } else if let Some((yes, _)) = &guard.assignments {
+                    format!("Always {} in this model", yes.is_some())
+                } else {
+                    format!(
+                        "Always {} for integer {}",
+                        guard.when_true.is_some(),
+                        guard.variable
+                    )
+                },
+                harness_assertion: false,
+                location: format!("{name}:{}:{}", guard.line, guard.column),
+                status: if passes { "SUCCESS" } else { "FAILURE" }.into(),
+                witness,
+            });
+        }
+    }
+    let scope = match &coverage.scope {
+        ScanScope::Agent(agent) => format!("Files reported by {agent}"),
+        _ => "Workspace".to_owned(),
+    };
+    let counts = format!(
+        "{scope} · {} scanned · {} parsed · {} · {} skipped{}",
+        coverage.visited,
+        coverage.parsed,
+        if coverage.errors == 1 {
+            "1 parser warning".into()
+        } else {
+            format!("{} parser warnings", coverage.errors)
+        },
+        coverage.skipped,
+        if coverage.truncated {
+            " · partial"
+        } else {
+            ""
+        }
+    );
+    if report.checks.is_empty() {
+        return Some(Sample {
+            coverage,
+            label: format!("Syntax · {counts}"),
+            record: None,
+        });
+    }
+    let label = format!(
+        "{} conditions · {} constant · {counts}",
+        coverage.guards, coverage.constant
+    );
+    report.reason = format!("{label}. Each condition is checked independently. Names represent stable, independent integers or booleans. Source types, aliasing, macros and prior branches are outside this model.");
+    Some(Sample {
+        coverage,
+        label,
+        record: Some(crate::verification::summarize(
+            &report,
+            None,
+            started.elapsed(),
+            0,
+        )),
+    })
+}
+
+fn unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn issue(coverage: &mut WorkspaceCoverage, relative: &Path, reason: &str) {
+    let (index, label) = if reason == "syntax error" {
+        coverage.errors += 1;
+        (coverage.errors - 1, "Parser warning".to_owned())
+    } else {
+        coverage.skipped += 1;
+        coverage.truncated |= matches!(
+            reason,
+            "over 512 KiB" | "workspace byte limit" | "analysis timeout"
+        );
+        (coverage.issues.len(), format!("Skipped · {reason}"))
+    };
+    if index < MAX_ISSUES {
+        // Keep parser warnings before skips, even when the list has filled.
+        let line = format!("{label} · {}", relative.display())
+            .chars()
+            .take(220)
+            .map(|c| if unsafe_char(c) { ' ' } else { c })
+            .collect();
+        coverage.issues.insert(index, line);
+        coverage.issues.truncate(MAX_ISSUES);
+    }
+}
+
+fn read_source(root: &Path, path: &Path, remaining: &mut u64) -> Result<String, &'static str> {
+    let meta = path.symlink_metadata().map_err(|_| "unreadable")?;
+    if !meta.is_file()
+        || !path.starts_with(root)
+        || path.canonicalize().ok().as_deref() != Some(path)
+    {
+        return Err("not a regular workspace file");
+    }
     let limit = MAX_FILE.min(*remaining);
-    if !meta.is_file() || meta.len() > limit || !path.canonicalize().ok()?.starts_with(root) {
-        return None;
+    let over = if limit < MAX_FILE {
+        "workspace byte limit"
+    } else {
+        "over 512 KiB"
+    };
+    if meta.len() > limit {
+        return Err(over);
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)
-        .ok()?
+        .map_err(|_| "unreadable")?
         .take(limit + 1)
         .read_to_end(&mut bytes)
-        .ok()?;
+        .map_err(|_| "unreadable")?;
     *remaining = remaining.saturating_sub(bytes.len() as u64);
-    if bytes.len() as u64 > limit || bytes.contains(&0) {
-        return None;
+    if bytes.len() as u64 > limit {
+        return Err(over);
     }
-    let text = String::from_utf8(bytes).ok()?;
-    (!is_generated(&text, path)).then_some(text)
+    if bytes.contains(&0) {
+        return Err("binary file");
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "invalid UTF-8")?;
+    if is_generated(&text, path) {
+        return Err("generated or minified");
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scan(root: &Path, paths: impl Iterator<Item = PathBuf>) -> Sample {
+        check(root, paths, &mut Cache::new(), |_| true).unwrap()
+    }
+
+    #[test]
+    fn integer_guard_sample_pins_only_modeled_files_and_prioritizes_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let paths = ["valid.rs", "noop.rs", "empty.py"].map(|n| root.join(n));
+        std::fs::write(&paths[0], "fn f(x:i32) { if x > 1 && x <= 10 {} }").unwrap();
+        std::fs::write(&paths[1], "fn f() {}").unwrap();
+        std::fs::write(&paths[2], "if x < 0 and x >= 0:\n    pass\n").unwrap();
+        let result = scan(&root, paths.into_iter());
+        let record = result.record.unwrap();
+        assert_eq!(record.harness, "empty.py");
+        assert_eq!(record.inputs.len(), 2);
+        assert_eq!(record.properties[0].location, "empty.py:1:1");
+        assert_eq!(
+            record.properties[0].description,
+            "Always false for integer x"
+        );
+        assert_eq!(record.properties[1].witness.len(), 2);
+        let bytes = record.certificate.unwrap();
+        assert_eq!(
+            nit_verify::certificate::inspect(&bytes).unwrap(),
+            record.digest.unwrap()
+        );
+    }
+
+    #[test]
+    fn auditing_rejects_equal_length_edits_with_preserved_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("check.rs");
+        std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
+        let time = path.metadata().unwrap().modified().unwrap();
+        let mut cache = Cache::new();
+        check(&root, std::iter::once(path.clone()), &mut cache, |_| true).unwrap();
+        assert!(unchanged(&root, &cache, None));
+        std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 2 {} }").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert!(!unchanged(&root, &cache, None));
+        assert!((0..AUDIT_GROUPS).all(|g| !unchanged(&root, &cache, Some(g))));
+        let result = check(&root, std::iter::once(path), &mut cache, |_| true).unwrap();
+        assert_eq!(result.coverage.constant, 1);
+    }
+
+    #[test]
+    fn slow_frame_consumes_a_queued_invalidation_before_displaying_success() {
+        use nit_core::Buffer;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("check.rs");
+        std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
+        let sample = scan(&root, std::iter::once(path));
+        assert!(sample.record.is_some());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(Update::Done(Box::new(sample))).unwrap();
+        tx.send(Update::Invalidated).unwrap();
+        let mut state = AppState::new(
+            root,
+            Buffer::empty("editor", None),
+            Buffer::empty("notes", None),
+        );
+        let mut watch = SourceWatch {
+            requests: crossbeam_channel::unbounded().0,
+            active: Some(Active {
+                turn: None,
+                updates: rx,
+                _cancel: crossbeam_channel::bounded(0).0,
+                changes: crossbeam_channel::bounded(1).0,
+            }),
+            proof_inputs: Default::default(),
+        };
+        watch.tick(&mut state);
+        assert!(state.verification.history.is_empty());
+        assert!(state.verification.current.is_none());
+        assert!(state.verification.running_since.is_none());
+    }
+
+    fn wait_for(watch: &mut SourceWatch, state: &mut AppState, ready: impl Fn(&AppState) -> bool) {
+        let start = Instant::now();
+        while !ready(state) {
+            watch.tick(state);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    #[test]
+    fn only_manual_runs_walk_the_workspace_and_saves_only_retire_results() {
+        use nit_core::Buffer;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("check.rs");
+        std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
+        let mut state = AppState::new(
+            root,
+            Buffer::empty("editor", Some(path.clone())),
+            Buffer::empty("notes", None),
+        );
+        let mut watch = SourceWatch::start(None);
+        assert!(watch.tick(&mut state).is_none());
+        watch.changed(&mut state, &path);
+        assert!(watch.tick(&mut state).is_none());
+        assert!(watch.active.is_none());
+        assert_eq!(state.verification.coverage.scope, ScanScope::Watching);
+        for count in 1..=2 {
+            state.verification.scan_requested = true;
+            watch.tick(&mut state);
+            assert!(state.verification.current.is_none());
+            wait_for(&mut watch, &mut state, |s| {
+                s.verification.history.len() == count
+            });
+            assert_eq!(state.verification.coverage.scope, ScanScope::Workspace);
+            assert_eq!(state.verification.current, Some(count as u64));
+        }
+        assert_eq!(
+            state.verification.history[0].inputs,
+            state.verification.history[1].inputs
+        );
+        std::fs::remove_file(&path).unwrap();
+        watch.changed(&mut state, &path);
+        wait_for(&mut watch, &mut state, |s| s.verification.current.is_none());
+        assert!(watch.active.is_none());
+        assert!(watch.tick(&mut state).is_none());
+        assert_eq!(state.verification.history.len(), 2);
+    }
+
+    #[test]
+    fn unrelated_agent_result_retires_without_leaving_a_stale_title() {
+        use nit_core::Buffer;
+        let mut state = AppState::new(
+            ".".into(),
+            Buffer::empty("editor", None),
+            Buffer::empty("notes", None),
+        );
+        state.verification.harness = Some("proof.rs".into());
+        state.verification.agent_only = true;
+        state.verification_status = Some("1 condition".into());
+        let mut watch = SourceWatch::start(None);
+        let label = watch.retire(&mut state);
+        assert_eq!(state.verification_status, Some(label));
+        assert!(!state.verification.agent_only);
+    }
+
+    #[test]
+    fn automatic_check_is_per_turn_and_requests_only_matching_proofs() {
+        use nit_core::Buffer;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let files = ["first.rs", "second.rs", "other.rs"].map(|n| root.join(n));
+        for file in &files {
+            std::fs::write(file, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
+        }
+        let mut state = AppState::new(
+            root,
+            Buffer::empty("editor", Some(files[2].clone())),
+            Buffer::empty("notes", None),
+        );
+        state.verification.harness = Some("proof.rs".into());
+        state.verification.proof_waiting = true;
+        let mut watch = SourceWatch::start(None);
+        watch.proof_inputs.insert(files[1].clone());
+        for (agent, path) in ["first", "second"].into_iter().zip(&files) {
+            state
+                .verification
+                .pending_turns
+                .push_back(VerificationTurn {
+                    agent: agent.into(),
+                    paths: vec![path.clone()],
+                    truncated: false,
+                });
+        }
+        for (i, agent) in ["first", "second"].iter().enumerate() {
+            wait_for(&mut watch, &mut state, |s| s.verification.history.len() > i);
+            let panel = &state.verification;
+            assert_eq!(panel.coverage.scope, ScanScope::Agent(agent.to_string()));
+            assert_eq!(panel.coverage.visited, 1);
+            assert_eq!(panel.coverage.paths, [format!("{agent}.rs")]);
+            assert_eq!(panel.agent_proof_requested, i == 1);
+            assert_eq!(panel.live_id(), (i == 0).then_some(1));
+            assert!(panel.current.is_none());
+            let record = panel.source_record.as_ref().unwrap();
+            assert_eq!(record.inputs.len(), 1);
+            assert_eq!(record.harness, format!("{agent}.rs"));
+            assert!(record.reason.contains(&format!("reported by {agent}")));
+            assert!(record.mission.is_none());
+        }
+        // The metadata watcher can deliver late events for these exact bytes.
+        watch.changed(&mut state, &files[1]);
+        watch.changed(&mut state, &files[2]);
+        std::fs::remove_file(&files[1]).unwrap();
+        watch.changed(&mut state, &files[1]);
+        wait_for(&mut watch, &mut state, |s| {
+            s.verification.source_record.is_none()
+        });
+        assert!(watch.active.is_none());
+        assert_eq!(state.verification.history.len(), 2);
+    }
+
+    #[test]
+    fn branch_certificate_binds_long_witnesses_to_their_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let name = "flag".repeat(26);
+        let path = root.join(format!("{}.rs", "x".repeat(190)));
+        std::fs::write(
+            &path,
+            format!("fn f() {{ if {name}1 && !{name}2 {{}} if enabled && !enabled {{}} }}"),
+        )
+        .unwrap();
+        let sample = scan(&root, std::iter::once(path));
+        assert_eq!(sample.coverage.guards, 2);
+        assert_eq!(sample.coverage.constant, 1);
+        let record = sample.record.unwrap();
+        assert_eq!(
+            record.verdict,
+            nit_core::VerificationVerdict::Counterexample
+        );
+        assert!(record.properties[0].description.contains("Always false"));
+        assert!(record.properties[1].location.contains(".rs:1:"));
+        for outcome in ["→ true", "→ false"] {
+            assert!(record.properties[1]
+                .witness
+                .iter()
+                .any(|v| v.ends_with(outcome)));
+        }
+        assert_eq!(
+            nit_verify::certificate::inspect(&record.certificate.unwrap()).unwrap(),
+            record.digest.unwrap()
+        );
+    }
 
     #[test]
     fn no_profile_runs_a_bounded_syntax_sample_without_claiming_a_proof() {
@@ -86,12 +867,155 @@ mod tests {
         ] {
             std::fs::write(root.join(name), text).unwrap();
         }
-        let result = check(&root, crate::file_watcher::startup_files(&root, Vec::new()));
+        let result = scan(&root, crate::file_watcher::startup_files(&root, Vec::new()));
         assert!(
-            result.contains("1 parsed · 1 errors · 1 skipped · no proof configured"),
-            "{result}"
+            result
+                .label
+                .contains("1 parsed · 1 parser warning · 1 skipped")
+                && result.record.is_none(),
+            "{}",
+            result.label
         );
-        let many = check(&root, std::iter::repeat(root.join("good.rs")));
-        assert!(many.contains("32 parsed"));
+        assert_eq!(
+            result.coverage.issues,
+            [
+                "Parser warning · broken.rs",
+                "Skipped · generated or minified · skip.generated.rs",
+            ]
+        );
+        assert_eq!(result.coverage.visited, 3);
+        assert!(!result.coverage.truncated);
+        let many = scan(&root, (0..).map(|i| root.join(format!("missing{i}.rs"))));
+        assert_eq!(many.coverage.visited, MAX_FILES);
+        assert!(many.coverage.truncated);
+    }
+
+    #[test]
+    fn issue_list_is_bounded_sanitized_and_prioritizes_syntax() {
+        let mut coverage = WorkspaceCoverage::default();
+        for _ in 0..40 {
+            issue(&mut coverage, Path::new("skip.rs"), "generated or minified");
+        }
+        issue(
+            &mut coverage,
+            Path::new(&format!("bad\n\u{202e}{}", "x".repeat(300))),
+            "syntax error",
+        );
+        assert_eq!(coverage.issues.len(), MAX_ISSUES);
+        assert_eq!(coverage.skipped, 40);
+        assert_eq!(coverage.errors, 1);
+        assert!(coverage.issues[0].starts_with("Parser warning · bad  x"));
+        assert_eq!(coverage.issues[0].chars().count(), 220);
+    }
+
+    #[test]
+    fn scans_a_large_workspace_and_rechecks_syntax_only_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let text = format!("fn f() {{}} // {}", " ".repeat(16 * 1024));
+        for n in 0..800 {
+            std::fs::write(root.join(format!("file{n}.rs")), &text).unwrap();
+        }
+        let mut cache = Cache::new();
+        let paths = || crate::file_watcher::startup_files(&root, Vec::new());
+        let mut progress = 0;
+        let sample = check(&root, paths(), &mut cache, |coverage| {
+            progress = coverage.visited;
+            true
+        })
+        .unwrap();
+        assert_eq!(sample.coverage.visited, 800);
+        assert_eq!(sample.coverage.parsed, 800);
+        assert_eq!(progress, 799);
+        assert!(!sample.coverage.truncated);
+        assert!(sample.record.is_none());
+        assert!(unchanged(&root, &cache, None));
+
+        let path = root.join("file799.rs");
+        std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
+        assert!(!unchanged(&root, &cache, None));
+        assert!((0..AUDIT_GROUPS).any(|g| !unchanged(&root, &cache, Some(g))));
+        let sample = check(&root, paths(), &mut cache, |_| true).unwrap();
+        assert_eq!(sample.coverage.parsed, 800);
+        assert_eq!(sample.coverage.guard_files, 1);
+        assert_eq!(sample.record.unwrap().harness, "file799.rs");
+    }
+
+    #[test]
+    fn guard_limit_does_not_stop_syntax_or_hide_newly_prioritized_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let full = root.join("full.rs");
+        let extra = root.join("extra.rs");
+        std::fs::write(
+            &full,
+            "fn f(x:i32) { if x > 1 && x < 3 {} }\n".repeat(MAX_GUARDS),
+        )
+        .unwrap();
+        std::fs::write(&extra, "fn f(x:i32) { if x > 1 && x < 2 {} }").unwrap();
+        let mut cache = Cache::new();
+        let first = check(
+            &root,
+            [full.clone(), extra.clone()].into_iter(),
+            &mut cache,
+            |_| true,
+        )
+        .unwrap();
+        assert!(first.coverage.truncated);
+        assert_eq!(first.coverage.parsed, 2);
+        assert_eq!(first.coverage.guards, MAX_GUARDS);
+        assert_eq!(first.coverage.guard_files, 1);
+        assert_eq!(first.record.unwrap().inputs.len(), 1);
+        let second = check(&root, [extra, full].into_iter(), &mut cache, |_| true).unwrap();
+        assert_eq!(second.coverage.constant, 1);
+        assert_eq!(second.coverage.guard_files, 2);
+        let record = second.record.unwrap();
+        assert_eq!(record.harness, "extra.rs");
+        assert_eq!(record.properties.len(), MAX_GUARDS);
+        assert!(nit_verify::certificate::inspect(&record.certificate.unwrap()).is_ok());
+    }
+
+    #[test]
+    fn source_watch_does_not_replace_a_configured_proof_or_its_history() {
+        use nit_core::Buffer;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("check.rs");
+        std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
+        let mut state = AppState::new(
+            root,
+            Buffer::empty("editor", None),
+            Buffer::empty("notes", None),
+        );
+        let started = Instant::now();
+        state.verification.harness = Some("proof.rs".into());
+        state.verification.checker = "Kani".into();
+        state.verification.running_since = Some(started);
+        state.verification.current = Some(17);
+        state.verification_status = Some("Checking proof".into());
+        let mut watch = SourceWatch::start(None);
+        state.verification.scan_requested = true;
+        watch.tick(&mut state);
+        while state.verification.coverage.running_since.is_some() {
+            watch.tick(&mut state);
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert_eq!(state.verification.coverage.visited, 1);
+        assert_eq!(
+            state.verification.source_record.as_ref().unwrap().harness,
+            "check.rs"
+        );
+        std::fs::write(&path, "fn f() {}").unwrap();
+        watch.changed(&mut state, &path);
+        wait_for(&mut watch, &mut state, |s| {
+            s.verification.source_record.is_none()
+        });
+        assert!(watch.active.is_none());
+        assert_eq!(state.verification.checker, "Kani");
+        assert_eq!(state.verification.current, Some(17));
+        assert_eq!(state.verification.running_since, Some(started));
+        assert_eq!(state.verification_status.as_deref(), Some("Checking proof"));
+        assert!(state.verification.history.is_empty());
     }
 }

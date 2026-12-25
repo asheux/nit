@@ -1,4 +1,4 @@
-"""Exercise editor proof startup and SIGINT in a disposable Unix terminal."""
+"""Exercise idle startup, manual proof requests and SIGINT in a disposable Unix terminal."""
 
 import fcntl
 import os
@@ -18,12 +18,26 @@ import time
 def interrupted_session(binary, workspace, env, marker, *args):
     master, slave = pty.openpty()
     try:
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 72, 247, 0, 0))
         with subprocess.Popen(
             [binary, *args], cwd=workspace, env=env, stdin=slave, stdout=slave, stderr=slave
         ) as editor:
             try:
                 deadline = time.monotonic() + 20
+                frame = bytearray()
+                while b"READY" not in frame or b"Verify workspace" not in frame:
+                    assert editor.poll() is None, "editor exited before becoming ready"
+                    assert time.monotonic() < deadline, "verification pane was not ready"
+                    if select.select([master], [], [], 0.05)[0]:
+                        frame.extend(os.read(master, 65536))
+                source = workspace / "code.c"
+                source.write_text(source.read_text() + "\n")
+                quiet_until = time.monotonic() + 1.0
+                while time.monotonic() < quiet_until:
+                    assert not marker.exists(), "launch or a manual save ran the checker"
+                    if select.select([master], [], [], 0.05)[0]:
+                        os.read(master, 65536)
+                os.write(master, b":verification\rv")
                 while not marker.exists():
                     assert editor.poll() is None, "editor exited before starting a checker"
                     assert time.monotonic() < deadline, "checker never started"

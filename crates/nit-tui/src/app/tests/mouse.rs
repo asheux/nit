@@ -4,6 +4,80 @@
 use super::*;
 
 #[test]
+fn modal_clicks_cannot_start_a_covered_verification() {
+    let mut state = state_for_test();
+    state.focus = PaneId::Editor;
+    state.verification.enabled = true;
+    let screen = Rect::new(0, 0, 80, 20);
+    let gate = layout::split_for_state(screen, &state).gate;
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: gate.x + gate.width / 2 - 2,
+        row: gate.bottom() - 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    let point = (click.column, click.row).into();
+    assert!(crate::widgets::multiway_popup::preferred_size(screen).contains(point));
+    assert!(
+        crate::widgets::substrate_overlay::preferred_size(screen, state.substrate_overlay_tab)
+            .contains(point)
+    );
+    let mut input = InputState::new();
+    let theme = Theme::default();
+    for (substrate, multiway) in [(true, false), (false, true), (false, false)] {
+        state.show_substrate_overlay = substrate;
+        state.agents.show_multiway_popup = multiway;
+        assert!(handle_mouse_down(
+            click, screen, &mut state, &mut input, &mut None, &theme
+        ));
+        // The same cell must actually trigger Verify once both overlays close.
+        assert_eq!(state.verification.requested, !substrate && !multiway);
+        if substrate || multiway {
+            assert_eq!(state.focus, PaneId::Editor);
+        }
+    }
+}
+
+#[test]
+fn wheel_over_verification_scrolls_only_the_topmost_modal() {
+    let mut state = state_for_test();
+    state.verification.expanded = true;
+    state.verification.max_scroll = 20;
+    state.substrate_overlay_last_max_scroll = 20;
+    let screen = Rect::new(0, 0, 80, 20);
+    let gate = layout::split_for_state(screen, &state).gate;
+    let wheel = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: gate.x + 3,
+        row: gate.y + 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    let theme = Theme::default();
+    let mut fuzzy = FuzzySearchRuntime::new(&theme, state.settings.highlight.clone());
+    let mut input = InputState::new();
+    let mut scroll = |state: &mut AppState| {
+        assert!(handle_mouse_event(
+            wheel, screen, state, &mut fuzzy, &mut input, &mut None, &theme
+        ));
+    };
+    state.show_substrate_overlay = true;
+    state.agents.show_multiway_popup = true;
+    scroll(&mut state);
+    assert!(state.agents.multiway_popup_scroll > 0);
+    assert_eq!(state.substrate_overlay_scroll, 0);
+    assert_eq!(state.verification.scroll, 0);
+
+    state.agents.show_multiway_popup = false;
+    scroll(&mut state);
+    assert!(state.substrate_overlay_scroll > 0);
+    assert_eq!(state.verification.scroll, 0);
+
+    state.show_substrate_overlay = false;
+    scroll(&mut state);
+    assert!(state.verification.scroll > 0);
+}
+
+#[test]
 fn file_tree_mouse_selects_visible_rows_without_moving_the_source_buffer() {
     let mut state = state_for_test_in_workspace("tree-pointer");
     let text = (0..80).map(|i| format!("line {i}\n")).collect::<String>();

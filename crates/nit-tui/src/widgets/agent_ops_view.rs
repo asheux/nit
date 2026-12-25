@@ -1484,6 +1484,13 @@ fn roster_backend_is_expanded(state: &AppState, backend: AgentLaneKind) -> bool 
         .contains(&backend)
 }
 
+fn claude_default_only(state: &AppState, backend: AgentLaneKind) -> bool {
+    backend == AgentLaneKind::Claude
+        && !state.agents.claude_models_loading
+        && state.agents.claude_models.is_empty()
+        && state.agents.claude_models_error.is_some()
+}
+
 fn roster_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize) -> Vec<String> {
     let widths = roster_column_widths(width);
     let compact = widths[2] == 0;
@@ -1552,17 +1559,21 @@ fn roster_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize) ->
             AgentLaneKind::Gemini => state.agents.gemini_models_loading,
             _ => false,
         };
-        // Append a loading suffix to the header label (rather than a
-        // separate sub-row) so the indicator is visible in BOTH collapsed
-        // and expanded states. Pattern-matched downstream by
-        // `roster_styled_line` to apply the warning accent.
-        let loading_suffix = if loading_for_backend {
+        // Keep discovery status visible in both collapsed and expanded groups.
+        let default_only = claude_default_only(state, backend);
+        let status_suffix = if loading_for_backend {
             " · ⟳ loading models…"
+        } else if default_only {
+            if width >= 28 {
+                " · CLI default only"
+            } else {
+                " · default"
+            }
         } else {
             ""
         };
         let label = format!(
-            "{} {}{count_suffix}{loading_suffix}",
+            "{} {}{count_suffix}{status_suffix}",
             if roster_backend_is_expanded(state, backend) {
                 tree_open_glyph()
             } else {
@@ -1570,19 +1581,27 @@ fn roster_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize) ->
             },
             roster_backend_group_label(backend)
         );
-        out.push(format!(
-            "{}{} {} {} {} {}",
-            if backend_selected {
-                cursor_glyph()
-            } else {
-                ' '
-            },
-            fit_left(&label, widths[0]),
-            fit_left("", widths[1]),
-            fit_right("", widths[2]),
-            fit_right("", widths[3]),
-            fit_left("", widths[4]),
-        ));
+        let marker = if backend_selected {
+            cursor_glyph()
+        } else {
+            ' '
+        };
+        if default_only {
+            // Use the empty status columns too, even on compact layouts.
+            out.push(format!(
+                "{marker}{}",
+                fit_left(&label, width.saturating_sub(1))
+            ));
+        } else {
+            out.push(format!(
+                "{marker}{} {} {} {} {}",
+                fit_left(&label, widths[0]),
+                fit_left("", widths[1]),
+                fit_right("", widths[2]),
+                fit_right("", widths[3]),
+                fit_left("", widths[4]),
+            ));
+        }
         if !roster_backend_is_expanded(state, backend) {
             continue;
         }
@@ -7227,6 +7246,12 @@ fn roster_styled_line(
                 selected,
                 theme,
             );
+            if claude_default_only(state, backend) {
+                return Line::from(vec![
+                    Span::styled(marker, marker_style),
+                    Span::styled(take_chars(line, 1, usable.saturating_sub(1)), backend_style),
+                ]);
+            }
             let cell_style =
                 selected_row_style(theme.status_idle_style().bg(table_bg), selected, theme);
             let space_style = selected_row_style(Style::default().bg(table_bg), selected, theme);

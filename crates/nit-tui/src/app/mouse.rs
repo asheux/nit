@@ -11,7 +11,7 @@ use crate::swarm::{SwarmRuntime, SWARM_CLONE_INFIX};
 use crate::theme::Theme;
 use crate::widgets::{
     agent_console_view, agent_ops_view, artifacts_history_popup, artifacts_popup, editor_view,
-    fuzzy_search_popup, gate_monitor_view, help_overlay, substrate_overlay,
+    fuzzy_search_popup, gate_monitor_view, help_overlay, multiway_popup, substrate_overlay,
 };
 
 use super::*;
@@ -242,7 +242,9 @@ fn scroll_main_layout_panes(
         return true;
     }
     if point_in_rect(mouse.column, mouse.row, layout.gate) {
-        if gate_monitor_view::skills::wheel(state, layout.gate, point, delta) {
+        if gate_monitor_view::verification::wheel(state, layout.gate, point, delta)
+            || gate_monitor_view::skills::wheel(state, layout.gate, point, delta)
+        {
             return true;
         }
         // Prefer the cached max_scroll populated during render. Fall back to
@@ -296,6 +298,30 @@ fn handle_scroll_event(
         scroll_fuzzy_search_popup(&mouse, screen, state, fuzzy_runtime, delta);
         return true;
     }
+    // Match the draw order. A wheel outside the modal must not move a pane beneath it.
+    if state.agents.show_multiway_popup {
+        if point_in_rect(
+            mouse.column,
+            mouse.row,
+            multiway_popup::preferred_size(screen),
+        ) {
+            let scroll = &mut state.agents.multiway_popup_scroll;
+            *scroll = scroll.saturating_add_signed(delta as i16);
+        }
+        return true;
+    }
+    if state.show_substrate_overlay {
+        let area = substrate_overlay::preferred_size(screen, state.substrate_overlay_tab);
+        let max_scroll = state.substrate_overlay_last_max_scroll;
+        scroll_clamped_in_rect(
+            &mouse,
+            area,
+            delta,
+            &mut state.substrate_overlay_scroll,
+            max_scroll,
+        );
+        return true;
+    }
     if state.definition_popup.is_some() {
         let area = dynamic_popup_rect(
             screen,
@@ -328,18 +354,6 @@ fn handle_scroll_event(
         let area = dynamic_popup_rect(screen, help_overlay::preferred_size(screen));
         let max_scroll = help_popup_max_scroll(screen, theme);
         scroll_clamped_in_rect(&mouse, area, delta, &mut state.help_scroll, max_scroll);
-        return true;
-    }
-    if state.show_substrate_overlay {
-        let area = substrate_overlay::preferred_size(screen, state.substrate_overlay_tab);
-        let max_scroll = state.substrate_overlay_last_max_scroll;
-        scroll_clamped_in_rect(
-            &mouse,
-            area,
-            delta,
-            &mut state.substrate_overlay_scroll,
-            max_scroll,
-        );
         return true;
     }
     scroll_main_layout_panes(&mouse, screen, swarm, state, delta, theme)
@@ -758,6 +772,10 @@ pub(super) fn handle_mouse_down_with_swarm(
         try_start_terminal_selection(state, input_state, clipboard, mouse);
         return true;
     }
+    if state.agents.show_multiway_popup || state.show_substrate_overlay {
+        input_state.mouse_select_anchor = None;
+        return true;
+    }
     if state.definition_popup.is_some() {
         // Modal: a click outside closes the goto-definition popup; clicks
         // inside are absorbed so they don't fall through to the editor.
@@ -1173,7 +1191,9 @@ pub(super) fn handle_mouse_down_with_swarm(
                 return true;
             }
         }
-        if gate_monitor_view::skills::click(state, layout.gate, point) {
+        if gate_monitor_view::verification::click(state, layout.gate, point)
+            || gate_monitor_view::skills::click(state, layout.gate, point)
+        {
             input_state.mouse_select_anchor = None;
             return true;
         }

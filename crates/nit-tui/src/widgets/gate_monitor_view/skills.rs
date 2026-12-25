@@ -21,8 +21,11 @@ pub(crate) fn active(state: &AppState) -> bool {
 }
 
 pub(crate) fn focused(state: &AppState) -> bool {
-    active(state)
-        && state.focus == PaneId::GateMonitor
+    active(state) && pane_focused(state)
+}
+
+pub(super) fn pane_focused(state: &AppState) -> bool {
+    state.focus == PaneId::GateMonitor
         && state.command_line.is_none()
         && state.prompt.is_none()
         && state.search_prompt.is_none()
