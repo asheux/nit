@@ -183,3 +183,28 @@ fn never_ignore_snapshot_flags_outside_comparison_mode() {
         assert!(output.stdout.is_empty());
     }
 }
+
+#[test]
+fn changed_start_fails_without_a_row_difference_and_invalidates_an_older_pin() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let path = root.join("r");
+    let mut rows: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    rows["version"] = json!(2);
+    rows["initial"] = json!("unpaid");
+    fs::write(&path, rows.to_string()).unwrap();
+    let good = run(root, INPUTS, None, 0);
+    assert_eq!(good["observed_initial"], good["initial"]);
+    rows["initial"] = json!("paid");
+    fs::write(&path, rows.to_string()).unwrap();
+    let changed = run(root, INPUTS, None, 1);
+    assert_eq!(changed["observed_initial"], "paid");
+    assert_eq!(changed["initial"], "unpaid");
+    assert_eq!(changed["model_verdict"], "verified");
+    assert_eq!(changed["observations_verdict"], "counterexample");
+    assert_eq!(changed["compared_rows"], 8);
+    assert_eq!(changed["mismatched_rows"], 0);
+    let stale = run(root, INPUTS, good["snapshot"]["blake3"].as_str(), 2);
+    assert!(stale.get("observed_initial").is_none());
+    assert_eq!(stale["compared_rows"], 0);
+}
