@@ -742,13 +742,15 @@ impl AppState {
         })
     }
 
+    fn notes_focused(&self) -> bool {
+        self.focus == PaneId::Notes
+            || (self.focus == PaneId::JobOutput && self.agents.dock_tab == AgentOpsTab::Scratchpad)
+    }
+
     pub fn focused_buffer_mut(&mut self) -> Option<&mut Buffer> {
         match self.focus {
             PaneId::Editor => Some(self.editor_buffer_mut()),
-            PaneId::Notes => Some(self.notes_buffer_mut()),
-            PaneId::JobOutput if self.agents.dock_tab == AgentOpsTab::Scratchpad => {
-                Some(self.notes_buffer_mut())
-            }
+            _ if self.notes_focused() => Some(self.notes_buffer_mut()),
             _ => None,
         }
     }

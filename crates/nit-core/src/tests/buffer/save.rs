@@ -145,3 +145,37 @@ fn independently_saved_identical_edit_can_be_marked_clean() {
     assert!(!state.editor_buffer().is_dirty());
     assert_eq!(fs::read_to_string(&path).unwrap(), "!base");
 }
+
+#[test]
+fn unattached_notes_cannot_fall_back_to_saving_an_editor() {
+    let (_dir, path, mut state) = editor();
+    state.editor_buffer_mut().insert_char('!');
+    state.focus = crate::PaneId::Notes;
+    state.notes_buffer_mut().insert_char('n');
+    write_command(&mut state);
+    assert!(state.status.as_deref().unwrap().contains("Scratchpad"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "base");
+    assert!(state.editor_buffer().is_dirty());
+    assert!(state.notes_buffer().is_dirty());
+    assert!(state.genome_save_eval_pending.is_none());
+}
+
+#[test]
+fn scratchpad_write_quit_leaves_the_editor_open_and_dirty() {
+    let (dir, path, mut state) = editor();
+    let notes = dir.0.join("notes.md");
+    *state.notes_buffer_mut() = Buffer::empty("notes", Some(notes.clone()));
+    state.editor_buffer_mut().insert_char('!');
+    state.focus = crate::PaneId::JobOutput;
+    state.agents.dock_tab = crate::AgentOpsTab::Scratchpad;
+    state.notes_buffer_mut().insert_char('n');
+    apply_action(&mut state, Action::CommandPromptOpen);
+    apply_action(&mut state, Action::CommandPromptInput('w'));
+    apply_action(&mut state, Action::CommandPromptInput('q'));
+    apply_action(&mut state, Action::CommandPromptExecute);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "base");
+    assert_eq!(fs::read_to_string(notes).unwrap(), "n");
+    assert_eq!(state.editor_buffer().content_as_string(), "!base");
+    assert!(state.editor_buffer().is_dirty());
+    assert!(!state.notes_buffer().is_dirty());
+}
