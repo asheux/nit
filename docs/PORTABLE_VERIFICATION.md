@@ -16,6 +16,16 @@ Press `v` in Verification for saved sources, then `w` for per-language counts, m
 
 A workspace exit of 0 means the scanner finished with no findings in its scope. Exit 1 means review the findings. Exit 2 means incomplete or unavailable. A parser warning alone is incomplete coverage. Its location marks the first point where the parser needed to recover. Code that needs preprocessing can compile even when this happens. Nit never runs the project preprocessor during the scan. If findings and gaps coexist, inspect the counts and partial flag even on exit 1. A clean text-only scan is possible. Read `coverage.languages`, `text_only`, `text_warnings`, `models`, `skipped` and `truncated`. `branch_certificate` covers only recorded conditions. Workspace coverage is bounded to [the scanner's limits](VERIFICATION.md), with at most 32 named models. Use the dedicated command for larger models.
 
+For a byte-exact branch certificate, redirect stdout into a fresh file **outside** the scanned project. The scan still returns 1 for findings or 2 for gaps. Without a certificate, stdout stays empty and the command returns 2. The certificate only covers the modeled conditions. The human report and the JSON report include the rest of the scan.
+
+```sh
+evidence=$(mktemp)
+nit verify --workspace --branch-certificate > "$evidence"
+nit verify --inspect-certificate "$evidence" --json
+```
+
+Use the original bytes. Reformatting the nested JSON report, reordering fields or adding a newline can invalidate the encoding. Inspection confirms encoding and digest only. It does not authenticate the source, read current files or validate the verdict again.
+
 ## One specification for multiple implementations
 
 The [order example](../examples/verification/portable/README.md) models an order that may ship only once and only after payment. The Python, JavaScript and Go handlers independently report effects to a small monitor. Nit compares each supplied table against the same contract. Add an adapter for another language by emitting JSON from a trusted test environment.

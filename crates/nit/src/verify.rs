@@ -1,7 +1,7 @@
 use anyhow::Context;
 use clap::Args;
 use nit_verify::{certificate, lean, model, Plan, Verdict};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -49,6 +49,9 @@ pub(crate) struct Verify {
     /// Scan saved sources and *.nit-model.json files without executing project code
     #[arg(long, conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "timeout", "inspect_certificate", "model", "trusted_lean", "claim_policy"])]
     workspace: bool,
+    /// Write only exact branch certificate bytes to stdout. The scan exit code still applies.
+    #[arg(long, requires = "workspace", conflicts_with = "json")]
+    branch_certificate: bool,
     /// Print a machine-readable report, including property results and input hashes
     #[arg(long)]
     json: bool,
@@ -114,7 +117,15 @@ impl Verify {
     fn check(&self, root: &Path) -> anyhow::Result<Verdict> {
         if self.workspace {
             let scan = nit_tui::app::scan_saved_sources(root)?;
-            if self.json {
+            if self.branch_certificate {
+                let bytes = scan
+                    .canonical_branch
+                    .as_deref()
+                    .context("no branch certificate available for this scan")?;
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(bytes)?;
+                stdout.flush()?;
+            } else if self.json {
                 println!("{}", serde_json::to_string_pretty(&scan)?);
             } else {
                 println!("{}", scan.summary());

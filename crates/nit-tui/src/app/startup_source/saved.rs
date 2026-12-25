@@ -13,6 +13,10 @@ pub struct SavedScan {
     pub scope: &'static str,
     pub coverage: WorkspaceCoverage,
     pub branch_certificate: Option<serde_json::Value>,
+    // Preserve exact bytes covered by the digest. Pretty-printing a Value changes
+    // key order, whitespace and sometimes escaping.
+    #[serde(skip)]
+    pub canonical_branch: Option<std::sync::Arc<[u8]>>,
     #[serde(skip)]
     label: String,
 }
@@ -76,10 +80,10 @@ pub fn scan_saved_sources(root: &Path) -> io::Result<SavedScan> {
     } else {
         "checked"
     };
-    let branch_certificate = sample
-        .record
-        .and_then(|r| r.certificate)
-        .map(|bytes| serde_json::from_slice(&bytes))
+    let canonical_branch = sample.record.and_then(|r| r.certificate);
+    let branch_certificate = canonical_branch
+        .as_deref()
+        .map(serde_json::from_slice)
         .transpose()?;
     Ok(SavedScan {
         status,
@@ -87,5 +91,6 @@ pub fn scan_saved_sources(root: &Path) -> io::Result<SavedScan> {
         coverage: c,
         label: sample.label,
         branch_certificate,
+        canonical_branch,
     })
 }

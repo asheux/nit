@@ -216,3 +216,45 @@ fn recoverability_is_distinct_from_collision_safety_in_the_editor_scan() {
         }
     }
 }
+
+#[test]
+fn exported_bytes_round_trip_through_strict_offline_inspection() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let export = || {
+        Command::new(env!("CARGO_BIN_EXE_nit"))
+            .current_dir(root)
+            .args(["verify", "--workspace", "--branch-certificate"])
+            .output()
+            .unwrap()
+    };
+    let none = export();
+    assert_eq!(none.status.code(), Some(2));
+    assert!(none.stdout.is_empty());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let inspect = || {
+        Command::new(env!("CARGO_BIN_EXE_nit"))
+            .current_dir(root)
+            .args(["verify", "--inspect-certificate"])
+            .arg(file.path())
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    for (hi, status) in [(2, 0), (0, 1)] {
+        fs::write(root.join("range.py"), format!("if 0 < x < {hi}: pass\n")).unwrap();
+        let mut output = export();
+        assert_eq!(output.status.code(), Some(status));
+        fs::write(file.path(), &output.stdout).unwrap();
+        let result = inspect();
+        assert!(result.status.success(), "{result:?}");
+        let data: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(data["integrity"], "match");
+        assert_eq!(data["authenticated"], false);
+        assert_eq!(data["inputs_checked"], false);
+        assert_eq!(data["verdict_checked"], false);
+        output.stdout.push(b'\n');
+        fs::write(file.path(), output.stdout).unwrap();
+        assert_eq!(inspect().status.code(), Some(2));
+    }
+}
