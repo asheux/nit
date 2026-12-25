@@ -625,64 +625,107 @@ fn check_scope(
 }
 
 fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
-    let (verdict, detail) = match nit_verify::model::check(text.as_bytes(), None) {
-        Ok(report) => {
-            let verdict = match report.model_verdict {
-                Verdict::Verified => VerificationVerdict::Verified,
-                Verdict::Counterexample => VerificationVerdict::Counterexample,
-                Verdict::Inconclusive => VerificationVerdict::Inconclusive,
-            };
-            let trace = |events: &[String]| {
-                if events.is_empty() {
-                    return "initial state".to_string();
-                }
-                let prefix = events[..events.len().min(5)].join(" → ");
-                if events.len() > 5 {
-                    format!("{prefix} …")
-                } else {
-                    prefix
-                }
-            };
-            let detail = if let Some(w) = report.witness {
-                format!("Forbidden {} · {}", w.forbidden, trace(&w.events))
-            } else if let Some(recovery) = report.recovery {
-                if let Some(w) = recovery.witness {
-                    format!(
-                        "No route to {} from {} · {}",
-                        recovery.goal,
-                        w.state,
-                        trace(&w.events)
-                    )
-                } else {
-                    format!(
-                        "{} reachable · all can reach {} · no forbidden state reached",
-                        report.reachable_states, recovery.goal
-                    )
-                }
+    let mut failed_properties = Vec::new();
+    let mut details = Vec::new();
+    let mut progress_bound = None;
+    let mut passed = Vec::new();
+    let mut verdict = VerificationVerdict::Inconclusive;
+    if let Ok(report) = nit_verify::model::check(text.as_bytes(), None) {
+        verdict = match report.model_verdict {
+            Verdict::Verified => VerificationVerdict::Verified,
+            Verdict::Counterexample => VerificationVerdict::Counterexample,
+            Verdict::Inconclusive => VerificationVerdict::Inconclusive,
+        };
+        let trace = |events: &[String]| {
+            if events.is_empty() {
+                return "initial state".to_string();
+            }
+            let prefix = events[..events.len().min(5)].join(" → ");
+            if events.len() > 5 {
+                format!("{prefix} …")
             } else {
-                report.error.unwrap_or_else(|| {
-                    format!(
-                        "{} of {} states reachable · no forbidden state reached",
-                        report.reachable_states, report.states
-                    )
-                })
-            };
-            (verdict, detail)
+                prefix
+            }
+        };
+        if let Some(w) = report.witness {
+            failed_properties.push("safety");
+            details.push(format!("Forbidden {} · {}", w.forbidden, trace(&w.events)));
         }
-        Err(_) => (
-            VerificationVerdict::Inconclusive,
-            "Invalid model".to_owned(),
-        ),
-    };
+        if let Some(recovery) = report.recovery {
+            if let Some(w) = recovery.witness {
+                failed_properties.push("recovery");
+                details.push(format!(
+                    "No route to {} from {} · {}",
+                    recovery.goal,
+                    w.state,
+                    trace(&w.events)
+                ));
+            } else if details.is_empty() {
+                passed.push(format!(
+                    "{} reachable · all can reach {} · no forbidden state reached",
+                    report.reachable_states, recovery.goal
+                ));
+            }
+        }
+        if let Some(progress) = report.progress {
+            if let Some(w) = progress.witness {
+                failed_properties.push("progress");
+                details.push(format!(
+                    "Can avoid {} forever · at {} repeat {}",
+                    progress.goal,
+                    w.state,
+                    trace(&w.cycle)
+                ));
+            } else if let Some(bound) = progress.max_steps {
+                progress_bound = Some(bound);
+                passed.push(format!(
+                    "Every stream reaches {} within {bound} events",
+                    progress.goal
+                ));
+            }
+        }
+        if let Some(v) = report.visibility {
+            if let Some(w) = v.witness {
+                failed_properties.push("visibility");
+                details.push(format!(
+                    "Public outputs differ · {} · {:?} vs {:?}",
+                    trace(&w.events),
+                    w.left_output,
+                    w.right_output
+                ));
+            } else {
+                passed.push(format!(
+                    "Public outputs agree with {:?} on all shared event sequences",
+                    v.alternate
+                ));
+            }
+        }
+        details.extend(passed);
+        if details.is_empty() {
+            details.push(report.error.unwrap_or_else(|| {
+                format!(
+                    "{} of {} states reachable · no forbidden state reached",
+                    report.reachable_states, report.states
+                )
+            }));
+        }
+    } else {
+        details.push("Invalid model".to_owned());
+    }
+    let mut details = details.into_iter().map(|line| {
+        line.chars()
+            .take(512)
+            .map(|c| if unsafe_char(c) { ' ' } else { c })
+            .collect()
+    });
     ModelEvidence {
         path: String::new(),
         digest: digest.to_string(),
         verdict,
-        detail: detail
-            .chars()
-            .take(512)
-            .map(|c| if unsafe_char(c) { ' ' } else { c })
-            .collect(),
+        detail: details.next().unwrap_or_default(),
+        additional_details: details.collect(),
+        failed_properties,
+        progress_bound,
     }
 }
 

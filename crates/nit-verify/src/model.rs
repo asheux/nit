@@ -1,6 +1,10 @@
-//! Exhaustive safety and optional recovery checks for a finite transition table.
+//! Exhaustive safety, recovery, progress and public trace checks on a finite table.
 //! Observations are supplied data. Their provenance, the choice of abstraction
 //! and its correspondence to any program are outside this check.
+mod visibility;
+pub use visibility::{Difference, Visibility};
+mod progress;
+pub use progress::{Avoidance, Progress};
 mod snapshot;
 pub use snapshot::{check_with_snapshot, ObservationSnapshot, SnapshotPin};
 
@@ -35,13 +39,34 @@ pub struct Report {
     pub compared_rows: usize,
     pub mismatched_rows: usize,
     pub initial: Option<String>,
-    /// Present only after validating a complete version 2 observation table.
+    /// Present only after validating a complete version 2 or 3 observation table.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_initial: Option<String>,
     pub witness: Option<Witness>,
     pub recovery: Option<Recovery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<Visibility>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_comparison: Option<OutputComparison>,
     pub mismatch: Option<Mismatch>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OutputComparison {
+    pub observed_alternate: String,
+    pub compared_outputs: usize,
+    pub mismatched_outputs: usize,
+    pub first_difference: Option<OutputMismatch>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OutputMismatch {
+    pub state: String,
+    pub expected: String,
+    pub actual: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -93,7 +118,11 @@ fn preview(events: &[String]) -> String {
 
 impl Report {
     pub fn summary(&self) -> String {
-        let title = if self.recovery.is_some() {
+        let title = if self.visibility.is_some() {
+            "finite-state model with public output comparison"
+        } else if self.progress.is_some() {
+            "finite-state model with universal progress"
+        } else if self.recovery.is_some() {
             "finite-state safety and recovery"
         } else {
             "finite-state safety"
@@ -145,6 +174,52 @@ impl Report {
                     w.state,
                     preview(&w.events)
                 ));
+            }
+        }
+        if let Some(p) = &self.progress {
+            if let Some(w) = &p.witness {
+                out.push_str(&format!(
+                    "\nCan avoid {:?} forever · prefix {} to {:?}, repeat {}",
+                    p.goal,
+                    preview(&w.prefix),
+                    w.state,
+                    preview(&w.cycle)
+                ));
+            } else if let Some(n) = p.max_steps {
+                out.push_str(&format!(
+                    "\nEvery event stream reaches {:?} within {n} events (tight bound).",
+                    p.goal
+                ));
+            }
+        }
+        if let Some(v) = &self.visibility {
+            if let Some(w) = &v.witness {
+                out.push_str(&format!(
+                    "\nDifferent public outputs after {} events · shortest trace {} · {:?} versus {:?}.",
+                    w.events.len(), preview(&w.events), w.left_output, w.right_output
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\nSame public outputs from the initial state and {:?} after every shared event sequence.",v.alternate
+                ));
+            }
+            if let Some(c) = &self.output_comparison {
+                if c.observed_alternate != v.alternate {
+                    out.push_str(&format!(
+                        "\nAlternate state differs. Expected {:?}, got {:?}.",
+                        v.alternate, c.observed_alternate
+                    ));
+                }
+                out.push_str(&format!(
+                    "\n{} of {} public outputs differ.",
+                    c.mismatched_outputs, c.compared_outputs
+                ));
+                if let Some(d) = &c.first_difference {
+                    out.push_str(&format!(
+                        " At {:?}, expected {:?}, got {:?}.",
+                        d.state, d.expected, d.actual
+                    ));
+                }
             }
         }
         if let (Some(expected), Some(actual)) = (&self.initial, &self.observed_initial) {
@@ -240,8 +315,8 @@ fn limited<'de, D: Deserializer<'de>, T: Deserialize<'de>, const N: usize>(
 }
 
 // An omitted field is distinct from an explicit null, which is always invalid.
-fn optional_label<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -255,18 +330,61 @@ struct Model {
     events: Vec<String>,
     #[serde(deserialize_with = "limited::<_, _, MAX_STATES>")]
     forbidden: Vec<String>,
-    #[serde(default, deserialize_with = "optional_label")]
+    #[serde(default, deserialize_with = "present")]
     recover_to: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    must_reach: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    visibility: Option<Object<PublicView>>,
     #[serde(deserialize_with = "limited::<_, _, MAX_ROWS>")]
     transitions: Vec<Object<Row>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PublicView {
+    alternate: String,
+    #[serde(deserialize_with = "limited::<_, _, MAX_STATES>")]
+    outputs: Vec<Object<Output>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Output {
+    state: String,
+    value: String,
+}
+
+impl PublicView {
+    fn indexed(&self, states: &Index) -> Result<(usize, Vec<String>)> {
+        let &alternate = states
+            .get(self.alternate.as_str())
+            .context("unknown alternate state")?;
+        ensure!(
+            self.outputs.len() == states.len(),
+            "expected one public output per state"
+        );
+        let mut outputs = vec![String::new(); states.len()];
+        for Object(row) in &self.outputs {
+            let &id = states
+                .get(row.state.as_str())
+                .context("unknown state in public outputs")?;
+            ensure!(outputs[id].is_empty(), "duplicate state in public outputs");
+            ensure!(valid_label(&row.value), "invalid public output");
+            outputs[id].clone_from(&row.value);
+        }
+        Ok((alternate, outputs))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Observations {
     version: u8,
-    #[serde(default, deserialize_with = "optional_label")]
+    #[serde(default, deserialize_with = "present")]
     initial: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    visibility: Option<Object<PublicView>>,
     #[serde(deserialize_with = "limited::<_, _, MAX_ROWS>")]
     transitions: Vec<Object<Row>>,
 }
@@ -281,13 +399,15 @@ struct Row {
 
 type Index<'a> = BTreeMap<&'a str, usize>;
 
+fn valid_label(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= MAX_LABEL && !name.chars().any(char::is_control)
+}
+
 fn index<'a>(labels: &'a [String], field: &str) -> Result<Index<'a>> {
     let mut ids = Index::new();
     for (id, name) in labels.iter().enumerate() {
         ensure!(
-            !name.trim().is_empty()
-                && name.len() <= MAX_LABEL
-                && !name.chars().any(char::is_control),
+            valid_label(name),
             "invalid {field} label at index {id}, expected 1–{MAX_LABEL} bytes of printable text"
         );
         ensure!(
@@ -394,6 +514,11 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
         .as_deref()
         .map(|key| states.get(key).copied().context("unknown recover_to state"))
         .transpose()?;
+    let progress_goal = model
+        .must_reach
+        .as_deref()
+        .map(|key| states.get(key).copied().context("unknown must_reach state"))
+        .transpose()?;
     let forbidden = index(&model.forbidden, "forbidden")?;
     ensure!(
         forbidden.keys().all(|key| states.contains_key(key)),
@@ -437,6 +562,18 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
     } else {
         None
     };
+    let progress = progress_goal
+        .map(|goal| progress::check(&model, &next, start, goal))
+        .transpose()?;
+    let view = model
+        .visibility
+        .as_ref()
+        .map(|v| v.0.indexed(&states))
+        .transpose()?;
+    if let Some((other, outputs)) = &view {
+        ensure!(*other != start, "alternate state must differ from initial");
+        report.visibility = Some(visibility::check(&model, &next, start, *other, outputs)?);
+    }
     report.states = states.len();
     report.events = width;
     report.transitions = next.len();
@@ -477,21 +614,67 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
         });
     }
 
+    if let Some(progress) = progress {
+        if progress.witness.is_some() {
+            report.model_verdict = Verdict::Counterexample;
+        }
+        report.progress = Some(progress);
+    }
+
+    if report
+        .visibility
+        .as_ref()
+        .is_some_and(|v| v.witness.is_some())
+    {
+        report.model_verdict = Verdict::Counterexample;
+    }
     if let Some(data) = observations {
         let Object(obs) = serde_json::from_slice::<Object<Observations>>(data)?;
+        ensure!(
+            matches!(
+                (obs.version, view.is_some(), obs.visibility.is_some()),
+                (1 | 2, false, false) | (3, true, true)
+            ),
+            "visibility models require version 3 observations with public outputs. Other models require version 1 or 2 observations without visibility"
+        );
         let start_differs = match (obs.version, obs.initial.as_deref()) {
             (1, None) => false,
-            (2, Some(label)) => {
+            (2 | 3, Some(label)) => {
                 *states
                     .get(label)
                     .context("unknown observed initial state")?
                     != start
             }
             (1, Some(_)) => anyhow::bail!("version 1 observations must omit initial"),
-            (2, None) => anyhow::bail!("version 2 observations require initial"),
-            _ => anyhow::bail!("expected observation version 1 or 2"),
+            (2 | 3, None) => anyhow::bail!("observations require initial"),
+            _ => anyhow::bail!("unsupported observation version"),
         };
         let actual = table(&states, &events, &obs.transitions)?;
+        let mut output_differs = false;
+        if let (Some((alternate, expected)), Some(Object(public))) = (view, obs.visibility) {
+            let (observed, values) = public.indexed(&states)?;
+            let differences = expected
+                .iter()
+                .zip(&values)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b);
+            let first_difference = differences
+                .clone()
+                .next()
+                .map(|(id, (a, b))| OutputMismatch {
+                    state: model.states[id].clone(),
+                    expected: a.clone(),
+                    actual: b.clone(),
+                });
+            let mismatched_outputs = differences.count();
+            output_differs = alternate != observed || mismatched_outputs > 0;
+            report.output_comparison = Some(OutputComparison {
+                observed_alternate: public.alternate,
+                compared_outputs: expected.len(),
+                mismatched_outputs,
+                first_difference,
+            });
+        }
         report.observed_initial = obs.initial;
         // Prefer a shortest reachable disagreement. Also compare unreachable
         // rows, without presenting those as traces from the initial state.
@@ -516,11 +699,13 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
                 }
             }
         }
-        report.observations_verdict = Some(if start_differs || report.mismatch.is_some() {
-            Verdict::Counterexample
-        } else {
-            Verdict::Verified
-        });
+        report.observations_verdict = Some(
+            if start_differs || output_differs || report.mismatch.is_some() {
+                Verdict::Counterexample
+            } else {
+                Verdict::Verified
+            },
+        );
     }
     report.verdict = if report.observations_verdict == Some(Verdict::Counterexample) {
         Verdict::Counterexample
@@ -530,7 +715,7 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
     Ok(())
 }
 
-/// Check safety and optional recovery over all finite event sequences. If
+/// Check safety and optional recovery, first arrival and public output equality. If
 /// observations are given, compare every possible input pair. Invalid documents
 /// yield an inconclusive report. Oversized inputs are refused before hashing.
 pub fn check(model: &[u8], observations: Option<&[u8]>) -> Result<Report> {
@@ -559,6 +744,9 @@ pub fn check(model: &[u8], observations: Option<&[u8]>) -> Result<Report> {
         observed_initial: None,
         witness: None,
         recovery: None,
+        progress: None,
+        visibility: None,
+        output_comparison: None,
         mismatch: None,
         error: None,
     };
@@ -604,6 +792,189 @@ mod tests {
     fn run(model: &Value, obs: Option<&Value>) -> Report {
         let bytes = obs.map(|o| serde_json::to_vec(o).unwrap());
         check(&serde_json::to_vec(model).unwrap(), bytes.as_deref()).unwrap()
+    }
+
+    fn paired() -> (Value, Value) {
+        let mut m = model();
+        m["visibility"] = json!({"alternate":"open","outputs":[
+            {"state":"breach","value":"red"},
+            {"state":"locked","value":"idle"},
+            {"state":"open","value":"idle"}
+        ]});
+        let obs = json!({"version":3,"initial":"locked","transitions":m["transitions"],
+                       "visibility":m["visibility"]});
+        (m, obs)
+    }
+
+    #[test]
+    fn public_views_check_all_outputs_including_unreachable_states() {
+        let (m, mut obs) = paired();
+        obs["visibility"]["outputs"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        let r = run(&m, Some(&obs));
+        assert_eq!(r.verdict, Verified);
+        assert!(r.visibility.unwrap().witness.is_none());
+        assert_eq!(r.output_comparison.unwrap().compared_outputs, 3);
+        obs["visibility"]["outputs"][2]["value"] = json!("blue");
+        let r = run(&m, Some(&obs));
+        assert_eq!(r.verdict, Counterexample);
+        assert_eq!(r.model_verdict, Verified);
+        assert_eq!(r.mismatched_rows, 0);
+        assert!(r.summary().contains("1 of 3 public outputs differ"));
+        let c = r.output_comparison.unwrap();
+        assert_eq!(c.mismatched_outputs, 1);
+        assert_eq!(c.first_difference.unwrap().state, "breach");
+        let (_, mut wrong) = paired();
+        wrong["visibility"]["alternate"] = json!("breach");
+        assert_eq!(run(&m, Some(&wrong)).verdict, Counterexample);
+        wrong["initial"] = json!("open");
+        wrong["transitions"][0]["to"] = json!("locked");
+        let r = run(&m, Some(&wrong));
+        assert_eq!(r.mismatched_rows, 1);
+        assert_eq!(r.observations_verdict, Some(Counterexample));
+        assert!(r.summary().contains("Alternate state differs"));
+    }
+
+    #[test]
+    fn public_views_reject_incomplete_ambiguous_and_unbound_outputs() {
+        let (m, obs) = paired();
+        for v in [
+            Value::Null,
+            json!([]),
+            json!([["x", "y"]]),
+            json!({"alternate":"open"}),
+        ] {
+            let mut invalid = m.clone();
+            invalid["visibility"] = v;
+            assert_eq!(run(&invalid, None).verdict, Inconclusive);
+        }
+        let mut same = m.clone();
+        same["visibility"]["alternate"] = json!("locked");
+        assert_eq!(run(&same, None).verdict, Inconclusive);
+        let mut rows = obs.clone();
+        rows["version"] = json!(2);
+        assert_eq!(run(&m, Some(&rows)).verdict, Inconclusive);
+        rows.as_object_mut().unwrap().remove("visibility");
+        assert_eq!(run(&m, Some(&rows)).verdict, Inconclusive);
+        assert_eq!(run(&model(), Some(&obs)).verdict, Inconclusive);
+        for i in 0..8 {
+            let mut x = obs.clone();
+            let view = &mut x["visibility"];
+            match i {
+                0 => {
+                    view["outputs"].as_array_mut().unwrap().pop();
+                }
+                1 => view["outputs"][0]["state"] = json!("open"),
+                2 => view["outputs"][0]["state"] = json!("undefined"),
+                3 => view["outputs"][0]["value"] = json!("x".repeat(MAX_LABEL + 1)),
+                4 => view["outputs"][0]["value"] = json!(""),
+                5 => view["outputs"][0]["value"] = json!("a\tb"),
+                6 => view["alternate"] = json!("unknown"),
+                _ => view["extra"] = json!(true),
+            }
+            let mut bad = m.clone();
+            bad["visibility"] = view.clone();
+            let report = run(&bad, None);
+            assert_eq!(report.verdict, Inconclusive);
+            assert!(report.visibility.is_none());
+            let r = run(&m, Some(&x));
+            assert_eq!(r.verdict, Inconclusive);
+            assert_eq!(r.model_verdict, Verified);
+            assert_eq!(r.compared_rows, 0);
+            assert!(r.output_comparison.is_none());
+        }
+    }
+
+    #[test]
+    fn progress_matches_all_three_state_two_event_streams() {
+        // If a length-three word avoids the goal, it repeats a non-goal
+        // state. Its middle loop can be replayed forever.
+        let mut m = model();
+        let mut cases = 0;
+        for mut encoding in 0..729 {
+            let mut edges = [0usize; 6];
+            for (i, to) in edges.iter_mut().enumerate() {
+                *to = encoding % 3;
+                encoding /= 3;
+                m["transitions"][i]["to"] = m["states"][*to].clone();
+            }
+            for start in 0..3 {
+                m["initial"] = m["states"][start].clone();
+                for goal in 0..3 {
+                    m["must_reach"] = m["states"][goal].clone();
+                    let mut bound = Some(0);
+                    for word in 0..8 {
+                        let mut state = start;
+                        let hit = (0..=3).find(|&i| {
+                            if state == goal {
+                                return true;
+                            }
+                            state = edges[state * 2 + ((word >> i) & 1)];
+                            false
+                        });
+                        bound = bound.zip(hit).map(|(a, b)| a.max(b));
+                    }
+                    let report = run(&m, None);
+                    let result = report.progress.unwrap();
+                    assert_eq!(result.max_steps, bound);
+                    assert_eq!(
+                        report.verdict == Verified,
+                        bound.is_some() && report.witness.is_none()
+                    );
+                    let replay = |mut s: usize, events: &[String]| {
+                        for name in events {
+                            assert_ne!(s, goal);
+                            let e = match name.as_str() {
+                                "unlock" => 0,
+                                "try" => 1,
+                                _ => panic!("unknown event"),
+                            };
+                            s = edges[s * 2 + e];
+                        }
+                        s
+                    };
+                    if let Some(length) = bound {
+                        assert!(result.witness.is_none());
+                        let trace = result.longest.unwrap();
+                        assert_eq!(length, trace.len());
+                        assert_eq!(replay(start, &trace), goal);
+                    } else {
+                        assert!(result.longest.is_none());
+                        let w = result.witness.unwrap();
+                        assert!(!w.cycle.is_empty());
+                        let at = replay(start, &w.prefix);
+                        assert_eq!(w.state, m["states"][at]);
+                        assert_eq!(at, replay(at, &w.cycle));
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 6561);
+    }
+
+    #[test]
+    fn recovery_does_not_imply_inevitable_progress() {
+        let mut m = model();
+        m["recover_to"] = json!("open");
+        m["must_reach"] = json!("open");
+        let report = run(&m, None);
+        assert_eq!(report.verdict, Counterexample);
+        assert!(report.recovery.unwrap().witness.is_none());
+        assert_eq!(report.progress.unwrap().witness.unwrap().cycle, ["try"]);
+        for goal in [Value::Null, json!("unknown"), json!(2)] {
+            m["must_reach"] = goal;
+            let report = run(&m, None);
+            assert_eq!(report.verdict, Inconclusive);
+            assert!(report.progress.is_none());
+        }
+        let dup =
+            model()
+                .to_string()
+                .replacen('{', r#"{"must_reach":"open","must_reach":"locked","#, 1);
+        assert_eq!(check(dup.as_bytes(), None).unwrap().verdict, Inconclusive);
     }
 
     #[test]
@@ -1030,6 +1401,11 @@ mod tests {
         assert!(report.summary().len() < 500);
 
         let mut m = m;
+        m["must_reach"] = json!(states.last().unwrap());
+        let progress = run(&m, None).progress.unwrap();
+        assert_eq!(progress.max_steps, Some(MAX_STATES - 1));
+        assert_eq!(progress.longest.unwrap().len(), MAX_STATES - 1);
+        m.as_object_mut().unwrap().remove("must_reach");
         m["recover_to"] = json!("0");
         let mut obs = json!({"version": 1, "transitions": rows});
         obs["transitions"][MAX_STATES - 1]["to"] = json!("1");

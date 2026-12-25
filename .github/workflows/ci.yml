@@ -77,7 +77,7 @@ jobs:
         include:
           - os: ubuntu-24.04
             install_deps: true
-          - os: macos-15
+          - os: macos-26
             install_deps: false
           - os: windows-2022
             install_deps: false
