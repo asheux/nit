@@ -28,6 +28,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Check macOS retry policy offline
+        run: bash scripts/check_macos_retry.sh
+
       - name: Install Linux system deps
         # Bounded waits: a runner-side apt lock once stalled this step for the
         # full 6-hour job limit. Give up on the lock after 5 minutes and let
