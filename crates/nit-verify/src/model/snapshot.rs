@@ -107,20 +107,29 @@ pub fn check_with_snapshot(
             Ok(report)
         }
         Err(error) => {
-            // Never let stale rows disprove or certify anything. The independent
-            // model might still have a real safety or recovery counterexample.
-            let mut report = check(model, None)?;
-            if report.model_verdict != Verdict::Counterexample {
-                report.verdict = Verdict::Inconclusive;
-            }
-            report.observations_verdict = Some(Verdict::Inconclusive);
-            report.observations_blake3 = Some(blake3::hash(rows).to_string());
             let reason = format!("Cannot check observation snapshot. {error:#}");
-            report.error = Some(match report.error {
-                Some(model_error) => format!("{model_error}\n{reason}"),
-                None => reason,
-            });
+            let mut report = unavailable_observations(model, &reason)?;
+            report.observations_blake3 = Some(blake3::hash(rows).to_string());
             Ok(report)
         }
     }
+}
+
+/// Preserve independently checked model evidence if a requested comparison
+/// cannot be performed. The combined request is incomplete even when the
+/// model already has a counterexample. Never use stale or missing rows.
+pub fn unavailable_observations(model: &[u8], reason: &str) -> Result<Report> {
+    let mut report = check(model, None)?;
+    report.verdict = Verdict::Inconclusive;
+    report.observations_verdict = Some(Verdict::Inconclusive);
+    let reason = reason
+        .chars()
+        .take(300)
+        .flat_map(char::escape_debug)
+        .collect::<String>();
+    report.error = Some(match report.error {
+        Some(model_error) => format!("{model_error}\n{reason}"),
+        None => reason,
+    });
+    Ok(report)
 }
