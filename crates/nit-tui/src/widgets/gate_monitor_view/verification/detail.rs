@@ -80,17 +80,17 @@ pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Ve
         view.gap();
         view.field(
             "Swarm size",
-            "1–256 agents, based on the open-file limit",
+            "1–256 agents for every open-file limit",
             heading,
         );
         view.field(
-            "36 or more",
-            "Reserve 32 slots, then allow 4 per agent.",
+            "36+ slots",
+            "Reserve 32 and fit as many agents as possible at 4 slots each.",
             body,
         );
         view.field(
             "Below 36",
-            "One agent, even if the budget falls short.",
+            "One agent, even when the budget falls short.",
             body,
         );
         view.push(
@@ -99,7 +99,7 @@ pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Ve
         );
     } else if !guards && run.verdict == VerificationVerdict::Verified {
         view.push(
-            "Only the harness assumptions and bounds below apply.",
+            "This result applies within the harness assumptions and unwind bound.",
             muted,
         );
     }
@@ -114,6 +114,19 @@ pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Ve
     if !properties.is_empty() {
         view.gap();
     }
+    // A single proof often points into the harness itself. Show the line
+    // number next to that filename instead of repeating the path.
+    let harness_location = match properties.as_slice() {
+        [p] if !guards
+            && run.total_properties == 1
+            && p.location
+                .strip_prefix(&run.harness)
+                .is_some_and(|suffix| suffix.starts_with(':')) =>
+        {
+            Some(p.location.as_str())
+        }
+        _ => None,
+    };
     for p in properties {
         let (mark, color) = match p.status.as_str() {
             "FAILURE" => ("×", if guards { theme.warning } else { theme.error }),
@@ -127,7 +140,7 @@ pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Ve
             view.push(&format!("{mark} {}", p.location), heading.fg(color));
         } else {
             let mut title = format!("{mark} {}", p.property);
-            if !p.location.is_empty() {
+            if !p.location.is_empty() && harness_location.is_none() {
                 title.push_str("  ·  ");
                 title.push_str(&p.location);
             }
@@ -160,7 +173,7 @@ pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Ve
             ),
             body,
         );
-        view.field("Harness", &run.harness, body);
+        view.field("Harness", harness_location.unwrap_or(&run.harness), body);
     }
     for (path, _) in &run.inputs {
         if guards || *path != run.harness {
@@ -236,7 +249,7 @@ mod tests {
         for phrase in [
             "1–256 agents",
             "Reserve 32",
-            "4 per agent",
+            "4 slots each",
             "Below 36",
             "respects_fd_budget",
             "swarm_size.rs:5",
@@ -245,6 +258,7 @@ mod tests {
             assert!(details.contains(phrase), "{details}");
         }
         assert_eq!(details.matches("67 Kani checks passed").count(), 1);
+        assert_eq!(details.matches("swarm_size.rs").count(), 1);
         for (path, digest) in &run.inputs {
             assert!(details.contains(path) && !details.contains(digest));
         }

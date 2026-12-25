@@ -412,7 +412,9 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             Paragraph::new(lines).scroll((scroll.min(65535) as u16, 0)),
             body,
         );
-        if max_scroll > 0 && area.width > 2 {
+        // Only paint in the reserved margin. An overlaid scrollbar could
+        // otherwise turn e.g. a witness of size=999 into size=99.
+        if max_scroll > 0 && pad > 0 {
             let track = Rect::new(area.right() - 1, body.y, 1, body.height);
             let thumb = scroll * track.height.saturating_sub(1) as usize / max_scroll;
             for y in 0..track.height {
@@ -708,6 +710,28 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect()
+    }
+
+    #[test]
+    fn scrollable_evidence_keeps_the_final_witness_digit() {
+        let mut s = state();
+        let mut run = result(None);
+        run.verdict = VerificationVerdict::Counterexample;
+        run.reason.clear();
+        run.total_properties = 1;
+        run.properties.push(nit_core::PropertyEvidence {
+            property: "range".into(),
+            status: "FAILURE".into(),
+            witness: vec!["size=999".into()],
+            location: String::new(),
+            description: String::new(),
+            harness_assertion: true,
+        });
+        s.verification.push(run);
+        activate(&mut s, Action::Detail);
+        // Eight text columns inside the borders, with more rows below.
+        let rendered = draw(&mut s, 8, 12);
+        assert!(rendered.contains("size=999"), "{rendered}");
     }
 
     #[test]

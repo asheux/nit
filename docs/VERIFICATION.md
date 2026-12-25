@@ -119,7 +119,7 @@ Types, conversions, overloaded operators, macros, input restrictions and prior b
 
 ### Read or export a certificate
 
-Select a timeline mark or press Left/Right to inspect a past run. Press `l` or Home to return to live checks. The pane keeps up to 32 records during the session, preserving the current workspace result. A mission report is a separate snapshot. The outer ring pattern helps distinguish records. Compare the full ID in Evidence when identity matters.
+Select a timeline mark or press Left/Right to inspect a past run. Press `l` or Home to return to live checks. The pane keeps up to 32 records during the session, preserving the current workspace result. A mission report is a separate snapshot. The outer ring pattern helps distinguish records. Evidence shows the first 12 characters of the certificate ID. To compare records, use the full `id_blake3` in the exported JSON. The export also includes a digest for each input.
 
 Press `e` to write a new JSON file under Nit's local state directory outside the workspace. The pane displays its path. Records larger than 1 MiB cannot be exported. The unsigned `nit.verification.v1` payload binds the checker, procedure, input digests, reported checks and witnesses, host, origin and time. Condition records use `branch_condition_partition_v1`, use the primary source filename in the harness field, and have no unwind or timeout setting. Model checker records use `local_bounded_model_checking`.
 
