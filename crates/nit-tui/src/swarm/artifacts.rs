@@ -1,9 +1,8 @@
 use std::collections::HashSet;
 
 use super::{
-    extract_json_code_blocks, sanitize_for_filename, SwarmArtifactCommand, SwarmArtifactDiff,
-    SwarmArtifactFile, SwarmArtifactFinding, SwarmArtifactRisk, SwarmRun, SwarmTask,
-    SwarmTaskArtifacts,
+    sanitize_for_filename, SwarmArtifactCommand, SwarmArtifactDiff, SwarmArtifactFile,
+    SwarmArtifactFinding, SwarmArtifactRisk, SwarmRun, SwarmTask, SwarmTaskArtifacts,
 };
 
 pub(super) fn dependency_payload_text(run: &SwarmRun, task: &SwarmTask) -> String {
@@ -127,88 +126,43 @@ pub(super) fn task_artifacts_summary_for_prompt(
 
 pub(super) fn parse_task_artifacts(task_id: &str, message: &str) -> Option<SwarmTaskArtifacts> {
     let mut merged = SwarmTaskArtifacts::default();
-    let mut found = false;
-
-    // Primary: look in fenced ```json blocks.
-    for json in extract_json_code_blocks(message) {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) else {
+    let mut rest = message;
+    while let Some(start) = rest.find('{') {
+        // Decode one whole object, including quoted braces and nested fields.
+        // A reply may mix fenced and plain handoffs with ordinary prose.
+        let candidate = &rest[start..];
+        let mut values =
+            serde_json::Deserializer::from_str(candidate).into_iter::<serde_json::Value>();
+        let Some(Ok(value)) = values.next() else {
+            rest = &candidate[1..];
             continue;
         };
-        if let Some(parsed) = parse_task_artifacts_value(task_id, &value) {
+        let prefix = &rest[..start];
+        rest = &candidate[values.byte_offset()..];
+        if let Some(parsed) = parse_task_artifacts_value(task_id, &value, prefix) {
             merge_task_artifacts(&mut merged, parsed);
-            found = true;
         }
     }
-
-    // Fallback: scan for raw JSON objects containing "swarm_artifacts" in the
-    // message body.  Agents sometimes emit the JSON without a code fence, or
-    // use a plain ``` fence instead of ```json.
-    if !found {
-        let text = message.trim();
-        let mut search_from = 0;
-        while let Some(start) = text[search_from..]
-            .find(r#""type":"#)
-            .or_else(|| text[search_from..].find(r#""type" :"#))
-        {
-            let abs_start = search_from + start;
-            // Walk backward to find the opening brace.
-            let obj_start = match text[..abs_start].rfind('{') {
-                Some(s) => s,
-                None => {
-                    search_from = abs_start + 1;
-                    continue;
-                }
-            };
-            // Walk forward to find the matching closing brace.
-            let mut depth = 0i32;
-            let mut obj_end = None;
-            for (i, ch) in text[obj_start..].char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            obj_end = Some(obj_start + i);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let Some(end) = obj_end else {
-                search_from = abs_start + 1;
-                continue;
-            };
-            let candidate = &text[obj_start..=end];
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(candidate) {
-                if let Some(parsed) = parse_task_artifacts_value(task_id, &value) {
-                    merge_task_artifacts(&mut merged, parsed);
-                    found = true;
-                }
-            }
-            search_from = end + 1;
-        }
-    }
-
-    if found && !merged.is_empty() {
-        Some(merged)
-    } else {
-        None
-    }
+    (!merged.is_empty()).then_some(merged)
 }
 
 fn parse_task_artifacts_value(
     task_id: &str,
     value: &serde_json::Value,
+    prefix: &str,
 ) -> Option<SwarmTaskArtifacts> {
     let object = value.as_object()?;
     let typed = object
         .get("type")
         .and_then(|value| value.as_str())
         .is_some_and(|value| value.eq_ignore_ascii_case("swarm_artifacts"));
-    let has_artifacts = object.contains_key("artifacts");
-    if !typed && !has_artifacts {
-        return None;
+    // Only JSON fences support legacy handoffs without a type. Inline
+    // examples with an unrelated "artifacts" field are not file claims.
+    if !typed {
+        let opener = prefix.trim_end().lines().next_back()?;
+        if !super::json::opens_json_fence(opener) || !object.contains_key("artifacts") {
+            return None;
+        }
     }
     if typed
         && object
@@ -514,9 +468,8 @@ pub(super) fn merge_task_artifacts(dst: &mut SwarmTaskArtifacts, src: SwarmTaskA
         dst.summary = Some(summary.to_string());
     }
 
-    dedup_extend(&mut dst.files, src.files, |entry| {
-        entry.path.to_ascii_lowercase()
-    });
+    // Preserve distinct paths on case-sensitive filesystems.
+    dedup_extend(&mut dst.files, src.files, |entry| entry.path.clone());
 
     let diff_key = |entry: &SwarmArtifactDiff| {
         format!(
