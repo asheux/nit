@@ -884,7 +884,10 @@ fn station_artifacts_button_pins_original_reply_after_scrolling_and_new_completi
         add_reply(
             &mut state,
             if i % 3 == 0 { "claude" } else { "codex" },
-            format!("Original response number {i}."),
+            format!(
+                "Original response number {i}.{}",
+                "\nAnother line".repeat(i % 4)
+            ),
         );
     }
     state.agents.console_scroll = 5;
@@ -906,12 +909,17 @@ fn station_artifacts_button_pins_original_reply_after_scrolling_and_new_completi
             .collect();
         if let Some(offset) = row.to_ascii_lowercase().find("artifacts") {
             let x = area.x + unicode_width::UnicodeWidthStr::width(&row[..offset]) as u16;
-            // Each historical reply occupies the original four-row working panel.
-            // With no prompts, the absolute heading index is four times the reply index.
-            let thread = agent_console_view::thread_text_area(area, &state).unwrap();
-            let absolute = state.agents.console_scroll + usize::from(y - thread.y);
-            assert_eq!(absolute % 4, 0);
-            candidates.push((x, y, absolute / 4));
+            // Identify the reply by its rendered body, independently of
+            // the hit map and of the variable number of rows it occupies.
+            if y + 1 < area.bottom() {
+                let body: String = (area.x..area.right())
+                    .map(|x| buf.get(x, y + 1).symbol())
+                    .collect();
+                if let Some((_, suffix)) = body.split_once("Original response number ") {
+                    let idx = suffix.split_once('.').unwrap().0.parse::<usize>().unwrap();
+                    candidates.push((x, y, idx));
+                }
+            }
         }
     }
     assert!(state.agents.console_scroll > 0);
@@ -934,7 +942,7 @@ fn station_artifacts_button_pins_original_reply_after_scrolling_and_new_completi
             &theme,
         )
     };
-    assert!(click(area.right() - 3, y, &mut state));
+    assert!(click(area.x + 4, y, &mut state));
     assert!(!state.agents.artifacts_popup_open);
     assert!(click(x, y, &mut state));
     add_reply(&mut state, "codex", "Arrived after the click".into());

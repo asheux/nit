@@ -37,11 +37,62 @@ pub(super) fn estimate_codex_context_tokens(text: &str) -> u32 {
     bytes.div_ceil(4)
 }
 
+// Exec may send a structured error directly or encode it in a message.
+// Retain a known diagnosis without copying request details into the UI.
+pub fn failure_label(code: &str) -> Option<&'static str> {
+    const MODEL: &str = "Failed · model unavailable for this account";
+    const RATE: &str = "Failed · provider rate limit";
+    match code {
+        "model_not_found" | "model_not_supported" | MODEL => Some(MODEL),
+        "rate_limit_exceeded" | RATE => Some(RATE),
+        _ => None,
+    }
+}
+
+// Exec can send the same failure in both an error and a final turn event.
+// Never echo provider payloads (possibly including request data) in this band.
+pub fn provider_failure(message: &str) -> Option<&'static str> {
+    if message.len() <= 64 * 1024 {
+        for part in message.rsplit(" | ").take(4) {
+            let payload = serde_json::from_str::<serde_json::Value>(part).ok();
+            let code = payload
+                .as_ref()
+                .and_then(|v| v.pointer("/error/code").or_else(|| v.get("code"))?.as_str())
+                .unwrap_or(part);
+            if let Some(label) = failure_label(code) {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn failed_turns_explain_model_rejection_without_replaying_payloads() {
+    let failure = r#"{"type":"error","status":400,"error":{"code":"model_not_found","message":"sensitive response"}}"#;
+    assert_eq!(
+        provider_failure(&format!("{failure} | {failure}")),
+        Some("Failed · model unavailable for this account")
+    );
+    assert_eq!(
+        provider_failure("Failed · provider rate limit | Failed · provider rate limit"),
+        Some("Failed · provider rate limit")
+    );
+    assert_eq!(provider_failure("unknown provider error"), None);
+    assert_eq!(
+        summarize_agent_error(&format!("{failure} | {failure}")),
+        "model unavailable for this account"
+    );
+}
+
 // Best-effort one-line summary for `TurnFailed.message`. The chat status banner
 // has room for one line; runners often hand us full JSON or multi-line traces.
 // Try a structured `error.message` (or top-level `message`) first, then fall
 // back to the first non-empty line of the raw text.
 pub(super) fn summarize_agent_error(message: &str) -> String {
+    if let Some(reason) = provider_failure(message) {
+        return reason.trim_start_matches("Failed · ").to_owned();
+    }
     let trimmed = message.trim();
     if trimmed.is_empty() {
         return "unknown error".into();

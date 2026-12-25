@@ -1,7 +1,4 @@
-use crate::state::{
-    AgentAlert, AgentAlertSeverity, AgentDiagnosticEvent, AgentStatus, AppState,
-    CONSOLE_SCROLL_BOTTOM,
-};
+use crate::state::{AgentAlert, AgentAlertSeverity, AgentDiagnosticEvent, AgentStatus, AppState};
 
 use super::helpers::{
     backend_source_for_agent, is_runner_internal_cancel, summarize_agent_error, timestamp_label,
@@ -179,8 +176,6 @@ fn push_error_records(
         message: prefixed,
         at: at.to_string(),
     });
-    state.agents.console_scroll = CONSOLE_SCROLL_BOTTOM;
-
     let current_gen = state.substrate.current_generation();
     let id = state.substrate.next_signal_id(agent_id);
     state.substrate.emit_signal(crate::substrate::Signal {

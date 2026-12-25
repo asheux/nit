@@ -6,16 +6,22 @@ Use the station when you want an agent to read or change a specific checkout and
 
 1. Open the checkout with `nit --agents codex .` or `nit --agents claude .`. Use a provider CLI that you have already authenticated. For a read-only Codex session, add `--codex-sandbox read-only`.
 2. Select a model in **Agent Ops → Roster**, then press Enter. In **Agent Chat**, name the file, the decision you want explained and the evidence you want back. For example, ask “Read the session-expiry check in `auth.py`. Which test exercises an expired session? Cite the file and line.” Substitute files that exist in your project.
-3. Watch the agent in **Agent Chat**. When **Working** changes to **Artifacts**, click it to read that turn’s reply. You can open an earlier reply from its own panel. Use `Ctrl+F` to find the cited code. Press F4 to run its test in the workspace.
+3. Read the answer under your prompt in **Agent Chat**. Click **Artifacts** beside any reply to inspect the original. Use `Ctrl+F` to find the cited code. Press F4 to run its test in the workspace.
 4. For follow-up work, state which files the agent may change and what behavior should hold afterward. Review the diff with `:changes`. The branch name and the two Git status columns help you see what is already staged.
 
 If your draft has no recipient, press Enter or click **Select agent** to choose a model. The draft stays in the composer. Check the name beside **To**, then press Enter to send.
+
+## Read a team’s answer
+
+While agents work, the live table shows who is running. When the team writes a summary, it appears in the conversation. Click **team updates** or press `Ctrl+O` to inspect individual contributions. A summary may arrive while checks are still running. Look in **Verification** for the result of a check.
+
+Nit shows up to 128 lines or 16 KiB of each reply in chat. **Artifacts** opens the original message, including any code beyond the preview.
 
 ## Find a result
 
 | Question | Where to look |
 | --- | --- |
-| Which agent is running, and what did it say? | **Roster**, then **Agent Chat** or the full **REPLY** in **Artifacts** |
+| Which agent is running, and what did it say? | **Agent Chat** for progress and replies, **Artifacts** for the full text |
 | What is blocking a team task? | **Missions** and **DAG**. A dependency is a task that must finish before another starts. |
 | What has Nit checked locally? | **Verification** opens by default. Press Enter for the saved inputs, properties and evidence. |
 | Did the requested check actually run? | **DAG** for the verification result and **Artifacts** for the gate report or command output |

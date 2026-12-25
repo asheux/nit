@@ -11,6 +11,7 @@ rust-version.workspace = true
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 unicode-width = { workspace = true }
+unicode-segmentation = { workspace = true }
 
 # OS-shell terminal pane (T6) + modal terminal popup (T7): pty + VT parser.
 portable-pty = { workspace = true }

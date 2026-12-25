@@ -37,6 +37,12 @@ Type `/followups` in chat to see recent receipts, or run `nit followups` in the 
 
 If a send has no clear destination, your text stays in the composer and Nit saves a local draft. After a restart, a single saved draft returns to its empty composer. Use `/drafts` to list saved drafts, `/drafts ID` to restore one, or `/drafts discard ID` to remove it.
 
+### Ask a question after a mission
+
+A follow-up to a completed team reuses the conversation. Nit checks the new request before assigning work. For example, “No edits. Which guard rejects this input?” keeps the new team tasks read-only, even if the prior turn changed files or the planner proposed another edit. The composer shows the team’s template and mission type.
+
+Nit recognizes common English instructions and questions. Use an explicit provider sandbox for a hard permission boundary. A message sent to an already running task does not revoke that process’s permissions. Use `/abort` to stop active work.
+
 ## Choose the team and workflow
 
 | Template | Choose it for | How work is shared |

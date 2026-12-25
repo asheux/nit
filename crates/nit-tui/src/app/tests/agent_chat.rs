@@ -210,6 +210,53 @@ fn agent_chat_arrow_keys_move_cursor_not_thread_scroll() {
 }
 
 #[test]
+fn station_chat_pages_overlap_and_leave_the_composer_untouched() {
+    let mut state = state_for_test();
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    state.focus = PaneId::Notes;
+    state.agents.chat_input = "one\ntwo".into();
+    state.agents.chat_input_cursor = 5;
+    state.agents.chat_input_selection_anchor = Some(4);
+    state.agents.chat_input_scroll = 1;
+    state.agents.console_scroll = CONSOLE_SCROLL_BOTTOM;
+    state.agents.console_max_scroll = 14;
+    state.agents.console_page_height = 9;
+    let mut vitals = VitalsState::default();
+    let mut swarm = SwarmRuntime::default();
+    for (code, expected) in [
+        (KeyCode::PageUp, 6),
+        (KeyCode::PageUp, 0),
+        (KeyCode::PageDown, 8),
+        (KeyCode::PageDown, 14),
+    ] {
+        assert!(handle_agent_station_key(
+            KeyEvent::new(code, KeyModifiers::NONE),
+            &mut state,
+            &mut vitals,
+            None,
+            None,
+            &mut swarm,
+        ));
+        assert_eq!(state.agents.console_scroll, expected);
+        assert_eq!(state.agents.chat_input, "one\ntwo");
+        assert_eq!(state.agents.chat_input_cursor, 5);
+        assert_eq!(state.agents.chat_input_selection_anchor, Some(4));
+        assert_eq!(state.agents.chat_input_scroll, 1);
+    }
+    state.agents.console_scroll = 0;
+    assert!(handle_agent_station_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::CONTROL),
+        &mut state,
+        &mut vitals,
+        None,
+        None,
+        &mut swarm,
+    ));
+    assert_eq!(state.agents.console_scroll, CONSOLE_SCROLL_BOTTOM);
+    assert_eq!(state.agents.chat_input, "one\ntwo");
+}
+
+#[test]
 fn agent_chat_prompt_history_cycles_with_up_down() {
     let mut state = state_for_test();
     let (runner, _commands) = select_test_recipient(&mut state);

@@ -1797,6 +1797,8 @@ fn swarm_exec_label_ignores_protocol_shaped_turn_stages() {
         "tool_use(read)",
         "tools/call(grep)",
         "content_block_start",
+        "thread.started",
+        "turn.started",
         "starting",
         "running",
         "system",
@@ -2079,37 +2081,178 @@ fn central_chat_composer_grows_upward_until_capped_then_scrolls_at_the_cursor() 
     assert!(narrow.thread_area.height < wide.thread_area.height);
 }
 
-#[test]
-fn central_chat_keeps_the_working_panel_and_opens_reply_body_only_in_artifacts() {
-    let mut state = test_state();
-    state.center_tab = Some(nit_core::StationCenterTab::Chat);
-    state.agents.messages.push(AgentMessage {
+fn chat_reply(text: &str) -> AgentMessage {
+    AgentMessage {
         at: "10:00:00".into(),
         channel: AgentChannel::Agent,
         agent_id: Some("codex".into()),
         mission_id: None,
-        text: "private response body".repeat(10000),
+        text: text.into(),
         prompt_msg_idx: None,
         turn: Some(nit_core::state::AgentTurnReceipt {
             outcome: nit_core::state::TurnOutcome::Completed,
             elapsed_ms: Some(3200),
         }),
         kind: None,
-    });
-    let rows = format_message_rows(&state, None, state.agents.messages.last().unwrap(), 50);
-    assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0].text.trim(), "[Artifacts]");
-    assert!(
-        rows[1].text.contains("AGENT")
-            && rows[1].text.contains("ELAP")
-            && rows[1].text.contains("OUT")
-    );
-    assert!(rows[2].text.contains("codex") && rows[2].text.contains("3s"));
-    assert_eq!(rows[2].text.matches('—').count(), 2);
-    assert_eq!(rows[3].text.trim(), "↳ Completed");
-    assert!(!rows
+    }
+}
+
+#[test]
+fn central_chat_shows_the_answer_and_keeps_display_and_selection_in_sync() {
+    let mut state = test_state();
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    state
+        .agents
+        .messages
+        .push(chat_reply("## Changed\nUse `brew()` with **two** cups."));
+    let rows = thread_rows(&state, None, 50, false);
+    assert!(rows[0].text.contains("codex") && rows[0].text.contains("3s"));
+    assert!(rows[0].text.ends_with("[Artifacts]"));
+    assert_eq!(rows[1].text, "  Changed");
+    assert_eq!(rows.last().unwrap().text, "  Use brew() with two cups.");
+    let theme = Theme::default();
+    let lines = thread_lines(&rows, &theme);
+    assert_eq!(lines[1].spans.last().unwrap().style.fg, Some(theme.accent));
+    assert!(lines[2]
+        .spans
         .iter()
-        .any(|r| r.text.contains("private response body")));
+        .any(|span| span.content == "two" && span.style.add_modifier.contains(Modifier::BOLD)));
+    for (row, line) in rows.iter().zip(lines) {
+        assert_eq!(line.to_string(), row.text);
+    }
+}
+
+#[test]
+fn long_answer_has_a_bounded_preview_and_a_second_link_to_the_same_original() {
+    let mut state = test_state();
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    let text = "Long response. ".repeat(10_000);
+    state.agents.messages.push(chat_reply(&text));
+    let rows = thread_rows(&state, None, 50, false);
+    assert!(rows.len() <= 131);
+    assert!(rows[1].text.contains("Long response."));
+    let actions: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.kind,
+                ThreadRowKind::FinishedBand {
+                    artifact: Some(0),
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(actions.len(), 2);
+    assert!(actions[1].text.contains("Full reply"));
+    assert_eq!(state.agents.messages[0].text, text);
+}
+
+#[test]
+fn failed_and_aborted_work_stays_visible_without_provider_payloads() {
+    use nit_core::state::TurnOutcome;
+    let mut state = test_state();
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    for outcome in [TurnOutcome::Failed, TurnOutcome::Aborted] {
+        let mut msg = chat_reply("private payload");
+        msg.turn.as_mut().unwrap().outcome = outcome;
+        msg.kind = Some("plan".into());
+        state.agents.messages.push(msg);
+    }
+    state.agents.messages.push(chat_reply(""));
+    let text = super::thread_lines_for_selection(&state, 60).join("\n");
+    assert!(text.contains("↳ Failed") && text.contains("↳ Aborted"));
+    assert!(text.contains("No reply text"));
+    assert!(!text.contains("private payload"));
+    assert!(!text.contains("team update"));
+}
+
+#[test]
+fn direct_chat_and_skills_in_a_swarm_are_not_worker_output() {
+    let mut state = test_state();
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    state.agents.missions.push(MissionRecord {
+        id: "mis-001".into(),
+        title: "Swarm".into(),
+        phase: MissionPhase::Execute,
+        swarm: true,
+        assigned_agents: vec!["codex".into()],
+        status: "EXEC".into(),
+        updated_at: "t+0".into(),
+    });
+    for (id, kind, text) in [
+        ("codex", None, "Internal worker response"),
+        ("codex#chat-clone-01", None, "Separate conversation"),
+        ("nit", Some("nit-skills"), "Skills list"),
+    ] {
+        let mut msg = chat_reply(text);
+        msg.agent_id = Some(id.into());
+        msg.mission_id = Some("mis-001".into());
+        msg.kind = kind.map(str::to_owned);
+        state.agents.messages.push(msg);
+    }
+    let text = super::thread_lines_for_selection(&state, 60).join("\n");
+    assert!(text.contains("Separate conversation") && text.contains("Skills list"));
+    assert!(text.contains("1 team update") && !text.contains("Internal worker response"));
+}
+
+#[test]
+fn team_updates_stay_with_their_mission_and_do_not_hide_summary_or_error() {
+    let mut state = test_state();
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    for (mission, kind) in [("a", "plan"), ("a", "plan"), ("b", "plan"), ("b", "synth")] {
+        let mut msg = chat_reply(if kind == "synth" {
+            "Ready to review"
+        } else {
+            "Internal notes"
+        });
+        msg.mission_id = Some(mission.into());
+        msg.kind = Some(kind.into());
+        state.agents.messages.push(msg);
+    }
+    let text = super::thread_lines_for_selection(&state, 60).join("\n");
+    assert!(text.contains("2 team updates") && text.contains("1 team update"));
+    assert!(text.contains("Team summary") && text.contains("Ready to review"));
+    assert!(!text.contains("Internal notes"));
+    super::toggle_updates(&mut state, 0);
+    let open = thread_rows(&state, None, 60, false);
+    let actions: Vec<_> = open
+        .iter()
+        .filter_map(|row| match row.kind {
+            ThreadRowKind::FinishedBand { artifact, .. } => artifact,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(actions, [0, 1, 3]);
+}
+
+#[test]
+fn every_scroll_position_matches_the_full_transcript_with_interleaved_live_rows() {
+    let rows = |s: &str| {
+        s.chars()
+            .map(|c| ThreadRow {
+                text: c.to_string(),
+                kind: ThreadRowKind::Agent,
+            })
+            .collect::<Vec<_>>()
+    };
+    let history = rows("abcde");
+    let inserts = vec![
+        (1, rows("12")),
+        (3, rows("34")),
+        (5, rows("56")),
+        (5, rows("7")),
+    ];
+    let expected = "a12bc34de567";
+    for skip in 0..=expected.len() + 1 {
+        for height in 0..=expected.len() + 1 {
+            let visible = super::window(&history, &inserts, skip, height);
+            assert_eq!(
+                visible.iter().map(|r| r.text.as_str()).collect::<String>(),
+                expected.chars().skip(skip).take(height).collect::<String>()
+            );
+        }
+    }
 }
 
 #[test]

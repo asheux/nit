@@ -15,6 +15,8 @@ on:
       - "crates/nit-tui/src/file_watcher.rs"
       - "crates/nit/src/agents/codex/**"
       - "crates/nit/tests/agent_verification.py"
+      - "crates/nit/tests/agent_conversations.py"
+      - "crates/nit-tui/src/widgets/agent_console_view/**"
       - "crates/nit/tests/workspace_verification.rs"
       - "scripts/bench_verify_languages.py"
       - "scripts/check_guard_domains.py"
@@ -104,3 +106,4 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/terminal"
           "$RUNNER_TEMP/terminal/bin/pip" install pyte==0.8.2 wcwidth==0.9.6
           "$RUNNER_TEMP/terminal/bin/python" crates/nit/tests/agent_verification.py target/debug/nit --cbmc "$(command -v cbmc)"
+          "$RUNNER_TEMP/terminal/bin/python" crates/nit/tests/agent_conversations.py --binary target/debug/nit

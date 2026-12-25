@@ -5385,6 +5385,44 @@ fn build_active_swarm_run(
 }
 
 #[test]
+fn failed_planner_cannot_grant_edit_access_on_a_read_only_request() {
+    for template in [
+        SwarmTemplate::Parallel,
+        SwarmTemplate::Lab,
+        SwarmTemplate::Bulk,
+    ] {
+        let mut state = new_state();
+        let mut runtime =
+            build_active_swarm_run(&mut state, "inspect", &["planner", "a", "b", "c"]);
+        let run = runtime.runs.get_mut("inspect").unwrap();
+        run.template = template;
+        run.stage = SwarmStage::Planning;
+        run.integrator_agent_id = Some("a".into());
+        run.root_prompt = "Compare implementations. No edits.".into();
+        run.scope_files = (0..30).map(|i| format!("file{i}.rs")).collect();
+        run.tasks.clear();
+        let dispatches = runtime.handle_event(
+            &mut state,
+            &AgentBusEvent::TurnFailed {
+                agent_id: "planner".into(),
+                mission_id: Some("inspect".into()),
+                thread_id: None,
+                token_count: None,
+                message: "planner offline".into(),
+            },
+        );
+        assert!(!dispatches.is_empty(), "{template:?}");
+        assert!(dispatches.iter().all(|d| d.read_only));
+        let run = &runtime.runs["inspect"];
+        assert!(run.retry_writer().is_none());
+        for task in &run.tasks {
+            assert!(!task.writes && task.shard_index.is_none());
+            assert_ne!(task.role.as_deref(), Some("integrate"));
+        }
+    }
+}
+
+#[test]
 fn operator_cancel_during_planning_never_starts_fallback_writers() {
     let mut state = new_state();
     let mut runtime = build_active_swarm_run(&mut state, "stop-plan", &["planner", "writer"]);

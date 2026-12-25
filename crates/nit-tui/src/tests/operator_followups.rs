@@ -204,6 +204,12 @@ fn sibling_tasks_on_one_lane_keep_separate_turns_and_receipts() {
 
 #[test]
 fn finished_writer_followup_waits_for_existing_work_then_gets_independent_review() {
+    finished_writer_followup("Fix the zero-item invoice", "integrate", false);
+    finished_writer_followup("Check the zero-item invoice", "review", true);
+    finished_writer_followup("No edits. Explain the invoice.", "review", true);
+}
+
+fn finished_writer_followup(request: &str, role: &str, read_only: bool) {
     let (mut rt, mut state, dir) = fixture();
     {
         let original = &mut rt.runs.get_mut(MID).unwrap().tasks[0];
@@ -226,13 +232,7 @@ fn finished_writer_followup_waits_for_existing_work_then_gets_independent_review
     let original_output = rt.runs[MID].tasks[0].output.clone();
     assert_eq!(rt.runs[MID].tasks[0].state, SwarmTaskState::Done);
     let queued = rt
-        .queue_operator_followup(
-            &state,
-            MID,
-            None,
-            "Check the zero-item invoice",
-            Some(&source),
-        )
+        .queue_operator_followup(&state, MID, None, request, Some(&source))
         .unwrap();
     assert!(queued.contains("followup-01") && queued.contains("b reviews"));
     assert_eq!(rt.runs[MID].tasks[1].state, SwarmTaskState::Running);
@@ -241,8 +241,9 @@ fn finished_writer_followup_waits_for_existing_work_then_gets_independent_review
     let dispatch = rt.handle_event(&mut state, &completed("b"));
     assert_eq!(dispatch.len(), 1);
     assert_eq!(dispatch[0].agent_id, "a");
-    assert_eq!(dispatch[0].task_role.as_deref(), Some("integrate"));
-    assert!(dispatch[0].prompt.contains("Check the zero-item invoice"));
+    assert_eq!(dispatch[0].task_role.as_deref(), Some(role));
+    assert_eq!(dispatch[0].read_only, read_only);
+    assert!(dispatch[0].prompt.contains(request));
     assert_eq!(rt.runs[MID].tasks[0].output, original_output);
     let (tx, rx) = std::sync::mpsc::channel();
     report_provider_followup_input(&tx, "a", Some(MID), &dispatch[0].prompt);
@@ -252,7 +253,7 @@ fn finished_writer_followup_waits_for_existing_work_then_gets_independent_review
     assert_eq!(checked.len(), 1);
     assert_eq!(checked[0].agent_id, "b");
     assert_eq!(checked[0].task_role.as_deref(), Some("review"));
-    assert!(checked[0].prompt.contains("Check the zero-item invoice"));
+    assert!(checked[0].prompt.contains(request));
     assert_eq!(rt.runs[MID].stage, SwarmStage::Executing);
     rt.handle_event(&mut state, &completed("b"));
     assert!(!rt

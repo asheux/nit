@@ -1899,17 +1899,7 @@ fn append_stdout_line_capped(buf: &mut Vec<u8>, line: &[u8]) {
     buf.drain(0..drop_to);
 }
 
-// Exec may send a structured error directly or encode it in a message.
-// Retain a known diagnosis without copying request details into the UI.
-pub(crate) fn failure_label(code: &str) -> Option<&'static str> {
-    const MODEL: &str = "Failed · model unavailable for this account";
-    const RATE: &str = "Failed · provider rate limit";
-    match code {
-        "model_not_found" | "model_not_supported" | MODEL => Some(MODEL),
-        "rate_limit_exceeded" | RATE => Some(RATE),
-        _ => None,
-    }
-}
+use nit_core::agent_bus::failure_label;
 
 fn exec_error_message(payload: &serde_json::Value) -> Option<&str> {
     payload

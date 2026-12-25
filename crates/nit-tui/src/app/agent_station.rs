@@ -1555,6 +1555,49 @@ pub(super) fn handle_agent_console_key(
                 }
             }
             KeyEvent {
+                code: KeyCode::Char('o'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            } if state.station_chat_center()
+                && state.station_center_tab() == nit_core::StationCenterTab::Chat =>
+            {
+                if let Some(first) = state.agents.console_rows_cache.last_visible_updates() {
+                    agent_console_view::toggle_updates(state, first);
+                    return true;
+                }
+            }
+            KeyEvent {
+                code: KeyCode::PageDown,
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            } if state.station_chat_center()
+                && state.station_center_tab() == nit_core::StationCenterTab::Chat =>
+            {
+                state.agents.console_scroll = CONSOLE_SCROLL_BOTTOM;
+                return true;
+            }
+            KeyEvent {
+                code: KeyCode::PageUp | KeyCode::PageDown,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } if state.station_chat_center()
+                && state.station_center_tab() == nit_core::StationCenterTab::Chat =>
+            {
+                // Leave one line in view for continuity across pages.
+                let step = state.agents.console_page_height.saturating_sub(1).max(1) as i32;
+                let delta = if key.code == KeyCode::PageUp {
+                    -step
+                } else {
+                    step
+                };
+                bump_scroll_clamped(
+                    &mut state.agents.console_scroll,
+                    delta,
+                    state.agents.console_max_scroll,
+                );
+                return true;
+            }
+            KeyEvent {
                 modifiers,
                 code: KeyCode::Up,
                 ..

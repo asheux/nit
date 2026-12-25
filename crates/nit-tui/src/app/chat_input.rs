@@ -1224,20 +1224,18 @@ fn resolve_current_abort(
         .selected_context_mission()
         .map(|s| s.to_string())
         .filter(|mid| swarm.is_active_mission(mid));
-    // Multipane synthetic-only state — single-agent dispatch with only a
-    // mp-pane-NN-chat id. Surgically cancel the focused pane's lane via
-    // AbortScope::Agent, the same path Ctrl+C / Esc-Esc / Mission-tab `x`
-    // use through `abort_focused_pane`. Without this fallthrough, /abort
-    // posts "no active swarm mission" while a turn is genuinely in
-    // flight, leaving the operator stuck.
+    // A direct conversation has a live runner but no swarm mission.
+    // Scope cancellation to its recipient even if a background team is busy.
     let mission_target = if selected.is_some() {
         selected
-    } else if multipane_focus.is_some() {
-        let agent = state
-            .agents
-            .selected_context_agent()
-            .map(str::to_string)
-            .filter(|candidate| lane_has_in_flight_turn(state, candidate.as_str()));
+    } else if multipane_focus.is_some() || state.station_chat_center() {
+        let agent = if multipane_focus.is_some() {
+            state.agents.selected_context_agent()
+        } else {
+            chat_recipient(state)
+        }
+        .filter(|id| lane_has_in_flight_turn(state, id))
+        .map(str::to_owned);
         let Some(agent) = agent else {
             state.status = Some("/abort: no active mission for this pane.".into());
             return None;

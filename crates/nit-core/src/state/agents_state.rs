@@ -193,6 +193,9 @@ pub struct AgentsState {
     /// the console.
     #[serde(skip)]
     pub console_max_scroll: usize,
+    /// Last rendered transcript height, excluding the composer.
+    #[serde(skip)]
+    pub console_page_height: usize,
     #[serde(skip)]
     pub console_rows_cache: AgentConsoleRowsCache,
     #[serde(skip)]
@@ -541,6 +544,7 @@ impl Default for AgentsState {
             compact_roster_anchor: None,
             console_scroll: CONSOLE_SCROLL_BOTTOM,
             console_max_scroll: 0,
+            console_page_height: 0,
             console_rows_cache: AgentConsoleRowsCache::default(),
             event_epoch: 0,
             pending_provenance_mission_ids: Vec::new(),

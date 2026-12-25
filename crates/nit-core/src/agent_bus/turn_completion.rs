@@ -1,6 +1,6 @@
 use crate::state::{
     AgentAlertSeverity, AgentChannel, AgentDiagnosticEvent, AgentMessage, AgentStatus,
-    AgentTurnReceipt, AppState, TurnOutcome, CONSOLE_SCROLL_BOTTOM,
+    AgentTurnReceipt, AppState, TurnOutcome,
 };
 
 use super::helpers::{backend_source_for_agent, estimate_codex_context_tokens, timestamp_label};
@@ -168,7 +168,7 @@ pub(super) fn push_terminal_message(
         }),
         kind: None,
     });
-    state.agents.console_scroll = CONSOLE_SCROLL_BOTTOM;
+    super::follow_console_if_at_bottom(state);
 }
 
 fn emit_done_marker(

@@ -1,3 +1,4 @@
+use nit_core::state::{AgentConsoleRowsCache, ConsoleAction};
 use nit_core::{
     AgentConsoleRow as ThreadRow, AgentConsoleRowKind as ThreadRowKind, AgentConsoleRowsCacheKey,
     AgentLane, AgentLaneKind, AgentMessage, AppState, PaneId, PaneSelection, PaneSession,
@@ -20,6 +21,7 @@ use crate::widgets::{agent_ops_view, text_selection::apply_ui_selection};
 mod breather;
 mod finished;
 mod rendering;
+mod reply;
 
 pub use breather::{
     build_pane_thread_rows_with_breathers, build_pane_thread_rows_with_breathers_for_pane,
@@ -502,6 +504,7 @@ pub fn render(
         Span::styled("ctx=", label_style),
         Span::styled(ctx_text, ctx_style),
     ]);
+    let context_width = context_line.width();
     frame.render_widget(Paragraph::new(context_line), chunks[0]);
 
     // Italic, dimmed hint strip above the input box. Always shown when
@@ -556,136 +559,55 @@ pub fn render(
 
     let pulse_on = pulse_on(state);
     let thread_width = layout.thread_area.width.max(1) as usize;
-    let (_cached_rows_len, _) = refresh_thread_rows_cache(state, Some(swarm), thread_width);
+    // Continue following the tail across reflow, live follow-ups and status
+    // changes. Explicitly expanding work invalidates the key to stay put.
+    let following = state.station_chat_center()
+        && state.agents.console_rows_cache.key.is_some()
+        && state.agents.console_scroll == state.agents.console_max_scroll;
+    refresh_thread_rows_cache(state, Some(swarm), thread_width);
     let thread_height = layout.thread_area.height.max(1) as usize;
+    state.agents.console_page_height = thread_height;
 
-    // Build pending_by_prompt: prompt_msg_idx → agent_ids still working on it.
-    let mut pending_by_prompt: std::collections::HashMap<usize, Vec<String>> =
-        std::collections::HashMap::new();
-    for (agent_id, &prompt_idx) in state
-        .agents
-        .codex_turn_prompt_idx
-        .iter()
-        .chain(state.agents.claude_turn_prompt_idx.iter())
-    {
-        let is_active = state.agents.active_turns.contains_key(agent_id)
-            || state
-                .agents
-                .queued_codex_turns
-                .iter()
-                .any(|t| t.agent_id == *agent_id)
-            || state
-                .agents
-                .queued_claude_turns
-                .iter()
-                .any(|t| t.agent_id == *agent_id);
-        if is_active {
-            pending_by_prompt
-                .entry(prompt_idx)
-                .or_default()
-                .push(agent_id.clone());
-        }
-    }
-
-    // Merge cached message rows with per-prompt inline breathers.
-    let mut inline_shown = std::collections::HashSet::<String>::new();
-    let mut combined_rows: Vec<ThreadRow> = Vec::new();
-    {
-        let slots = &state.agents.console_rows_cache.breather_slots;
-        let cached = &state.agents.console_rows_cache.rows;
-        let mut slot_iter = slots.iter().peekable();
-        for (row_idx, row) in cached.iter().enumerate() {
-            combined_rows.push(row.clone());
-            // After each breather slot, inject the inline breather if agents are pending.
-            while slot_iter
-                .peek()
-                .is_some_and(|&&(pos, _)| pos == row_idx + 1)
-            {
-                let Some(&(_, prompt_msg_idx)) = slot_iter.next() else {
-                    break;
-                };
-                if let Some(agent_ids) = pending_by_prompt.get(&prompt_msg_idx) {
-                    combined_rows.extend(breather::inline_breather_rows(
-                        state,
-                        agent_ids,
-                        pulse_on,
-                        thread_width,
-                    ));
-                    for id in agent_ids {
-                        inline_shown.insert(id.clone());
-                    }
-                }
-            }
-        }
-        // Drain any remaining slots past the end of cached rows.
-        for &(_, prompt_msg_idx) in slot_iter {
-            if let Some(agent_ids) = pending_by_prompt.get(&prompt_msg_idx) {
-                combined_rows.extend(breather::inline_breather_rows(
-                    state,
-                    agent_ids,
-                    pulse_on,
-                    thread_width,
-                ));
-                for id in agent_ids {
-                    inline_shown.insert(id.clone());
-                }
-            }
-        }
-    }
-
-    // Global breather for agents not shown inline (swarm, legacy, etc.).
-    let any_remaining = state.agents.agents.iter().any(|a| {
-        !inline_shown.contains(&a.id)
-            && (state.agents.active_turns.contains_key(&a.id)
-                || state
-                    .agents
-                    .queued_codex_turns
-                    .iter()
-                    .any(|t| t.agent_id == a.id)
-                || state
-                    .agents
-                    .queued_claude_turns
-                    .iter()
-                    .any(|t| t.agent_id == a.id))
-    });
-    let mission_ctx = state.agents.selected_context_mission();
-    let has_swarm_context =
-        mission_ctx.is_some_and(|mid| state.agents.missions.iter().any(|m| m.id == mid && m.swarm));
-    if any_remaining || (has_swarm_context && inline_shown.is_empty()) {
-        combined_rows.extend(breather::breather_rows_for_user_prompt(
-            state,
-            Some(swarm),
-            pulse_on,
-            thread_width,
-            false,
-        ));
-    }
-
-    // Workspace-wide genome scan indicator. Renders one row at the bottom of
-    // the console whenever the background scan has evaluations in flight
-    // (pending or dispatched). Total=0 is treated as idle so the indicator
-    // never flickers on workspaces with no source files.
-    if let Some((done, total)) = state.agents.workspace_scan_progress {
-        if total > 0 {
-            combined_rows.push(ThreadRow {
-                text: format!("Evaluating genome: {done}/{total} files"),
-                kind: ThreadRowKind::Breather,
-            });
-        }
-    }
-
-    let total_rows = combined_rows.len();
+    let history = &state.agents.console_rows_cache;
+    let inserts = live_rows(state, Some(swarm), thread_width, pulse_on, history);
+    let total_rows = history.rows.len() + inserts.iter().map(|(_, rows)| rows.len()).sum::<usize>();
     let max_scroll = total_rows.saturating_sub(thread_height);
     state.agents.console_max_scroll = max_scroll;
-    state.agents.console_scroll = if state.agents.console_scroll == CONSOLE_SCROLL_BOTTOM {
-        max_scroll
-    } else {
-        state.agents.console_scroll.min(max_scroll)
-    };
+    state.agents.console_scroll =
+        if following || state.agents.console_scroll == CONSOLE_SCROLL_BOTTOM {
+            max_scroll
+        } else {
+            state.agents.console_scroll.min(max_scroll)
+        };
     let scroll_usize = state.agents.console_scroll;
-    let visible_rows = combined_rows.iter().skip(scroll_usize).take(thread_height);
+    if state.station_chat_center() && scroll_usize < max_scroll {
+        let below = max_scroll - scroll_usize;
+        let free = (chunks[0].width as usize).saturating_sub(context_width + 1);
+        let hint = format!("↓ {below} below · Ctrl+PgDn");
+        let text = if hint.width() <= free {
+            hint
+        } else {
+            format!("↓ {below}")
+        };
+        if text.width() <= free {
+            frame.render_widget(
+                Paragraph::new(Span::styled(text, Style::default().fg(theme.accent)))
+                    .right_aligned(),
+                chunks[0],
+            );
+        }
+    }
+    let visible_rows = if state.station_chat_center() {
+        window(&history.rows, &inserts, scroll_usize, thread_height)
+    } else {
+        legacy_rows(history, &inserts)
+            .into_iter()
+            .skip(scroll_usize)
+            .take(thread_height)
+            .collect()
+    };
     if state.station_chat_center() {
-        for (offset, row) in visible_rows.clone().enumerate() {
+        for (offset, row) in visible_rows.iter().enumerate() {
             finished::remember(
                 state,
                 row,
@@ -695,7 +617,7 @@ pub fn render(
             );
         }
     }
-    let visible: Vec<Line<'static>> = thread_lines(visible_rows, theme);
+    let visible: Vec<Line<'static>> = thread_lines(&visible_rows, theme);
     let visible = apply_ui_selection(
         visible,
         state.ui_selection.as_ref(),
@@ -818,7 +740,15 @@ pub fn render(
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        let swarm_template = state.agents.swarm_default_template.trim();
+        let (swarm_template, swarm_mission) = crate::app::followup_mission(state, swarm)
+            .or_else(|| state.agents.selected_context_mission())
+            .and_then(|mid| swarm.conversation_labels(mid))
+            .unwrap_or_else(|| {
+                (
+                    state.agents.swarm_default_template.trim(),
+                    state.agents.swarm_default_mission.trim(),
+                )
+            });
         if !swarm_template.is_empty() {
             title_spans.push(Span::raw("  "));
             title_spans.push(Span::styled(
@@ -829,7 +759,6 @@ pub fn render(
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        let swarm_mission = state.agents.swarm_default_mission.trim();
         if !swarm_mission.is_empty() {
             title_spans.push(Span::raw("  "));
             title_spans.push(Span::styled(
@@ -1210,11 +1139,15 @@ pub fn thread_lines_for_selection_with_swarm(
         .collect()
 }
 
-pub(crate) fn completed_artifact_message_at(
-    state: &AppState,
-    column: u16,
-    row: u16,
-) -> Option<usize> {
+pub(crate) fn toggle_updates(state: &mut AppState, first: usize) {
+    let cache = &mut state.agents.console_rows_cache;
+    cache.expanded_updates = (cache.expanded_updates != Some(first)).then_some(first);
+    cache.key = None;
+    cache.clear_buttons();
+    state.ui_selection = None;
+}
+
+pub(crate) fn console_action_at(state: &AppState, column: u16, row: u16) -> Option<ConsoleAction> {
     if !state.station_chat_center()
         || state.station_center_tab() != nit_core::StationCenterTab::Chat
     {
@@ -1323,11 +1256,125 @@ pub fn artifact_message_index_for_line_with_pane(
     None
 }
 
-fn refresh_thread_rows_cache(
-    state: &mut AppState,
+type Inserts = Vec<(usize, Vec<ThreadRow>)>;
+
+fn live_rows(
+    state: &AppState,
     swarm: Option<&SwarmRuntime>,
-    width: usize,
-) -> (usize, bool) {
+    thread_width: usize,
+    pulse_on: bool,
+    history: &AgentConsoleRowsCache,
+) -> Inserts {
+    let mut inserts = Vec::new();
+    // Build pending_by_prompt: prompt_msg_idx → agent_ids still working on it.
+    let mut pending_by_prompt: std::collections::HashMap<usize, Vec<String>> =
+        std::collections::HashMap::new();
+    for (agent_id, &prompt_idx) in state
+        .agents
+        .codex_turn_prompt_idx
+        .iter()
+        .chain(state.agents.claude_turn_prompt_idx.iter())
+    {
+        let is_active = state.agents.active_turns.contains_key(agent_id)
+            || state
+                .agents
+                .queued_codex_turns
+                .iter()
+                .any(|t| t.agent_id == *agent_id)
+            || state
+                .agents
+                .queued_claude_turns
+                .iter()
+                .any(|t| t.agent_id == *agent_id);
+        if is_active {
+            pending_by_prompt
+                .entry(prompt_idx)
+                .or_default()
+                .push(agent_id.clone());
+        }
+    }
+
+    let mut inline_shown = std::collections::HashSet::<&str>::new();
+    if !pending_by_prompt.is_empty() {
+        for &(pos, prompt) in &history.breather_slots {
+            if let Some(ids) = pending_by_prompt.get(&prompt) {
+                inserts.push((
+                    pos,
+                    breather::inline_breather_rows(state, ids, pulse_on, thread_width),
+                ));
+                inline_shown.extend(ids.iter().map(String::as_str));
+            }
+        }
+    }
+    // Global breather for agents not shown inline (swarm, legacy, etc.).
+    let any_remaining = state.agents.agents.iter().any(|a| {
+        !inline_shown.contains(a.id.as_str())
+            && (state.agents.active_turns.contains_key(&a.id)
+                || state
+                    .agents
+                    .queued_codex_turns
+                    .iter()
+                    .any(|t| t.agent_id == a.id)
+                || state
+                    .agents
+                    .queued_claude_turns
+                    .iter()
+                    .any(|t| t.agent_id == a.id))
+    });
+    let mission_ctx = state.agents.selected_context_mission();
+    let has_swarm_context =
+        mission_ctx.is_some_and(|mid| state.agents.missions.iter().any(|m| m.id == mid && m.swarm));
+    if any_remaining || (has_swarm_context && inline_shown.is_empty()) {
+        inserts.push((
+            history.rows.len(),
+            breather::breather_rows_for_user_prompt(state, swarm, pulse_on, thread_width, false),
+        ));
+    }
+
+    // Workspace-wide genome scan indicator. Renders one row at the bottom of
+    // the console whenever the background scan has evaluations in flight
+    // (pending or dispatched). Total=0 is treated as idle so the indicator
+    // never flickers on workspaces with no source files.
+    if let Some((done, total)) = state.agents.workspace_scan_progress {
+        if total > 0 {
+            inserts.push((
+                history.rows.len(),
+                vec![ThreadRow {
+                    text: format!("Evaluating genome: {done}/{total} files"),
+                    kind: ThreadRowKind::Breather,
+                }],
+            ));
+        }
+    }
+
+    inserts
+}
+
+// An animation tick should cost one screen of text, even after a long session.
+// Slots are in history order, and multiple live blocks can share one slot.
+fn window(
+    history: &[ThreadRow],
+    inserts: &Inserts,
+    mut skip: usize,
+    height: usize,
+) -> Vec<ThreadRow> {
+    let mut visible = Vec::new();
+    let mut append = |rows: &[ThreadRow]| {
+        let take = height.saturating_sub(visible.len());
+        visible.extend(rows.iter().skip(skip).take(take).cloned());
+        skip = skip.saturating_sub(rows.len());
+    };
+    let mut previous = 0;
+    for (pos, rows) in inserts {
+        append(&history[previous..*pos]);
+        append(rows);
+        previous = *pos;
+    }
+    append(&history[previous..]);
+    visible
+}
+
+pub(crate) fn history_is_current(state: &AppState, width: usize) -> bool {
     let width = width.max(1);
     let mission_ref = state.agents.selected_context_mission();
     let agent_ref = if mission_ref.is_some() {
@@ -1337,7 +1384,7 @@ fn refresh_thread_rows_cache(
     };
     let messages_len = state.agents.messages.len();
 
-    if state
+    state
         .agents
         .console_rows_cache
         .key
@@ -1348,27 +1395,87 @@ fn refresh_thread_rows_cache(
                 && key.mission.as_deref() == mission_ref
                 && key.agent.as_deref() == agent_ref
         })
-    {
-        return (
-            state.agents.console_rows_cache.rows.len(),
-            state.agents.console_rows_cache.last_message_was_user,
-        );
+}
+
+fn refresh_thread_rows_cache(state: &mut AppState, swarm: Option<&SwarmRuntime>, width: usize) {
+    if !history_is_current(state, width) {
+        state.agents.console_rows_cache = build_history(state, swarm, width);
     }
+}
 
+fn build_history(
+    state: &AppState,
+    swarm: Option<&SwarmRuntime>,
+    width: usize,
+) -> AgentConsoleRowsCache {
+    let width = width.max(1);
+    let mission_ref = state.agents.selected_context_mission();
+    let agent_ref = if mission_ref.is_some() {
+        None
+    } else {
+        state.agents.selected_context_agent()
+    };
+    let messages_len = state.agents.messages.len();
+
+    let mut history = AgentConsoleRowsCache::default();
+    history.expanded_updates = state.agents.console_rows_cache.expanded_updates;
     let ordered = visible_messages_grouped(state, mission_ref, agent_ref);
-
-    let mut rows = Vec::new();
-    let mut breather_slots: Vec<(usize, usize)> = Vec::new();
-    let mut last_message_was_user = false;
-    for &(msg_idx, msg) in &ordered {
-        last_message_was_user = msg.agent_id.is_none();
-        rows.extend(format_message_rows(state, swarm, msg, width));
-        // Record the row position where an inline breather can be inserted.
+    let mut messages = ordered.iter().copied().peekable();
+    while let Some((msg_idx, msg)) = messages.next() {
+        // Space belongs between turns. A final spacer can consume an
+        // entire one-line viewport and hide the actual answer.
+        if state.station_chat_center()
+            && history.rows.last().is_some_and(|r| {
+                matches!(
+                    r.kind,
+                    ThreadRowKind::Reply { .. } | ThreadRowKind::StatusSubRow
+                )
+            })
+        {
+            history.rows.push(ThreadRow {
+                text: String::new(),
+                kind: ThreadRowKind::Agent,
+            });
+        }
+        history.last_message_was_user = msg.agent_id.is_none();
+        if finished::work_kind(state, msg).is_some() {
+            // Never fold across a prompt, a failure, or a mission boundary.
+            let open = history.expanded_updates == Some(msg_idx);
+            let slot = history.rows.len();
+            let mut count = 1;
+            if open {
+                history
+                    .rows
+                    .extend(finished::rows(state, msg, width, Some(msg_idx)));
+            }
+            while let Some((idx, next)) = messages.next_if(|(_, other)| {
+                other.mission_id == msg.mission_id
+                    && other.prompt_msg_idx == msg.prompt_msg_idx
+                    && finished::work_kind(state, other).is_some()
+            }) {
+                count += 1;
+                if open {
+                    history
+                        .rows
+                        .extend(finished::rows(state, next, width, Some(idx)));
+                }
+            }
+            history
+                .rows
+                .insert(slot, finished::updates(msg_idx, count, open, width));
+            continue;
+        }
+        history.rows.extend(format_indexed_message_rows(
+            state,
+            swarm,
+            msg,
+            width,
+            Some(msg_idx),
+        ));
         if msg.agent_id.is_none() {
-            breather_slots.push((rows.len(), msg_idx));
+            history.breather_slots.push((history.rows.len(), msg_idx));
         }
     }
-
     let key = AgentConsoleRowsCacheKey {
         width,
         mission: mission_ref.map(str::to_string),
@@ -1376,14 +1483,8 @@ fn refresh_thread_rows_cache(
         messages_len,
         event_epoch: state.agents.event_epoch,
     };
-    state.agents.console_rows_cache.key = Some(key);
-    state.agents.console_rows_cache.rows = rows;
-    state.agents.console_rows_cache.last_message_was_user = last_message_was_user;
-    state.agents.console_rows_cache.breather_slots = breather_slots;
-    (
-        state.agents.console_rows_cache.rows.len(),
-        state.agents.console_rows_cache.last_message_was_user,
-    )
+    history.key = Some(key);
+    history
 }
 
 fn compute_console_layout(area: Rect, state: &AppState) -> Option<ConsoleLayout> {
@@ -1748,9 +1849,14 @@ pub(super) fn thread_lines<'a>(
         .map(|row| match row.kind {
             ThreadRowKind::User => user_line_with_prompt_bg(&row.text, theme),
             ThreadRowKind::Agent => agent_line_with_accent_ecg(&row.text, theme),
-            ThreadRowKind::FinishedBand { artifact } => {
-                finished::line(&row.text, artifact.is_some(), theme)
+            ThreadRowKind::FinishedBand {
+                artifact,
+                label_end,
+            } => finished::line(&row.text, label_end, artifact.is_some(), theme),
+            ThreadRowKind::TeamUpdates { .. } => {
+                Line::styled(row.text.clone(), theme.status_idle_style())
             }
+            ThreadRowKind::Reply { ref spans } => finished::body_line(&row.text, spans, theme),
             ThreadRowKind::ArtifactLink => artifact_link_line(&row.text, theme),
             ThreadRowKind::Breather => breather_line(&row.text, theme),
             ThreadRowKind::StatusHeader | ThreadRowKind::StatusSubRow => {
@@ -2290,98 +2396,27 @@ fn thread_rows(
     width: usize,
     pulse_on: bool,
 ) -> Vec<ThreadRow> {
-    let mission = state.agents.selected_context_mission();
-    let agent = state.agents.selected_context_agent();
-
-    let ordered = visible_messages_grouped(state, mission, agent);
-
-    // Build reverse map: prompt_msg_idx → list of agent_ids still working on it.
-    let mut pending_by_prompt: std::collections::HashMap<usize, Vec<String>> =
-        std::collections::HashMap::new();
-    for (agent_id, &prompt_idx) in state
-        .agents
-        .codex_turn_prompt_idx
-        .iter()
-        .chain(state.agents.claude_turn_prompt_idx.iter())
-    {
-        let is_active = state.agents.active_turns.contains_key(agent_id)
-            || state
-                .agents
-                .queued_codex_turns
-                .iter()
-                .any(|t| t.agent_id == *agent_id)
-            || state
-                .agents
-                .queued_claude_turns
-                .iter()
-                .any(|t| t.agent_id == *agent_id);
-        if is_active {
-            pending_by_prompt
-                .entry(prompt_idx)
-                .or_default()
-                .push(agent_id.clone());
-        }
+    let cold;
+    let history = if history_is_current(state, width) {
+        &state.agents.console_rows_cache
+    } else {
+        cold = build_history(state, swarm, width);
+        &cold
+    };
+    let inserts = live_rows(state, swarm, width, pulse_on, history);
+    if state.station_chat_center() {
+        window(&history.rows, &inserts, 0, usize::MAX)
+    } else {
+        legacy_rows(history, &inserts)
     }
+}
 
-    let mut inline_shown = std::collections::HashSet::<String>::new();
-    let mut rows = Vec::new();
-
-    for &(msg_idx, msg) in &ordered {
-        rows.extend(format_message_rows(state, swarm, msg, width));
-
-        // After a user prompt, show inline breather for pending agents.
-        if msg.agent_id.is_none() {
-            if let Some(prompt_agents) = pending_by_prompt.get(&msg_idx) {
-                rows.extend(breather::inline_breather_rows(
-                    state,
-                    prompt_agents,
-                    pulse_on,
-                    width,
-                ));
-                for id in prompt_agents {
-                    inline_shown.insert(id.clone());
-                }
-            }
-        }
-    }
-
-    // Only show the global breather for active agents NOT already shown inline
-    // (e.g. swarm agents, or agents dispatched before prompt tracking was added).
-    let any_remaining = state.agents.agents.iter().any(|a| {
-        !inline_shown.contains(&a.id)
-            && (state.agents.active_turns.contains_key(&a.id)
-                || state
-                    .agents
-                    .queued_codex_turns
-                    .iter()
-                    .any(|t| t.agent_id == a.id)
-                || state
-                    .agents
-                    .queued_claude_turns
-                    .iter()
-                    .any(|t| t.agent_id == a.id))
-            && if let Some(sel) = agent {
-                a.id == sel || chat_clone_base_id(&a.id) == Some(sel)
-            } else {
-                true
-            }
-    });
-    // Also show global breather for swarm mission status (Done/Waiting/etc.) even
-    // when no agents are active, so the completion state remains visible.
-    let has_swarm_context =
-        mission.is_some_and(|mid| state.agents.missions.iter().any(|m| m.id == mid && m.swarm));
-    if any_remaining || has_swarm_context {
-        rows.extend(breather::breather_rows_for_user_prompt(
-            state, swarm, pulse_on, width, false,
-        ));
-    }
-
+fn legacy_rows(history: &AgentConsoleRowsCache, inserts: &Inserts) -> Vec<ThreadRow> {
+    let mut rows = window(&history.rows, inserts, 0, usize::MAX);
     // Ensure artifact/done callouts never appear after the last breather.
     // This can happen when a turn completes and a queued prompt dequeues
     // simultaneously — the "done" reply gets pushed after the new prompt.
-    if !state.station_chat_center() {
-        hoist_stale_callouts_above_breather(&mut rows);
-    }
+    hoist_stale_callouts_above_breather(&mut rows);
 
     rows
 }
@@ -2554,6 +2589,21 @@ pub(super) fn format_message_rows(
     msg: &AgentMessage,
     width: usize,
 ) -> Vec<ThreadRow> {
+    let message_idx = state
+        .agents
+        .messages
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, msg));
+    format_indexed_message_rows(state, swarm, msg, width, message_idx)
+}
+
+fn format_indexed_message_rows(
+    state: &AppState,
+    swarm: Option<&SwarmRuntime>,
+    msg: &AgentMessage,
+    width: usize,
+    message_idx: Option<usize>,
+) -> Vec<ThreadRow> {
     let width = width.max(1);
     if msg.kind.as_deref() == Some("followup-history") {
         return msg
@@ -2583,10 +2633,7 @@ pub(super) fn format_message_rows(
         return Vec::new();
     }
     // Operator-facing system alerts (clamp warnings, ulimit advisories)
-    // render their full text inline. The default agent-reply path below
-    // collapses messages into a "done (see ARTIFACTS)" callout, which
-    // would silently swallow the actual warning text — exactly what we
-    // need to avoid for these.
+    // always render their full text inline, separate from team updates.
     if msg.kind.as_deref() == Some(crate::swarm::SYSTEM_ALERT_KIND) {
         let prefix = "\u{21b3} [swarm] ";
         let continuation = "  [swarm] ";
@@ -2651,6 +2698,12 @@ pub(super) fn format_message_rows(
             .collect();
     }
 
+    // Every remaining agent message has an original Artifacts entry. Keep
+    // its index here and resolve the full record only on demand.
+    if state.station_chat_center() {
+        return finished::rows(state, msg, width, message_idx);
+    }
+
     let src = msg.agent_id.as_deref().unwrap_or("agent");
     let agent_badge = agent_identity_badge(state, src);
     let mut header = format!("[{agent_badge}]");
@@ -2661,11 +2714,6 @@ pub(super) fn format_message_rows(
     let indent_str = "";
 
     let mut out = Vec::new();
-    let message_idx = state
-        .agents
-        .messages
-        .iter()
-        .position(|candidate| std::ptr::eq(candidate, msg));
     let artifact_target = message_idx
         .and_then(|idx| agent_ops_view::artifacts_popup_ref_for_message(state, swarm, width, idx));
     let legacy_status = match msg.turn.map(|turn| turn.outcome) {
@@ -2673,31 +2721,7 @@ pub(super) fn format_message_rows(
         Some(nit_core::state::TurnOutcome::Aborted) => "aborted",
         _ => "done",
     };
-    if state.station_chat_center() {
-        let status = match msg.turn.map(|t| t.outcome) {
-            Some(nit_core::state::TurnOutcome::Failed) => finished::provider_failure(&msg.text),
-            Some(outcome) => outcome.label(),
-            None => "Reply",
-        };
-        let elapsed = msg.turn.and_then(|turn| turn.elapsed_ms).map(|ms| {
-            if ms < 1000 {
-                "<1s".into()
-            } else {
-                format_duration_compact(Duration::from_millis(ms))
-            }
-        });
-        return finished::rows(
-            status,
-            &state
-                .agents
-                .agents_get(src)
-                .map(agent_roster_label)
-                .unwrap_or_else(|| src.to_string()),
-            elapsed.as_deref(),
-            width,
-            message_idx.filter(|_| artifact_target.is_some()),
-        );
-    } else if artifact_target.is_some() {
+    if artifact_target.is_some() {
         let callout = format!("{indent_str}\u{21b3} {header} {legacy_status} (see ARTIFACTS)");
         out.push(ThreadRow {
             text: pad_line_right(&callout, width),
@@ -2955,7 +2979,7 @@ fn append_swarm_footer_line(
         let line = format!("{indent_str}{seg}");
         rows.push(ThreadRow {
             text: pad_to_width(&line, width),
-            kind,
+            kind: kind.clone(),
         });
     }
 }
@@ -3639,7 +3663,7 @@ fn uniform_turn_stage_label(state: &nit_core::AppState, ordered_ids: &[String]) 
 /// (`starting`, `running`, …). What survives is the rare case where a
 /// runner explicitly emits an operator-readable phase string.
 fn is_semantic_stage_label(stage: &str) -> bool {
-    if stage.contains(['(', ')', '/']) {
+    if stage.contains(['(', ')', '/', '.']) {
         return false;
     }
     let lower = stage.to_ascii_lowercase();
