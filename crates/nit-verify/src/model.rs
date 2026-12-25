@@ -162,7 +162,7 @@ impl Report {
             Some(m) => {
                 let replay = match &m.model_prefix {
                     Some(prefix) => format!(
-                        "Shortest prefix {}, then {:?} from {:?}.",
+                        "Shortest model prefix {}, then {:?} from {:?}.",
                         preview(prefix),
                         m.event,
                         m.from
@@ -835,7 +835,7 @@ mod tests {
         assert!(report.summary().contains("2/6 rows"));
         assert!(report
             .summary()
-            .contains(r#"Shortest prefix ["unlock"], then "try" from "open""#));
+            .contains(r#"Shortest model prefix ["unlock"], then "try" from "open""#));
         let mismatch = report.mismatch.unwrap();
         assert_eq!(mismatch.from, "open");
         assert_eq!(mismatch.event, "try");
@@ -848,7 +848,7 @@ mod tests {
         assert_eq!(report.mismatched_rows, 3);
         assert!(report
             .summary()
-            .contains(r#"Shortest prefix [], then "unlock" from "locked""#));
+            .contains(r#"Shortest model prefix [], then "unlock" from "locked""#));
     }
 
     #[test]
@@ -881,6 +881,20 @@ mod tests {
         assert_eq!(legacy.verdict, Verified);
         assert!(legacy.observed_initial.is_none());
         assert!(legacy.summary().contains("omit the observed initial state"));
+    }
+
+    #[test]
+    fn row_prefix_belongs_to_the_model_when_observed_start_is_absorbing() {
+        let m = model();
+        let mut obs = json!({"version":2,"initial":"breach","transitions":m["transitions"]});
+        // The model can unlock, but neither event can leave the observed start.
+        obs["transitions"][3]["to"] = json!("breach");
+        let report = run(&m, Some(&obs));
+        let text = report.summary();
+        assert_eq!(report.verdict, Counterexample);
+        assert!(text.contains("Initial state differs before any event"));
+        assert!(text.contains(r#"Shortest model prefix ["unlock"], then "try" from "open""#));
+        assert_eq!(report.mismatch.unwrap().model_prefix.unwrap(), ["unlock"]);
     }
 
     #[test]

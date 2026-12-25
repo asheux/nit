@@ -55,6 +55,8 @@ Read the start from a fresh implementation instance. Copying the expected state 
 
 Version 1 observations retain their row-only meaning. Consumers requiring startup evidence should require `observations_verdict == "verified"` and a string `observed_initial` equal to `initial`. Check the overall verdict as well. A previous snapshot pin also detects removal of startup information.
 
+A row mismatch shows a shortest prefix **from the model start** to the source of that row. If the observed start differs, the implementation may never reach that source. Diagnose the initial state first. An adapter should reject conflicting outcomes for the same state and event before deduplicating rows. Nit cannot detect an outcome that the adapter silently discarded.
+
 ### Detect stale observations on replay
 
 An unchanged set of rows can still agree after a source edit. To guard a replay, generate the rows and capture a reference from the **same stable checkout**. Include the emitter, its implementation and any local dependencies that affect the rows. In the order example one file contains both the emitter and the implementation.
