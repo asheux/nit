@@ -351,19 +351,7 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
             state.prompt = None;
         }
         Action::Save | Action::SaveAndNormal => {
-            let buf = state.editor_buffer_mut();
-            if buf.path().is_none() {
-                state.status = Some("No path to save".into());
-            } else if let Err(e) = io::save_buffer(buf) {
-                state.status = Some(format!("Save failed: {e}"));
-            } else {
-                buf.mark_clean();
-                state.status = Some("Saved".into());
-                // The TUI dispatches source analysis to a background worker.
-                if let Some(file_path) = state.editor_buffer().path().cloned() {
-                    state.genome_save_eval_pending = Some(file_path);
-                }
-            }
+            super::cmd_line::save_active_buffer(state);
             if matches!(action, Action::SaveAndNormal) {
                 state.mode = Mode::Normal;
                 if let Some(buf) = state.focused_buffer_mut() {
