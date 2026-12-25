@@ -780,6 +780,19 @@ mod tests {
     }
 
     #[test]
+    fn analysis_timeout_is_a_skipped_file_and_marks_coverage_partial() {
+        let mut coverage = WorkspaceCoverage::default();
+        issue(
+            &mut coverage,
+            Path::new("sample.cpp"),
+            AnalysisError::Other("analysis timeout"),
+        );
+        assert!(coverage.truncated);
+        assert_eq!((coverage.skipped, coverage.errors), (1, 0));
+        assert_eq!(coverage.issues, ["Skipped · analysis timeout · sample.cpp"]);
+    }
+
+    #[test]
     fn integer_guard_sample_pins_only_modeled_files_and_prioritizes_failures() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
