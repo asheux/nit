@@ -368,6 +368,24 @@ fn independent_safety_recovery_and_progress_failures_stay_visible() {
     model["transitions"][1]["to"] = json!("closed");
     fs::write(&file, model.to_string()).unwrap();
     assert_eq!(check(0, "checked")["progress_bound"], 2);
+    // After reaching closed the first time, dispatch can now get stuck
+    // indefinitely on a later request. Release still permits recovery.
+    model["must_recur"] = json!("closed");
+    model["transitions"][6]["to"] = json!("stuck");
+    model["transitions"][9]["to"] = json!("closed");
+    fs::write(&file, model.to_string()).unwrap();
+    let stalled = check(1, "findings");
+    assert_eq!(stalled["failed_properties"], json!(["recurrence"]));
+    assert_eq!(stalled["progress_bound"], 2);
+    assert!(stalled["detail"]
+        .as_str()
+        .unwrap()
+        .contains("stop visiting closed"));
+    model["transitions"][8]["to"] = json!("idle");
+    fs::write(&file, model.to_string()).unwrap();
+    let fixed = check(0, "checked");
+    assert!(fixed.to_string().contains("returns within 4"));
+    assert!(fixed.get("failed_properties").is_none());
 }
 
 #[test]

@@ -4,7 +4,7 @@
 mod visibility;
 pub use visibility::{Difference, Visibility};
 mod progress;
-pub use progress::{Avoidance, Progress};
+pub use progress::{Avoidance, Progress, Recurrence};
 mod snapshot;
 pub use snapshot::{check_with_snapshot, ObservationSnapshot, SnapshotPin};
 
@@ -46,6 +46,8 @@ pub struct Report {
     pub recovery: Option<Recovery>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<Progress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recurrence: Option<Recurrence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility: Option<Visibility>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,6 +194,21 @@ impl Report {
                 ));
             }
         }
+        if let Some(r) = &self.recurrence {
+            if let Some(w) = &r.witness {
+                out.push_str(&format!(
+                    "\nCan stop visiting {:?} forever · prefix {} to {:?}, repeat {}",
+                    r.goal,
+                    preview(&w.prefix),
+                    w.state,
+                    preview(&w.cycle)
+                ));
+            } else if let (Some(a), Some(b)) = (r.first_max_steps, r.return_max_steps) {
+                out.push_str(&format!(
+                    "\nEvery stream visits {:?} within {a} events and returns within {b} events after each visit (tight bounds).", r.goal
+                ));
+            }
+        }
         if let Some(v) = &self.visibility {
             if let Some(w) = &v.witness {
                 out.push_str(&format!(
@@ -334,6 +351,8 @@ struct Model {
     recover_to: Option<String>,
     #[serde(default, deserialize_with = "present")]
     must_reach: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    must_recur: Option<String>,
     #[serde(default, deserialize_with = "present")]
     visibility: Option<Object<PublicView>>,
     #[serde(deserialize_with = "limited::<_, _, MAX_ROWS>")]
@@ -519,6 +538,11 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
         .as_deref()
         .map(|key| states.get(key).copied().context("unknown must_reach state"))
         .transpose()?;
+    let recurrent_goal = model
+        .must_recur
+        .as_deref()
+        .map(|key| states.get(key).copied().context("unknown must_recur state"))
+        .transpose()?;
     let forbidden = index(&model.forbidden, "forbidden")?;
     ensure!(
         forbidden.keys().all(|key| states.contains_key(key)),
@@ -564,6 +588,9 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
     };
     let progress = progress_goal
         .map(|goal| progress::check(&model, &next, start, goal))
+        .transpose()?;
+    let recurrence = recurrent_goal
+        .map(|goal| progress::recurrence(&model, &next, start, goal))
         .transpose()?;
     let view = model
         .visibility
@@ -614,6 +641,12 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
         });
     }
 
+    if let Some(recurrence) = recurrence {
+        if recurrence.witness.is_some() {
+            report.model_verdict = Verdict::Counterexample;
+        }
+        report.recurrence = Some(recurrence);
+    }
     if let Some(progress) = progress {
         if progress.witness.is_some() {
             report.model_verdict = Verdict::Counterexample;
@@ -745,6 +778,7 @@ pub fn check(model: &[u8], observations: Option<&[u8]>) -> Result<Report> {
         witness: None,
         recovery: None,
         progress: None,
+        recurrence: None,
         visibility: None,
         output_comparison: None,
         mismatch: None,
@@ -885,6 +919,111 @@ mod tests {
             assert_eq!(r.compared_rows, 0);
             assert!(r.output_comparison.is_none());
         }
+    }
+
+    #[test]
+    fn recurrence_matches_all_three_state_two_event_tables_and_replays_evidence() {
+        let mut m = model();
+        for mut code in 0..729 {
+            let mut next = [0; 6];
+            for (i, t) in next.iter_mut().enumerate() {
+                *t = code % 3;
+                code /= 3;
+                m["transitions"][i]["to"] = m["states"][*t].clone();
+            }
+            for start in 0..3 {
+                m["initial"] = m["states"][start].clone();
+                for goal in 0..3 {
+                    m["must_recur"] = m["states"][goal].clone();
+                    // A word of length three without a hit repeats a
+                    // non-goal state, including for a positive return.
+                    let bound = |s, first| {
+                        (0..8).try_fold(0, |max, word: usize| {
+                            let mut at = s;
+                            if first && at == goal {
+                                return Some(max);
+                            }
+                            for i in 0..3 {
+                                at = next[2 * at + ((word >> i) & 1)];
+                                if at == goal {
+                                    return Some(max.max(i + 1));
+                                }
+                            }
+                            None
+                        })
+                    };
+                    let a = bound(start, true);
+                    let b = a.and_then(|_| bound(goal, false));
+                    let report = run(&m, None);
+                    let r = report.recurrence.unwrap();
+                    assert_eq!(r.first_max_steps, a);
+                    assert_eq!(r.return_max_steps, b);
+                    assert_eq!(
+                        report.verdict == Verified,
+                        report.witness.is_none() && b.is_some()
+                    );
+                    let step = |s: usize, event: &String| {
+                        next[2 * s
+                            + match event.as_str() {
+                                "unlock" => 0,
+                                "try" => 1,
+                                _ => panic!("unknown event"),
+                            }]
+                    };
+                    for (from, limit, path) in
+                        [(start, a, r.first_longest), (goal, b, r.return_longest)]
+                    {
+                        assert_eq!(path.as_ref().map(Vec::len), limit);
+                        if let Some(path) = path {
+                            let mut at = from;
+                            for (i, event) in path.iter().enumerate() {
+                                at = step(at, event);
+                                assert_eq!(at == goal, i + 1 == path.len());
+                            }
+                            assert_eq!(at, goal);
+                        }
+                    }
+                    assert_eq!(r.witness.is_none(), b.is_some());
+                    if let Some(w) = r.witness {
+                        let mut at = start;
+                        let mut visits = usize::from(start == goal);
+                        for event in &w.prefix {
+                            at = step(at, event);
+                            visits += usize::from(at == goal);
+                        }
+                        assert_eq!(visits, usize::from(a.is_some()));
+                        assert_eq!(m["states"][at], w.state);
+                        assert!(!w.cycle.is_empty());
+                        let head = at;
+                        for event in &w.cycle {
+                            assert_ne!(at, goal);
+                            at = step(at, event);
+                        }
+                        assert_eq!(at, head);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recurrence_rejects_unknown_null_and_duplicate_goals() {
+        let mut m = model();
+        assert!(run(&m, None).recurrence.is_none());
+        for bad in [Value::Null, json!("absent"), json!(false)] {
+            m["must_recur"] = bad;
+            let r = run(&m, None);
+            assert_eq!(r.verdict, Inconclusive);
+            assert!(r.recurrence.is_none());
+        }
+        let duplicate =
+            model()
+                .to_string()
+                .replacen('{', r#"{"must_recur":"open","must_recur":"locked","#, 1);
+        assert_eq!(
+            check(duplicate.as_bytes(), None).unwrap().verdict,
+            Inconclusive
+        );
     }
 
     #[test]
