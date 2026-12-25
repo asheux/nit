@@ -51,7 +51,8 @@ pub(crate) struct Verify {
         "trusted_lean", "theorem", "claim_policy", "workspace", "branch_certificate"
     ])]
     observations: Option<PathBuf>,
-    /// Bind a comparison to a local implementation or exporter file. Repeat for more files
+    /// Bind a comparison to a workspace-relative source or exporter file (./ allowed).
+    /// Repeat for up to 128 files totaling at most 8 MiB
     #[arg(long, value_name = "FILE", requires_all = ["model", "observations"], conflicts_with_all = [
         "harness", "sources", "reject", "property", "unwind", "timeout", "inspect_certificate",
         "trusted_lean", "theorem", "claim_policy", "workspace", "branch_certificate", "expect_source_blake3"
