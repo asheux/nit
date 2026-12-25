@@ -2,6 +2,7 @@
 
 pub mod agent_console_view;
 pub mod agent_ops_view;
+pub(crate) mod approval;
 pub mod artifacts_history_popup;
 pub mod artifacts_popup;
 pub mod assumptions_view;

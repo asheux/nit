@@ -48,6 +48,7 @@ pub(super) fn draw(
     terminal_popup: Option<&crate::pty::PtySession>,
     terminal_popup_live_cwd: Option<&std::path::Path>,
     vitals: &LabVitalsSnapshot,
+    approvals: &mut crate::approval_ui::ApprovalUi,
 ) -> io::Result<()> {
     let start = Instant::now();
     terminal.draw(|f| {
@@ -398,6 +399,9 @@ pub(super) fn draw(
             None
         };
 
+        if approvals.render(f, popup_theme) {
+            return;
+        }
         // Cursor: only set it when we actually want a visible caret. If we don't set a cursor,
         // ratatui will hide it; calling `set_cursor(0, 0)` makes it look like the cursor is
         // jumping to the top-left corner.

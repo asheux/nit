@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+mod approval_ui;
 pub mod layout;
 pub mod theme;
 mod verification;

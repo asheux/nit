@@ -29,12 +29,9 @@ pub(crate) fn build_runner_configs(
     let codex = CodexRunnerConfig {
         executable: agents::provider_executable("codex"),
         sandbox: cli.codex_sandbox.map(|s| s.as_str().to_string()),
-        approval_policy: Some(
-            cli.codex_approval_policy
-                .unwrap_or(crate::cli::CodexApprovalPolicyArg::Never)
-                .as_str()
-                .to_string(),
-        ),
+        // Resolve the default only after the worker has probed its transport.
+        approval_policy: cli.codex_approval_policy.map(|p| p.as_str().to_string()),
+        approvals: None,
         max_parallel_turns: max_turns,
         mcp_backchannel_socket: None,
     };
@@ -46,6 +43,7 @@ pub(crate) fn build_runner_configs(
         executable,
         max_parallel_turns: max_turns,
         permission_mode: None,
+        approvals: None,
     };
     (runtime_mode, codex, claude)
 }

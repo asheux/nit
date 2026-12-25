@@ -4,6 +4,7 @@
 
 pub mod actions;
 pub mod agent_bus;
+pub mod approval;
 pub mod arbiters;
 pub mod buffer;
 pub mod config;

@@ -35,6 +35,8 @@ pub struct CodexRunnerConfig {
     pub executable: Option<PathBuf>,
     pub sandbox: Option<String>,
     pub approval_policy: Option<String>,
+    /// Interactive, turn-bound requests from the Codex app-server only.
+    pub approvals: Option<nit_core::approval::ApprovalQueue>,
     /// Maximum number of Codex turns to run concurrently.
     ///
     /// - Exec runtime: caps executing turns, with the same extra budget for CLI cleanup.
@@ -58,11 +60,14 @@ impl CodexRunnerConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let sandbox = if read_only {
+            config.approval_policy = Some("never".into());
+            config.approvals = None;
             Some("read-only")
         } else if explicit.is_some() {
             explicit
         } else if auto {
             config.approval_policy = Some("never".into());
+            config.approvals = None;
             Some("danger-full-access")
         } else {
             workspace_edits.then_some("workspace-write")
@@ -87,6 +92,7 @@ impl Default for CodexRunnerConfig {
             executable: None,
             sandbox: None,
             approval_policy: Some("never".into()),
+            approvals: None,
             max_parallel_turns: usize::MAX,
             mcp_backchannel_socket: None,
         }
@@ -95,7 +101,7 @@ impl Default for CodexRunnerConfig {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CodexRuntimeMode {
-    /// Use MCP when the installed CLI provides its server subcommand.
+    /// Try live approvals in the interactive editor, then MCP or exec.
     Auto,
     /// Spawn a fresh `codex exec` child process per turn.
     Exec,
@@ -195,7 +201,17 @@ impl CodexRunner {
         let handle = thread::Builder::new()
             .name("nit-codex".into())
             .spawn(move || {
-                if mode == CodexRuntimeMode::AppServer {
+                let interactive = config.approvals.is_some();
+                let live = mode == CodexRuntimeMode::AppServer
+                    || (mode == CodexRuntimeMode::Auto
+                        && interactive
+                        && config.approval_policy.as_deref() != Some("on-failure")
+                        && supports_live_approvals(&config));
+                let mut config = config;
+                if interactive && config.approval_policy.is_none() {
+                    config.approval_policy = Some(if live { "on-request" } else { "never" }.into());
+                }
+                if live {
                     runner_loop_process(cmd_rx, event_tx, config, Some(routes))
                 } else {
                     runner_loop(mode, config, shutdown_worker, cmd_rx, event_tx)
@@ -354,6 +370,48 @@ fn runner_loop(
             }
             CodexCommand::Shutdown => break,
             _ => {}
+        }
+    }
+}
+
+// Probe in the existing worker, not on the UI thread. Old CLIs and wrappers
+// sometimes print generic help for unknown commands and exit successfully.
+fn supports_live_approvals(config: &CodexRunnerConfig) -> bool {
+    use std::io::Seek;
+    let Ok(mut help) = tempfile::tempfile() else {
+        return false;
+    };
+    let Ok(output) = help.try_clone() else {
+        return false;
+    };
+    let Ok(mut child) = config
+        .command()
+        .args(["help", "app-server"])
+        .stdin(Stdio::null())
+        .stdout(output)
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let mut text = String::new();
+                return help.rewind().is_ok()
+                    && Read::take(help, 32_768).read_to_string(&mut text).is_ok()
+                    && text.contains("app-server")
+                    && text.contains("--listen")
+                    && text.contains("stdio://");
+            }
+            Ok(Some(_)) => return false,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
         }
     }
 }

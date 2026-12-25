@@ -383,7 +383,7 @@ def exercise_proof(terminal, home):
 
 def run(
     binary, base, cbmc=None, *, fallback=False, swarm=False,
-    codex=None, scenario=None, auto_swarm=False, second_agent=False, extra_args=(),
+    codex=None, scenario=None, auto_swarm=False, second_agent=False, extra_args=(), runtime="exec",
 ):
     workspace, home = base / "workspace", base / "home"
     for directory in ("workspace", "home", "codex-home", "bin", "tmp", "cache", "config", "state", "data"):
@@ -419,7 +419,7 @@ def run(
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         proof = prepare_proof(workspace, base / "bin/cbmc", cbmc) if cbmc else []
-        mode = "auto" if fallback else "exec"
+        mode = "auto" if fallback else runtime
         cmd = [binary, "--agents", "codex", "--codex-runtime", mode, *extra_args, *proof, str(workspace)]
         with subprocess.Popen(
             cmd, cwd=workspace, env=env, start_new_session=True, stdin=slave, stdout=slave, stderr=slave

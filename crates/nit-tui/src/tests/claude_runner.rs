@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "claude_runner/approvals.rs"]
+mod approvals;
+
 fn has_arg(args: &[String], expected: &str) -> bool {
     args.iter().any(|a| a == expected)
 }
@@ -674,6 +677,7 @@ fn cold_result_and_same_lane_successor_finish_while_descendants_hold_streams() {
                 None,
                 None,
                 "hello".into(),
+                None,
                 Arc::new(AtomicBool::new(false)),
             );
         }
@@ -741,6 +745,7 @@ fn cold_error_malformed_and_cancel_emit_one_failure_while_streams_are_inherited(
             None,
             None,
             "hi".into(),
+            None,
             Arc::new(AtomicBool::new(cancelled)),
         );
         assert!(before.elapsed() < Duration::from_secs(3));
@@ -951,6 +956,13 @@ fn write_reporting_waits_for_successful_correlated_results() {
 #[cfg(unix)]
 #[test]
 fn cancellation_does_not_wait_for_cold_prompt_reader() {
+    for approvals in [None, Some(nit_core::approval::ApprovalQueue::default())] {
+        cancel_blocked_cold_reader(approvals);
+    }
+}
+
+#[cfg(unix)]
+fn cancel_blocked_cold_reader(approvals: Option<nit_core::approval::ApprovalQueue>) {
     let root = tempfile::tempdir().unwrap();
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
@@ -968,6 +980,7 @@ fn cancellation_does_not_wait_for_cold_prompt_reader() {
             None,
             None,
             "x".repeat(2 * 1024 * 1024),
+            approvals,
             cancel,
         );
     });

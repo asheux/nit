@@ -39,11 +39,17 @@ For a local editing session, use `nit --agents local .`. For a live Codex review
 nit --agents codex --codex-sandbox read-only .
 ```
 
-Codex uses its own sandbox configuration when you omit the flag. Nit defaults the Codex approval policy to `never` for noninteractive turns. The sandbox controls what commands may do, and the approval setting controls requests for escalation. Claude’s standard writing turns allow file editing, shell commands and web tools subject to the CLI and account configuration. File claims displayed by the station are advisory. Other processes can still write the same files. [Agent coordination](SUBSTRATE.md)
+Codex uses its own sandbox configuration when you omit the flag. Nit defaults to `on-request` for interactive Codex writers and `never` for read-only roles and noninteractive connections. The sandbox controls what commands may do, and the approval setting controls requests for escalation. Claude’s standard writing turns allow file editing, shell commands and web tools subject to the CLI and account configuration. File claims displayed by the station are advisory. Other processes can still write the same files. [Agent coordination](SUBSTRATE.md)
 
 ## Choose access in Agent Chat
 
 When Nit recognizes an edit request, it asks before sending it. **Allow & send** grants workspace edits for the session. Codex receives `workspace-write` and Claude receives `acceptEdits`. **Ctrl+N** keeps the provider settings. **Esc** keeps the draft. Nit uses the words in the prompt to decide when to ask. Use explicit provider restrictions when reviewing untrusted projects. To skip this question and use provider settings, launch with `--inherit-permissions`.
+
+With **Auto off**, Nit can display a live request from the provider during a turn. The card names the agent, mission, working folder and requested action. A busy team shares one queue. Read the full request with Page Down. **Allow once** answers one command, patch or tool call. **Allow for turn** grants the listed filesystem or network access for the rest of that Codex turn. **Deny** refuses the request. The agent can continue or report a blocker. Already permitted actions may run without asking.
+
+- Codex runtime `auto` prefers [app-server](https://developers.openai.com/codex/app-server/) when its stdio interface is available. Explicit `exec`, `mcp` and legacy fallback connections cannot display live approvals. Use `--codex-runtime app-server` to require that connection.
+- Claude uses its native tool permission requests for interactive writers. Each gets a dedicated process, so live notes that need a pooled worker queue for the next turn.
+- Read-only roles cannot ask to become writers. Nit declines unsupported requests, lasting policy changes and requests too large to review. Provider and organization policy still applies. Turning Auto off cannot revoke access from an already running process.
 
 For unattended work, click **Auto** or type `/auto on` and confirm. You can also start with `nit --auto .`. This grants permission immediately, so use it only in a trusted environment. Explicit Codex policy flags take precedence and disable the switch.
 

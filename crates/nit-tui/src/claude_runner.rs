@@ -1,3 +1,4 @@
+mod approvals;
 mod live;
 pub use live::ClaudeLiveTurn;
 use std::collections::{HashMap, VecDeque};
@@ -32,6 +33,8 @@ pub struct ClaudeRunnerConfig {
     pub max_parallel_turns: usize,
     /// Explicit Claude CLI `--permission-mode`, if configured.
     pub permission_mode: Option<String>,
+    /// Foreground Nit session available to answer one-time tool requests.
+    pub approvals: Option<nit_core::approval::ApprovalQueue>,
 }
 
 impl Default for ClaudeRunnerConfig {
@@ -41,6 +44,7 @@ impl Default for ClaudeRunnerConfig {
             search_path: None,
             max_parallel_turns: usize::MAX,
             permission_mode: None,
+            approvals: None,
         }
     }
 }
@@ -48,6 +52,9 @@ impl Default for ClaudeRunnerConfig {
 impl ClaudeRunnerConfig {
     fn for_turn(&self, read_only: bool, workspace_edits: bool, auto: bool) -> Self {
         let mut config = self.clone();
+        if read_only || auto || config.permission_mode.is_some() {
+            config.approvals = None;
+        }
         if !read_only && config.permission_mode.is_none() {
             if auto {
                 config.permission_mode = Some("auto".into());
@@ -367,10 +374,12 @@ fn runner_loop(
                 };
                 let auto = auto.is_some_and(|grant| grant.active());
                 let turn_config = config.for_turn(read_only, workspace_edits, auto);
-                let same_mode = config.permission_mode == turn_config.permission_mode;
+                // The foreground permission channel belongs to a single child.
+                let use_pool = turn_config.approvals.is_none()
+                    && config.permission_mode == turn_config.permission_mode;
                 // A cold resume updates the saved session outside the parked
                 // worker. Retire its stale context before changing permissions.
-                if !same_mode {
+                if !use_pool {
                     if let (Some(pool), Some(id)) = (&pool, &resume_session_id) {
                         pool.retire_session(id);
                     }
@@ -408,7 +417,7 @@ fn runner_loop(
                     read_only,
                     max_turns,
                     turn_config,
-                    if same_mode { pool.clone() } else { None },
+                    if use_pool { pool.clone() } else { None },
                     live.clone(),
                 ));
             }
@@ -693,6 +702,7 @@ fn run_turn(
         mission_id,
         resume_session_id,
         prompt,
+        config.approvals,
         cancel,
     );
 }
@@ -707,6 +717,7 @@ fn run_cold_process(
     mission_id: Option<String>,
     resume_session_id: Option<String>,
     prompt: String,
+    approvals: Option<nit_core::approval::ApprovalQueue>,
     cancel: Arc<AtomicBool>,
 ) {
     let started_at = Instant::now();
@@ -715,14 +726,31 @@ fn run_cold_process(
     let spawned = (|| -> std::io::Result<_> {
         let (stdout, out_writer) = crate::runner_output::private_output_stream()?;
         let (stderr, err_writer) = crate::runner_output::private_output_stream()?;
-        let child = cmd
-            .stdin(crate::runner_output::prompt_input(&prompt)?)
+        let stdin = if approvals.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::from(crate::runner_output::prompt_input(&prompt)?)
+        };
+        let mut child = cmd
+            .stdin(stdin)
             .stdout(out_writer)
             .stderr(err_writer)
             .spawn()?;
-        Ok((child, stdout, stderr))
+        let host = match approvals {
+            Some(queue) => match approvals::Host::start(&mut child, queue, &prompt, cancel.clone())
+            {
+                Ok(host) => Some(host),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+        Ok((child, stdout, stderr, host))
     })();
-    let (mut child, mut output, stderr_file) = match spawned {
+    let (mut child, mut output, stderr_file, host) = match spawned {
         Ok(pair) => pair,
         Err(err) => {
             let _ = event_tx.send(AgentBusEvent::McpStatus {
@@ -755,7 +783,11 @@ fn run_cold_process(
         },
     });
 
-    let mut stream = TurnStream::new();
+    let interactive = host.is_some();
+    let mut stream = TurnStream {
+        host,
+        ..TurnStream::new()
+    };
     let mut pending = Vec::new();
     let mut buf = [0u8; 32 * 1024];
     let mut position = 0u64;
@@ -767,9 +799,22 @@ fn run_cold_process(
     let status = loop {
         if cancel.load(Ordering::Acquire) {
             kill_reason = Some(TurnKillReason::OperatorCancel);
+        } else if stream.protocol_failed {
+            drop(stream.host.take());
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = event_tx.send(AgentBusEvent::TurnFailed {
+                agent_id: model,
+                mission_id,
+                thread_id: resume_session_id,
+                token_count: None,
+                message: "Claude permission channel failed. No further tools approved.".into(),
+            });
+            return;
         } else if stream.result_seen {
             kill_reason = Some(TurnKillReason::ResultSeen);
         } else if !stream.has_write_activity()
+            && !stream.host.as_ref().is_some_and(approvals::Host::waiting)
             && idle_timeout.is_some_and(|t| last_stdout_at.elapsed() >= t)
         {
             kill_reason = Some(TurnKillReason::IdleTimeout);
@@ -843,6 +888,12 @@ fn run_cold_process(
             }
         };
         if n == 0 {
+            if let Some(host) = &mut stream.host {
+                if host.waiting() {
+                    last_stdout_at = Instant::now();
+                }
+                stream.protocol_failed = host.poll().is_err();
+            }
             thread::sleep(Duration::from_millis(15));
             continue;
         }
@@ -851,27 +902,31 @@ fn run_cold_process(
         for part in buf[..n].split_inclusive(|b| *b == b'\n') {
             pending.extend_from_slice(part);
             if part.ends_with(b"\n") {
-                stream.observe(
-                    &String::from_utf8_lossy(&pending),
-                    event_tx,
-                    &model,
-                    &mission_id,
-                    &cwd,
-                );
+                let line = String::from_utf8_lossy(&pending);
+                // Never authorize a request using replacement characters in
+                // place of bytes the operator could not review.
+                if interactive && matches!(line, std::borrow::Cow::Owned(_)) {
+                    stream.protocol_failed = true;
+                    break;
+                }
+                stream.observe(&line, event_tx, &model, &mission_id, &cwd);
                 pending.clear();
-                if stream.result_seen {
+                if stream.result_seen || stream.protocol_failed {
                     break;
                 }
             }
         }
     };
+    drop(stream.host.take());
     let stdout = stream.stdout_buf;
     let json_errors = stream.json_errors;
     let mut stderr = Vec::new();
     let len = stderr_file.metadata().map_or(0, |meta| meta.len());
-    let _ = stderr_file
-        .take(len.min(1024 * 1024))
-        .read_to_end(&mut stderr);
+    if !interactive {
+        let _ = stderr_file
+            .take(len.min(1024 * 1024))
+            .read_to_end(&mut stderr);
+    }
 
     if kill_reason == Some(TurnKillReason::OperatorCancel) {
         // Emit a TurnFailed so AppState releases this active turn. The
@@ -943,7 +998,8 @@ fn run_cold_process(
             "nit-claude-crash-{}-{seq}.log",
             mission_id.as_deref().unwrap_or("no-mission")
         ));
-        let log_written = {
+        // Interactive stderr and assistant blocks can repeat private tool input.
+        let log_written = !interactive && {
             let header = format!(
                 "exit: {status}\nagent: {model}\nmission: {}\nelapsed_ms: {}\n--- stdout ---\n",
                 mission_id.as_deref().unwrap_or("(none)"),
@@ -960,7 +1016,9 @@ fn run_cold_process(
         } else {
             String::new()
         };
-        let base = if !json_errors.is_empty() {
+        let base = if interactive {
+            format!("Claude exited with {status}. Check that Claude Code supports stream-json and stdio permission prompts.")
+        } else if !json_errors.is_empty() {
             json_errors.join(" | ")
         } else if !stderr_text.trim().is_empty() {
             stderr_text.trim().to_string()
@@ -1128,7 +1186,9 @@ fn prepare_claude_command(
 
 fn add_skill_references(args: &mut Vec<String>, config: &ClaudeRunnerConfig) {
     // --add-dir would also allow automatic edits to the shared skills cache.
-    if config.permission_mode.as_deref().map(str::trim) != Some("acceptEdits") {
+    if config.approvals.is_none()
+        && config.permission_mode.as_deref().map(str::trim) != Some("acceptEdits")
+    {
         if let Some(dir) = nit_core::skills::reference_dir() {
             args.extend(["--add-dir".into(), dir.display().to_string()]);
         }
@@ -1147,6 +1207,19 @@ fn add_tool_permissions(args: &mut Vec<String>, read_only: bool, config: &Claude
             "--allowedTools".into(),
             "Read,Glob,Grep".into(),
             "--strict-mcp-config".into(),
+        ]);
+    } else if config.approvals.is_some() {
+        // --allowedTools would preapprove the very operations the host reviews.
+        args.extend([
+            "--input-format".into(),
+            "stream-json".into(),
+            "--permission-prompt-tool".into(),
+            "stdio".into(),
+            "--permission-mode".into(),
+            config
+                .permission_mode
+                .clone()
+                .unwrap_or_else(|| "default".into()),
         ]);
     } else if let Some(mode) = config
         .permission_mode
@@ -1215,8 +1288,9 @@ fn build_claude_args(
     args.push("--max-turns".into());
     args.push(max_turns.unwrap_or(DEFAULT_MAX_TURNS).to_string());
 
-    // Read prompt from stdin (trailing `-`).
-    args.push("-".into());
+    if config.approvals.is_none() || read_only {
+        args.push("-".into());
+    }
 
     args
 }
@@ -1469,7 +1543,9 @@ pub(crate) struct ClaudeCliSpawner {
 }
 
 impl ClaudeCliSpawner {
-    pub(crate) fn new(config: ClaudeRunnerConfig) -> Self {
+    pub(crate) fn new(mut config: ClaudeRunnerConfig) -> Self {
+        // Only a foreground cold process has a host for control requests.
+        config.approvals = None;
         Self {
             config,
             replay_supported: Default::default(),
@@ -1961,6 +2037,8 @@ fn elapsed_ms(started_at: Instant) -> u64 {
 }
 
 struct TurnStream {
+    host: Option<approvals::Host>,
+    protocol_failed: bool,
     result_seen: bool,
     turn_did_writes: bool,
     pending_writes: HashMap<String, Option<String>>,
@@ -1973,6 +2051,8 @@ struct TurnStream {
 impl TurnStream {
     fn new() -> Self {
         Self {
+            host: None,
+            protocol_failed: false,
             result_seen: false,
             turn_did_writes: false,
             pending_writes: HashMap::new(),
@@ -1996,18 +2076,32 @@ impl TurnStream {
         mission_id: &Option<String>,
         cwd: &Path,
     ) {
-        append_stdout_line_capped(&mut self.stdout_buf, raw_line.as_bytes());
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             return;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            if self.host.is_some() {
+                self.protocol_failed = true;
+                return;
+            }
             let _ = event_tx.send(AgentBusEvent::TurnLog {
                 agent_id: model.to_string(),
                 message: trimmed.to_string(),
             });
             return;
         };
+        if let Some(host) = &mut self.host {
+            match host.handle(&value, model, mission_id.as_deref(), cwd) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(()) => {
+                    self.protocol_failed = true;
+                    return;
+                }
+            }
+        }
+        append_stdout_line_capped(&mut self.stdout_buf, raw_line.as_bytes());
 
         if is_stream_result_event(&value) {
             self.result_seen = true;
@@ -2034,7 +2128,7 @@ impl TurnStream {
             );
         }
 
-        if kind == Some("error") {
+        if kind == Some("error") && self.host.is_none() {
             if let Some(msg) = value
                 .get("error")
                 .and_then(|v| v.as_str())
