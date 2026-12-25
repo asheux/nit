@@ -624,6 +624,69 @@ fn check_scope(
     })
 }
 
+// Workspace evidence is a short preview. Quote labels that could be
+// mistaken for a separator, an empty trace or an omission marker. Keep
+// complete labels so an abbreviated witness never looks replayable.
+fn quoted_label(label: &str, output: bool) -> String {
+    let mut encoded = format!("{label:?}");
+    // At a line break, padding can swallow even preserved trailing spaces.
+    // A literal backslash is already doubled by Debug before this rewrite.
+    if output
+        || (label.contains(' ')
+            && label
+                .chars()
+                .any(|c| unicode_width::UnicodeWidthChar::width(c) == Some(2)))
+        || label.starts_with(' ')
+        || label.ends_with(' ')
+        || label.contains("  ")
+    {
+        encoded = encoded.replace(' ', r"\x20");
+    }
+    if encoded.chars().count() <= 132 {
+        encoded
+    } else {
+        format!("… ({} bytes, see --model --json)", label.len())
+    }
+}
+
+fn model_label(label: &str) -> String {
+    if label
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        label.to_owned()
+    } else {
+        quoted_label(label, false)
+    }
+}
+
+fn model_trace(events: &[String]) -> String {
+    if events.is_empty() {
+        return "initial state".to_owned();
+    }
+    // Even with two 132-character state or output labels, the entire
+    // diagnostic, separators and omission notice fit in 512 characters.
+    let mut text = String::new();
+    let mut width = 0;
+    for event in events.iter().take(5) {
+        let label = model_label(event);
+        let separator = if text.is_empty() { "" } else { " → " };
+        width += separator.chars().count() + label.chars().count();
+        if width > 164 {
+            break;
+        }
+        text.push_str(separator);
+        text.push_str(&label);
+    }
+    if events.len() > 5 || width > 164 {
+        text.push_str(&format!(
+            " … ({} events total, see --model --json)",
+            events.len()
+        ));
+    }
+    text
+}
+
 fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
     let mut failed_properties = Vec::new();
     let mut details = Vec::new();
@@ -636,34 +699,28 @@ fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
             Verdict::Counterexample => VerificationVerdict::Counterexample,
             Verdict::Inconclusive => VerificationVerdict::Inconclusive,
         };
-        let trace = |events: &[String]| {
-            if events.is_empty() {
-                return "initial state".to_string();
-            }
-            let prefix = events[..events.len().min(5)].join(" → ");
-            if events.len() > 5 {
-                format!("{prefix} …")
-            } else {
-                prefix
-            }
-        };
         if let Some(w) = report.witness {
             failed_properties.push("safety");
-            details.push(format!("Forbidden {} · {}", w.forbidden, trace(&w.events)));
+            details.push(format!(
+                "Forbidden {} · {}",
+                model_label(&w.forbidden),
+                model_trace(&w.events)
+            ));
         }
         if let Some(recovery) = report.recovery {
             if let Some(w) = recovery.witness {
                 failed_properties.push("recovery");
                 details.push(format!(
                     "No route to {} from {} · {}",
-                    recovery.goal,
-                    w.state,
-                    trace(&w.events)
+                    model_label(&recovery.goal),
+                    model_label(&w.state),
+                    model_trace(&w.events)
                 ));
             } else if details.is_empty() {
                 passed.push(format!(
                     "{} reachable · all can reach {} · no forbidden state reached",
-                    report.reachable_states, recovery.goal
+                    report.reachable_states,
+                    model_label(&recovery.goal)
                 ));
             }
         }
@@ -672,15 +729,15 @@ fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
                 failed_properties.push("progress");
                 details.push(format!(
                     "Can avoid {} forever · at {} repeat {}",
-                    progress.goal,
-                    w.state,
-                    trace(&w.cycle)
+                    model_label(&progress.goal),
+                    model_label(&w.state),
+                    model_trace(&w.cycle)
                 ));
             } else if let Some(bound) = progress.max_steps {
                 progress_bound = Some(bound);
                 passed.push(format!(
                     "Every stream reaches {} within {bound} events",
-                    progress.goal
+                    model_label(&progress.goal)
                 ));
             }
         }
@@ -689,14 +746,14 @@ fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
                 failed_properties.push("recurrence");
                 details.push(format!(
                     "Can stop visiting {} · at {} repeat {}",
-                    r.goal,
-                    w.state,
-                    trace(&w.cycle)
+                    model_label(&r.goal),
+                    model_label(&w.state),
+                    model_trace(&w.cycle)
                 ));
             } else if let (Some(first), Some(gap)) = (r.first_max_steps, r.return_max_steps) {
                 passed.push(format!(
                     "Every stream visits {} within {first} events and returns within {gap} after each visit",
-                    r.goal
+                    model_label(&r.goal)
                 ));
             }
         }
@@ -704,15 +761,15 @@ fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
             if let Some(w) = v.witness {
                 failed_properties.push("visibility");
                 details.push(format!(
-                    "Public outputs differ · {} · {:?} vs {:?}",
-                    trace(&w.events),
-                    w.left_output,
-                    w.right_output
+                    "Public outputs differ · {} · {} vs {}",
+                    model_trace(&w.events),
+                    quoted_label(&w.left_output, true),
+                    quoted_label(&w.right_output, true)
                 ));
             } else {
                 passed.push(format!(
-                    "Public outputs agree with {:?} on all shared event sequences",
-                    v.alternate
+                    "Public outputs agree with {} on all shared event sequences",
+                    quoted_label(&v.alternate, false)
                 ));
             }
         }
@@ -836,6 +893,27 @@ mod tests {
 
     fn scan(root: &Path, paths: impl Iterator<Item = Result<PathBuf, PathBuf>>) -> Sample {
         check(root, paths, &mut Cache::new(), |_| true).unwrap()
+    }
+
+    #[test]
+    fn workspace_traces_abbreviate_only_at_label_boundaries() {
+        let long = "a".repeat(128);
+        let two = super::model_trace(&[long.clone(), "→".repeat(42)]);
+        assert_eq!(
+            two,
+            format!("{long} … (2 events total, see --model --json)")
+        );
+        assert_eq!(
+            super::model_trace(&vec!["wait".to_owned(); 6]),
+            "wait → wait → wait → wait → wait … (6 events total, see --model --json)"
+        );
+        for spaced in [" room", "room ", "room  A", "A 界"] {
+            let quoted = super::model_label(spaced);
+            assert!(quoted.contains(r"\x20") && !quoted.contains(' '));
+            assert_ne!(quoted, super::model_label(&spaced.replace(' ', r"\x20")));
+        }
+        assert_eq!(super::model_label("x · y"), r#""x · y""#);
+        assert!(!super::model_label("x\u{202e}y").contains('\u{202e}'));
     }
 
     #[test]

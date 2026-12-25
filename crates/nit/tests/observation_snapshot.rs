@@ -176,7 +176,7 @@ fn stale_rows_never_hide_an_independent_model_failure() {
     let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     doc["initial"] = json!("breach");
     fs::write(path, doc.to_string()).unwrap();
-    let report = run(root, INPUTS, Some(pin), 1);
+    let report = run(root, INPUTS, Some(pin), 2);
     assert_eq!(report["compared_rows"], 0);
     assert_eq!(report["model_verdict"], "counterexample");
     assert_eq!(report["witness"]["forbidden"], "breach");
@@ -256,4 +256,42 @@ fn changed_start_fails_without_a_row_difference_and_invalidates_an_older_pin() {
     let stale = run(root, INPUTS, good["snapshot"]["blake3"].as_str(), 2);
     assert!(stale.get("observed_initial").is_none());
     assert_eq!(stale["compared_rows"], 0);
+}
+
+#[test]
+fn missing_invalid_and_unpinned_rows_preserve_the_same_independent_evidence() {
+    for failing in [false, true] {
+        let tmp = fixture();
+        let root = tmp.path();
+        let path = root.join("m");
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if failing {
+            doc["initial"] = json!("breach");
+            fs::write(path, doc.to_string()).unwrap();
+        }
+        let base = run(root, INPUTS, None, i32::from(failing));
+        let stale = run(root, INPUTS, Some(&"0".repeat(64)), 2);
+        let rows = root.join("r");
+        fs::write(&rows, r#"{"version":3}"#).unwrap();
+        let invalid = run(root, &[], None, 2);
+        let pinned = run(root, INPUTS, Some(&"0".repeat(64)), 2);
+        fs::remove_file(&rows).unwrap();
+        let missing = run(root, &[], None, 2);
+        let missing_pinned = run(root, INPUTS, Some(&"0".repeat(64)), 2);
+        assert!(missing["observations_blake3"].is_null());
+        assert!(missing_pinned.get("snapshot").is_none());
+        fs::File::create(&rows)
+            .unwrap()
+            .set_len((8 << 20) + 1)
+            .unwrap();
+        let oversized = run(root, INPUTS, None, 2);
+        for report in [stale, invalid, pinned, missing, missing_pinned, oversized] {
+            assert_eq!(report["model_verdict"], base["model_verdict"]);
+            assert_eq!(report["model_blake3"], base["model_blake3"]);
+            assert_eq!(report["witness"], base["witness"]);
+            assert_eq!(report["observations_verdict"], "inconclusive");
+            assert_eq!(report["compared_rows"], 0);
+            assert!(report["error"].is_string());
+        }
+    }
 }

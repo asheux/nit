@@ -1410,6 +1410,11 @@ pub(super) fn wrap_visual_line(text: &str, width: usize) -> Vec<String> {
                 lines.push(before);
                 *current = after;
                 *current_width = (*current_width).saturating_sub(break_width);
+                // A leading space can free just one column. A double-width
+                // character still needs two before it can be appended.
+                if *current_width + ch_width > width && !current.is_empty() {
+                    flush_line(lines, current, current_width, last_break);
+                }
             } else {
                 flush_line(lines, current, current_width, last_break);
             }

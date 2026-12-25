@@ -43,6 +43,8 @@ A version 1 model is a JSON object with integer `version` equal to 1, lists of d
 
 Breadth-first search starts at the initial state and visits each reachable state once. If a forbidden state is reachable, the first visit has a shortest event sequence. If the queue empties without a violation, the visited set contains the initial state, is closed under every event, and excludes the forbidden states. Induction on sequence length gives safety for this model. This says nothing about eventual progress, fairness, real time or hidden state. The traversal uses a dense transition table and predecessor links. Its work after indexing is linear in states plus transitions.
 
+The workspace summary uses `initial state` for a trace with no events. An event named `"initial state"` appears in quotes. Labels containing spaces or separators are quoted so a single event such as `"read → post"` stays distinct from two events. Nit shows spaces in public output values and in labels with wide characters or leading, trailing or repeated spaces as `\x20` so they stay visible at line breaks. An ellipsis outside quotes marks omitted evidence. Use `nit verify --model FILE --json` to replay the full trace with the original labels.
+
 ### Check the actual starting state
 
 Two implementations can have identical transition tables and start in different states. Emit **version 2 observations** whenever the implementation exposes its starting state. Keep the model at version 1. For example, this is the complete observation document for a one-state, one-event system.
@@ -70,7 +72,7 @@ nit verify --model order.nit-model.json --observations observed.json \
   --observation-input order.py --expect-snapshot-blake3 "$pin"
 ```
 
-Keep the reference digest with the reviewer. The first command with `--observation-input` captures a digest and reports `snapshot.pin_checked=false`. Requiring the saved digest on replay reports `true` on a match. Any change to model bytes, row bytes, input names or input contents invalidates the pin, even whitespace. A stale pin leaves the observation verdict inconclusive with zero rows compared. An independent model counterexample still fails the check. Regenerate and review changed inputs before replacing a pin.
+Keep the reference digest with the reviewer. The first command with `--observation-input` captures a digest and reports `snapshot.pin_checked=false`. Requiring the saved digest on replay reports `true` on a match. Any change to model bytes, row bytes, input names or input contents invalidates the pin, even whitespace. If the observation file is unreadable, malformed or bound to a stale pin, the combined request is incomplete. Nit exits 2 and reports zero rows compared. This includes stale pins on failing models, which previously returned 1. Inspect `model_verdict` and the individual witnesses for independent model failures. A complete comparison with a counterexample exits 1. Only a complete passing check exits 0. Regenerate and review changed inputs before replacing a pin.
 
 Repeat `--observation-input` for up to 128 regular files totaling at most 8 MiB. Use workspace-relative UTF-8 names without parent traversal, links, colons or control characters. Path components are joined with a forward slash. Argument order does not matter. Input names come only from the operator. Nit never executes an emitter.
 

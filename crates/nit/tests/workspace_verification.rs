@@ -431,3 +431,51 @@ fn hidden_choice_is_visible_only_after_a_shared_sequence() {
         .unwrap()
         .contains("Public outputs agree"));
 }
+
+#[test]
+fn workspace_distinguishes_event_labels_from_trace_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("signal.nit-model.json");
+    let preview = |event: &str, initial_leak: bool, output: &str| {
+        let model = json!({
+            "version":1, "initial":"a", "states":["a","b","c"],
+            "events":[event], "forbidden":["c"],
+            "transitions":[
+                {"from":"a","event":event,"to":"a"},
+                {"from":"b","event":event,"to":"c"},
+                {"from":"c","event":event,"to":"c"}
+            ],
+            "visibility":{"alternate":"b","outputs":[
+                {"state":"a","value":"0"},
+                {"state":"b","value":if initial_leak {output} else {"0"}},
+                {"state":"c","value":output}
+            ]}
+        });
+        fs::write(&path, model.to_string()).unwrap();
+        let report = scan(dir.path(), 1, "findings");
+        let result = &report["coverage"]["models"][0];
+        assert_eq!(result["failed_properties"], json!(["visibility"]));
+        result["detail"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        preview("initial state", true, "1"),
+        r#"Public outputs differ · initial state · "0" vs "1""#
+    );
+    for event in ["initial state", "read → post", "alert …", r#"say "wait""#] {
+        assert_eq!(
+            preview(event, false, "1"),
+            format!(r#"Public outputs differ · {event:?} · "0" vs "1""#)
+        );
+    }
+    let at_wrap = format!("{}  A", "x".repeat(29));
+    assert!(preview("wait", true, &at_wrap).contains(r"\x20\x20A"));
+    // The terminal can add one invisible padding cell before wrapping 界.
+    let wide = format!("{} 界", "x".repeat(30));
+    let visible = preview("wait", true, &wide);
+    assert!(visible.contains(r"\x20界"));
+    assert_ne!(visible, preview("wait", true, &wide.replace(' ', "")));
+    let lengthy = preview(&"\\".repeat(128), false, &"\"".repeat(128));
+    assert!(lengthy.contains("see --model --json"));
+    assert!(!lengthy.contains('\\'));
+    assert!(lengthy.chars().count() <= 512);
+}

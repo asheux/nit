@@ -181,19 +181,26 @@ impl Verify {
                 .observations
                 .as_ref()
                 .map(|f| read_input(&root.join(f)))
-                .transpose()?;
-            let report =
-                if self.observation_input.is_empty() && self.expect_snapshot_blake3.is_none() {
-                    model::check(&data, observations.as_deref())?
-                } else {
-                    model::check_with_snapshot(
-                        &data,
-                        observations.as_deref().context("missing observations")?,
-                        root,
-                        &self.observation_input,
-                        self.expect_snapshot_blake3,
-                    )?
-                };
+                .transpose();
+            let report = match observations {
+                Err(error) => model::unavailable_observations(
+                    &data,
+                    &format!("Cannot read observations. {error}"),
+                )?,
+                Ok(rows)
+                    if self.observation_input.is_empty()
+                        && self.expect_snapshot_blake3.is_none() =>
+                {
+                    model::check(&data, rows.as_deref())?
+                }
+                Ok(rows) => model::check_with_snapshot(
+                    &data,
+                    rows.as_deref().context("missing observations")?,
+                    root,
+                    &self.observation_input,
+                    self.expect_snapshot_blake3,
+                )?,
+            };
             if self.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

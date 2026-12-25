@@ -6,7 +6,9 @@ pub use visibility::{Difference, Visibility};
 mod progress;
 pub use progress::{Avoidance, Progress, Recurrence};
 mod snapshot;
-pub use snapshot::{check_with_snapshot, ObservationSnapshot, SnapshotPin};
+pub use snapshot::{
+    check_with_snapshot, unavailable_observations, ObservationSnapshot, SnapshotPin,
+};
 
 use crate::Verdict;
 use anyhow::{ensure, Context, Result};
@@ -139,6 +141,56 @@ impl Report {
             properties.join(" · "),
             self.scope
         );
+        // Evidence can contain long quoted labels. Keep every independent
+        // finding and observation count ahead of the bounded detail text.
+        let mut findings = Vec::new();
+        if self.witness.is_some() {
+            findings.push("safety");
+        }
+        if self.recovery.as_ref().is_some_and(|r| r.witness.is_some()) {
+            findings.push("recovery");
+        }
+        if self.progress.as_ref().is_some_and(|p| p.witness.is_some()) {
+            findings.push("progress");
+        }
+        if self
+            .recurrence
+            .as_ref()
+            .is_some_and(|r| r.witness.is_some())
+        {
+            findings.push("recurrence");
+        }
+        if self
+            .visibility
+            .as_ref()
+            .is_some_and(|v| v.witness.is_some())
+        {
+            findings.push("visibility");
+        }
+        if self.observed_initial.is_some() && self.initial != self.observed_initial {
+            findings.push("initial state");
+        }
+        if let Some(c) = &self.output_comparison {
+            if self
+                .visibility
+                .as_ref()
+                .is_some_and(|v| v.alternate != c.observed_alternate)
+            {
+                findings.push("alternate state");
+            }
+            if c.mismatched_outputs > 0 {
+                findings.push("observed outputs");
+            }
+        }
+        if !findings.is_empty() {
+            out.push_str(&format!("\nFindings · {}", findings.join(" · ")));
+        }
+        if self.mismatched_rows > 0 {
+            out.push_str(&format!(
+                "\nRows differ {}/{}",
+                self.mismatched_rows, self.compared_rows
+            ));
+        }
         if let Some(snapshot) = &self.snapshot {
             let status = if snapshot.pin_checked {
                 "matched"
@@ -289,7 +341,16 @@ impl Report {
             }
             None => out.push_str("\nObservation comparison inconclusive."),
         }
-        crate::visible(&out, 3000)
+        const MAX: usize = 3000;
+        const OMITTED: &str = "\nDetails omitted. Use --json for the full report.";
+        if out.chars().nth(MAX).is_some() {
+            let budget = MAX - OMITTED.len();
+            if let Some((cut, _)) = out.char_indices().nth(budget) {
+                out.truncate(out[..cut].rfind('\n').unwrap_or(cut));
+            }
+            out.push_str(OMITTED);
+        }
+        crate::visible(&out, MAX)
     }
 }
 

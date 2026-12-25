@@ -282,7 +282,7 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
     let body = Style::default().fg(theme.foreground);
     let mut add = |text: &str, style: Style| {
         rows.extend(
-            crate::widgets::picker_utils::wrap_text(text, width.max(1))
+            crate::widgets::artifacts_popup::wrap_visual_line(text, width.max(1))
                 .into_iter()
                 .map(|s| Line::styled(s, style)),
         );
@@ -485,6 +485,28 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn model_preview_preserves_distinct_spaces_and_wide_suffixes() {
+        use unicode_width::UnicodeWidthStr;
+        let mut c = sample(1);
+        let m = &mut c.models[0];
+        m.verdict = Counterexample;
+        m.detail = r#"Public outputs differ · initial state · "room  A" vs "room A""#.into();
+        m.additional_details = vec![format!(" {}界A vs {}界B", "a".repeat(31), "界".repeat(20))];
+        let expected = format!("{}{}{}", m.path, m.detail, m.additional_details[0]);
+        for width in [2, 7, 16, 32, 64, 120] {
+            let rows: Vec<_> = report(&c, width, &Theme::default())
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert!(
+                rows.iter().all(|line| line.width() <= width),
+                "{width}: {rows:?}"
+            );
+            assert!(rows.concat().contains(&expected), "{width}: {rows:?}");
+        }
     }
 
     #[test]
