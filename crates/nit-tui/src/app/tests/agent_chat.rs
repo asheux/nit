@@ -878,3 +878,233 @@ fn busy_chat_shows_the_accepted_followup_until_its_fifo_turn_starts() {
     }
     assert!(!render(&mut state, &swarm).contains("Queued for codex-test"));
 }
+
+#[test]
+fn queued_turn_waits_for_shadow_writer_and_resumes_its_session() {
+    use crate::{claude_runner::ClaudeCommand, codex_runner::CodexCommand};
+    for (is_claude, failed_review) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for_test();
+        state.workspace_root = dir.path().to_owned();
+        let (codex, commands) = select_test_recipient(&mut state);
+        let (claude, replies) = ClaudeRunner::test_channel();
+        let mut vitals = VitalsState::default();
+        let mut swarm = SwarmRuntime::default();
+        let mut shadow = crate::shadow::ShadowRuntime::default();
+        let main = "codex-test";
+        let drain = if is_claude {
+            state.agents.claude_cli_available = true;
+            state.agents.agents[0].kind = nit_core::AgentLaneKind::Claude;
+            event_drain::drain_claude_event
+        } else {
+            event_drain::drain_codex_event
+        };
+        for prompt in ["@shadow original", "@queue followup", "@queue last"] {
+            state.agents.chat_input = prompt.into();
+            assert!(submit_chat_input_and_dispatch(
+                &mut state,
+                &mut vitals,
+                Some(&codex),
+                Some(&claude),
+                &mut swarm,
+                &mut shadow
+            ));
+        }
+        // Feed actual commands back through the station's event pipeline.
+        for (n, role) in [
+            "propose-a",
+            "propose-b",
+            "judge",
+            "review",
+            "original",
+            "followup",
+            "last",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (model, prompt, resume) = if is_claude {
+                let ClaudeCommand::RunTurn {
+                    model,
+                    prompt,
+                    resume_session_id,
+                    ..
+                } = replies.try_recv().unwrap()
+                else {
+                    panic!("expected Claude turn")
+                };
+                (model, prompt, resume_session_id)
+            } else {
+                let CodexCommand::RunTurn {
+                    model,
+                    prompt,
+                    resume_thread_id,
+                    ..
+                } = commands.try_recv().unwrap()
+                else {
+                    panic!("expected Codex turn")
+                };
+                (model, prompt, resume_thread_id)
+            };
+            if n < 4 {
+                assert_eq!(model, crate::shadow::shadow_lane_id(main, "01", role));
+                assert!(resume.is_none());
+            } else {
+                assert_eq!(model, main);
+                assert!(prompt.contains(role), "expected {role}");
+                if n == 4 {
+                    assert_eq!(
+                        prompt.contains("IMPLEMENTATION PLAN (BINDING"),
+                        !failed_review
+                    );
+                }
+                assert_eq!(resume, (n > 4).then(|| format!("session-{}", n - 1)));
+                let agents = &state.agents;
+                let links = if is_claude {
+                    &agents.claude_turn_prompt_idx
+                } else {
+                    &agents.codex_turn_prompt_idx
+                };
+                assert_eq!(links[main], n - 4);
+            }
+            if n > 0 {
+                assert!(
+                    commands.try_recv().is_err() && replies.try_recv().is_err(),
+                    "extra turn before {role} finished"
+                );
+            }
+            drain(
+                &mut state,
+                &mut vitals,
+                &codex,
+                &claude,
+                &mut swarm,
+                &mut shadow,
+                None,
+                None,
+                if role == "review" && failed_review {
+                    AgentBusEvent::TurnFailed {
+                        agent_id: model,
+                        mission_id: None,
+                        thread_id: None,
+                        token_count: None,
+                        message: "review unavailable".into(),
+                    }
+                } else {
+                    AgentBusEvent::TurnCompleted {
+                        agent_id: model,
+                        mission_id: None,
+                        thread_id: Some(format!("session-{n}")),
+                        token_count: None,
+                        message: role.into(),
+                    }
+                },
+            );
+        }
+        assert!(!shadow.has_run_for(main));
+        assert!(!is_agent_busy(&state, main));
+        assert_eq!(state.agents.agents_get(main).unwrap().queue_len, 0);
+    }
+}
+
+#[test]
+fn earlier_main_failures_do_not_drop_the_shadow_writer() {
+    use crate::codex_runner::CodexCommand;
+
+    // Fail one earlier turn per run. The first can end during proposals
+    // or after review parks the writer. The second can end with the
+    // writer already queued, before its actual dispatch.
+    for (fail_before_review, fail_queued) in [(false, false), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for_test();
+        state.workspace_root = dir.path().to_owned();
+        let (codex, commands) = select_test_recipient(&mut state);
+        let (claude, _replies) = ClaudeRunner::test_channel();
+        let mut vitals = VitalsState::default();
+        let mut swarm = SwarmRuntime::default();
+        let mut shadow = crate::shadow::ShadowRuntime::default();
+        let main = "codex-test";
+        for prompt in [
+            "first",
+            "@queue second",
+            "@shadow original",
+            "@queue followup",
+        ] {
+            state.agents.chat_input = prompt.into();
+            assert!(submit_chat_input_and_dispatch(
+                &mut state,
+                &mut vitals,
+                Some(&codex),
+                Some(&claude),
+                &mut swarm,
+                &mut shadow,
+            ));
+        }
+        let next = || {
+            let CodexCommand::RunTurn { model, prompt, .. } = commands.try_recv().unwrap() else {
+                panic!("expected Codex turn");
+            };
+            (model, prompt)
+        };
+        let mut finish = |state: &mut AppState,
+                          shadow: &mut crate::shadow::ShadowRuntime,
+                          id: String,
+                          failed: bool| {
+            let event = if failed {
+                AgentBusEvent::TurnFailed {
+                    agent_id: id,
+                    mission_id: None,
+                    thread_id: None,
+                    token_count: None,
+                    message: "ordinary failure".into(),
+                }
+            } else {
+                AgentBusEvent::TurnCompleted {
+                    agent_id: id,
+                    mission_id: None,
+                    thread_id: None,
+                    token_count: None,
+                    message: "done".into(),
+                }
+            };
+            event_drain::drain_codex_event(
+                state,
+                &mut vitals,
+                &codex,
+                &claude,
+                &mut swarm,
+                shadow,
+                None,
+                None,
+                event,
+            );
+        };
+        let (prior, _) = next();
+        assert_eq!(prior, main);
+        if fail_before_review {
+            finish(&mut state, &mut shadow, prior.clone(), true);
+            assert!(shadow.has_run_for(main));
+        }
+        for role in ["propose-a", "propose-b", "judge", "review"] {
+            let (id, _) = next();
+            assert_eq!(id, crate::shadow::shadow_lane_id(main, "01", role));
+            finish(&mut state, &mut shadow, id, false);
+        }
+        if !fail_before_review {
+            assert!(commands.try_recv().is_err());
+            finish(&mut state, &mut shadow, prior, !fail_queued);
+        }
+        for (index, expected) in [(1, "second"), (2, "original"), (3, "followup")] {
+            let (id, prompt) = next();
+            assert_eq!(id, main);
+            assert!(prompt.contains(expected), "expected {expected}");
+            assert_eq!(state.agents.codex_turn_prompt_idx[main], index);
+            assert_eq!(shadow.has_run_for(main), index <= 2);
+            assert_eq!(prompt.contains("IMPLEMENTATION PLAN (BINDING"), index == 2);
+            finish(&mut state, &mut shadow, id, index == 1 && fail_queued);
+        }
+        assert!(!shadow.has_run_for(main));
+        assert!(!is_agent_busy(&state, main));
+        assert!(commands.try_recv().is_err());
+    }
+}

@@ -223,14 +223,21 @@ pub fn swarm_intended_size(state: &AppState, size: SwarmSize) -> usize {
 // flight — a new prompt must queue rather than race ahead of review and
 // dispatch on top of half-finished context. The shadow-prefix probe avoids
 // plumbing the ShadowRuntime through every busy-check site.
-pub fn is_agent_busy(state: &AppState, agent_id: &str) -> bool {
-    let shadow_prefix = format!("{agent_id}#shadow-");
+pub(crate) fn is_agent_in_flight(state: &AppState, agent_id: &str) -> bool {
+    let is_shadow = |id: &str| {
+        id.strip_prefix(agent_id)
+            .is_some_and(|suffix| suffix.starts_with("#shadow-"))
+    };
     state.agents.active_turns.contains_key(agent_id)
-        || state
-            .agents
-            .active_turns
-            .keys()
-            .any(|id| id.starts_with(&shadow_prefix))
+        || state.agents.active_turns.keys().any(|id| is_shadow(id))
+        || state.agents.agents.iter().any(|lane| {
+            (lane.id.as_str() == agent_id || is_shadow(&lane.id))
+                && matches!(lane.status, AgentStatus::Running)
+        })
+}
+
+pub fn is_agent_busy(state: &AppState, agent_id: &str) -> bool {
+    is_agent_in_flight(state, agent_id)
         || state
             .agents
             .queued_codex_turns
@@ -241,10 +248,6 @@ pub fn is_agent_busy(state: &AppState, agent_id: &str) -> bool {
             .queued_claude_turns
             .iter()
             .any(|turn| turn.agent_id == agent_id)
-        || state.agents.agents.iter().any(|lane| {
-            (lane.id.as_str() == agent_id || lane.id.starts_with(&shadow_prefix))
-                && matches!(lane.status, AgentStatus::Running)
-        })
 }
 
 // Understands chat clones (`#chat-clone-`), swarm clones (`#swarm-`), shadow

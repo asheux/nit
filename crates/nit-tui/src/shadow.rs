@@ -286,6 +286,22 @@ impl ShadowRuntime {
         Some(proposer_dispatches)
     }
 
+    // Success, failure and cancellation all release a turn on the shared
+    // main lane. Only a writer that actually started owns that terminal.
+    fn finish_main_turn(&mut self, state: &mut AppState, main: &str) -> Option<ShadowDispatch> {
+        let run = self.runs.get_mut(main)?;
+        match run.stage {
+            ShadowStage::AwaitingMainIdle => Some(finalize_main_dispatch(run, state)),
+            ShadowStage::Finalizing if run.queued_writer(state).is_none() => {
+                let lane_ids: Vec<String> = run.lanes.values().cloned().collect();
+                self.runs.remove(main);
+                cleanup_shadow_lanes(state, &lane_ids);
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Process a `TurnCompleted` event. Returns dispatches to perform next.
     ///
     /// Events for agents not tracked by any run are ignored.
@@ -299,29 +315,15 @@ impl ShadowRuntime {
         let Some(main_agent_id) = self.run_id_for_agent(event_agent_id) else {
             return Vec::new();
         };
+        if event_agent_id == main_agent_id {
+            return self
+                .finish_main_turn(state, event_agent_id)
+                .into_iter()
+                .collect();
+        }
         let Some(run) = self.runs.get_mut(&main_agent_id) else {
             return Vec::new();
         };
-
-        // Main agent finished.
-        if event_agent_id == run.main_agent_id {
-            match run.stage {
-                ShadowStage::AwaitingMainIdle => {
-                    // Prior turn just cleared — dispatch the deferred shadow prompt now.
-                    return finalize_main_dispatch(run, state);
-                }
-                ShadowStage::Finalizing if run.queued_writer(state).is_none() => {
-                    // Shadow-augmented turn completed → tear down.
-                    let lane_ids: Vec<String> = run.lanes.values().cloned().collect();
-                    self.runs.remove(&main_agent_id);
-                    cleanup_shadow_lanes(state, &lane_ids);
-                }
-                _ => {
-                    // The main turn ended before our writer started.
-                }
-            }
-            return Vec::new();
-        }
 
         // Shadow finished: stash its output and maybe advance the stage.
         let role = role_of(run, event_agent_id);
@@ -366,11 +368,13 @@ impl ShadowRuntime {
             }
             ShadowStage::Reviewing => {
                 if run.outputs.contains_key("review") {
-                    if crate::swarm::is_agent_busy(state, &run.main_agent_id) {
+                    // Only an in-flight turn will emit an idle notification.
+                    // Later queued prompts must wait for this writer.
+                    if crate::swarm::is_agent_in_flight(state, &run.main_agent_id) {
                         run.stage = ShadowStage::AwaitingMainIdle;
                         return Vec::new();
                     }
-                    return finalize_main_dispatch(run, state);
+                    return vec![finalize_main_dispatch(run, state)];
                 }
             }
             ShadowStage::AwaitingMainIdle | ShadowStage::Finalizing => {}
@@ -387,13 +391,12 @@ impl ShadowRuntime {
         event_agent_id: &str,
     ) -> Option<ShadowDispatch> {
         let main_agent_id = self.run_id_for_agent(event_agent_id)?;
+        if event_agent_id == main_agent_id {
+            return self.finish_main_turn(state, event_agent_id);
+        }
         let run = self.runs.remove(&main_agent_id)?;
         let lane_ids: Vec<String> = run.lanes.values().cloned().collect();
         cleanup_shadow_lanes(state, &lane_ids);
-        // If the failure was on the main agent itself, don't re-dispatch.
-        if event_agent_id == run.main_agent_id {
-            return None;
-        }
         Some(ShadowDispatch {
             agent_id: run.main_agent_id,
             prompt: run.main_prompt,
@@ -465,7 +468,7 @@ fn role_of(run: &ShadowRun, agent_id: &str) -> Option<String> {
         .map(|(role, _)| role.clone())
 }
 
-fn finalize_main_dispatch(run: &mut ShadowRun, state: &AppState) -> Vec<ShadowDispatch> {
+fn finalize_main_dispatch(run: &mut ShadowRun, state: &AppState) -> ShadowDispatch {
     // Compute the landscape for the main agent the same way
     // `augment_shadow_prompt_with_landscape` does for the shadow lanes —
     // single-agent mode uses the active editor buffer as the scope. The
@@ -485,12 +488,12 @@ fn finalize_main_dispatch(run: &mut ShadowRun, state: &AppState) -> Vec<ShadowDi
     let mission_id = run.mission_id.clone();
     let prompt_msg_idx = run.prompt_msg_idx;
     run.stage = ShadowStage::Finalizing;
-    vec![ShadowDispatch {
+    ShadowDispatch {
         agent_id,
         prompt,
         mission_id,
         prompt_msg_idx,
-    }]
+    }
 }
 
 fn landscape_for_main(state: &AppState) -> Option<String> {
@@ -968,10 +971,9 @@ impl ShadowRuntime {
                 agent_id, message, ..
             } if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE => {
                 if self.has_run_for(agent_id) {
-                    // A stopped writer's cancellation can arrive after a new
-                    // run starts on this main. As with completion, only a
-                    // finalizing writer belongs to the current run.
-                    outcome.dispatches = self.handle_turn_completed(state, agent_id, message);
+                    outcome
+                        .dispatches
+                        .extend(self.finish_main_turn(state, agent_id));
                 } else {
                     self.abort_run(state, agent_id);
                 }

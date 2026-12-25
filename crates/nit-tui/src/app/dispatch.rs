@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -7,7 +7,7 @@ use nit_core::{AgentAlertSeverity, AgentBusEvent, AgentDiagnosticEvent, AgentSta
 
 use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
 use crate::codex_runner::{CodexCommand, CodexRunner};
-use crate::swarm::{is_agent_busy, SwarmDispatch};
+use crate::swarm::{is_agent_busy, is_agent_in_flight, SwarmDispatch};
 use crate::vitals::VitalsState;
 
 /// Resolve the working directory for a runner dispatch keyed on
@@ -189,6 +189,24 @@ pub(super) fn dispatch_codex_prompt(
     }
 }
 
+// A shadow writer reaches the queue only after its review, by which
+// time follow-ups to the same conversation can already be waiting.
+// Preserve operator order without moving an older turn behind the writer.
+fn queue_in_prompt_order<T>(
+    queue: &mut VecDeque<T>,
+    turn: T,
+    key: impl Fn(&T) -> (&str, Option<usize>),
+) {
+    let (agent, prompt) = key(&turn);
+    let later = prompt.and_then(|index| {
+        queue.iter().position(|other| {
+            let (model, other_index) = key(other);
+            model == agent && other_index.is_some_and(|i| i > index)
+        })
+    });
+    queue.insert(later.unwrap_or(queue.len()), turn);
+}
+
 pub(super) fn enqueue_codex_turn(
     state: &mut AppState,
     vitals: &mut VitalsState,
@@ -239,17 +257,18 @@ pub(super) fn enqueue_codex_turn(
 
     let operator_workspace =
         prompt_msg_idx.map(|_| turn_workspace(state, &model, mission_id.as_deref()));
-    state
-        .agents
-        .queued_codex_turns
-        .push_back(nit_core::QueuedCodexTurn {
+    queue_in_prompt_order(
+        &mut state.agents.queued_codex_turns,
+        nit_core::QueuedCodexTurn {
             operator_workspace,
             session,
             agent_id: model,
             mission_id,
             prompt,
             prompt_msg_idx,
-        });
+        },
+        |turn| (&turn.agent_id, turn.prompt_msg_idx),
+    );
 
     let now = Instant::now();
     state.agents.note_event();
@@ -281,7 +300,7 @@ pub(super) fn maybe_dispatch_next_queued_codex_turn(
         let mission_id = queued.mission_id.clone();
 
         // Defer when this agent already has an in-flight turn.
-        if state.agents.active_turns.contains_key(&model) {
+        if is_agent_in_flight(state, &model) {
             state.agents.queued_codex_turns.push_back(queued);
             continue;
         }
@@ -664,17 +683,18 @@ pub(super) fn enqueue_claude_turn(
 
     let operator_workspace =
         prompt_msg_idx.map(|_| turn_workspace(state, &model, mission_id.as_deref()));
-    state
-        .agents
-        .queued_claude_turns
-        .push_back(nit_core::QueuedClaudeTurn {
+    queue_in_prompt_order(
+        &mut state.agents.queued_claude_turns,
+        nit_core::QueuedClaudeTurn {
             operator_workspace,
             session,
             agent_id: model,
             mission_id,
             prompt,
             prompt_msg_idx,
-        });
+        },
+        |turn| (&turn.agent_id, turn.prompt_msg_idx),
+    );
 
     let now = Instant::now();
     state.agents.note_event();
@@ -704,7 +724,7 @@ pub(super) fn maybe_dispatch_next_queued_claude_turn(
         let model = queued.agent_id.clone();
         let mission_id = queued.mission_id.clone();
 
-        if state.agents.active_turns.contains_key(&model) {
+        if is_agent_in_flight(state, &model) {
             state.agents.queued_claude_turns.push_back(queued);
             continue;
         }
