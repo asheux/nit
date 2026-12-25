@@ -25,7 +25,7 @@ pub struct Avoidance {
 
 /// Every event stream visits the goal infinitely often. A failure prefix
 /// always starts at the initial state, even if the first visit succeeded.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Recurrence {
     pub goal: String,
     pub first_max_steps: Option<usize>,

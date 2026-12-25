@@ -64,6 +64,15 @@ fn long_model_diagnostics_keep_all_findings_and_row_counts_in_view() {
         report["observed_safety"],
         json!({"reachable_states": 4, "witness": {"events": [events[0]], "forbidden": states[2]}})
     );
+    assert!(report["observed_recovery"]["witness"].is_null());
+    assert_eq!(report["observed_recovery"]["recoverable_states"], 4);
+    for property in ["observed_progress", "observed_recurrence"] {
+        assert_eq!(report[property]["witness"]["prefix"], json!([events[0]]));
+        assert_eq!(
+            report[property]["witness"]["cycle"],
+            json!([events[1], events[0]])
+        );
+    }
     let public = &report["observed_visibility"]["witness"];
     assert_eq!(public["events"], json!([events[0]]));
     assert_eq!(public["left_output"], label("revised"));
@@ -99,6 +108,8 @@ fn long_model_diagnostics_keep_all_findings_and_row_counts_in_view() {
         "observed outputs",
         "observed safety",
         "observed visibility",
+        "observed progress",
+        "observed recurrence",
     ] {
         assert!(
             findings.split(" · ").any(|item| item == property),
@@ -218,11 +229,23 @@ fn observed_safety_requires_a_valid_start_and_complete_current_comparison() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut model = safety_model();
+    model["recover_to"] = json!("ready");
+    model["must_reach"] = json!("lobby");
+    // Force every possible first choice from lobby to reach ready.
+    model["transitions"][0]["to"] = json!("ready");
+    model["must_recur"] = json!("ready");
     fs::write(root.join("model"), model.to_string()).unwrap();
     let legacy = json!({"version": 1, "transitions": model["transitions"]});
     let report = comparison(root, &legacy, 0);
     assert_eq!(report["compared_rows"], 10);
-    assert!(report.get("observed_safety").is_none());
+    for key in [
+        "observed_safety",
+        "observed_recovery",
+        "observed_progress",
+        "observed_recurrence",
+    ] {
+        assert!(report.get(key).is_none());
+    }
 
     let mut rows = json!({"version": 2, "initial": "lobby", "transitions": model["transitions"]});
     fs::write(root.join("rows"), rows.to_string()).unwrap();
@@ -234,6 +257,9 @@ fn observed_safety_requires_a_valid_start_and_complete_current_comparison() {
     ))
     .unwrap();
     assert_eq!(fresh["observed_safety"]["reachable_states"], 2);
+    assert_eq!(fresh["observed_progress"]["max_steps"], 0);
+    assert_eq!(fresh["observed_recurrence"]["first_max_steps"], 1);
+    assert_eq!(fresh["observed_recurrence"]["return_max_steps"], 2);
     let pin = fresh["snapshot"]["blake3"].as_str().unwrap();
     fs::write(root.join("source"), "changed").unwrap();
     let flags = [
@@ -276,5 +302,93 @@ fn observed_safety_requires_a_valid_start_and_complete_current_comparison() {
         assert_eq!(report["compared_rows"], 0);
         assert!(report.get("observed_safety").is_none(), "{report}");
         assert!(report.get("observed_visibility").is_none(), "{report}");
+        for key in [
+            "observed_recovery",
+            "observed_progress",
+            "observed_recurrence",
+        ] {
+            assert!(report.get(key).is_none(), "{report}");
+        }
     }
+}
+
+#[test]
+fn supplied_rows_can_serve_once_then_stall_without_becoming_unsafe() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let model = json!({
+        "version": 1, "initial": "queue", "states": ["queue", "served", "waiting", "forbidden"],
+        "events": ["tick"], "forbidden": ["forbidden"],
+        "recover_to": "served", "must_reach": "served", "must_recur": "served",
+        "transitions": [
+            {"from":"queue", "event":"tick", "to":"served"},
+            {"from":"served", "event":"tick", "to":"waiting"},
+            {"from":"waiting", "event":"tick", "to":"served"},
+            {"from":"forbidden", "event":"tick", "to":"forbidden"}
+        ]
+    });
+    fs::write(root.join("model"), model.to_string()).unwrap();
+    let mut rows = json!({"version": 2, "initial": "queue", "transitions": model["transitions"]});
+    let same = comparison(root, &rows, 0);
+    for key in ["progress", "recovery", "recurrence"] {
+        assert_eq!(same[format!("observed_{key}")], same[key]);
+    }
+    rows["transitions"][2]["to"] = json!("waiting");
+    rows["transitions"].as_array_mut().unwrap().reverse();
+    let report = comparison(root, &rows, 1);
+    assert_eq!(report["model_verdict"], "verified");
+    assert_eq!(report["recurrence"]["return_max_steps"], 2);
+    assert!(report["observed_safety"]["witness"].is_null());
+    assert_eq!(report["observed_progress"]["max_steps"], 1);
+    assert_eq!(
+        report["observed_recovery"],
+        json!({
+            "goal":"served", "recoverable_states":2,
+            "witness":{"events":["tick","tick"],"state":"waiting"}
+        })
+    );
+    assert_eq!(
+        report["observed_recurrence"],
+        json!({
+            "goal":"served", "first_max_steps":1, "first_longest":["tick"],
+            "return_max_steps":null, "return_longest":null,
+            "witness":{"prefix":["tick","tick"],"state":"waiting","cycle":["tick"]}
+        })
+    );
+    let text = compare(root, &[], 1);
+    let observed = text
+        .split_once("Observed service")
+        .unwrap()
+        .1
+        .split_once("Model Verified")
+        .unwrap()
+        .0;
+    assert!(observed.contains("Can stop visiting"), "{text}");
+    assert!(!observed.contains("returns within"), "{text}");
+    assert!(
+        text.contains("observed recovery · observed recurrence"),
+        "{text}"
+    );
+
+    // Exact agreement on a stalled machine proves only the comparison.
+    let mut stuck = model;
+    stuck["transitions"] = rows["transitions"].clone();
+    fs::write(root.join("model"), stuck.to_string()).unwrap();
+    let equal = comparison(root, &rows, 1);
+    assert_eq!(equal["observations_verdict"], "verified");
+    assert_eq!(equal["observed_recurrence"], report["observed_recurrence"]);
+
+    // Same rows but a different observed start. Losing recovery and missing
+    // the first visit now require no prefix at all.
+    rows["initial"] = json!("waiting");
+    let changed = comparison(root, &rows, 1);
+    assert_eq!(changed["mismatched_rows"], 0);
+    assert_eq!(changed["observed_recovery"]["witness"]["events"], json!([]));
+    assert_eq!(changed["observed_recovery"]["recoverable_states"], 0);
+    assert_eq!(changed["observed_progress"]["witness"]["prefix"], json!([]));
+    assert_eq!(
+        changed["observed_recurrence"]["witness"]["cycle"],
+        json!(["tick"])
+    );
+    assert_eq!(changed["progress"]["max_steps"], 1);
 }
