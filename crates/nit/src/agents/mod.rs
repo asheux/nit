@@ -57,12 +57,8 @@ pub(crate) fn init_agents(backend_selection: AgentsArg) -> AgentsState {
     }
     if matches!(backend_selection, AgentsArg::All) {
         if let Some(path) = gemini_path {
-            if let Some((models, _)) = cache::load(BackendKind::Gemini, &path) {
-                roster.gemini_models = models;
-            } else {
-                roster.gemini_models_loading = true;
-                spawn_background_probe(BackendKind::Gemini, path);
-            }
+            roster.gemini_models_loading = true;
+            spawn_background_probe(BackendKind::Gemini, path);
         }
     }
     sync_backend_model_lanes(&mut roster, backend_selection);
@@ -82,32 +78,47 @@ fn spawn_background_probe(backend: BackendKind, path: std::path::PathBuf) {
         .name(format!("nit-probe-{backend:?}"))
         .spawn(move || {
             let event = std::panic::catch_unwind(|| {
+                // Gemini's catalog can change independently of its launcher.
+                // Cache by the actual metadata file and ignore old CLI responses.
+                let path = match backend {
+                    BackendKind::Claude => path,
+                    BackendKind::Gemini => {
+                        let Some(catalog) = gemini::catalog_path(&path) else {
+                            return failed();
+                        };
+                        if let Some((models, _)) = cache::load(backend, &catalog) {
+                            return nit_core::AgentBusEvent::BackendModelsLoaded {
+                                backend,
+                                models,
+                                error: None,
+                                metadata: None,
+                            };
+                        }
+                        catalog
+                    }
+                };
                 let before = cache::Binary::inspect(&path);
-                let (models, metadata, error, cacheable) = match backend {
+                let (models, metadata, cacheable) = match backend {
                     BackendKind::Claude => {
                         let catalog = claude::probe_claude_models(&path);
                         (
                             catalog.models,
                             Some(catalog.metadata),
-                            None,
                             catalog.authoritative,
                         )
                     }
-                    BackendKind::Gemini => {
-                        let (models, error) = gemini::probe_gemini_models();
-                        (models, None, error, true)
-                    }
+                    BackendKind::Gemini => (gemini::read_catalog(&path), None, true),
                 };
                 if models.is_empty() || before != cache::Binary::inspect(&path) {
                     return failed();
                 }
-                if cacheable && error.is_none() && before.is_some() {
+                if cacheable && before.is_some() {
                     cache::save(backend, &path, &models, metadata.as_ref());
                 }
                 nit_core::AgentBusEvent::BackendModelsLoaded {
                     backend,
                     models,
-                    error,
+                    error: None,
                     metadata,
                 }
             })
