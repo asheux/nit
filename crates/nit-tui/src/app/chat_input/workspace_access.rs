@@ -2,7 +2,9 @@
 //! Never treat accepting the prompt as permission to submit a different draft.
 use super::{auto_swarm, clear_chat_esc_state, reset_chat_input_and_history_nav, SwarmRuntime};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use nit_core::{state::WorkspaceAccess, AgentStatus, AppState};
+use nit_core::state::{AutoNotice, WorkspaceAccess};
+use nit_core::{AgentStatus, AppState};
+use std::time::Instant;
 
 fn busy(state: &AppState, swarm: &SwarmRuntime) -> bool {
     let agents = &state.agents;
@@ -103,13 +105,20 @@ fn set_auto(state: &mut AppState, swarm: &SwarmRuntime, enable: bool, from_comma
             grant.revoke();
         }
         state.workspace_access = WorkspaceAccess::Ask;
-        state.status = Some(
-            "Auto off for future turns in this session. Running turns keep their settings.".into(),
-        );
+        let running = !state.agents.active_turns.is_empty()
+            || state
+                .agents
+                .agents
+                .iter()
+                .any(|lane| lane.status == AgentStatus::Running);
+        let notice = if running {
+            AutoNotice::DisabledDuringTurn
+        } else {
+            AutoNotice::Disabled
+        };
+        state.auto_notice = Some((Instant::now(), notice));
     } else if state.workspace_access.unattended(&state.workspace_root) {
-        state.status = Some(
-            "Auto is already on for this workspace session. Use /auto off to disable it.".into(),
-        );
+        state.auto_notice = Some((Instant::now(), AutoNotice::Enabled));
     } else if busy(state, swarm) {
         state.status =
             Some("Wait for running and queued work to finish before enabling Auto.".into());
@@ -206,10 +215,7 @@ pub(in crate::app) fn key(
                 if from_command {
                     reset_chat_input_and_history_nav(state);
                 }
-                state.status = Some(
-                    "Auto on for Claude and Codex this session. Use /auto off to disable it."
-                        .into(),
-                );
+                state.auto_notice = Some((Instant::now(), AutoNotice::Enabled));
             } else {
                 state.workspace_access = WorkspaceAccess::Auto(state.workspace_root.clone());
                 return Some(Decision::Send);

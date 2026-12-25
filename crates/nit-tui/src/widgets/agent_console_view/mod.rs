@@ -571,7 +571,10 @@ pub fn render(
     // promote the dispatch grammar so first-time operators see how to
     // spawn one. Single line, Unicode-width-aware so a narrow terminal
     // never wraps it onto a second row.
-    if layout.hint_chunk.height > 0 && layout.hint_chunk.width >= 4 {
+    if layout.hint_chunk.height > 0
+        && layout.hint_chunk.width >= 4
+        && !workspace_access::render_notice(frame, layout.hint_chunk, state, theme)
+    {
         let any_mission_active = !state.agents.missions.is_empty()
             && state
                 .agents

@@ -209,6 +209,8 @@ fn full_auto_is_a_separate_local_choice_and_can_be_disabled_while_busy() {
     chat.enter();
     assert_eq!(chat.state.workspace_access, WorkspaceAccess::Ask);
     assert!(!chat.state.agents.active_turns.is_empty());
+    assert!(chat.render(80).contains("Running turns keep their access"));
+    assert!(chat.render(42).contains("Active turns unchanged"));
     assert!(chat.commands.try_recv().is_err());
     chat.state.agents.chat_input = "/auto on".into();
     chat.enter();
@@ -243,17 +245,49 @@ fn auto_explains_both_backends_starting_with_the_selected_writer() {
         chat.ctrl('y');
         assert_eq!(chat.state.agents.agents[0].kind, kind);
         assert!(chat
-            .state
-            .status
-            .as_deref()
-            .unwrap()
-            .contains("Claude and Codex"));
+            .render(92)
+            .contains("Claude and Codex · This session only"));
         assert!(chat
             .state
             .workspace_access
             .unattended(&chat.state.workspace_root));
         assert!(chat.commands.try_recv().is_err());
     }
+}
+
+#[test]
+fn auto_feedback_expires_in_chat_and_preserves_global_status() {
+    use crate::app::chat_input::workspace_access::toggle;
+    use std::time::Duration;
+    let mut chat = Chat::new("Draft stays put");
+    chat.state.status = Some("File saved".into());
+    assert!(toggle(&mut chat.state, &chat.swarm));
+    chat.ctrl('y');
+    assert!(chat.render(80).contains("Auto on"));
+    assert!(toggle(&mut chat.state, &chat.swarm));
+    let screen = chat.render(80);
+    let lines: Vec<_> = screen.lines().collect();
+    let prompt = lines
+        .iter()
+        .position(|l| l.contains("Draft stays put"))
+        .unwrap();
+    assert!(
+        lines[prompt - 2].contains("Auto off  New turns use default permissions"),
+        "{screen}"
+    );
+    assert!(chat.render(42).contains("Auto off  Default permissions"));
+    assert!(chat.render(24).contains("Auto off"));
+    assert_eq!(chat.state.status.as_deref(), Some("File saved"));
+
+    chat.state.auto_notice.as_mut().unwrap().0 -= Duration::from_secs(5);
+    let expired = chat.render(80);
+    assert!(!expired.contains("Auto off"));
+    assert!(expired.contains("@swarm") && expired.contains("Auto  OFF"));
+    assert!(expired
+        .lines()
+        .nth(prompt)
+        .unwrap()
+        .contains("Draft stays put"));
 }
 
 #[test]
