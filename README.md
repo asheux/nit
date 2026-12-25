@@ -1,77 +1,43 @@
 # nit
 
-nit is a terminal editor for working on a codebase with coding agents. Read the source, ask an agent about a specific decision, inspect its Git diff and run the check that matters to you, all in the same workspace.
+[![Latest release](https://img.shields.io/github/v/release/asheux/nit?label=release&color=00b9ce)](https://github.com/asheux/nit/releases/latest)
+[![CI](https://github.com/asheux/nit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/asheux/nit/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/github/license/asheux/nit?color=00b9ce)](LICENSE)
 
-## Start with a change
+nit is a terminal editor for coding on your own or with Codex and Claude. Edit files, review Git changes and run tests in one window.
 
-From a Git checkout, run `nit .`. Agent Chat opens in the center, with NITTree on the left and **Changes** on the right. Click a file in NITTree to open it and move the cursor into the editor. Press F6 to return to your conversation. With a clean working tree, select a recent commit to see its patch. You can try this workflow with an edit of your own or one an agent has just made.
-
-1. **Find the decision.** Press `Ctrl+F`, search for a function name or error message, select a match and press Enter. Use `Ctrl+T` then `/` to find a file inside NITTREE, or `Ctrl+P` for the full picker with a preview.
-2. **Edit the source.** Press `i` to type, Esc to return to Normal mode, then `:w` and Enter to save.
-3. **Read what changed.** Run `:changes`. Use ↑/↓ to pick a file or commit, `[` and `]` to jump between hunks, and PageUp/PageDown to read the patch. A file can have both staged and unstaged edits. Enter opens the selected file.
-4. **Check the behavior.** Press F4 and run the repository’s relevant test in the embedded shell. F4 returns to the editor and keeps the shell session alive.
-
-### Bring in an agent
-
-Install and sign in to the Codex or Claude CLI you want to use. Launch `nit --agents codex .` or `nit --agents claude .`, select a model in **Agent Ops** and press Enter to open **Agent Chat**. Give the agent a bounded question, such as “Read the permission check in this file. Which test covers a denied request? Cite the file and line.” Include the actual filename in your prompt. When the turn finishes, click **Artifacts** in its activity panel to read the reply. Follow the cited code and run the test yourself.
-
-Expand **Claude** in the **Agent Ops** roster to select a model. Nit reads model IDs and supported effort levels from the installed Claude CLI without sending a chat prompt. **CLI default only** means discovery failed. You can still use your configured Claude default, and Nit will retry on the next launch. The CLI catalog does not guarantee account access. [How discovery works](docs/SECURITY.md#model-discovery)
-
-For independent reviews, `nit multipane --panes 4` opens four conversations. For a change with dependencies, a swarm can assign tasks, pass their results to another agent and collect verification evidence. Give it an acceptance criterion you can check. [Work with a team of agents](docs/SWARM.md) · [Use independent panes](docs/MULTIPANE.md)
-
-### Start a team and check a property
-
-In a fresh chat, try “Fix the parser offset, add regression tests and update the documentation.” Nit can choose a small team automatically, explain its choice and assign one writer. Use `@queue` to keep a request on one lane or `NIT_AUTO_SWARM=0` to disable inference. [How routing works](docs/SWARM.md#start-from-one-prompt)
-
-The **Verification** pane starts ready. After an agent turn, Nit checks the saved code files the agent reported. For a workspace scan, click **Verify workspace** or focus the pane and press `v`. Press `w` for the scope, warnings and branch conditions. Enter opens evidence. Local CBMC and Kani proofs run on request or after matching agent edits. Only an explicit or remembered proof gates a swarm. [See what Nit checks and try a failing example](docs/VERIFICATION.md)
-
-Use `nit verify --workspace --json` for a saved-source report. Run `nit verify --model-dir models --json` to check a directory of finite-state models. [Check a state model against observations from any language, or verify a Lean theorem](docs/PORTABLE_VERIFICATION.md).
-
-### Review a change
-
-Run `nit quality` in a Git checkout. It lists changed functions and highlights edits such as `<=` becoming `<`, even if the function is just as long and complex as before. Use `nit quality --json` for agent workflows. Select a boundary case and run its test. [Read the evidence and limits](docs/QUALITY.md) · [Development plan](docs/ROADMAP.md)
-
-### Follow up while Codex is working
-
-To send a correction to an active Codex turn, launch Nit with the app-server runtime. This example keeps the review read-only.
-
-```sh
-nit --agents codex --codex-runtime app-server --codex-sandbox read-only .
-```
-
-Select a model in **Agent Ops**, ask a question, then send the correction in the same chat. When Codex confirms delivery to that turn, the follow-up receipt updates. Use `@queue MESSAGE` to reserve a separate turn. If the connection drops before confirmation, check the receipt and original reply before sending the correction again.
-
-This option requires a Codex CLI with `codex app-server` and a model your provider allows for that client. A model listed by the CLI can still be refused by the account. If the provider reports `model_not_found`, select an available model or relaunch with `--codex-runtime auto` and resend your question. The default runtime continues to use MCP when the CLI supports it, otherwise exec. App-server declines requests for additional permissions. [Agent permissions](docs/SECURITY.md)
-
-### Give agents only the guidance they need
-
-Open **NitSkills** with `:skills`. Its 17 playbooks cover code structure, swarm work, research and shared-workspace decisions. Select a playbook to preview it, or press Enter to read it in full. Click **Use skill** or press `a` to add a reference to your chat draft. When you send the draft, the agent can fetch that playbook. Swarm tasks receive their required instructions automatically. Use `:skills` to focus the pane, `/skills` in chat, or `nit skills NAME` from a shell. [Measured effect on prompt size](docs/PERF.md)
+[nit.tools](https://nit.tools/) · [Editor tour](https://nit.tools/#features) · [Guides](docs/README.md) · [Keyboard shortcuts](docs/KEYBINDINGS.md)
 
 ## Install
 
-Install the latest release using one of the commands below.
-
-| Platform | Command |
+| Install with | Command |
 | --- | --- |
-| Homebrew on macOS or Linux | `brew install asheux/tap/nit` |
-| macOS, Linux x86-64 or WSL | `curl -fsSL https://download.nit.tools/install.sh \| bash` |
+| Homebrew | `brew install asheux/tap/nit` |
+| Shell on macOS, Linux x86-64 or WSL | `curl -fsSL https://download.nit.tools/install.sh \| bash` |
 | Windows PowerShell | `irm https://download.nit.tools/install.ps1 \| iex` |
 
-From the repository root, build and launch with the pinned Rust toolchain. The build also produces the companion `nit-mcp-server` executable.
+## Open a project
 
-```sh
-cargo build --release --locked -p nit -p nit-mcp
-./target/release/nit .
-```
+Run `nit .` in your project folder and click a file to open it.
 
-Run `nit --version` to identify your installed build and `nit update` to upgrade a release. If your shell cannot find nit after installation, add the directory printed by the installer to your PATH and open a new shell.
+1. Press **i** to edit. Press **Esc**, then **Ctrl+S** to save.
+2. Type `:changes` and press **Enter** to review what changed.
+3. Press **F4** to open a terminal. Run your project’s tests there.
 
-## Choose a workspace
+**F1** opens help. **Ctrl+Q** quits.
 
-| What you want to do | Where to start |
-| --- | --- |
-| Read unfamiliar code or review an agent’s edits | `nit .` or `nit path/to/file` |
-| Try editing without a live model | `nit --agents local .` |
-| Give Codex a read-only review | `nit --agents codex --codex-sandbox read-only .` |
+## Work with an agent
 
-Press F1 in the editor for controls. The guides cover daily workflows, what agents can access, and how to interpret results. [Browse the documentation](docs/README.md) · [Tour the editor](https://nit.tools/#features) · [MIT license](LICENSE)
+Install the Codex or Claude Code command-line app and sign in. Start nit with `nit --agents codex .` or `nit --agents claude .`.
+
+Choose a model in **Agent Ops**, press **Enter** and try this prompt.
+
+> Review my changes. Which test would catch a mistake here? Show me how to run it.
+
+[Agent guide](docs/ARCHITECTURE.md) · [Permissions](docs/SECURITY.md) · [Practice a review](docs/SMOKE_TEST.md)
+
+## Contribute
+
+[Build and test nit](docs/REPO_HEALTH.md) or [pick an open issue](https://github.com/asheux/nit/issues). In your pull request, explain what changed and how you tested it.
+
+Build from source to try two features added after v0.2.23 — [review changed functions](docs/QUALITY.md) and [verify code](docs/VERIFICATION.md).
