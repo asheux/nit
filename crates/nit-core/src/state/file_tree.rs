@@ -10,7 +10,7 @@ pub enum FileTreeKind {
     Loading,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirEntryModel {
     pub name: String,
     pub path: PathBuf,
@@ -58,6 +58,13 @@ pub struct FileTreeState {
     /// True once this expansion and filter state has scheduled its directory reads.
     #[serde(skip)]
     pub listings_scheduled: bool,
+    /// Reject background listings from a previous root or filter setting.
+    #[serde(skip)]
+    pub watch_generation: u64,
+    #[serde(skip)]
+    pub has_hidden: bool,
+    #[serde(skip)]
+    pub has_ignored: bool,
     #[serde(skip)]
     pub expanded_dirs: HashSet<PathBuf>,
     #[serde(skip)]

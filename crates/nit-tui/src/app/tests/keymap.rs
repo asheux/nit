@@ -1955,7 +1955,7 @@ fn idle_empty_station_tree_lists_once_until_manual_refresh() {
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap()
     {
-        FileTreeEvent::DirListed { dir, entries } => (dir, entries),
+        FileTreeEvent::DirListed { dir, entries, .. } => (dir, entries),
         FileTreeEvent::Error { message, .. } => panic!("{message}"),
     };
     let (dir, entries) = list();
@@ -2133,4 +2133,112 @@ fn vitals_only_latch_panic_hook_errors_and_ignore_soft_cancels() {
         sample_agent_vitals(&state, &mut vitals, now + Duration::from_secs(61), dt).criticality,
         LabCriticality::Idle
     );
+}
+
+#[test]
+fn live_tree_follows_external_changes_while_chat_keeps_focus() {
+    let mut state = state_for_test_in_workspace("live-tree");
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    let mut runner = FileTreeRunner::spawn();
+    let mut vitals = VitalsState::default();
+    let root = state.workspace_root.clone();
+    let folder = root.join("folder");
+    let selected = root.join("selected");
+    let hidden = root.join(".nit");
+    fs::create_dir(&hidden).unwrap();
+    let mut wait = |state: &mut AppState, names: &[&str]| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let expected: Vec<_> = names.iter().map(|name| root.join(name)).collect();
+        loop {
+            file_tree_tick(state, &runner);
+            drain_tree_events(state, &runner, &mut vitals);
+            let paths: Vec<_> = state.file_tree.rows.iter().map(|row| &row.path).collect();
+            if state.file_tree.loading_dirs.is_empty() && paths.iter().copied().eq(&expected) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {names:?}, found {paths:?}"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+    wait(&mut state, &[]);
+    assert!(state.file_tree.has_hidden);
+    fs::write(&selected, "").unwrap();
+    wait(&mut state, &["selected"]);
+    fs::create_dir(&folder).unwrap();
+    wait(&mut state, &["folder", "selected"]);
+    assert_eq!(file_tree::selected_path(&state), selected);
+    state.file_tree.expanded_dirs.insert(folder.clone());
+    state.file_tree.listings_scheduled = false;
+    wait(&mut state, &["folder", "selected"]);
+    fs::write(folder.join("child"), "").unwrap();
+    wait(&mut state, &["folder", "folder/child", "selected"]);
+    fs::rename(&folder, root.join("moved")).unwrap();
+    wait(&mut state, &["moved", "selected"]);
+    assert_eq!(file_tree::selected_path(&state), selected);
+    assert!(!state.file_tree.cache.contains_key(&folder));
+    assert!(state.file_tree.expanded_dirs.is_empty());
+    fs::remove_file(&selected).unwrap();
+    wait(&mut state, &["moved"]);
+    assert_eq!(state.file_tree.selected, 0);
+    runner.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tree_recovers_a_missing_root_and_reopens_a_folder_between_ticks() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = state_for_test();
+    state.file_tree.root = temp.path().join("workspace");
+    state.file_tree.open = true;
+    state.file_tree.show_ignored = true;
+    let folder = state.file_tree.root.join("folder");
+    let child = folder.join("child");
+    let mut runner = FileTreeRunner::spawn();
+    let mut vitals = VitalsState::default();
+    let mut wait = |state: &mut AppState| {
+        file_tree_tick(state, &runner);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !drain_tree_events(state, &runner, &mut vitals) {
+            assert!(
+                Instant::now() < deadline,
+                "no listing for {:?}",
+                state.file_tree.loading_dirs
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&mut state);
+    assert!(state
+        .status
+        .as_deref()
+        .unwrap()
+        .starts_with("NITTree: Failed to read"));
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(&child, "").unwrap();
+    wait(&mut state);
+    assert!(state.status.is_none());
+    assert_eq!(file_tree::selected_path(&state), folder);
+
+    let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
+    let mut enter = |state: &mut AppState| {
+        assert!(handle_file_tree_key(
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            state,
+            &mut syntax,
+            ratatui::layout::Rect::new(0, 0, 32, 20)
+        ));
+    };
+    enter(&mut state);
+    wait(&mut state);
+    assert_eq!(state.file_tree.rows[1].path, child);
+    enter(&mut state);
+    assert_eq!(state.file_tree.rows.len(), 1);
+    enter(&mut state);
+    wait(&mut state);
+    assert_eq!(state.file_tree.rows[1].path, child);
+    assert!(state.file_tree.loading_dirs.is_empty());
+    runner.shutdown();
 }

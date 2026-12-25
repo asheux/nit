@@ -139,6 +139,7 @@ pub(super) fn sample_agent_vitals(
     // A queued placeholder has no runner yet. Sample only live turns, using
     // the oldest pulse so a healthy sibling can't mask a stalled runner.
     let agents = &state.agents;
+    let mut running_agents = 0;
     let hb_age = agents
         .active_turns
         .iter()
@@ -147,7 +148,10 @@ pub(super) fn sample_agent_vitals(
                 .agents_get(id)
                 .is_some_and(|lane| lane.status == AgentStatus::Running)
         })
-        .map(|(_, turn)| turn.last_heartbeat_at)
+        .map(|(_, turn)| {
+            running_agents += 1;
+            turn.last_heartbeat_at
+        })
         .min()
         .map(|pulse| now.saturating_duration_since(pulse));
     let agent = AgentVitalsState {
@@ -156,7 +160,9 @@ pub(super) fn sample_agent_vitals(
         connection_error: agents.mcp.state == McpConnectionState::Error,
         active_tasks: hb_age.is_some(),
     };
-    vitals.sample(now, dt, agent.active_tasks, hb_age, agent)
+    let mut snapshot = vitals.sample(now, dt, agent.active_tasks, hb_age, agent);
+    snapshot.running_agents = running_agents;
+    snapshot
 }
 
 // The non-ANSI tracing formatter emits "[timestamp] LEVEL target: message".

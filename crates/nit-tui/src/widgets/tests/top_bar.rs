@@ -80,7 +80,7 @@ fn format_path_label_handles_no_home_dir() {
 fn status_label_keeps_full_message() {
     assert_eq!(
         build_status_label("Verification queued"),
-        "STATUS: Verification queued"
+        "Verification queued"
     );
 }
 
@@ -88,7 +88,7 @@ fn status_label_keeps_full_message() {
 fn status_label_sanitizes_error_detail() {
     assert_eq!(
         build_status_label("Verification failed: timeout"),
-        "STATUS: ERROR"
+        "Error · see diagnostics"
     );
 }
 
@@ -107,7 +107,7 @@ fn file_error_preserves_the_reason_in_the_station_header() {
     let status = minify_status_text("Save failed: permission denied (os error 13)");
     assert_eq!(
         build_status_label(&status),
-        "STATUS: Save failed: permission denied"
+        "Save failed: permission denied"
     );
 }
 
@@ -143,6 +143,7 @@ fn criticality_styles_are_visually_distinct() {
 fn crit_ecg_waveform_avoids_reverse_background_style() {
     let theme = Theme::default();
     let vitals = LabVitalsSnapshot {
+        running_agents: 2,
         criticality: LabCriticality::Crit,
         reason: "No heartbeat",
         hb_age: Some(Duration::from_secs(12)),
@@ -154,11 +155,11 @@ fn crit_ecg_waveform_avoids_reverse_background_style() {
     };
     let (spans, _) = build_vitals_spans(&vitals, &theme, 80);
 
-    assert_eq!(spans[2].content, "  No heartbeat");
+    assert_eq!(spans[0].content, " No heartbeat ");
     let ecg = &spans[4];
     assert_eq!(ecg.style.bg, None);
     assert_eq!(ecg.style.fg, Some(theme.error));
-    assert_eq!(ecg.content, vitals.waveform(28));
+    assert_eq!(ecg.content, vitals.waveform(16));
     assert!(ecg.content.starts_with('▁'), "quiet samples stay quiet");
     for width in 0..=90 {
         let (spans, used) = build_vitals_spans(&vitals, &theme, width);
@@ -167,5 +168,85 @@ fn crit_ecg_waveform_avoids_reverse_background_style() {
         if width >= 22 {
             assert!(spans.iter().any(|s| s.content.contains("No heartbeat")));
         }
+    }
+}
+
+#[test]
+fn header_separates_work_status_from_live_health_at_different_widths() {
+    use nit_core::{AppState, Buffer};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let root = Path::new("/work/blackstart");
+    let entry = root.join("very/long/目录/subdirectory/grid.c");
+    let mut state = AppState::new(
+        root.into(),
+        Buffer::from_str("grid.c", "", Some(entry)),
+        Buffer::empty("notes", None),
+    );
+    state.status = Some("NITTree: hidden files OFF".into());
+    state.verification_status = Some("Verification ready".into());
+    let mut vitals = LabVitalsSnapshot {
+        running_agents: 0,
+        criticality: LabCriticality::Idle,
+        reason: "",
+        hb_age: None,
+        ag_age: None,
+        job_running: false,
+        agent_enabled: true,
+        agent_connected: false,
+        ecg_samples: vec![0, 20, 75, 80, 40, 90, 10],
+    };
+    let draw = |width, snapshot: &LabVitalsSnapshot, state: &AppState| {
+        let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
+        terminal
+            .draw(|f| super::render(f, f.size(), state, &Theme::default(), snapshot))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..3)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf.get(x, y).symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let rows = draw(120, &vitals, &state);
+    assert!(rows[0].contains(" nit ") && rows[0].contains("Verification ready"));
+    assert!(rows[1].contains("Agents idle") && !rows[1].contains('▁'));
+    assert!(rows[2].contains("Hidden files off"));
+    vitals.job_running = true;
+    vitals.running_agents = 3;
+    vitals.criticality = LabCriticality::Ok;
+    vitals.hb_age = Some(Duration::from_millis(1200));
+    for width in [40, 58, 80, 108, 128, 256] {
+        let rows = draw(width, &vitals, &state);
+        assert!(
+            rows[1].contains("grid.c") && rows[1].contains("NORMAL"),
+            "{rows:?}"
+        );
+        assert!(rows[1].ends_with(" │"));
+        if width >= 80 {
+            assert!(
+                rows[1].contains("3 agents active") && rows[1].contains("Heartbeat 1.2s"),
+                "{rows:?}"
+            );
+        }
+    }
+    state.status = Some("Save failed: permission denied (os error 13)".into());
+    vitals.criticality = LabCriticality::Crit;
+    vitals.reason = "No heartbeat";
+    vitals.hb_age = Some(Duration::from_secs(12));
+    let rows = draw(58, &vitals, &state);
+    assert!(rows[1].contains("No heartbeat"));
+    assert!(rows[2].contains("Save failed: permission denied"));
+}
+
+#[test]
+fn truncation_never_splits_a_wide_cell() {
+    use unicode_width::UnicodeWidthStr;
+    let path = "目录/配置/🌊.txt";
+    for width in 0..20 {
+        assert!(super::truncate_start(path, width).width() <= width);
+        assert!(super::truncate_end(path, width).width() <= width);
     }
 }

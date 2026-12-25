@@ -194,3 +194,29 @@ fn deeply_nested_files_with_matching_suffixes_stay_distinct() {
     assert!(line(&buf, 2).contains("data….rs"));
     assert_eq!(short_name("名前の長い文書.rs", 8), "名前….rs");
 }
+
+#[test]
+fn empty_tree_explains_how_to_reveal_filtered_entries() {
+    let mut state = AppState::new(
+        ".".into(),
+        Buffer::empty("e", None),
+        Buffer::empty("n", None),
+    );
+    state.file_tree.open = true;
+    for (hidden, ignored, expected) in [
+        (false, false, "Empty folder"),
+        (true, false, ". Show hidden files"),
+        (false, true, "i Show ignored files"),
+        (true, true, ". hidden  i ignored"),
+    ] {
+        state.file_tree.has_hidden = hidden;
+        state.file_tree.has_ignored = ignored;
+        let mut terminal = Terminal::new(TestBackend::new(65, 8)).unwrap();
+        terminal
+            .draw(|f| render(f, f.size(), &state, &Theme::default()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let text = buf.content.iter().map(|c| c.symbol()).collect::<String>();
+        assert!(text.contains(expected), "{text}");
+    }
+}

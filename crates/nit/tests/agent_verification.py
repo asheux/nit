@@ -140,7 +140,7 @@ class Terminal:
         if select.select([self.master], [], [], 0.05)[0]:
             self.stream.feed(os.read(self.master, 65536))
 
-    def wait(self, *expected, steady=0, chat=()):
+    def wait(self, *expected, steady=0, chat=(), tree=()):
         """Wait for a complete displayed result, never stale bytes from past frames."""
         deadline = time.monotonic() + 20
         since = None
@@ -153,7 +153,16 @@ class Terminal:
             left = heading.find("Agent Chat")
             right = heading.find("┌", left)
             thread = "\n".join(row[left:right] for row in rows) if 0 <= left < right else ""
-            if all(part in frame for part in expected) and all(part in thread for part in chat):
+            listing = ""
+            if tree:
+                top = next((i for i, row in enumerate(rows) if "NITTREE" in row), -1)
+                if top >= 0:
+                    end = rows[top].find("┐")
+                    bottom = next((i for i in range(top+1, len(rows)) if "AGENT OPS" in rows[i][:end]), len(rows))
+                    if end > 0:
+                        listing = "\n".join(row[:end] for row in rows[top+1:bottom])
+            if (all(part in frame for part in expected) and all(part in thread for part in chat)
+                    and all(part in listing for part in tree)):
                 if since is None:
                     since = time.monotonic()
                 if time.monotonic() - since >= steady:
@@ -163,7 +172,7 @@ class Terminal:
         screen = "\n".join(
             " ".join(line.split()) for line in self.screen.display if any(c.isalpha() for c in line)
         )
-        raise AssertionError(f"Missing stable frame {expected!r}, chat {chat!r}\n{screen}")
+        raise AssertionError(f"Missing stable frame {expected!r}, chat {chat!r}, tree {tree!r}\n{screen}")
 
     def quit(self):
         self.send("\x11")  # Ctrl+Q
@@ -181,18 +190,18 @@ def exercise(terminal, workspace, home):
 
     terminal.send("CreateGuard\r")
     first = ("CONSTANT IF", "Run 1 ", "Reported by gpt-fixture", "1 file scanned", "change.py:3")
-    terminal.wait(*first, "Always false for integer x", chat=("Fixture create complete",))
+    terminal.wait(*first, "Always false for integer x", chat=("Fixture create complete",), tree=("change.py",))
     assert "x < 0" in (workspace / "change.py").read_text()
-    print("Run 1 found the impossible Python guard. Duplicate events selected one file.")
+    print("NITTree showed the agent file. Run 1 found the impossible guard once.")
 
     # Keep the second turn live until the terminal has drawn its working panel.
     hold = home / "hold-read"
     hold.touch()
     try:
         terminal.send("ReadOnly\r")
-        terminal.wait("LAB OK", chat=("Fixture create complete", "ReadOnly", "Working", "ELAP", "HB", "OUT"), steady=0.4)
-        header = next(row for row in terminal.screen.display if "LAB OK" in row)
-        assert "HB " in header and "HB idle" not in header and " AG " in header and "AG --" not in header, header
+        terminal.wait("1 agent active", chat=("Fixture create complete", "ReadOnly", "Working", "ELAP", "HB", "OUT"), steady=0.4)
+        header = next(row for row in terminal.screen.display if "1 agent active" in row)
+        assert "Heartbeat " in header and "No heartbeat" not in header, header
     finally:
         hold.unlink()
     conversation = (
@@ -238,8 +247,8 @@ def exercise(terminal, workspace, home):
     try:
         terminal.send("ReadOnly\r")
         terminal.wait("Recent error", chat=("Working", "Turn started"), steady=0.3)
-        header = next(row for row in terminal.screen.display if "LAB " in row)
-        assert "CRIT" not in header and "STATUS: ERROR" not in header, header
+        header = next(row for row in terminal.screen.display if "Recent error" in row)
+        assert "1 agent active" in header and "Error · see diagnostics" not in "\n".join(terminal.screen.display[:3]), header
         terminal.send("/abort\r")
         stopped = terminal.wait(chat=("↳ Aborted",), steady=0.3)
         assert stopped.count("↳ Aborted") == 1 and "Working" not in stopped

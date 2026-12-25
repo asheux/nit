@@ -10,11 +10,25 @@ const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 const INITIAL_TRACKING_CAPACITY: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RecordedMtime(Option<SystemTime>);
+struct RecordedMtime {
+    time: Option<SystemTime>,
+    len: Option<u64>,
+    #[cfg(unix)]
+    identity: Option<(u64, i64, i64)>,
+}
 
 impl RecordedMtime {
     fn probe(path: &Path) -> Self {
-        Self(std::fs::metadata(path).ok().and_then(|m| m.modified().ok()))
+        let metadata = std::fs::metadata(path).ok();
+        Self {
+            time: metadata.as_ref().and_then(|m| m.modified().ok()),
+            len: metadata.as_ref().map(|m| m.len()),
+            #[cfg(unix)]
+            identity: metadata.map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                (m.ino(), m.ctime(), m.ctime_nsec())
+            }),
+        }
     }
 }
 
@@ -64,6 +78,16 @@ impl PollLoop {
     /// Returns `true` when the loop should exit.
     fn execute(&mut self, command: FileWatchCommand) -> bool {
         match command {
+            FileWatchCommand::WatchEditor(filepath, saved) => {
+                // A file can change between the editor's read and this
+                // command, especially during the initial workspace walk.
+                let baseline = RecordedMtime::probe(&filepath);
+                if saved.changed(&filepath) {
+                    let _ = self.change_emitter.send(filepath.clone());
+                }
+                self.watched_files.insert(filepath, baseline);
+                false
+            }
             FileWatchCommand::Watch(filepath) => {
                 let baseline = RecordedMtime::probe(&filepath);
                 self.watched_files.insert(filepath, baseline);
@@ -156,6 +180,67 @@ impl PollLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inactive_non_source_editor_stays_watched_until_closed() {
+        use crate::file_watcher::FileWatcher;
+        use nit_core::{apply_action, Action, AppState, Buffer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let first = root.join("first.unknown-extension");
+        let second = root.join("second.unknown-extension");
+        std::fs::write(&first, "original").unwrap();
+        std::fs::write(&second, "other").unwrap();
+        let mut state = AppState::new(
+            root.clone(),
+            Buffer::from_str("first", "original", Some(first.clone())),
+            Buffer::empty("notes", Some(root.join("notes"))),
+        );
+        let (command_channel, commands) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        let mut poll = PollLoop::initialize(commands, tx);
+        let mut watcher = FileWatcher {
+            command_channel,
+            events,
+            watcher_thread: None,
+            editor_paths: Default::default(),
+        };
+        watcher.watch_workspace(root.clone());
+        watcher.sync_editor_buffers(&state);
+        poll.drain_pending_commands();
+        assert!(poll.workspace_files.is_empty());
+        assert_eq!(poll.watched_files.len(), 1);
+
+        apply_action(&mut state, Action::OpenFile(second.clone()));
+        watcher.sync_editor_buffers(&state);
+        std::fs::write(&second, "replaced before registration").unwrap();
+        poll.drain_pending_commands();
+        assert_eq!(watcher.events.try_recv().unwrap(), second);
+        assert!(watcher.events.try_recv().is_err());
+        assert_eq!(poll.watched_files.len(), 2);
+        assert_eq!(state.editor_buffer().path(), Some(&second));
+        std::fs::remove_file(&first).unwrap();
+        watcher.sync_editor_buffers(&state);
+        assert!(poll.command_receiver.try_recv().is_err());
+        poll.emit_detected_changes();
+        assert_eq!(watcher.events.try_recv().unwrap(), first);
+        state.buffers[0].reload_if_clean();
+        assert!(state.buffers[0].is_missing_on_disk());
+        std::fs::write(&first, "replacement").unwrap();
+        poll.emit_detected_changes();
+        assert_eq!(watcher.events.try_recv().unwrap(), first);
+        state.buffers[0].reload_if_clean();
+        assert_eq!(state.buffers[0].content_as_string(), "replacement");
+        assert!(!state.buffers[0].is_missing_on_disk());
+
+        state.buffers.pop();
+        state.active_editor_buffer_id = 0;
+        watcher.sync_editor_buffers(&state);
+        poll.drain_pending_commands();
+        assert_eq!(poll.watched_files.len(), 1);
+        assert!(poll.watched_files.contains_key(&first));
+    }
 
     #[test]
     fn reports_workspace_creation_and_removal_without_startup_events() {

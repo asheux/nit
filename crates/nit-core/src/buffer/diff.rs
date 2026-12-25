@@ -71,6 +71,7 @@ impl Buffer {
     }
 
     pub fn mark_clean(&mut self) {
+        self.disk_present = self.path.as_ref().map(|_| true);
         self.dirty = false;
         self.saved_rope = self.rope.clone();
         // After save, current content becomes the new base for diff.
@@ -94,15 +95,25 @@ impl Buffer {
         };
         let content = match crate::load_to_string(path) {
             Ok(content) => content,
-            Err(crate::io::IoError::Io(err))
-                if err.kind() == std::io::ErrorKind::InvalidData
-                    || (err.kind() == std::io::ErrorKind::NotFound
-                        && self.rope != self.saved_rope) =>
-            {
+            Err(crate::io::IoError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Keep the saved snapshot and undo history. A later recreation
+                // can still be compared with both the original and local edits.
+                if self.disk_present.is_some() {
+                    self.disk_present = Some(false);
+                }
+                return if self.rope == self.saved_rope {
+                    ReloadOutcome::Unchanged
+                } else {
+                    ReloadOutcome::Conflict
+                };
+            }
+            Err(crate::io::IoError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
+                self.disk_present = Some(true);
                 return ReloadOutcome::Conflict;
             }
             Err(_) => return ReloadOutcome::Unchanged,
         };
+        self.disk_present = Some(true);
         // Save notifications can arrive after typing resumes. Compare against
         // the saved rope (a cheap shared snapshot) before declaring a conflict.
         if self.saved_rope == content.as_str() {

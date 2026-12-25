@@ -21,6 +21,9 @@ pub struct Buffer {
     document_id: u64,
     pub(super) name: String,
     pub(super) path: Option<PathBuf>,
+    /// None until this path has had a saved or loaded disk snapshot.
+    #[serde(skip)]
+    pub(crate) disk_present: Option<bool>,
     #[serde(skip)]
     pub(super) rope: Rope,
     #[serde(skip)]
@@ -56,6 +59,7 @@ impl Buffer {
         Self {
             document_id: next_document_id(),
             name: name.into(),
+            disk_present: path.as_ref().map(|_| true),
             path,
             saved_rope: content.clone(),
             rope: content,
@@ -76,7 +80,9 @@ impl Buffer {
     }
 
     pub fn empty(name: impl Into<String>, path: Option<PathBuf>) -> Self {
-        Self::new(name, Rope::new(), path)
+        let mut buffer = Self::new(name, Rope::new(), path);
+        buffer.disk_present = None;
+        buffer
     }
 
     pub fn from_str(name: impl Into<String>, content: &str, path: Option<PathBuf>) -> Self {
@@ -103,6 +109,9 @@ impl Buffer {
     }
     pub fn path(&self) -> Option<&PathBuf> {
         self.path.as_ref()
+    }
+    pub fn is_missing_on_disk(&self) -> bool {
+        self.disk_present == Some(false)
     }
     pub fn is_dirty(&self) -> bool {
         self.dirty
@@ -147,6 +156,7 @@ impl Buffer {
         (idx > 0).then(|| self.rope.char(idx - 1))
     }
     pub fn set_path(&mut self, path: PathBuf) {
+        self.disk_present = None;
         self.path = Some(path);
     }
     pub fn set_viewport_size(&mut self, height: usize, width: usize) {
