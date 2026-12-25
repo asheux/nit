@@ -16,8 +16,7 @@ use ratatui::Terminal;
 
 use crate::claude_runner::{ClaudeRunner, ClaudeRunnerConfig};
 use crate::codex_runner::{CodexRunner, CodexRunnerConfig, CodexRuntimeMode};
-use crate::file_tree;
-use crate::file_tree_runner::{FileTreeEvent, FileTreeRunner};
+use crate::file_tree_runner::FileTreeRunner;
 use crate::file_watcher::FileWatcher;
 use crate::swarm::SwarmRuntime;
 use crate::syntax::SyntaxRuntime;
@@ -230,12 +229,9 @@ pub(super) fn run_loop(
     // cache is already complete and the button should read "✓ ALL
     // EVALUATED" without the operator having to click first.
     state.agents.workspace_scan_clean = total > 0 && stale == 0;
-    // Watch the entire workspace for agent-created/modified files.
+    // Establish open file baselines before the worker begins its workspace walk.
+    file_watcher.sync_editor_buffers(state);
     file_watcher.watch_workspace(state.workspace_root.clone());
-    let mut last_watched_path = state.editor_buffer().path().cloned();
-    if let Some(ref path) = last_watched_path {
-        file_watcher.watch(path.clone());
-    }
     let has_codex =
         state.agents.codex_cli_available && state.agents.agents.iter().any(|lane| lane.is_codex());
     state.agents.codex_max_parallel_turns = codex_config.max_parallel_turns;
@@ -925,28 +921,7 @@ pub(super) fn run_loop(
             needs_redraw = true;
         }
 
-        // file tree runner events
-        while let Ok(event) = file_tree_runner.events.try_recv() {
-            let preserve = file_tree::selected_path(state);
-            match event {
-                FileTreeEvent::DirListed { dir, entries } => {
-                    // A relisting after a create or rename supersedes the cached paths.
-                    if state.file_tree.cache.insert(dir.clone(), entries).is_some() {
-                        state.fuzzy_search.invalidate_paths();
-                    }
-                    state.file_tree.loading_dirs.remove(&dir);
-                    file_tree::rebuild_view(state, Some(preserve));
-                    needs_redraw = true;
-                }
-                FileTreeEvent::Error { dir, message } => {
-                    state.file_tree.loading_dirs.remove(&dir);
-                    vitals.record_diag_event(Instant::now(), DiagSeverity::Error);
-                    state.status = Some(format!("NITTree: {message}"));
-                    file_tree::rebuild_view(state, Some(preserve));
-                    needs_redraw = true;
-                }
-            }
-        }
+        needs_redraw |= drain_tree_events(state, &file_tree_runner, &mut vitals);
 
         // fuzzy search runner events
         while let Ok(event) = fuzzy_runtime.indexer.events.try_recv() {
@@ -1206,17 +1181,7 @@ pub(super) fn run_loop(
             let dt = now.saturating_duration_since(last_vitals_sample);
             last_vitals_sample = now;
             let vitals_snapshot = sample_agent_vitals(state, &mut vitals, now, dt);
-            // Update file watcher when the active editor file changes.
-            let current_path = state.editor_buffer().path().cloned();
-            if current_path != last_watched_path {
-                if let Some(ref old) = last_watched_path {
-                    file_watcher.send(crate::file_watcher::FileWatchCommand::Unwatch(old.clone()));
-                }
-                if let Some(ref new) = current_path {
-                    file_watcher.watch(new.clone());
-                }
-                last_watched_path = current_path;
-            }
+            file_watcher.sync_editor_buffers(state);
 
             drain_genome_results(state, &genome_worker, &mut workspace_scan);
             super::compile_gate::drain_compile_results(

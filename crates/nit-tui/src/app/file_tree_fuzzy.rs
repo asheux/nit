@@ -19,6 +19,19 @@ use super::*;
 
 pub(super) fn file_tree_tick(state: &mut AppState, runner: &FileTreeRunner) -> bool {
     if !state.file_tree.open && !state.station_chat_center() {
+        let tree = &mut state.file_tree;
+        if tree.listings_scheduled {
+            tree.listings_scheduled = false;
+            tree.watch_generation = tree.watch_generation.wrapping_add(1);
+            tree.loading_dirs.clear();
+            runner.send(FileTreeCommand::Watch {
+                generation: tree.watch_generation,
+                dirs: Vec::new(),
+                requested: Vec::new(),
+                show_hidden: tree.show_hidden,
+                show_ignored: tree.show_ignored,
+            });
+        }
         return false;
     }
     if dispatch_submitted_prompt(state, runner) {
@@ -30,25 +43,126 @@ pub(super) fn file_tree_tick(state: &mut AppState, runner: &FileTreeRunner) -> b
     }
     state.file_tree.listings_scheduled = true;
     let preserve = file_tree::selected_path(state);
-    let mut requested = false;
-    for dir in file_tree::needed_dirs(state) {
-        if state.file_tree.cache.contains_key(&dir) || state.file_tree.loading_dirs.contains(&dir) {
-            continue;
+    let dirs = file_tree::needed_dirs(state);
+    let tree = &mut state.file_tree;
+    let mut requested = Vec::new();
+    for dir in &dirs {
+        if !tree.cache.contains_key(dir) && tree.loading_dirs.insert(dir.clone()) {
+            requested.push(dir.clone());
         }
-        state.file_tree.loading_dirs.insert(dir.clone());
-        runner.send(FileTreeCommand::ListDir {
-            dir,
-            show_hidden: state.file_tree.show_hidden,
-            show_ignored: state.file_tree.show_ignored,
-        });
-        requested = true;
     }
+    let rebuild = !requested.is_empty() || tree.rows.is_empty();
+    runner.send(FileTreeCommand::Watch {
+        generation: tree.watch_generation,
+        dirs,
+        requested,
+        show_hidden: tree.show_hidden,
+        show_ignored: tree.show_ignored,
+    });
 
-    if requested || state.file_tree.rows.is_empty() {
+    if rebuild {
         file_tree::rebuild_view(state, Some(preserve));
         return true;
     }
     false
+}
+
+pub(super) fn drain_tree_events(
+    state: &mut AppState,
+    runner: &FileTreeRunner,
+    vitals: &mut VitalsState,
+) -> bool {
+    let mut events = runner.events.try_iter().peekable();
+    if events.peek().is_none() {
+        return false;
+    }
+    let preserve = file_tree::selected_path(state);
+    let tree = &mut state.file_tree;
+    let mut changed = false;
+    for event in events {
+        match event {
+            FileTreeEvent::DirListed {
+                generation,
+                dir,
+                recovered_error,
+                entries,
+                has_hidden,
+                has_ignored,
+            } => {
+                if generation != tree.watch_generation
+                    || (dir != tree.root && !tree.expanded_dirs.contains(&dir))
+                {
+                    continue;
+                }
+                if let Some(error) = recovered_error {
+                    if state.status.as_ref() == Some(&format!("NITTree: {error}")) {
+                        state.status = None;
+                        changed = true;
+                    }
+                }
+                if dir == tree.root {
+                    changed |= (tree.has_hidden, tree.has_ignored) != (has_hidden, has_ignored);
+                    tree.has_hidden = has_hidden;
+                    tree.has_ignored = has_ignored;
+                }
+                changed |= tree.loading_dirs.remove(&dir);
+                if tree.cache.get(&dir) == Some(&entries) {
+                    continue;
+                }
+                // Forget the entire old subtree when a folder disappears,
+                // becomes hidden, or is replaced by a file or symlink.
+                let mut removed: HashSet<_> = tree
+                    .expanded_dirs
+                    .iter()
+                    .filter(|path| path.parent() == Some(dir.as_path()))
+                    .cloned()
+                    .collect();
+                for entry in &entries {
+                    if removed.is_empty() {
+                        break;
+                    }
+                    if entry.is_dir {
+                        removed.remove(&entry.path);
+                    }
+                }
+                if !removed.is_empty() {
+                    discard_subtrees(tree, &removed);
+                }
+                tree.cache.insert(dir, entries);
+                changed = true;
+            }
+            FileTreeEvent::Error {
+                generation,
+                dir,
+                message,
+            } => {
+                if generation != tree.watch_generation {
+                    continue;
+                }
+                tree.loading_dirs.remove(&dir);
+                vitals.record_diag_event(Instant::now(), crate::vitals::DiagSeverity::Error);
+                state.status = Some(format!("NITTree: {message}"));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        state.fuzzy_search.invalidate_paths();
+        file_tree::rebuild_view(state, Some(preserve));
+    }
+    changed
+}
+
+fn discard_subtrees(
+    tree: &mut nit_core::state::file_tree::FileTreeState,
+    removed: &HashSet<PathBuf>,
+) {
+    tree.expanded_dirs
+        .retain(|dir| !dir.ancestors().any(|ancestor| removed.contains(ancestor)));
+    let keep = |dir: &PathBuf| *dir == tree.root || tree.expanded_dirs.contains(dir);
+    tree.cache.retain(|dir, _| keep(dir));
+    tree.loading_dirs.retain(keep);
+    tree.listings_scheduled = false;
 }
 
 pub(super) fn handle_fuzzy_index_event(
@@ -379,10 +493,7 @@ pub(super) fn handle_file_tree_key(
                     if state.file_tree.expanded_dirs.contains(&path) {
                         // Collapse the directory and any expanded descendants to avoid
                         // background work for items that are no longer visible.
-                        state
-                            .file_tree
-                            .expanded_dirs
-                            .retain(|p| !p.starts_with(&path));
+                        discard_subtrees(&mut state.file_tree, &HashSet::from([path.clone()]));
                     } else {
                         state.file_tree.expanded_dirs.insert(path.clone());
                     }
@@ -551,8 +662,6 @@ fn dispatch_submitted_prompt(state: &mut AppState, runner: &FileTreeRunner) -> b
         workspace_root: state.file_tree.root.clone(),
         parent: prompt.target_dir,
         op,
-        show_hidden: state.file_tree.show_hidden,
-        show_ignored: state.file_tree.show_ignored,
     });
     let verb = match prompt.kind {
         FileTreePromptKind::Rename => "rename",

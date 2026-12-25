@@ -196,6 +196,7 @@ impl SlidingWindowCounter {
 
 #[derive(Clone, Debug)]
 pub struct LabVitalsSnapshot {
+    pub running_agents: usize,
     pub criticality: LabCriticality,
     pub reason: &'static str,
     pub hb_age: Option<Duration>,
@@ -365,6 +366,7 @@ impl VitalsState {
         self.counters = VitalsCounters::default();
 
         LabVitalsSnapshot {
+            running_agents: usize::from(agent.active_tasks),
             criticality,
             reason,
             hb_age,

@@ -119,6 +119,35 @@ fn verify_contents(path: &Path, buffer: &Buffer) -> io::Result<()> {
     Err(io::Error::other(CHANGED_ON_DISK))
 }
 
+/// A shared copy of the saved text for the background watcher's first read.
+/// Keeping only the rope avoids copying the editor's history and selections.
+pub struct SavedSnapshot {
+    saved: ropey::Rope,
+    was_present: bool,
+}
+
+impl SavedSnapshot {
+    pub fn capture(buffer: &Buffer) -> Self {
+        Self {
+            saved: buffer.saved_rope_ref().clone(),
+            was_present: buffer.disk_present == Some(true),
+        }
+    }
+
+    pub fn changed(&self, path: &Path) -> bool {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                !self.was_present
+                    || File::open(path)
+                        .and_then(|mut file| matches_file(&mut file, &self.saved))
+                        .is_ok_and(|matches| !matches)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => self.was_present,
+            _ => false,
+        }
+    }
+}
+
 // Compare exact bytes even when the watcher missed an edit or couldn't
 // decode it. Neither line hashes nor timestamps distinguish every edit.
 fn matches_file(file: &mut File, rope: &ropey::Rope) -> io::Result<bool> {

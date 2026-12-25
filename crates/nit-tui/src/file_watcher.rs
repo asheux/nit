@@ -1,6 +1,7 @@
 //! Background file-watcher for workspace change detection via mtime
 //! polling. Extension/filename gates derive from `nit_core::languages`.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -22,6 +23,7 @@ pub const IGNORED_DIRS: &[&str] = &["target", "node_modules", "__pycache__", "ve
 
 pub enum FileWatchCommand {
     Watch(PathBuf),
+    WatchEditor(PathBuf, nit_core::io::SavedSnapshot),
     Unwatch(PathBuf),
     WatchWorkspace(PathBuf),
     Shutdown,
@@ -30,7 +32,9 @@ pub enum FileWatchCommand {
 impl fmt::Display for FileWatchCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Watch(path) => write!(f, "Watch({})", path.display()),
+            Self::Watch(path) | Self::WatchEditor(path, _) => {
+                write!(f, "Watch({})", path.display())
+            }
             Self::Unwatch(path) => write!(f, "Unwatch({})", path.display()),
             Self::WatchWorkspace(path) => write!(f, "WatchWorkspace({})", path.display()),
             Self::Shutdown => write!(f, "Shutdown"),
@@ -41,6 +45,7 @@ impl fmt::Display for FileWatchCommand {
 /// Main-thread handle. Drop without `shutdown()` leaves the thread alive
 /// until its channel disconnects.
 pub struct FileWatcher {
+    editor_paths: Vec<PathBuf>,
     command_channel: Sender<FileWatchCommand>,
     pub events: Receiver<PathBuf>,
     watcher_thread: Option<JoinHandle<()>>,
@@ -55,6 +60,7 @@ impl FileWatcher {
             .spawn(move || PollLoop::initialize(cmd_rx, evt_tx).run_until_shutdown())
             .expect("failed to spawn file-watcher thread");
         Self {
+            editor_paths: Vec::new(),
             command_channel: cmd_tx,
             events: evt_rx,
             watcher_thread: Some(watcher_thread),
@@ -67,6 +73,38 @@ impl FileWatcher {
 
     pub fn watch(&self, path: PathBuf) {
         self.send(FileWatchCommand::Watch(path));
+    }
+
+    /// The workspace walk only discovers source files. Keep a separate watch
+    /// for each open editor path, including inactive and ignored files.
+    pub(crate) fn sync_editor_buffers(&mut self, state: &nit_core::AppState) {
+        let paths = state
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(id, _)| *id != state.notes_buffer_id)
+            .filter_map(|(_, buffer)| buffer.path());
+        // Switching tabs leaves the buffer order unchanged. Avoid allocations
+        // and preserve the worker's mtime baseline for every retained path.
+        if paths.clone().eq(self.editor_paths.iter()) {
+            return;
+        }
+        let previous: HashSet<_> = self.editor_paths.iter().collect();
+        let current: HashSet<_> = paths.clone().collect();
+        for &path in previous.difference(&current) {
+            self.send(FileWatchCommand::Unwatch(path.clone()));
+        }
+        for (id, buffer) in state.buffers.iter().enumerate() {
+            if id != state.notes_buffer_id {
+                if let Some(path) = buffer.path().filter(|p| !previous.contains(*p)) {
+                    self.send(FileWatchCommand::WatchEditor(
+                        path.clone(),
+                        nit_core::io::SavedSnapshot::capture(buffer),
+                    ));
+                }
+            }
+        }
+        self.editor_paths = paths.cloned().collect();
     }
 
     pub fn watch_workspace(&self, root: PathBuf) {

@@ -179,3 +179,38 @@ fn scratchpad_write_quit_leaves_the_editor_open_and_dirty() {
     assert!(state.editor_buffer().is_dirty());
     assert!(!state.notes_buffer().is_dirty());
 }
+
+#[test]
+fn deletion_keeps_the_snapshot_until_reappearance_or_save() {
+    let (_dir, path, mut state) = editor();
+    fs::remove_file(&path).unwrap();
+    let buffer = state.editor_buffer_mut();
+    assert_eq!(buffer.reload_if_clean(), ReloadOutcome::Unchanged);
+    assert!(buffer.is_missing_on_disk());
+    assert_eq!(buffer.content_as_string(), "base");
+    assert!(!buffer.is_dirty());
+
+    fs::write(&path, "base").unwrap();
+    assert_eq!(buffer.reload_if_clean(), ReloadOutcome::Unchanged);
+    assert!(!buffer.is_missing_on_disk());
+
+    buffer.insert_char('!');
+    fs::remove_file(&path).unwrap();
+    assert_eq!(buffer.reload_if_clean(), ReloadOutcome::Conflict);
+    assert!(buffer.is_missing_on_disk());
+    fs::write(&path, "peer").unwrap();
+    assert_eq!(buffer.reload_if_clean(), ReloadOutcome::Conflict);
+    assert!(!buffer.is_missing_on_disk());
+    assert!(buffer.is_dirty());
+    assert_eq!(buffer.content_as_string(), "!base");
+
+    fs::remove_file(&path).unwrap();
+    buffer.reload_if_clean();
+    write_command(&mut state);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "!base");
+    assert!(!state.editor_buffer().is_missing_on_disk());
+
+    let mut new_file = Buffer::empty("new", Some(path.with_file_name("new")));
+    assert_eq!(new_file.reload_if_clean(), ReloadOutcome::Unchanged);
+    assert!(!new_file.is_missing_on_disk());
+}

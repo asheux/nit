@@ -65,176 +65,109 @@ pub fn render(
     theme: &Theme,
     vitals: &LabVitalsSnapshot,
 ) {
-    let mode = format!("{:?}", state.mode).to_uppercase();
-    let app_label = "REVIEW";
-    let home = host_home_dir();
-    let workspace_root = state.workspace_root.as_path();
-    let file = state
-        .editor_buffer()
-        .path()
-        .map(|p| format_path_label(p, workspace_root, home.as_deref()));
-    let dirty = if state.editor_buffer().is_dirty() {
-        "*"
-    } else {
-        ""
-    };
-    let buffer_name = state.editor_buffer().name().to_string();
-    let file_text = match file {
-        Some(path) => path,
-        None if buffer_name == "untitled" => format_path_label(
-            state.file_tree.root.as_path(),
-            workspace_root,
-            home.as_deref(),
-        ),
-        None => buffer_name,
-    };
-    let status_text_raw = state.status.as_deref().unwrap_or_default();
-    let status_text = if state.debug {
-        status_text_raw.to_string()
-    } else {
-        minify_status_text(status_text_raw)
-    };
-    let status_label = build_status_label(&status_text);
-
-    // Mood badge — living-system global modulator. Placed at top-left so it
-    // is always visible; color-coded per mood state.
-    let mood_label: &'static str = match state.substrate.mood {
-        nit_core::mood::Mood::Exploration => "EXPLORATION",
-        nit_core::mood::Mood::Consolidation => "CONSOLIDATION",
-        nit_core::mood::Mood::Defensive => "DEFENSIVE",
-    };
-    let mood_color = match state.substrate.mood {
-        nit_core::mood::Mood::Exploration => theme.success,
-        nit_core::mood::Mood::Consolidation => theme.accent,
-        nit_core::mood::Mood::Defensive => theme.warning,
-    };
-    let mood_segment = format!(" | MOOD: {mood_label} ");
-
-    let inner_width = area.width.saturating_sub(2) as usize;
-    let fixed_width = [
-        " nit ",
-        " | ",
-        " | ",
-        &mode,
-        " | ",
-        app_label,
-        " | UTF-8 ",
-        &mood_segment,
-    ]
-    .iter()
-    .map(|s| s.width())
-    .sum::<usize>();
-    let min_vitals_width = 26usize;
-    let left_budget = inner_width.saturating_sub(min_vitals_width + 1);
-    let file_max = left_budget.saturating_sub(fixed_width);
-
-    let file_display = if dirty.is_empty() {
-        truncate_start(&file_text, file_max)
-    } else {
-        let star_width = "*".width();
-        let name_max = file_max.saturating_sub(star_width);
-        truncate_start(&file_text, name_max)
-    };
-
-    let mut spans = vec![
-        Span::styled(
-            " nit ",
-            Style::default()
-                .fg(theme.title_focused)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" | ", Style::default().fg(theme.border)),
-        Span::styled(
-            file_display,
-            Style::default()
-                .fg(if dirty.is_empty() {
-                    theme.foreground
-                } else {
-                    theme.title_focused
-                })
-                .add_modifier(if dirty.is_empty() {
-                    Modifier::empty()
-                } else {
-                    Modifier::BOLD
-                }),
-        ),
-    ];
-    if !dirty.is_empty() {
-        spans.push(Span::styled(
-            "*",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    spans.extend([
-        Span::styled(" | ", Style::default().fg(theme.border)),
-        Span::styled(mode, Style::default().fg(theme.title)),
-        Span::styled(" | ", Style::default().fg(theme.border)),
-        Span::styled(app_label, Style::default().fg(theme.title)),
-        Span::styled(" | UTF-8", theme.status_idle_style()),
-        Span::styled(" | ", Style::default().fg(theme.border)),
-        Span::styled("MOOD: ", theme.status_idle_style()),
-        Span::styled(
-            mood_label,
-            Style::default().fg(mood_color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" ", Style::default().fg(theme.border)),
-    ]);
-
-    let left_width: usize = spans.iter().map(|s| s.content.as_ref().width()).sum();
-    let max_right = inner_width.saturating_sub(left_width).saturating_sub(1);
-    // Leave room to explain an unsuccessful file operation while the operator
-    // is still looking at the file or tree row that triggered it.
-    let vitals_budget = if is_file_error(&status_text) {
-        max_right.saturating_sub(status_label.width() + 2)
-    } else {
-        max_right
-    };
-    let (mut vitals_spans, mut right_width) = build_vitals_spans(vitals, theme, vitals_budget);
-    if !status_label.is_empty() && max_right > right_width + 4 {
-        let status_max = max_right.saturating_sub(right_width + 2);
-        let trimmed = truncate_start(&status_label, status_max);
-        if !trimmed.is_empty() {
-            right_width += 2 + trimmed.width();
-            vitals_spans.push(Span::raw("  "));
-            vitals_spans.push(Span::styled(trimmed, status_style(&status_text, theme)));
-        }
-    }
-
-    let verification = state.verification_status.as_deref();
-    let title = match verification {
-        Some(label) => format!(" {label} "),
-        None => " NEURAL INTERFACE TERMINAL ".to_string(),
-    };
-    let block = Block::default()
+    let muted = theme.status_idle_style();
+    let accent = theme.status_ok_style();
+    let mut block = Block::default()
         .borders(Borders::ALL)
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(theme.title)
-                .bg(theme.background)
-                .add_modifier(Modifier::BOLD),
-        ))
+        .title(Span::styled(" nit ", accent))
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));
 
-    if right_width > 0 && left_width < inner_width {
-        let pad = inner_width
-            .saturating_sub(left_width)
-            .saturating_sub(right_width);
-        let gap = if pad == 0 { 1 } else { pad };
-        spans.push(Span::raw(" ".repeat(gap)));
-        spans.extend(vitals_spans);
+    if let Some(label) = state
+        .verification_status
+        .as_deref()
+        .filter(|text| !text.is_empty())
+    {
+        let available = area.width.saturating_sub(12) as usize;
+        if available > 4 {
+            let title = format!(" {} ", truncate_end(label, available));
+            block = block.title(Line::styled(title, muted).alignment(Alignment::Right));
+        }
+    }
+    // Keep the last action separate from live health. In particular a long
+    // save failure must not displace the filename or a heartbeat warning.
+    if let Some(raw) = state.status.as_deref() {
+        let text = if state.debug {
+            raw.to_owned()
+        } else {
+            minify_status_text(raw)
+        };
+        let label = build_status_label(&text);
+        if !label.is_empty() {
+            let status = truncate_end(&label, area.width.saturating_sub(6) as usize);
+            block = block.title_bottom(Line::styled(
+                format!(" {status} "),
+                status_style(&label, theme),
+            ));
+        }
     }
 
-    let line = Line::from(spans);
-    let para = Paragraph::new(line)
-        .style(Style::default().bg(theme.background).fg(theme.foreground))
-        .alignment(Alignment::Left)
-        .block(block);
-
-    frame.render_widget(para, area);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let width = inner.width.saturating_sub(2) as usize;
+    if width == 0 || inner.height == 0 {
+        return;
+    }
+    let editor = state.editor_buffer();
+    let home = host_home_dir();
+    let root = &state.workspace_root;
+    let file = match editor.path() {
+        Some(path) => format_path_label(path, root, home.as_deref()),
+        None if editor.name() == "untitled" => format_path_label(root, root, home.as_deref()),
+        None => editor.name().to_owned(),
+    };
+    let mode = match state.mode {
+        nit_core::Mode::Normal => " NORMAL ",
+        nit_core::Mode::Insert => " INSERT ",
+        nit_core::Mode::Visual => " VISUAL ",
+    };
+    let mood = match state.substrate.mood {
+        nit_core::mood::Mood::Exploration => "Exploration",
+        nit_core::mood::Mood::Consolidation => "Consolidation",
+        nit_core::mood::Mood::Defensive => "Defensive",
+    };
+    let mode = if width >= 26 { mode } else { "" };
+    let mood = if width >= 104 { mood } else { "" };
+    let missing = if editor.is_missing_on_disk() {
+        "  Missing on disk"
+    } else {
+        ""
+    };
+    let marker = if editor.is_dirty() { "*" } else { "" };
+    let fixed = mode.len()
+        + mood.len()
+        + missing.len()
+        + marker.len()
+        + usize::from(!mode.is_empty()) * 2
+        + usize::from(!mood.is_empty()) * 2;
+    let available = width.saturating_sub(fixed);
+    let min_file = file.width().min(if width < 60 { 8 } else { 24 });
+    let (health, health_width) =
+        build_vitals_spans(vitals, theme, available.saturating_sub(min_file + 2));
+    let file_width = available.saturating_sub(health_width + usize::from(health_width > 0) * 2);
+    let mut left = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            truncate_start(&file, file_width),
+            Style::default().fg(theme.foreground),
+        ),
+        Span::styled(marker, accent),
+        Span::styled(missing, theme.status_warn_style()),
+    ]);
+    if !mode.is_empty() {
+        left.push_span(Span::raw("  "));
+        left.push_span(Span::styled(mode, accent.bg(theme.selection_bg)));
+    }
+    if !mood.is_empty() {
+        left.push_span(Span::styled(format!("  {mood}"), muted));
+    }
+    if health_width > 0 {
+        left.push_span(Span::raw(
+            " ".repeat((width + 1).saturating_sub(left.width() + health_width)),
+        ));
+        left.spans.extend(health);
+    }
+    frame.render_widget(Paragraph::new(left), inner);
 }
 
 fn build_vitals_spans(
@@ -242,115 +175,90 @@ fn build_vitals_spans(
     theme: &Theme,
     max_width: usize,
 ) -> (Vec<Span<'static>>, usize) {
-    if max_width == 0 {
-        return (Vec::new(), 0);
+    let mut spans = Vec::with_capacity(5);
+    let mut used = 0;
+    let label_style = criticality_style(vitals.criticality, theme);
+    if !vitals.reason.is_empty() {
+        let reason = format!(" {} ", vitals.reason);
+        if reason.width() > max_width {
+            let text = vitals.criticality.label();
+            return if text.len() <= max_width {
+                (vec![Span::styled(text, label_style)], text.len())
+            } else {
+                (vec![], 0)
+            };
+        }
+        used = reason.width();
+        spans.push(Span::styled(reason, label_style));
+    }
+    let muted = theme.status_idle_style();
+    if !vitals.job_running {
+        if used == 0 && max_width >= "○ Agents idle".width() {
+            spans.push(Span::styled("○ Agents idle", muted));
+            used = "○ Agents idle".width();
+        }
+        return (spans, used);
     }
 
-    let hb_text = if vitals.job_running {
-        format_duration(vitals.hb_age)
+    let active = match vitals.running_agents {
+        0 => "● Running".to_owned(),
+        1 => "● 1 agent active".to_owned(),
+        n => format!("● {n} agents active"),
+    };
+    let gap = if used == 0 { 0 } else { 2 };
+    let accent = theme.status_ok_style();
+    if active.width() + used + gap <= max_width {
+        if gap > 0 {
+            spans.push(Span::raw("  "));
+        }
+        used += active.width() + gap;
+        spans.push(Span::styled(active, accent));
+    } else if used == 0 && max_width >= 6 {
+        spans.push(Span::styled("Active", accent));
+        used = 6;
+    }
+    let age = format_duration(vitals.hb_age);
+    let pulse = if vitals.reason.contains("heartbeat") {
+        format!("  {age}")
     } else {
-        "idle".to_string()
+        format!("  Heartbeat {age}")
     };
-    let has_activity = vitals.agent_enabled && (vitals.agent_connected || vitals.job_running);
-    let ag_text = if has_activity {
-        format_duration(vitals.ag_age)
-    } else {
-        "--".to_string()
-    };
-    let level = vitals.criticality.label();
-    let level_style = criticality_style(vitals.criticality, theme);
-    let ecg_style = match vitals.criticality {
-        LabCriticality::Crit => Style::default()
-            .fg(theme.error)
-            .add_modifier(Modifier::BOLD),
-        _ => level_style,
-    };
-    let label_style = theme.status_idle_style();
-    let number_style = Style::default()
-        .fg(theme.accent)
-        .add_modifier(Modifier::BOLD);
-    let hb_style = if vitals.job_running {
-        number_style
-    } else {
-        theme.status_idle_style()
-    };
-    let ag_style = if has_activity {
-        number_style
-    } else {
-        theme.status_idle_style()
-    };
+    if used + pulse.width() <= max_width {
+        used += pulse.width();
+        let wave_width = max_width.saturating_sub(used + 2).min(16);
+        if wave_width >= 8 {
+            let wave_style = if vitals.criticality == LabCriticality::Crit {
+                Style::default().fg(theme.error)
+            } else {
+                accent
+            };
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(vitals.waveform(wave_width), wave_style));
+            used += 2 + wave_width;
+        }
+        spans.push(Span::styled(pulse, muted));
+    }
+    (spans, used)
+}
 
-    let reason = vitals.reason;
-    let reason_width = if reason.is_empty() {
-        0
-    } else {
-        2 + reason.width()
-    };
-    let prefix_width = "LAB ".width() + level.width() + reason_width + "  ECG ".width();
-    let max_ecg_width = 28usize;
-    let details = [
-        VitalsDetails::Full,
-        VitalsDetails::HeartbeatOnly,
-        VitalsDetails::Compact,
-    ];
-    for details in details {
-        let suffix_width = match details {
-            VitalsDetails::Full => {
-                "  HB ".width() + hb_text.width() + "  AG ".width() + ag_text.width()
-            }
-            VitalsDetails::HeartbeatOnly => "  HB ".width() + hb_text.width(),
-            VitalsDetails::Compact => 0,
+fn truncate_end(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut remaining = width - 1;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let Some(next) = remaining.checked_sub(ch.width().unwrap_or(0)) else {
+            break;
         };
-        let min_ecg = if matches!(details, VitalsDetails::Compact) {
-            6
-        } else {
-            10
-        };
-        if max_width < prefix_width + suffix_width + min_ecg {
-            continue;
-        }
-        let ecg_width = max_width
-            .saturating_sub(prefix_width + suffix_width)
-            .min(max_ecg_width)
-            .max(min_ecg);
-        let mut spans = Vec::with_capacity(9);
-        spans.push(Span::styled("LAB ", label_style));
-        spans.push(Span::styled(level, level_style));
-        if !reason.is_empty() {
-            spans.push(Span::styled(format!("  {reason}"), label_style));
-        }
-        spans.push(Span::styled("  ECG ", label_style));
-        spans.push(Span::styled(vitals.waveform(ecg_width), ecg_style));
-        match details {
-            VitalsDetails::Full => {
-                spans.push(Span::styled("  HB ", label_style));
-                spans.push(Span::styled(hb_text, hb_style));
-                spans.push(Span::styled("  AG ", label_style));
-                spans.push(Span::styled(ag_text, ag_style));
-            }
-            VitalsDetails::HeartbeatOnly => {
-                spans.push(Span::styled("  HB ", label_style));
-                spans.push(Span::styled(hb_text, hb_style));
-            }
-            VitalsDetails::Compact => {}
-        }
-        let width = spans.iter().map(|s| s.content.as_ref().width()).sum();
-        return (spans, width);
+        remaining = next;
+        out.push(ch);
     }
-
-    if !reason.is_empty() && 4 + level.width() + reason_width <= max_width {
-        return (
-            vec![
-                Span::styled("LAB ", label_style),
-                Span::styled(level, level_style),
-                Span::styled(format!("  {reason}"), label_style),
-            ],
-            4 + level.width() + reason_width,
-        );
-    }
-    let fallback = truncate_start(&format!("LAB {level}"), max_width);
-    let width = fallback.width();
-    (vec![Span::styled(fallback, level_style)], width)
+    out.push('…');
+    out
 }
 
 fn truncate_start(text: &str, max_width: usize) -> String {
@@ -366,11 +274,11 @@ fn truncate_start(text: &str, max_width: usize) -> String {
     let mut width = 0;
     let mut idx = text.len();
     for (i, ch) in text.char_indices().rev() {
-        width += UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
-        if width >= max_width.saturating_sub(1) {
-            idx = i;
+        width += UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width > max_width - 1 {
             break;
         }
+        idx = i;
     }
     format!("…{}", &text[idx..])
 }
@@ -405,13 +313,6 @@ fn criticality_style(level: LabCriticality, theme: &Theme) -> Style {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum VitalsDetails {
-    Full,
-    HeartbeatOnly,
-    Compact,
-}
-
 fn status_style(status: &str, theme: &Theme) -> Style {
     let lower = status.to_ascii_lowercase();
     let color = if lower.contains("error")
@@ -436,6 +337,13 @@ fn minify_status_text(status_text: &str) -> String {
         return String::new();
     }
 
+    match text {
+        "NITTree: hidden files OFF" => return "Hidden files off".into(),
+        "NITTree: hidden files ON" => return "Hidden files on".into(),
+        "NITTree: ignored files OFF" => return "Ignored files off".into(),
+        "NITTree: ignored files ON" => return "Ignored files on".into(),
+        _ => {}
+    }
     // A file open already updates the file label elsewhere (top-left), so avoid redundant paths.
     if text.starts_with("Opened ") {
         return "Opened".into();
@@ -479,7 +387,7 @@ fn build_status_label(status_text: &str) -> String {
         return String::new();
     }
     if is_file_error(text) {
-        return format!("STATUS: {text}");
+        return text.to_string();
     }
     let lower = text.to_ascii_lowercase();
     if lower.contains("error")
@@ -491,9 +399,9 @@ fn build_status_label(status_text: &str) -> String {
         || lower.contains("timeout")
         || lower.contains("crash")
     {
-        return "STATUS: ERROR".into();
+        return "Error · see diagnostics".into();
     }
-    format!("STATUS: {text}")
+    text.to_string()
 }
 
 #[cfg(test)]

@@ -147,7 +147,17 @@ pub fn render(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let rows = rows_area(area, state);
     if tree.rows.is_empty() && !rows.is_empty() {
         f.render_widget(
-            Paragraph::new("  Empty folder").style(theme.status_idle_style()),
+            Paragraph::new(if tree.loading_dirs.contains(&tree.root) {
+                "  Loading…"
+            } else {
+                match (tree.has_hidden, tree.has_ignored) {
+                    (true, true) => "  No visible files  ·  . hidden  i ignored",
+                    (true, false) => "  . Show hidden files",
+                    (false, true) => "  i Show ignored files",
+                    (false, false) => "  Empty folder",
+                }
+            })
+            .style(theme.status_idle_style()),
             rows,
         );
     }
