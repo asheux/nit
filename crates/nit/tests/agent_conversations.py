@@ -91,10 +91,69 @@ def writer_reply(home, emit):
     return "```json\n" + json.dumps(handoff) + "\n```\n<SWARM_TASK_COMPLETE>"
 
 
+def approval_fixture(home):
+    """One Codex app-server turn with two requests. Never execute a command."""
+    def send(**message):
+        print(json.dumps(message), flush=True)
+
+    def receive(method):
+        msg = json.loads(sys.stdin.readline())
+        assert msg["method"] == method, msg
+        return msg
+
+    init = receive("initialize")
+    send(id=init["id"], result={})
+    receive("initialized")
+    start = receive("thread/start")
+    assert start["params"]["approvalPolicy"] == "on-request"
+    send(id=start["id"], result={"thread": {"id": "session"}, "approvalPolicy": "on-request"})
+    turn = receive("turn/start")
+    send(id=turn["id"], result={"turn": {"id": "active"}})
+    target = dict(threadId="session", turnId="active", cwd=str(Path.cwd()))
+    send(id=71, method="item/commandExecution/requestApproval",
+         params=dict(target, itemId="check", command="make test"))
+    send(id=72, method="item/permissions/requestApproval",
+         params=dict(target, itemId="network", permissions={"network": {"enabled": True}}))
+    for expected in [
+        {"id": 71, "result": {"decision": "accept"}},
+        {"id": 72, "result": {"permissions": {}, "scope": "turn"}},
+    ]:
+        reply = json.loads(sys.stdin.readline())
+        assert reply == expected, reply
+        (home / str(reply["id"])).touch()
+    answer = {"type": "agentMessage", "text": "Allowed tests, declined network."}
+    send(method="turn/completed", params={
+        "threadId": "session", "turn": {"id": "active", "status": "completed", "items": [answer]},
+    })
+
+
+def approval_session(terminal, workspace, home):
+    terminal.wait("READY")
+    terminal.send("Check the test suite.\r")
+    terminal.wait("Approval required", "Codex", "make test", "Allow once", "Deny")
+    terminal.send("\r")
+    terminal.wait("Approval required", "make test", steady=0.15)
+    assert not (home / "71").exists()
+    terminal.click("Allow once")
+    terminal.wait("Grant permissions for this turn", "Allow for turn", "Network access")
+    assert (home / "71").exists() and not (home / "72").exists()
+    terminal.send("\x0e")
+    terminal.wait(chat=("Allowed tests, declined network.",))
+    assert (home / "72").exists()
+    terminal.quit()
+    print("Auto off. Allowed one command and denied network access in the same turn.")
+
+
 def fixture():
     """Codex exec stand-in. Never execute prompts or project commands."""
     home = Path(os.environ["HOME"])
     assert Path.cwd() == Path(os.environ["FIXTURE_ROOT"])
+    if "app-server" in sys.argv:
+        if "help" in sys.argv:
+            print("Usage: codex app-server --listen stdio://")
+        else:
+            approval_fixture(home)
+        return
     if "exec" not in sys.argv:
         print("codex-cli 0.100.0")
         return
@@ -262,6 +321,14 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path("target/debug/nit"))
     binary = parser.parse_args().binary.resolve(strict=True)
     command = shlex.join([sys.executable, "-IB", str(Path(__file__).resolve()), "--fixture"])
+    with tempfile.TemporaryDirectory() as temp:
+        agent_verification.run(
+            binary,
+            Path(temp).resolve(),
+            codex=f'#!/bin/sh\nexec {command} "$@"\n',
+            scenario=approval_session,
+            runtime="auto",
+        )
     for mode in ("lab", "auto", "bulk", *DELIVERY_FAILURES):
         scenario = failed_delivery if mode in DELIVERY_FAILURES else conversation
         with tempfile.TemporaryDirectory() as temp:

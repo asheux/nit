@@ -25,7 +25,10 @@ fn workspace_grant_fills_only_an_unspecified_sandbox_and_keeps_the_approval_poli
             explicit
         );
         let reviewer = config.for_turn(true, true, true);
-        for (turn, mode) in [(&writer, expected), (&reviewer, "read-only")] {
+        for (turn, mode, policy) in [
+            (&writer, expected, r#"approval_policy="on-request""#),
+            (&reviewer, "read-only", r#"approval_policy="never""#),
+        ] {
             for resume in [None, Some("saved")] {
                 let args = build_codex_exec_args(
                     "model",
@@ -36,10 +39,7 @@ fn workspace_grant_fills_only_an_unspecified_sandbox_and_keeps_the_approval_poli
                     resume,
                     turn,
                 );
-                assert_eq!(
-                    &args[..5],
-                    ["exec", "-s", mode, "-c", r#"approval_policy="on-request""#]
-                );
+                assert_eq!(&args[..5], ["exec", "-s", mode, "-c", policy]);
                 assert_eq!(&args[5..7], ["-C", "/work"]);
                 assert_eq!(args[7], if resume.is_some() { "resume" } else { "--json" });
             }

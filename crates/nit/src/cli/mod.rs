@@ -31,7 +31,7 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub inherit_permissions: bool,
 
-    /// Codex runtime. Auto uses MCP when supported, otherwise exec. App-server enables live steering.
+    /// Codex runtime. Auto prefers app-server for live approvals, then MCP or exec.
     #[arg(long, value_enum, default_value_t = CodexRuntimeArg::Auto)]
     pub codex_runtime: CodexRuntimeArg,
 
@@ -39,7 +39,7 @@ pub(crate) struct Cli {
     #[arg(long, value_enum)]
     pub codex_sandbox: Option<CodexSandboxArg>,
 
-    /// Codex approval policy — defaults to `never` because nit drives Codex non-interactively.
+    /// Codex approval policy. Defaults to on-request for interactive app-server turns and never for headless transports.
     #[arg(long, value_enum)]
     pub codex_approval_policy: Option<CodexApprovalPolicyArg>,
 

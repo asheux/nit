@@ -176,6 +176,9 @@ pub(super) fn run_loop(
     proof: Option<nit_verify::Plan>,
     interrupted: &AtomicBool,
 ) -> io::Result<()> {
+    let (mut codex_config, mut claude_config) = (codex_config, claude_config);
+    let mut approvals =
+        crate::approval_ui::ApprovalUi::attach(&mut codex_config, &mut claude_config);
     restore_followup_drafts(state);
     let popup_theme = theme.for_popup();
     let panel_theme = Theme {
@@ -377,7 +380,12 @@ pub(super) fn run_loop(
                 }
             }
         };
-        if let Some(next_event) = next_event {
+        needs_redraw |= approvals.changed();
+        if let Some(next_event) = next_event.filter(|event| {
+            let consumed = approvals.consumes(event);
+            needs_redraw |= consumed;
+            !consumed
+        }) {
             match next_event {
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
@@ -1308,6 +1316,7 @@ pub(super) fn run_loop(
                 terminal_popup_session.as_ref(),
                 popup_live_cwd.as_deref(),
                 &vitals_snapshot,
+                &mut approvals,
             )?;
             needs_redraw = false;
             last_tick = Instant::now();

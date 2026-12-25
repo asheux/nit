@@ -127,7 +127,7 @@ fn process_negotiates_explicit_settings_then_steers_only_the_running_turn() {
     cmd.current_dir(dir.path()).args(["-c",r#"
 readrpc() { IFS= read -r msg || exit 1; printf '%s\n' "$msg" >> requests; }
 readrpc; echo '{"id":1,"result":{}}'
-readrpc; readrpc; echo '{"id":2,"result":{"thread":{"id":"thread","status":{"type":"idle"}},"sandbox":{"type":"readOnly"},"approvalPolicy":"on-request"}}'
+readrpc; readrpc; echo '{"id":2,"result":{"thread":{"id":"thread","status":{"type":"idle"}},"sandbox":{"type":"readOnly"},"approvalPolicy":"never"}}'
 readrpc
 echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"agentMessage","text":"real answer"}}}'
 echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
@@ -184,7 +184,7 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"tur
         written: Default::default(),
         final_answer_seen: false,
     };
-    assert_eq!(session.drive(&mut rpc).unwrap(), "real answer");
+    assert_eq!(session.drive(&mut rpc, task.config).unwrap(), "real answer");
     assert_eq!(reply.recv().unwrap(), SteerOutcome::Accepted);
     assert_eq!(session.tokens.unwrap().total_tokens, 8);
     let all: Vec<Value> = fs::read_to_string(dir.path().join("requests"))
@@ -196,7 +196,7 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"tur
     let p = &all[2]["params"];
     assert_eq!(p["threadId"], "thread");
     assert_eq!(p["sandbox"], "read-only");
-    assert_eq!(p["approvalPolicy"], "on-request");
+    assert_eq!(p["approvalPolicy"], "never");
     assert_eq!(p["model"], "model");
     assert_eq!(p["cwd"], dir.path().to_str().unwrap());
     assert_eq!(all[3]["params"]["effort"], "low");

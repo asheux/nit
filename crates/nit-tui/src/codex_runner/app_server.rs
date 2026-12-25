@@ -1,5 +1,7 @@
-//! Opt-in app-server transport. Each running lane owns its stdio connection,
+//! Interactive app-server transport. Each running lane owns its stdio connection,
 //! working directory, tool configuration and acknowledged provider turn ID.
+mod approvals;
+
 use super::{args, CodexRunnerConfig, ExecOutput, ExecStop};
 use crate::runner_output::workspace_change;
 use crate::steering::SteerOutcome;
@@ -507,7 +509,8 @@ impl Session<'_> {
                 .map(str::to_owned);
         }
     }
-    fn drive(&mut self, rpc: &mut Rpc) -> Result<String, String> {
+    fn drive(&mut self, rpc: &mut Rpc, config: &CodexRunnerConfig) -> Result<String, String> {
+        let mut approvals = approvals::Approvals::new(self.target, config);
         let mut pending = Pending::default();
         let mut sent = HashSet::new();
         let mut sequence = 10u64;
@@ -550,7 +553,13 @@ impl Session<'_> {
             );
             let value = if let Some(v) = rpc.early.pop_front() {
                 v
+            } else if let Ok(v) = rpc.input.try_recv() {
+                // Process pending withdrawals and patch updates before answering.
+                v
             } else {
+                if !rpc.exited.load(Ordering::Acquire) {
+                    approvals.respond(rpc)?;
+                }
                 match rpc.receive(Duration::from_millis(20)) {
                     Ok(v) => v,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -559,7 +568,7 @@ impl Session<'_> {
             };
             if value.get("id").is_some() {
                 if value.get("method").is_some() {
-                    rpc.reject_server_request(&value)?;
+                    approvals.request(rpc, &value)?;
                 } else {
                     pending.ack(&value, self.target);
                 }
@@ -569,6 +578,12 @@ impl Session<'_> {
             if p["threadId"].as_str() != Some(&self.target.thread_id) {
                 continue;
             }
+            if value["method"] == "serverRequest/resolved" {
+                if p.get("turnId").is_none_or(|id| id == &self.target.turn_id) {
+                    approvals.withdraw(&p["requestId"]);
+                }
+                continue;
+            }
             if p["turnId"]
                 .as_str()
                 .or_else(|| p.pointer("/turn/id").and_then(Value::as_str))
@@ -576,6 +591,7 @@ impl Session<'_> {
             {
                 continue;
             }
+            approvals.observe(rpc, &value)?;
             match value["method"].as_str() {
                 Some("item/completed") => self.observe_item(&p["item"]),
                 Some("item/started") => {
@@ -692,7 +708,7 @@ pub(super) fn run(
             written: Default::default(),
             final_answer_seen: false,
         };
-        let result = session.drive(&mut rpc);
+        let result = session.drive(&mut rpc, &config);
         routes.0.lock().expect("Codex routes").remove(&agent);
         for req in session.incoming.try_iter() {
             let _ = req.reply.send(SteerOutcome::Stale);

@@ -40,6 +40,9 @@ pub fn run_loop(
     codex_config: CodexRunnerConfig,
     claude_config: ClaudeRunnerConfig,
 ) -> io::Result<()> {
+    let (mut codex_config, mut claude_config) = (codex_config, claude_config);
+    let mut approvals =
+        crate::approval_ui::ApprovalUi::attach(&mut codex_config, &mut claude_config);
     let popup_theme = theme.for_popup();
     state.agents.codex_max_parallel_turns = codex_config.max_parallel_turns;
     state.agents.claude_max_parallel_turns = claude_config.max_parallel_turns;
@@ -97,6 +100,7 @@ pub fn run_loop(
     // Resume input only after a full-sized frame has actually been drawn.
     let mut size_warning = false;
     loop {
+        needs_redraw |= approvals.changed();
         // Drain any already-buffered input BEFORE the agent-bus drain so
         // wheel / PgUp / Ctrl+Q events don't get queued behind a 100+
         // event swarm burst. Non-blocking drain (capped at 32 per pass)
@@ -119,7 +123,9 @@ pub fn run_loop(
                 theme,
                 area,
                 &mut size_warning,
-                ready_events(),
+                ready_events()
+                    .take(32)
+                    .filter(|event| !event.as_ref().is_ok_and(|e| approvals.consumes(e))),
             )?;
             if should_quit {
                 finalize_session(
@@ -248,6 +254,7 @@ pub fn run_loop(
                 // Don't reveal a composer or a live shell while keys are
                 // still being discarded, even if the grid now fits.
                 if backlog && !grid_too_small(state, frame.size()) {
+                    approvals.hide_controls();
                     state.terminal_select_regions.clear();
                     super::render::paint_bar(
                         frame,
@@ -256,6 +263,13 @@ pub fn run_loop(
                         super::render::top_strip_style(theme),
                     );
                     return;
+                }
+                if approvals.changed() || approvals.visible() {
+                    state.terminal_select_regions.clear();
+                    render_grid(frame, frame.size(), state, &swarm, theme);
+                    if approvals.render(frame, &popup_theme) {
+                        return;
+                    }
                 }
                 draw_grid_frame(
                     frame,
@@ -313,7 +327,9 @@ pub fn run_loop(
             theme,
             area,
             &mut size_warning,
-            ready_events(),
+            ready_events()
+                .take(32)
+                .filter(|event| !event.as_ref().is_ok_and(|e| approvals.consumes(e))),
         )?;
         if should_quit {
             finalize_session(
