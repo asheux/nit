@@ -106,6 +106,7 @@ struct Rpc {
     writer: Option<SyncSender<Value>>,
     exited: Arc<std::sync::atomic::AtomicBool>,
     input: Receiver<Value>,
+    last_heartbeat: Instant,
 }
 impl Rpc {
     fn spawn(cwd: &Path, agent: &str, config: &CodexRunnerConfig) -> Result<Self, String> {
@@ -161,6 +162,7 @@ impl Rpc {
             child,
             writer: Some(write),
             input,
+            last_heartbeat: Instant::now(),
         })
     }
     fn receive(&mut self, timeout: Duration) -> Result<Value, mpsc::RecvTimeoutError> {
@@ -189,12 +191,24 @@ impl Rpc {
         };
         self.send(json!({"id":id,"result":result}))
     }
+    // One connection serves one turn. Keep its pulse cadence across all
+    // startup requests and the handoff to the running session.
+    fn heartbeat(&mut self, events: &Sender<AgentBusEvent>, agent: &str, mission: Option<&str>) {
+        if self.last_heartbeat.elapsed() >= Duration::from_secs(2) {
+            let _ = events.send(AgentBusEvent::TurnHeartbeat {
+                agent_id: agent.to_owned(),
+                mission_id: mission.map(str::to_owned),
+            });
+            self.last_heartbeat = Instant::now();
+        }
+    }
     fn request(
         &mut self,
         id: u64,
         method: &str,
         params: Value,
         stop: &ExecStop,
+        task: &Task<'_>,
     ) -> Result<Value, String> {
         self.send(json!({"id":id,"method":method,"params":params}))?;
         let start = Instant::now();
@@ -205,6 +219,7 @@ impl Rpc {
             if start.elapsed() > Duration::from_secs(30) {
                 return Err(format!("Codex {method} timed out"));
             }
+            self.heartbeat(task.events, task.agent, task.mission.as_deref());
             match self.receive(Duration::from_millis(25)) {
                 Ok(v) if v["id"].as_u64() == Some(id) && v.get("method").is_none() => {
                     return v.get("result").cloned().ok_or_else(|| rpc_error(&v))
@@ -280,6 +295,7 @@ fn model_rejection_keeps_the_diagnosis_without_the_request() {
 }
 
 struct Task<'a> {
+    events: &'a Sender<AgentBusEvent>,
     agent: &'a str,
     mission: &'a Option<String>,
     cwd: &'a Path,
@@ -292,7 +308,16 @@ struct Task<'a> {
 }
 impl Task<'_> {
     fn open(&self, rpc: &mut Rpc, stop: &ExecStop) -> Result<CodexLiveTurn, String> {
-        rpc.request(1,"initialize",json!({"clientInfo":{"name":"nit","title":"Nit","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),stop)?;
+        rpc.request(
+            1,
+            "initialize",
+            json!({
+                "clientInfo": {"name":"nit","title":"Nit","version":env!("CARGO_PKG_VERSION")},
+                "capabilities": {"experimentalApi":true}
+            }),
+            stop,
+            self,
+        )?;
         rpc.send(json!({"method":"initialized"}))?;
         let cwd = self
             .cwd
@@ -321,7 +346,7 @@ impl Task<'_> {
             p["ephemeral"] = json!(!self.persist);
             "thread/start"
         };
-        let result = rpc.request(2, method, p, stop)?;
+        let result = rpc.request(2, method, p, stop, self)?;
         if let Some(mode) = sandbox {
             let expected = match mode {
                 "read-only" => "readOnly",
@@ -359,7 +384,7 @@ impl Task<'_> {
         if let Some(effort) = self.effort {
             p["effort"] = json!(effort);
         }
-        let result = rpc.request(3, "turn/start", p, stop)?;
+        let result = rpc.request(3, "turn/start", p, stop, self)?;
         let turn = result
             .pointer("/turn/id")
             .and_then(Value::as_str)
@@ -491,7 +516,6 @@ impl Session<'_> {
         let mut pending = Pending::default();
         let mut sent = HashSet::new();
         let mut sequence = 10u64;
-        let mut heartbeat = Instant::now();
         loop {
             if self.cancel.cancelled.load(Ordering::Acquire) {
                 let _=rpc.send(json!({"id":4,"method":"turn/interrupt","params":{"threadId":self.target.thread_id,"turnId":self.target.turn_id}}));
@@ -524,13 +548,11 @@ impl Session<'_> {
                     .requests
                     .insert(sequence, (Instant::now(), req.reply));
             }
-            if heartbeat.elapsed() >= Duration::from_secs(2) {
-                let _ = self.events.send(AgentBusEvent::TurnHeartbeat {
-                    agent_id: self.target.agent_id.clone(),
-                    mission_id: self.target.mission_id.clone(),
-                });
-                heartbeat = Instant::now();
-            }
+            rpc.heartbeat(
+                self.events,
+                &self.target.agent_id,
+                self.target.mission_id.as_deref(),
+            );
             let value = if let Some(v) = rpc.early.pop_front() {
                 v
             } else {
@@ -638,6 +660,7 @@ pub(super) fn run(
     let run = (|| {
         let mut rpc = Rpc::spawn(&cwd, &agent, &config)?;
         let task = Task {
+            events,
             agent: &agent,
             mission: &mission,
             cwd: &cwd,

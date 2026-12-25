@@ -11,6 +11,7 @@ pub(super) fn handle_turn_started(
     agent_id: &str,
     mission_id: &Option<String>,
 ) {
+    super::turn_error::clear_turn_failure_banner(state, agent_id, mission_id.as_deref());
     let now = Instant::now();
     state.agents.active_turns.insert(
         agent_id.to_string(),

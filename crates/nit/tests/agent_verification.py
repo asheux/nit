@@ -190,7 +190,9 @@ def exercise(terminal, workspace, home):
     hold.touch()
     try:
         terminal.send("ReadOnly\r")
-        terminal.wait(chat=("Fixture create complete", "ReadOnly", "Working", "ELAP", "HB", "OUT"))
+        terminal.wait("LAB OK", chat=("Fixture create complete", "ReadOnly", "Working", "ELAP", "HB", "OUT"), steady=0.4)
+        header = next(row for row in terminal.screen.display if "LAB OK" in row)
+        assert "HB " in header and "HB idle" not in header and " AG " in header and "AG --" not in header, header
     finally:
         hold.unlink()
     conversation = (
@@ -235,7 +237,9 @@ def exercise(terminal, workspace, home):
     hold.touch()
     try:
         terminal.send("ReadOnly\r")
-        terminal.wait(chat=("Working", "Turn started"))
+        terminal.wait("Recent error", chat=("Working", "Turn started"), steady=0.3)
+        header = next(row for row in terminal.screen.display if "LAB " in row)
+        assert "CRIT" not in header and "STATUS: ERROR" not in header, header
         terminal.send("/abort\r")
         stopped = terminal.wait(chat=("↳ Aborted",), steady=0.3)
         assert stopped.count("↳ Aborted") == 1 and "Working" not in stopped

@@ -11,7 +11,7 @@ pub mod async_queue;
 mod claims_signals;
 mod file_ops;
 mod helpers;
-pub use helpers::{failure_label, provider_failure};
+pub use helpers::{failure_label, is_runner_internal_cancel, provider_failure};
 mod mood_control;
 mod token_count;
 mod turn_completion;

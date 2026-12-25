@@ -195,8 +195,24 @@ fn push_error_records(
     });
     let _ = state.substrate.save(&state.workspace_root);
 
-    state.status = Some(format!(
-        "{source_label} failed: {}",
-        summarize_agent_error(message)
-    ));
+    let banner = format!("{source_label} failed: {}", summarize_agent_error(message));
+    state.agents.turn_failure_banner = Some((agent_id.into(), mission_id.clone(), banner.clone()));
+    state.status = Some(banner);
+}
+
+pub(super) fn clear_turn_failure_banner(
+    state: &mut AppState,
+    agent_id: &str,
+    mission_id: Option<&str>,
+) {
+    let Some((owner, mission, banner)) = &state.agents.turn_failure_banner else {
+        return;
+    };
+    // Other actions share the status line. Never erase a newer notification.
+    if state.status.as_ref() != Some(banner) {
+        state.agents.turn_failure_banner = None;
+    } else if owner == agent_id && mission.as_deref() == mission_id {
+        state.status = None;
+        state.agents.turn_failure_banner = None;
+    }
 }

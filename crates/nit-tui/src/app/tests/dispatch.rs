@@ -286,3 +286,78 @@ fn swarm_dispatch_keeps_per_task_permissions_when_a_lane_is_reused() {
         assert!(state.agents.queued_claude_turns.is_empty());
     }
 }
+
+#[test]
+fn vitals_follow_the_oldest_running_turn_and_ignore_waiting_agents() {
+    use crate::vitals::LabCriticality;
+    use nit_core::{AgentLaneKind, McpConnectionState};
+
+    let mut state = state_for_test();
+    let mut vitals = VitalsState::default();
+    let now = Instant::now();
+    let dt = Duration::from_millis(250);
+    let mut queued = fresh_lane("queued", AgentLaneKind::Codex);
+    queued.queue_len = 1;
+    queued.status = AgentStatus::Waiting;
+    state.agents.agents.push(queued);
+    state.agents.mcp.state = McpConnectionState::Connecting;
+    state.agents.active_turns.insert(
+        "queued".into(),
+        nit_core::state::AgentTurnState {
+            started_at: now,
+            last_heartbeat_at: now,
+            last_output_at: now,
+            stage: Some("queued".into()),
+        },
+    );
+    let idle = sample_agent_vitals(&state, &mut vitals, now + Duration::from_secs(60), dt);
+    assert_eq!(idle.criticality, LabCriticality::Idle);
+    assert!(!idle.job_running && idle.hb_age.is_none());
+
+    for id in ["integrate", "review"] {
+        state
+            .agents
+            .agents
+            .push(fresh_lane(id, AgentLaneKind::Codex));
+        AgentBusEvent::TurnStarted {
+            agent_id: id.into(),
+            mission_id: None,
+            resume_thread_id: None,
+        }
+        .apply(&mut state);
+    }
+    let start = state.agents.active_turns["integrate"].last_heartbeat_at;
+    for (ms, level) in [
+        (0, LabCriticality::Ok),
+        (2250, LabCriticality::Ok),
+        (4000, LabCriticality::Warn),
+        (5000, LabCriticality::Hot),
+        (10000, LabCriticality::Crit),
+    ] {
+        let age = Duration::from_millis(ms);
+        let time = start + age;
+        state
+            .agents
+            .active_turns
+            .get_mut("review")
+            .unwrap()
+            .last_heartbeat_at = time;
+        let snap = sample_agent_vitals(&state, &mut vitals, time, dt);
+        assert_eq!(snap.criticality, level);
+        assert_eq!(snap.hb_age, Some(age));
+    }
+    let recovered = start + Duration::from_secs(11);
+    state
+        .agents
+        .active_turns
+        .get_mut("integrate")
+        .unwrap()
+        .last_heartbeat_at = recovered;
+    let snap = sample_agent_vitals(&state, &mut vitals, recovered, dt);
+    assert_eq!(snap.criticality, LabCriticality::Ok);
+    assert_eq!(snap.hb_age, Some(Duration::from_secs(1)));
+    state.agents.mcp.state = McpConnectionState::Error;
+    let snap = sample_agent_vitals(&state, &mut vitals, recovered, dt);
+    assert_eq!(snap.criticality, LabCriticality::Warn);
+    assert_eq!(snap.reason, "Link error");
+}

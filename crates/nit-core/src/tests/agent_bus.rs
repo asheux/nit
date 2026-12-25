@@ -214,6 +214,80 @@ fn turn_failed_source_label_matches_backend() {
 }
 
 #[test]
+fn retry_clears_only_its_own_turn_failure_banner_and_keeps_history() {
+    let root = temp_dir("retry-banner");
+    let mut state = crate::test_helpers::test_state_in(root.clone());
+    add_codex_agent(&mut state, "writer");
+    add_codex_agent(&mut state, "reviewer");
+    AgentBusEvent::TurnFailed {
+        agent_id: "writer".into(),
+        mission_id: None,
+        thread_id: None,
+        token_count: None,
+        message: "rate limited".into(),
+    }
+    .apply(&mut state);
+    let start = |agent: &str, mission: Option<&str>| AgentBusEvent::TurnStarted {
+        agent_id: agent.into(),
+        mission_id: mission.map(str::to_owned),
+        resume_thread_id: None,
+    };
+    start("reviewer", None).apply(&mut state);
+    start("writer", Some("other-mission")).apply(&mut state);
+    assert_eq!(state.status.as_deref(), Some("Codex failed: rate limited"));
+
+    start("writer", None).apply(&mut state);
+    assert!(state.status.is_none());
+    let agents = &state.agents;
+    assert_eq!(
+        agents.alerts.last().unwrap().message,
+        "[writer] rate limited"
+    );
+    assert_eq!(
+        agents.diag_events.last().unwrap().message,
+        "[writer] rate limited"
+    );
+    assert_eq!(
+        agents.messages.last().unwrap().turn.unwrap().outcome,
+        crate::state::TurnOutcome::Failed
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn completion_without_start_clears_turn_failure_banner_but_preserves_newer_status() {
+    let root = temp_dir("completion-banner");
+    let mut state = crate::test_helpers::test_state_in(root.clone());
+    add_claude_agent(&mut state, "writer");
+    let failure = AgentBusEvent::TurnFailed {
+        agent_id: "writer".into(),
+        mission_id: Some("mis-001".into()),
+        thread_id: None,
+        token_count: None,
+        message: "offline".into(),
+    };
+    let completion = AgentBusEvent::TurnCompleted {
+        agent_id: "writer".into(),
+        mission_id: Some("mis-001".into()),
+        thread_id: None,
+        token_count: None,
+        message: "done".into(),
+    };
+    failure.apply(&mut state);
+    completion.apply(&mut state);
+    assert!(state.status.is_none());
+
+    failure.apply(&mut state);
+    state.status = Some("Save failed: permission denied".into());
+    completion.apply(&mut state);
+    assert_eq!(
+        state.status.as_deref(),
+        Some("Save failed: permission denied")
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn turn_failed_with_operator_cancel_routes_soft_path() {
     // Pins the OPERATOR_CANCEL_TURN_MESSAGE soft-cancel branch in the bus.
     // Drift on either side (the const, the runner emit sites, or the bus

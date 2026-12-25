@@ -2192,6 +2192,17 @@ fn run_exec_command(
         }
     };
 
+    // For the exec transport the running child is the connection. The
+    // completion event below adds latency once the answer is available.
+    let _ = event_tx.send(AgentBusEvent::McpStatus {
+        status: McpStatus {
+            state: McpConnectionState::Connected,
+            endpoint: codex_exec_endpoint_label(&model, resume_thread_id.as_deref()),
+            latency_ms: None,
+            last_error: None,
+        },
+    });
+
     let (reply_tx, reply_rx) = mpsc::channel();
     let exited = Arc::new(AtomicBool::new(false));
     let stdout_handle = {

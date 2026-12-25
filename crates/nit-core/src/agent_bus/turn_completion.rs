@@ -16,6 +16,7 @@ pub(super) fn handle_turn_completed(
     token_count: &Option<AgentTokenCount>,
     message: &str,
 ) {
+    super::turn_error::clear_turn_failure_banner(state, agent_id, mission_id.as_deref());
     let source = backend_source_for_agent(state, agent_id);
     let elapsed = state
         .agents

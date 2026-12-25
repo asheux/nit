@@ -18,7 +18,7 @@ pub(super) fn backend_source_for_agent(state: &AppState, agent_id: &str) -> &'st
 // deliberate cancels, not errors — they ride the soft-cancel path.
 // Server-exit / disconnect messages stay on the error path so MCP
 // health issues remain visible.
-pub(super) fn is_runner_internal_cancel(message: &str) -> bool {
+pub fn is_runner_internal_cancel(message: &str) -> bool {
     matches!(
         message,
         "Cancelled (MCP stop)" | "Cancelled (MCP reconnect)"

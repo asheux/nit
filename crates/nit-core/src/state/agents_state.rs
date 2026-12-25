@@ -298,6 +298,9 @@ pub struct AgentsState {
     /// Active backend turn telemetry keyed by agent id.
     #[serde(skip)]
     pub active_turns: HashMap<String, AgentTurnState>,
+    /// Agent, mission and exact status text for the single turn failure banner.
+    #[serde(skip)]
+    pub turn_failure_banner: Option<(String, Option<String>, String)>,
     /// Codex turns queued behind an in-flight Codex turn.
     #[serde(skip)]
     pub queued_codex_turns: VecDeque<QueuedCodexTurn>,
@@ -574,6 +577,7 @@ impl Default for AgentsState {
             followup_workspaces: HashMap::new(),
             codex_mission_thread_ids: HashMap::new(),
             active_turns: HashMap::new(),
+            turn_failure_banner: None,
             queued_codex_turns: VecDeque::new(),
             workspace_scan_progress: None,
             workspace_scan_requested: false,

@@ -1144,6 +1144,12 @@ fn cancellation_does_not_wait_for_exec_prompt_reader() {
         assert!(Instant::now() < until, "fixture did not start");
         thread::sleep(Duration::from_millis(10));
     }
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        AgentBusEvent::McpStatus { status }
+            if status.state == nit_core::McpConnectionState::Connected
+                && status.latency_ms.is_none() && status.last_error.is_none()
+    ));
     stop.cancelled.store(true, Ordering::Release);
     let terminal = rx
         .recv_timeout(Duration::from_secs(3))
