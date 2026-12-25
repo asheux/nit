@@ -1,193 +1,200 @@
-//! Details for the selected run. The checker owns the check counts. A single
-//! Kani evidence row can summarize a whole harness.
+//! Compact evidence for the selected run. Counts come from the checker,
+//! since one Kani row can represent a whole harness.
 use nit_core::{VerificationRecord, VerificationVerdict};
 use ratatui::{
     style::{Modifier, Style},
-    text::Line,
+    text::{Line, Span},
 };
 use time::OffsetDateTime;
 
 use crate::{theme::Theme, widgets::artifacts_popup::wrap_visual_line};
 
-pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    let mut rows = Vec::new();
-    if width == 0 {
-        return rows;
-    }
-    let mut push = |text: &str, style: Style| {
-        rows.extend(
-            wrap_visual_line(text, width)
+/// Keep the labels aligned on a wide terminal. Stack them in narrow panes
+/// so long paths and counterexamples still have the full width.
+struct Evidence {
+    rows: Vec<Line<'static>>,
+    width: usize,
+    label: Style,
+}
+
+impl Evidence {
+    fn push(&mut self, text: &str, style: Style) {
+        self.rows.extend(
+            wrap_visual_line(text, self.width)
                 .into_iter()
                 .map(|part| Line::styled(part, style)),
         );
-    };
-    let body = Style::default().fg(theme.foreground);
-    let muted = body.fg(theme.muted);
-    let heading = body.fg(theme.accent).add_modifier(Modifier::BOLD);
-    let guards = run.checker == nit_verify::certificate::GUARD_CHECKER;
-    let kani = run.checker.split_whitespace().next() == Some("Kani");
-    match run.verdict {
-        VerificationVerdict::Verified
-            if kani
-                && run.harness == "swarm_size.rs"
-                && nit_verify::is_capacity_proof(&run.inputs) =>
+    }
+
+    fn field(&mut self, label: &str, value: &str, style: Style) {
+        if self.width < 36 {
+            self.push(label, self.label);
+            self.push(value, style);
+            return;
+        }
+        for (i, part) in wrap_visual_line(value, self.width - 13)
+            .into_iter()
+            .enumerate()
         {
-            push("Nit sets the swarm limit to 1–256 agents.", heading);
-            push("Why two files?", heading);
-            push("One file sets the cap. The other asks Kani to check every possible limit on open files.", body);
-            push("With 36 or more file descriptors, Nit reserves 32 and budgets 4 per agent. It picks the largest swarm that fits up to 256.", body);
-            push(
-                "Below 36, Nit keeps a one-agent minimum even though the budget falls short.",
-                body,
-            );
-            push(
-                "This proves the calculation only. Actual resource use can vary.",
-                muted,
-            );
-        }
-        VerificationVerdict::Verified if guards => {
-            push("Each checked condition can be true or false.", heading);
-        }
-        VerificationVerdict::Counterexample if guards => {
-            push(
-                "At least one condition always gives the same result.",
-                heading.fg(theme.warning),
-            );
-        }
-        VerificationVerdict::Verified => {
-            push(
-                if kani {
-                    "All Rust checks passed in Kani’s model."
-                } else if run.checker.starts_with("CBMC") {
-                    "CBMC reached every assertion and found no failures."
-                } else {
-                    "The modeled checks passed."
-                },
-                heading,
-            );
-            push(
-                "This covers the cases allowed by the test, within its stated bounds.",
-                body,
-            );
-        }
-        VerificationVerdict::Counterexample => {
-            push(
-                "The checker found a case that breaks a rule.",
-                heading.fg(theme.error),
-            );
-        }
-        VerificationVerdict::Inconclusive => {
-            push(
-                "The checker could not confirm the result.",
-                heading.fg(theme.warning),
-            );
+            let tag = if i == 0 { label } else { "" };
+            self.rows.push(Line::from(vec![
+                Span::styled(format!("{tag:<13}"), self.label),
+                Span::styled(part, style),
+            ]));
         }
     }
-    if guards {
-        push("Nit treats names as independent, stable integers or booleans. Types, aliasing and earlier branches can affect actual behavior.", body);
-        push(
-            "Only files with checked conditions appear in this record.",
+
+    fn gap(&mut self) {
+        if !self.rows.is_empty() {
+            self.rows.push(Line::raw(""));
+        }
+    }
+}
+
+pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let body = Style::default().fg(theme.foreground);
+    let muted = body.fg(theme.muted);
+    let heading = body.add_modifier(Modifier::BOLD);
+    let mut view = Evidence {
+        rows: Vec::new(),
+        width,
+        label: muted,
+    };
+    let guards = run.checker == nit_verify::certificate::GUARD_CHECKER;
+    let capacity = run.verdict == VerificationVerdict::Verified
+        && run.checker.split_whitespace().next() == Some("Kani")
+        && run.harness == "swarm_size.rs"
+        && nit_verify::is_capacity_proof(&run.inputs);
+    let tone = match run.verdict {
+        VerificationVerdict::Verified => theme.accent,
+        VerificationVerdict::Counterexample if !guards => theme.error,
+        _ => theme.warning,
+    };
+    if !run.reason.is_empty() {
+        view.push(&run.reason, if guards { body } else { heading.fg(tone) });
+    }
+    if capacity {
+        view.gap();
+        view.field(
+            "Swarm size",
+            "1–256 agents, based on the open-file limit",
+            heading,
+        );
+        view.field(
+            "36 or more",
+            "Reserve 32 slots, then allow 4 per agent.",
+            body,
+        );
+        view.field(
+            "Below 36",
+            "One agent, even if the budget falls short.",
+            body,
+        );
+        view.push(
+            "Covers the calculation only. Actual resource use can vary.",
+            muted,
+        );
+    } else if !guards && run.verdict == VerificationVerdict::Verified {
+        view.push(
+            "Only the harness assumptions and bounds below apply.",
             muted,
         );
     }
 
-    push("", body);
-    push("Technical evidence", heading);
-    if !run.reason.is_empty() {
-        push(&run.reason, body);
-    }
-
-    // Keep failures and their assignments above the potentially long lists
-    // of successful harnesses and input digests.
+    // Keep counterexamples above successful checks, including on tiny screens.
     let mut properties: Vec<_> = run.properties.iter().collect();
     properties.sort_by_key(|p| match p.status.as_str() {
         "FAILURE" => 0,
         "SUCCESS" | "SATISFIED" => 2,
         _ => 1,
     });
+    if !properties.is_empty() {
+        view.gap();
+    }
     for p in properties {
-        let color = match p.status.as_str() {
-            "FAILURE" => theme.error,
-            "SUCCESS" | "SATISFIED" => theme.accent,
-            _ => theme.warning,
+        let (mark, color) = match p.status.as_str() {
+            "FAILURE" => ("×", if guards { theme.warning } else { theme.error }),
+            "SUCCESS" => ("✓", theme.accent),
+            "SATISFIED" => ("✓ Cover", theme.accent),
+            status => (status, theme.warning),
         };
-        push(&format!("{}  {}", p.status, p.property), heading.fg(color));
-        if !p.location.is_empty() {
-            push(&p.location, muted);
+        if guards {
+            // The raw property asks whether both outcomes are possible.
+            // A failed check must not read as if both outcomes were found.
+            view.push(&format!("{mark} {}", p.location), heading.fg(color));
+        } else {
+            let mut title = format!("{mark} {}", p.property);
+            if !p.location.is_empty() {
+                title.push_str("  ·  ");
+                title.push_str(&p.location);
+            }
+            view.push(&title, heading.fg(color));
         }
-        if !p.description.is_empty() && p.description != p.property {
-            push(&p.description, body);
+        if !p.description.is_empty() && p.description != p.property && p.description != run.reason {
+            view.push(&p.description, body);
         }
         if !p.witness.is_empty() {
-            push(
-                &format!("Witness  {}", p.witness.join(" · ")),
-                body.fg(theme.accent),
-            );
+            view.field("Witness", &p.witness.join(" · "), body);
         }
     }
     let omitted = run.total_properties.saturating_sub(run.properties.len());
     if omitted > 0 {
-        push(
+        view.push(
             &format!("Evidence rows omitted · {omitted}"),
             body.fg(theme.warning),
         );
     }
-
-    match &run.mission {
-        Some(id) => push(&format!("MISSION  {id}"), heading),
-        None if guards => push("CONDITION CHECKS", heading),
-        None => push("PROOF INPUTS", heading),
+    view.gap();
+    if let Some(id) = &run.mission {
+        view.field("Mission", id, body);
+    }
+    if !guards {
+        view.field(
+            "Checker",
+            &format!(
+                "{} · unwind {} · {} s limit",
+                run.checker, run.unwind, run.timeout_secs
+            ),
+            body,
+        );
+        view.field("Harness", &run.harness, body);
+    }
+    for (path, _) in &run.inputs {
+        if guards || *path != run.harness {
+            view.field("Source", path, body);
+        }
+    }
+    view.gap();
+    // Export retains full BLAKE3 digests for the record and each input.
+    if let Some(id) = &run.digest {
+        let prefix = id.chars().take(12).collect::<String>();
+        view.field(
+            "Certificate",
+            &format!("{prefix}… · local, unsigned"),
+            muted,
+        );
+    } else {
+        view.field("Certificate", "Unavailable", body.fg(theme.warning));
     }
     if let Ok(dt) =
         OffsetDateTime::from_unix_timestamp_nanos(i128::from(run.completed_unix_ms) * 1_000_000)
     {
-        push(
+        view.field(
+            "Recorded",
             &format!(
-                "{} {:02}:{:02}:{:02}.{:03} UTC",
+                "{} {:02}:{:02}:{:02} UTC",
                 dt.date(),
                 dt.hour(),
                 dt.minute(),
-                dt.second(),
-                dt.millisecond()
+                dt.second()
             ),
             muted,
         );
     }
-    push(&run.checker, body);
-    if guards {
-        push(
-            &format!("Saved inputs · Elapsed {}ms", run.elapsed_ms),
-            body,
-        );
-    } else {
-        push(&format!("Harness  {}", run.harness), body);
-        push(
-            &format!(
-                "Unwind {} · Timeout {}s · Elapsed {}ms",
-                run.unwind, run.timeout_secs, run.elapsed_ms
-            ),
-            body,
-        );
-    }
-    push("CERTIFICATE ID · BLAKE3", heading);
-    push(run.digest.as_deref().unwrap_or("Unavailable"), body);
-    push(
-        if guards {
-            "Unsigned local evidence for the listed conditions only."
-        } else {
-            "Unsigned local evidence for this harness, its assumptions and bound only."
-        },
-        muted,
-    );
-
-    if !run.inputs.is_empty() {
-        push("INPUTS · BLAKE3", heading);
-        for (path, digest) in &run.inputs {
-            push(path, muted);
-            push(digest, body);
-        }
-    }
-    rows
+    view.rows
 }
 
 #[cfg(test)]
@@ -213,25 +220,39 @@ mod tests {
             harness: plan.harness().into(),
             unwind: plan.unwind(),
             inputs_blake3: plan.input_fingerprint().unwrap(),
-            reason: "All checks passed.".into(),
-            checks: vec![],
+            reason: "67 Kani checks passed".into(),
+            checks: vec![Check {
+                property: "respects_fd_budget".into(),
+                description: "67 Kani checks passed".into(),
+                harness_assertion: false,
+                location: "swarm_size.rs:5".into(),
+                status: "SUCCESS".into(),
+                witness: Vec::new(),
+            }],
         };
         let mut run =
             crate::verification::summarize(&report, None, Duration::ZERO, plan.timeout_secs());
         let details = text(&run);
-        let (intro, raw) = details.split_once("Technical evidence").unwrap();
         for phrase in [
             "1–256 agents",
-            "Why two files?",
-            "reserves 32",
+            "Reserve 32",
             "4 per agent",
             "Below 36",
+            "respects_fd_budget",
+            "swarm_size.rs:5",
+            "local, unsigned",
         ] {
-            assert!(intro.contains(phrase), "{intro}");
+            assert!(details.contains(phrase), "{details}");
         }
+        assert_eq!(details.matches("67 Kani checks passed").count(), 1);
         for (path, digest) in &run.inputs {
-            assert!(!intro.contains(path));
-            assert!(raw.contains(path) && raw.contains(digest));
+            assert!(details.contains(path) && !details.contains(digest));
+        }
+        let wide = lines(&run, 94, &Theme::default());
+        assert!(wide.len() <= 15);
+        for width in [1, 12, 35, 36, 45, 94] {
+            let rows = lines(&run, width, &Theme::default());
+            assert!(rows.iter().all(|row| row.width() <= width));
         }
         for verdict in [
             VerificationVerdict::Inconclusive,
@@ -244,11 +265,11 @@ mod tests {
         run.inputs[0].1 = "0".repeat(64);
         let other = text(&run);
         assert!(!other.contains("1–256"));
-        assert!(other.contains("Rust checks"));
+        assert!(other.contains("67 Kani checks passed"));
     }
 
     #[test]
-    fn narrow_details_keep_failures_and_both_ids_intact() {
+    fn narrow_details_prioritize_failures_and_keep_full_digests_in_export() {
         let check = || Check {
             property: "main.assertion.1".into(),
             description: "size within limit".into(),
@@ -281,10 +302,19 @@ mod tests {
         let rows = lines(&run, 13, &Theme::default());
         assert!(rows.iter().all(|row| row.width() <= 13));
         let text = rows.iter().map(ToString::to_string).collect::<String>();
-        assert!(text.find("size=99").unwrap() < text.find("SUCCESS").unwrap());
+        assert!(text.find("size=99").unwrap() < text.find("✓ main.assertion.1").unwrap());
         assert!(text.contains("Evidence rows omitted · 1"));
-        assert!(text.contains("1970-01-01 00:00:00.123 UTC"));
-        assert!(text.contains(run.digest.as_deref().unwrap()));
-        assert!(text.contains(&run.inputs[0].1));
+        assert!(text.contains("1970-01-01 00:00:00 UTC"));
+        let id = run.digest.as_deref().unwrap();
+        assert!(text.contains(&id[..12]) && !text.contains(id));
+        let json = std::str::from_utf8(run.certificate.as_deref().unwrap()).unwrap();
+        assert!(json.contains(id) && json.contains(&run.inputs[0].1));
+        run.certificate = None;
+        run.digest = None;
+        let details = lines(&run, 72, &Theme::default())
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        assert!(details.contains("Unavailable") && !details.contains("local, unsigned"));
     }
 }

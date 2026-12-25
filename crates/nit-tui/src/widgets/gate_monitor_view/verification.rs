@@ -768,7 +768,7 @@ mod tests {
         ] {
             assert!(details.contains(part), "{details}");
         }
-        assert!(!details.contains("CERTIFICATE ID"));
+        assert!(!details.contains("Certificate"));
     }
 
     #[test]
@@ -1003,7 +1003,7 @@ mod tests {
         assert!(click(&mut s, gate, Position::new(rect.x, rect.y)));
         assert_eq!(s.verification.selected, Some(s.verification.history[i].id));
         activate(&mut s, Action::Detail);
-        assert!(draw(&mut s, 60, 30).contains("CERTIFICATE ID"));
+        assert!(draw(&mut s, 60, 30).contains("Certificate"));
         for (w, h) in [(1, 1), (2, 6), (15, 3), (34, 7), (100, 28)] {
             draw(&mut s, w, h);
         }
