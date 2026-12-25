@@ -64,6 +64,10 @@ fn long_model_diagnostics_keep_all_findings_and_row_counts_in_view() {
         report["observed_safety"],
         json!({"reachable_states": 4, "witness": {"events": [events[0]], "forbidden": states[2]}})
     );
+    let public = &report["observed_visibility"]["witness"];
+    assert_eq!(public["events"], json!([events[0]]));
+    assert_eq!(public["left_output"], label("revised"));
+    assert_eq!(public["right_output"], label("quiet"));
     let pair = json!([events[0], events[0]]);
     assert_eq!(report["witness"]["events"], pair);
     assert_eq!(report["recovery"]["witness"]["state"], states[2]);
@@ -94,6 +98,7 @@ fn long_model_diagnostics_keep_all_findings_and_row_counts_in_view() {
         "initial state",
         "observed outputs",
         "observed safety",
+        "observed visibility",
     ] {
         assert!(
             findings.split(" · ").any(|item| item == property),
@@ -270,5 +275,6 @@ fn observed_safety_requires_a_valid_start_and_complete_current_comparison() {
         assert_eq!(report["observations_verdict"], "inconclusive");
         assert_eq!(report["compared_rows"], 0);
         assert!(report.get("observed_safety").is_none(), "{report}");
+        assert!(report.get("observed_visibility").is_none(), "{report}");
     }
 }

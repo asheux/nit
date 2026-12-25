@@ -3,13 +3,13 @@
 use super::Model;
 use anyhow::{ensure, Result};
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Visibility {
     pub alternate: String,
     pub witness: Option<Difference>,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Difference {
     /// A shortest distinguishing prefix in event declaration order.
     pub events: Vec<String>,

@@ -47,6 +47,9 @@ pub struct Report {
     /// Reachability using only validated v2/v3 rows and their own initial state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_safety: Option<ObservedSafety>,
+    /// Public traces under the two distinct starts supplied in a valid v3 table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_visibility: Option<Visibility>,
     pub witness: Option<Witness>,
     pub recovery: Option<Recovery>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,6 +203,13 @@ impl Report {
         {
             findings.push("observed safety");
         }
+        if self
+            .observed_visibility
+            .as_ref()
+            .is_some_and(|v| v.witness.is_some())
+        {
+            findings.push("observed visibility");
+        }
         if !findings.is_empty() {
             out.push_str(&format!("\nFindings · {}", findings.join(" · ")));
         }
@@ -208,6 +218,23 @@ impl Report {
                 "\nRows differ {}/{}",
                 self.mismatched_rows, self.compared_rows
             ));
+        }
+        if let Some(view) = &self.observed_visibility {
+            if let Some(w) = &view.witness {
+                out.push_str(&format!(
+                    "\nObserved public outputs differ after {} events · {} · {:?} versus {:?}.",
+                    w.events.len(),
+                    preview(&w.events),
+                    w.left_output,
+                    w.right_output
+                ));
+            } else {
+                out.push_str("\nObserved public outputs agree after every shared event sequence.");
+            }
+        } else if self.output_comparison.is_some() {
+            out.push_str(
+                "\nObserved public comparison skipped · the two supplied starts are identical.",
+            );
         }
         if let Some(safety) = &self.observed_safety {
             if let Some(w) = &safety.witness {
@@ -819,6 +846,15 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
                 });
             let mismatched_outputs = differences.count();
             output_differs = alternate != observed || mismatched_outputs > 0;
+            // Replaying a single reported start against itself would give
+            // vacuous agreement. Still report its discrepancy with the model.
+            if let Some(s) = observed_start.filter(|&s| s != observed) {
+                report.observed_visibility = if s == start && !output_differs && next == actual {
+                    report.visibility.clone()
+                } else {
+                    Some(visibility::check(&model, &actual, s, observed, &values)?)
+                };
+            }
             report.output_comparison = Some(OutputComparison {
                 observed_alternate: public.alternate,
                 compared_outputs: expected.len(),
@@ -911,6 +947,7 @@ pub fn check(model: &[u8], observations: Option<&[u8]>) -> Result<Report> {
         initial: None,
         observed_initial: None,
         observed_safety: None,
+        observed_visibility: None,
         witness: None,
         recovery: None,
         progress: None,
@@ -1024,6 +1061,48 @@ mod tests {
         let obs = json!({"version":3,"initial":"locked","transitions":m["transitions"],
                        "visibility":m["visibility"]});
         (m, obs)
+    }
+
+    #[test]
+    fn observed_public_traces_follow_the_supplied_pair_rows_and_outputs() {
+        let (mut m, mut obs) = paired();
+        // Keep the alternate unreachable from the primary, even after unlock.
+        m["transitions"][0]["to"] = json!("locked");
+        obs["transitions"] = m["transitions"].clone();
+        let same = run(&m, Some(&obs));
+        assert!(same.observed_visibility.unwrap().witness.is_none());
+        // Only the alternate reaches red. Safety from the primary stays intact.
+        obs["transitions"][3]["to"] = json!("breach");
+        let r = run(&m, Some(&obs));
+        assert!(r.visibility.unwrap().witness.is_none());
+        assert!(r.observed_safety.unwrap().witness.is_none());
+        assert_eq!(r.verdict, Counterexample);
+        let d = r.observed_visibility.unwrap().witness.unwrap();
+        assert_eq!(d.events, ["try"]);
+        assert_eq!(d.left_state, "locked");
+        assert_eq!(d.right_state, "breach");
+        assert_eq!(d.right_output, "red");
+
+        // A changed label can conceal the difference even with the faulty row.
+        obs["visibility"]["outputs"][0]["value"] = json!("idle");
+        let r = run(&m, Some(&obs));
+        assert_eq!(r.verdict, Counterexample);
+        assert!(r.observed_visibility.unwrap().witness.is_none());
+        obs["visibility"]["outputs"][0]["value"] = json!("amber");
+        obs["initial"] = json!("breach");
+        let d = run(&m, Some(&obs))
+            .observed_visibility
+            .unwrap()
+            .witness
+            .unwrap();
+        assert!(d.events.is_empty());
+        assert_eq!(d.left_output, "amber");
+        obs["visibility"]["alternate"] = json!("breach");
+        let r = run(&m, Some(&obs));
+        assert_eq!(r.verdict, Counterexample);
+        assert!(r.summary().contains("two supplied starts are identical"));
+        assert!(r.observed_visibility.is_none());
+        assert!(r.observed_safety.unwrap().witness.is_some());
     }
 
     #[test]
