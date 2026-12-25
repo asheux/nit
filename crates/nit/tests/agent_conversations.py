@@ -18,6 +18,12 @@ REQUEST = "Implement a coffee recipe with docs and tests for two cups."
 QUESTION = "No edits. How many grams for four cups?"
 ANSWERS = ["Use 30 g for two cups.", "Use 60 g for four cups."]
 RECIPE = "Dose = 15 g per cup. Test: 2 cups need 30 g.\n"
+OUTPUTS = {"recipe.md": RECIPE, "test_recipe.py": "assert 15 * 2 == 30\n"}
+DELIVERY_FAILURES = {
+    "missing": "Could not confirm 2 of 2",
+    "partial": "Could not confirm 1 of 2",
+    "blocked": "workspace writes were blocked",
+}
 PROPOSALS = ["propose-01", "propose-02"]
 
 
@@ -63,6 +69,28 @@ def wait_for(path):
         time.sleep(0.02)
 
 
+def writer_reply(home, emit):
+    case = home / "delivery"
+    delivery = case.read_text() if case.exists() else "complete"
+    if delivery == "blocked":
+        return "Workspace writes were denied.\n<SWARM_WRITE_BLOCKED>"
+    for path, text in OUTPUTS.items():
+        if delivery == "complete" or (delivery == "partial" and path == "recipe.md"):
+            Path(path).write_text(text)
+    # Even completed provider events and a structured success claim cannot
+    # substitute for the files themselves.
+    emit("item.completed", item={
+        "type": "file_change", "status": "completed",
+        "changes": [{"path": path, "kind": "add"} for path in OUTPUTS],
+    })
+    handoff = {
+        "type": "swarm_artifacts", "version": 1, "task_id": "integrate",
+        "summary": "Saved recipe.md. Added test_recipe.py.",
+        "artifacts": {"files": [{"path": path} for path in OUTPUTS]},
+    }
+    return "```json\n" + json.dumps(handoff) + "\n```\n<SWARM_TASK_COMPLETE>"
+
+
 def fixture():
     """Codex exec stand-in. Never execute prompts or project commands."""
     home = Path(os.environ["HOME"])
@@ -94,26 +122,18 @@ def fixture():
         # Keep the live panel visible until the PTY observes it.
         wait_for(home / f"{token}.go")
         body = plan(prompt, turn) if key == "plan" else ANSWERS[turn - 1]
+    elif key == "integrate" and turn == 1:
+        body = writer_reply(home, emit)
     else:
         if key in PROPOSALS:
             # Neither proposer can finish before its peer starts.
             for peer in PROPOSALS:
                 wait_for(home / f"{turn}-{peer}.json")
-        if key == "integrate" and turn == 1:
-            Path("recipe.md").write_text(RECIPE)
-            emit(
-                "item.completed",
-                item={
-                    "type": "file_change",
-                    "status": "completed",
-                    "changes": [{"path": "recipe.md", "kind": "add"}],
-                },
-            )
         notes = {
             "propose-01": f"Mild dose {20 * turn} g.",
             "propose-02": f"Strong dose {30 * turn} g.",
             "judge": f"Choose {30 * turn} g.",
-            "integrate": "Saved recipe.md." if turn == 1 else "Confirmed 60 g.",
+            "integrate": "Confirmed 60 g.",
             "inspect": "Confirmed 60 g.",
         }
         body = "Private note: " + notes[key] + "\n<SWARM_TASK_COMPLETE>"
@@ -171,7 +191,8 @@ def conversation(terminal, workspace, home, *, mode):
             chat=("Team summary", ANSWERS[turn - 1], "Mission · Done"), steady=0.3
         )
         check_calls(home, turn, template)
-        assert (workspace / "recipe.md").read_text() == RECIPE
+        for path, text in OUTPUTS.items():
+            assert (workspace / path).read_text() == text
         assert ("Auto swarm chose lab with 4 agents" in frame) == (mode == "auto")
         assert frame.count("Team summary") == frame.count("team updates") == turn, frame
         for private in ("Private plan", "Private note", "SWARM_TASK_COMPLETE", '"agent_id"'):
@@ -184,6 +205,31 @@ def conversation(terminal, workspace, home, *, mode):
     terminal.quit()
 
 
+def failed_delivery(terminal, workspace, home, *, mode):
+    terminal.wait("READY")
+    (home / "turn").write_text("1")
+    (home / "delivery").write_text(mode)
+    (home / "1-plan.go").touch()
+    (home / "1-summary.go").touch()
+    terminal.send("@swarm 4 t=lab " + REQUEST + "\r")
+    reason = DELIVERY_FAILURES[mode]
+    frame = terminal.wait(chat=("Mission · Failed", reason), steady=0.2)
+    assert "Mission · Done" not in frame and "Team summary" not in frame, frame
+    terminal.quit()
+    calls = (home / "calls").read_text().splitlines()
+    assert calls.count("1-integrate") == 1 and "1-summary" not in calls, calls
+    assert [path for path in OUTPUTS if (workspace / path).exists()] == (
+        ["recipe.md"] if mode == "partial" else []
+    )
+    mission = next(workspace.glob(".nit/swarm/*/run.json")).parent
+    run = json.loads((mission / "run.json").read_text())
+    writer = next(task for task in run["tasks"] if task["id"] == "integrate")
+    assert writer["role"] == "integrate" and writer["writes"] and writer["state"] == "Failed", writer
+    assert run["status"] == run["report_status"] == "FAILED", run
+    assert reason in (mission / "report/final.md").read_text()
+    print(f"{mode} delivery failed without a success summary.")
+
+
 def main():
     # Only the PTY driver needs pyte. The isolated fixture uses the stdlib.
     import agent_verification
@@ -192,13 +238,14 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path("target/debug/nit"))
     binary = parser.parse_args().binary.resolve(strict=True)
     command = shlex.join([sys.executable, "-IB", str(Path(__file__).resolve()), "--fixture"])
-    for mode in ("lab", "auto", "bulk"):
+    for mode in ("lab", "auto", "bulk", *DELIVERY_FAILURES):
+        scenario = failed_delivery if mode in DELIVERY_FAILURES else conversation
         with tempfile.TemporaryDirectory() as temp:
             agent_verification.run(
                 binary,
                 Path(temp).resolve(),
                 codex=f'#!/bin/sh\nexec {command} "$@"\n',
-                scenario=partial(conversation, mode=mode),
+                scenario=partial(scenario, mode=mode),
                 auto_swarm=(mode == "auto"),
             )
 

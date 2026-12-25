@@ -4320,7 +4320,11 @@ fn _build_swarm_cards(view: &SwarmPersistenceView, preview_chars: usize) -> Vec<
     for task in task_rows {
         let mut preview = format!("{}: {}", task.id, task.title);
         if task.expected_artifacts_missing {
-            preview.push_str(" (missing artifacts)");
+            preview.push_str(if task.writes {
+                " (delivery failed)"
+            } else {
+                " (missing artifacts)"
+            });
         } else if let Some(artifacts) = task.artifacts.as_ref() {
             if let Some(summary) = artifacts.summary.as_deref() {
                 preview = format!("{}: {}", task.id, summary);
@@ -4434,12 +4438,7 @@ fn append_swarm_task_detail_lines(
         );
     }
     if task.expected_artifacts_missing {
-        push_wrapped_detail(
-            out,
-            "status",
-            "expected artifacts but no parseable swarm_artifacts JSON block was captured",
-            width,
-        );
+        push_wrapped_detail(out, "status", task.missing_artifacts_note(), width);
     }
     if let Some(done_when) = task.done_when.as_deref() {
         push_wrapped_detail(out, "done_when", done_when, width);

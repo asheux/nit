@@ -14,6 +14,7 @@ mod config;
 mod constants;
 mod dag;
 mod dashboard;
+mod delivery;
 mod fallback;
 mod finished_followup;
 mod gate_retry;
