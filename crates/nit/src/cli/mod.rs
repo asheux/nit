@@ -18,10 +18,6 @@ pub(crate) struct Cli {
     /// File or directory to open
     pub path: Option<PathBuf>,
 
-    /// Legacy alias for the source visualizer
-    #[arg(long, value_parser = ["gol"], hide = true)]
-    pub lab: Option<String>,
-
     /// Agent station backend selection (defaults to all available backends)
     #[arg(long, value_enum)]
     pub agents: Option<AgentsArg>,
@@ -88,11 +84,6 @@ pub(crate) enum Command {
     Followups { id: Option<String> },
     /// Browse built-in NitSkills or read one by name
     Skills { name: Option<String> },
-    /// Visualize source code as a cellular automaton
-    Gol {
-        /// File or directory to open
-        path: Option<PathBuf>,
-    },
     /// Multipane mode: a grid of independent chat panes, one cwd each.
     Multipane(MultipaneArgs),
     /// Check for a newer release and install it (Homebrew if installed
@@ -125,25 +116,4 @@ pub(crate) struct MultipaneArgs {
     /// When omitted, panes start in their normal chat/roster view.
     #[arg(long = "terminal-command", value_name = "COMMAND")]
     pub terminal_commands: Vec<String>,
-}
-
-// Keep the legacy spelling without reserving any more positional paths.
-// Clap otherwise interprets the value in `--lab gol` as a subcommand.
-pub(crate) fn normalize_lab_args(argv: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut args = argv.into_iter().peekable();
-    let mut normalized = Vec::new();
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            normalized.push(arg);
-            normalized.extend(args);
-            break;
-        }
-        if arg == "--lab" && args.peek().is_some_and(|v| v == "gol") {
-            args.next();
-            normalized.push("--lab=gol".into());
-        } else {
-            normalized.push(arg);
-        }
-    }
-    normalized
 }

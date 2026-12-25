@@ -27,8 +27,6 @@ use crate::{
         FuzzyMatcherRunner, IndexEvent,
     },
     layout,
-    petri_dish::PetriDishRuntime,
-    seed_runtime::SeedRuntime,
     syntax::SyntaxRuntime,
     system_stats::SystemStats,
     theme::Theme,
@@ -36,7 +34,7 @@ use crate::{
     widgets::{
         agent_console_view, agent_ops_view, artifacts_history_popup, artifacts_popup, bottom_bar,
         editor_view, file_tree_view, fuzzy_search_popup, gate_monitor_view, help_overlay,
-        protocol_picker, rule_picker, substrate_overlay, top_bar, visualizer_view,
+        substrate_overlay, top_bar,
     },
 };
 use arboard::Clipboard;

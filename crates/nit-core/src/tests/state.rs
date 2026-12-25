@@ -23,8 +23,6 @@ mod indent_tab;
 mod jumplist;
 #[path = "state/quit_and_buffers.rs"]
 mod quit_and_buffers;
-#[path = "state/rule_and_picker.rs"]
-mod rule_and_picker;
 #[path = "state/search_prompt.rs"]
 mod search_prompt;
 #[path = "state/yank_register.rs"]

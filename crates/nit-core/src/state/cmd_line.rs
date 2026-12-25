@@ -1,10 +1,25 @@
 use super::*;
 use crate::{buffer::Buffer, io, prompt::Prompt};
 
-mod helpers;
-
-pub(super) use helpers::{apply_protocol_selection, apply_rule_selection};
-use helpers::{is_help_command_tokens, log_rule_list, log_rule_overview};
+/// True if `tokens` decodes to one of the recognised "help" forms:
+/// `help`, `commands`, `?`, or any combination separated by `-` / `/` / `|`
+/// (and their unicode dash variants).
+fn is_help_command_tokens(tokens: &[&str]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut saw_keyword = false;
+    let mut saw_question = false;
+    for token in tokens {
+        match *token {
+            "help" | "commands" => saw_keyword = true,
+            "?" => saw_question = true,
+            "-" | "/" | "|" | "–" | "—" => {}
+            _ => return false,
+        }
+    }
+    saw_keyword || saw_question
+}
 
 /// `:q` semantics, launch-mode-aware. Returns `true` when the caller
 /// should exit the app, `false` when control stays in the editor
@@ -169,7 +184,6 @@ fn open_file_at_path(state: &mut AppState, raw_path: &str) {
         state.active_editor_buffer_id = buffer_id;
         state.select_station_center(crate::StationCenterTab::Editor);
         state.mode = Mode::Normal;
-        state.visualizer.pending_reseed = true;
         state.status = Some(format!("Opened {}", absolute.display()));
         return;
     }
@@ -194,7 +208,6 @@ fn open_file_at_path(state: &mut AppState, raw_path: &str) {
             }
             state.select_station_center(crate::StationCenterTab::Editor);
             state.mode = Mode::Normal;
-            state.visualizer.pending_reseed = true;
             state.status = Some(format!("Opened {}", absolute.display()));
         }
         Err(err) => {
@@ -261,16 +274,9 @@ pub(super) fn handle_command_line(state: &mut AppState, input: &str) -> bool {
     }
     match tokens.as_slice() {
         ["changes"] => {
-            state.show_change_review = true;
             state.change_review.refresh = true;
-            state.focus = PaneId::Visualizer;
+            state.focus = PaneId::Changes;
             state.status = Some("Git review".into());
-            false
-        }
-        ["gol"] | ["gol", "view"] => {
-            state.show_change_review = false;
-            state.focus = PaneId::Visualizer;
-            state.status = Some("GoL visualizer".into());
             false
         }
         ["substrate"] | ["sub"] | ["sig"] | ["signals"] => {
@@ -368,80 +374,6 @@ pub(super) fn handle_command_line(state: &mut AppState, input: &str) -> bool {
                 state.fuzzy_search.close();
                 state.status = Some("Search closed".into());
             }
-            false
-        }
-        ["run"]
-        | ["gol", "run"]
-        | ["run", "gol"]
-        | ["life", "run"]
-        | ["gol", "start"]
-        | ["run", "life"] => {
-            state.visualizer.pending_run = true;
-            state.visualizer.pending_snapshot = true;
-            state.status = Some("Petri dish queued".into());
-            false
-        }
-        ["gol", "hide"] | ["hide", "gol"] | ["petri", "hide"] | ["hide", "petri"] => {
-            state.visualizer.pending_hide = true;
-            state.status = Some("Petri dish hiding".into());
-            false
-        }
-        ["gol", "show"] | ["show", "gol"] | ["petri", "show"] | ["show", "petri"] => {
-            state.visualizer.pending_show = true;
-            state.status = Some("Petri dish showing".into());
-            false
-        }
-        ["gol", "stop"] | ["life", "stop"] | ["run", "stop"] => {
-            state.visualizer.pending_close = true;
-            state.status = Some("Petri dish closing".into());
-            false
-        }
-        ["gol", "seed"] | ["seed", "view"] => {
-            state.visualizer.seed_view = state.visualizer.seed_view.next();
-            state.status = Some(format!("Seed view: {}", state.visualizer.seed_view.label()));
-            false
-        }
-        ["gol", "encoder"] | ["seed", "encoder"] => {
-            state.visualizer.seed_encoder = state.visualizer.seed_encoder.next();
-            state.visualizer.pending_reseed = true;
-            state.status = Some(format!(
-                "Encoder: {}",
-                state.visualizer.seed_encoder.label()
-            ));
-            false
-        }
-        ["gol", "encoder", name] | ["seed", "encoder", name] => {
-            if let Some(id) = SeedEncoderId::from_str_name(name) {
-                state.visualizer.seed_encoder = id;
-                state.visualizer.pending_reseed = true;
-                state.status = Some(format!("Encoder: {}", id.label()));
-            } else {
-                state.status = Some(format!("Unknown encoder: {name}"));
-            }
-            false
-        }
-        _ if tokens.first() == Some(&"gol") && tokens.get(1) == Some(&"rule") => {
-            if tokens.len() == 2 {
-                log_rule_overview(state);
-            } else {
-                let selector = trimmed
-                    .split_whitespace()
-                    .skip(2)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                match state.rule_catalog.select(&selector) {
-                    Ok(selected) => apply_rule_selection(state, selected, true),
-                    Err(err) => {
-                        state.status = Some(format!(
-                            "Invalid GoL rule '{selector}': {err}. Try B3/S23 or 'conway'."
-                        ));
-                    }
-                }
-            }
-            false
-        }
-        _ if tokens.first() == Some(&"gol") && tokens.get(1) == Some(&"rules") => {
-            log_rule_list(state);
             false
         }
         other => {

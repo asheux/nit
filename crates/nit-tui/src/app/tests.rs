@@ -174,33 +174,3 @@ pub(super) fn verifying_swarm() -> nit_core::MissionRecord {
         updated_at: String::new(),
     }
 }
-
-fn seeded_encoder_scores() -> Vec<nit_core::genome_report::EncoderScore> {
-    vec![nit_core::genome_report::EncoderScore {
-        encoder: nit_core::SeedEncoderId::AstStructure,
-        density: 0.2,
-        components: 4,
-        generations_survived: 321,
-        peak_population: 24,
-        cycle_period: None,
-        growth_class: nit_core::genome_report::GrowthClass::Stable,
-    }]
-}
-
-fn seeded_genome_report(
-    path: std::path::PathBuf,
-    tier: nit_core::GenomeTier,
-) -> nit_core::GenomeReport {
-    nit_core::GenomeReport {
-        source_only: false,
-        file_path: path,
-        encoder_scores: seeded_encoder_scores(),
-        cross_encoder_consistency: 0.42,
-        tier,
-        recommendations: Vec::new(),
-        timestamp_ms: 1,
-        grid_size: 32,
-        parsimony: Default::default(),
-        function_scores: Vec::new(),
-    }
-}

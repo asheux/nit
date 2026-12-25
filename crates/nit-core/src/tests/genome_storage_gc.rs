@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use crate::genome_report::{GenomeReport, GenomeTier, ParsimonyInfo};
+use crate::genome_report::GenomeReport;
 use crate::genome_storage::cache::{load_genome_reports, persist_genome_report};
 use crate::genome_storage::migrations::gc_genome_cache;
 use crate::genome_storage::schema::{report_path, MAX_CACHE_AGE_SECS};
@@ -15,15 +15,9 @@ use crate::test_helpers::temp_dir;
 
 fn forge_report(file_path: &Path) -> GenomeReport {
     GenomeReport {
-        source_only: false,
         file_path: file_path.to_path_buf(),
-        encoder_scores: Vec::new(),
-        cross_encoder_consistency: 0.5,
-        tier: GenomeTier::Spaceship,
         recommendations: Vec::new(),
         timestamp_ms: 1_700_000_000_000,
-        grid_size: 32,
-        parsimony: ParsimonyInfo::default(),
         function_scores: Vec::new(),
     }
 }

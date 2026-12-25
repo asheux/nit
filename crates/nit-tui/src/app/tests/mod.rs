@@ -45,7 +45,7 @@ pub(super) const APP_TEST_SUBMODULES: &[AppTestSubModule] = &[
     },
     AppTestSubModule {
         file: "keymap.rs",
-        focus: "agent_ops / command_prompt / petri / file_tree / fuzzy / ctrl / parse_abort",
+        focus: "agent_ops / command_prompt / file_tree / fuzzy / ctrl / parse_abort",
     },
     AppTestSubModule {
         file: "misc.rs",

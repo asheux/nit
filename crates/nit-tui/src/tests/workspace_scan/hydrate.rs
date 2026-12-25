@@ -20,27 +20,27 @@ fn hydrate_populates_state_from_disk_cache() {
         state.genome_reports.contains_key(&file),
         "cache entry was not loaded into state"
     );
+    assert_eq!(state.genome_reports[&file].function_scores.len(), 1);
     assert_eq!(scan.pending_count(), 0);
 
     cleanup(&root);
 }
 
 #[test]
-fn hydration_ignores_old_non_source_reports_even_with_a_fresh_timestamp() {
+fn fresh_source_report_with_no_functions_is_a_cache_hit() {
     let root = temp_workspace();
-    let text = "fn main() {}\n";
-    let old_path = write_file(&root, "src/legacy.rs", text);
-    // Legacy reports from small files can lack measurements too.
-    let mut legacy = nit_core::genome_report::compute_source_report(text, &old_path);
-    legacy.source_only = false;
-    legacy.timestamp_ms = u64::MAX;
-    nit_core::agent_bus::persist_genome_report(&root, &legacy);
+    let text = "const N: usize = 3;\n";
+    let path = write_file(&root, "src/constants.rs", text);
+    let mut report = nit_core::compute_source_report(text, &path);
+    report.timestamp_ms = u64::MAX;
+    nit_core::agent_bus::persist_genome_report(&root, &report);
     let mut state = make_state(root.clone());
-    state.genome_reports.insert(old_path.clone(), legacy);
     let mut scan = WorkspaceScanRuntime::new();
     scan.hydrate(&mut state);
-    assert!(!state.genome_reports.contains_key(&old_path));
-    assert_eq!(scan.pending_count(), 1);
+    let cached = &state.genome_reports[&path];
+    assert!(cached.recommendations.is_empty());
+    assert!(cached.function_scores.is_empty());
+    assert_eq!(scan.pending_count(), 0);
     cleanup(&root);
 }
 

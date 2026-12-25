@@ -32,7 +32,6 @@ sysinfo = { workspace = true }
 nit-core = { path = "../nit-core" }
 nit-mcp = { path = "../nit-mcp" }
 nit-multiway = { path = "../nit-multiway" }
-nit-gol = { path = "../nit-gol" }
 nit-syntax = { path = "../nit-syntax" }
 nit-utils = { path = "../nit-utils" }
 nit-verify = { path = "../nit-verify" }

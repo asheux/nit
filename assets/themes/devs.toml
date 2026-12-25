@@ -15,6 +15,7 @@ warning = "#ffc363"
 success = "#9edfa8"
 error = "#ff8b84"
 accent = "#00efff"
+accent_2 = "#B388FF"
 
 [hl]
 comment = "#99afbb"
@@ -45,30 +46,3 @@ emphasis = "#f5cd89"
 link = "#7adbe4"
 error = "#ff8b84"
 warning = "#ffc363"
-
-[gol]
-bg = "#071420"
-live_new = "#a8fff7"
-live = "#00f6ff"
-live_old = "#00b3c0"
-trail_1 = "#0a4a57"
-trail_2 = "#083845"
-trail_3 = "#062734"
-bbox = "#1ad6d6"
-hud_dim = "#3aa9b3"
-hud_text = "#a4ecea"
-hud_spark = "#ffd166"
-
-[seed]
-bg = "#071420"
-live = "#00f6ff"
-live_dim = "#00b3c0"
-halo_1 = "#063040"
-halo_2 = "#08455a"
-grid = "#0b2f3d"
-bbox = "#1ad6d6"
-hud_text = "#a4ecea"
-hud_dim = "#3aa9b3"
-accent = "#FFD166"
-accent_2 = "#B388FF"
-tissue_palette = ["#00f6ff", "#00d7ff", "#00b3c0", "#1ad6d6", "#2ab0ff"]

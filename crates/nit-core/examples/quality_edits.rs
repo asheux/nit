@@ -1,4 +1,4 @@
-//! Paired sensitivity study. Run with `cargo run --locked -p nit-core --features genome-study --example genome_study`.
+//! Paired Rust edits. Run with `cargo run --locked -p nit-core --example quality_edits`.
 //!
 //! Each pair changes one checked-in Rust file. A separate rustc invocation
 //! compiles the exact variants and checks expected outputs before scoring.
@@ -7,16 +7,12 @@
 //! estimate production accuracy. A changed measurement says nothing about intent.
 //!
 //! Each 1 indicates a difference from the original. `counts` compares sorted
-//! per-function metrics with locations removed. `seed` compares grid size,
-//! density and components. `survival` compares generations, and `dynamics`
-//! also includes peak population, cycle period and growth class. Any encoder
-//! can trigger these columns. `tier` compares the final tier, and `delta`
+//! per-function metrics with locations removed. `delta`
 //! records whether the syntax comparison produced at least one review item.
 //! The simple `tokens` baseline compares all Rust leaves in order, including
 //! names, operators and literal contents but skipping comments and layout.
 
-use nit_core::genome_report::delta::analyze_delta;
-use nit_core::{compute_genome_report, GenomeReport};
+use nit_core::genome_report::{compute_source_report, delta::analyze_delta};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,24 +45,6 @@ const FIXTURES: &[Fixture] = &[
             ("offset", "width - 3", "width - 2"),
             ("arithmetic", "width - 3", "width + 3"),
             ("method", "saturating_sub", "saturating_add"),
-        ],
-    },
-    Fixture {
-        path: "hilbert.rs",
-        source: include_str!("../../nit-tui/src/seed_render/hilbert.rs"),
-        probe: stringify!(
-            (0..4).map(|i| index_to_xy(1, i)).collect::<Vec<_>>()
-                == [(0, 0), (0, 1), (1, 1), (1, 0)]
-                && index_to_xy(2, 4) == (0, 2)
-        ),
-        rename: ("rotate_quadrant", "turn_quadrant"),
-        // The sole caller masks ry to one bit.
-        equivalent: ("bit-test", "if ry == 0", "if ry != 1"),
-        mutants: &[
-            ("boundary", "while s < n", "while s <= n"),
-            ("divisor", "t / 2", "t / 3"),
-            ("bitwise", "t ^ rx", "t | rx"),
-            ("operand", "ny + s * ry", "ny + s * rx"),
         ],
     },
     Fixture {
@@ -180,7 +158,7 @@ impl Drop for Scratch {
 // Only fixed repository inputs are compiled. Each module contains one exact
 // source variant and its independent I/O check. A panic fails the entire run.
 fn verify(pairs: &[(&Fixture, Vec<Case>)]) {
-    let path = std::env::temp_dir().join(format!("nit-genome-study-{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("nit-quality-edits-{}", std::process::id()));
     fs::create_dir(&path).unwrap();
     let dir = Scratch(path);
     let src = dir.0.join("probes.rs");
@@ -226,24 +204,13 @@ fn verify(pairs: &[(&Fixture, Vec<Case>)]) {
     );
 }
 
-fn report(source: &str, path: &Path) -> GenomeReport {
-    let result = compute_genome_report(source, path);
-    assert_eq!(
-        result.encoder_scores.len(),
-        4,
-        "{}: incomplete measurement",
-        path.display()
-    );
-    assert!(!result.function_scores.is_empty());
-    result
-}
-
-fn counts(r: &GenomeReport) -> Vec<(u32, u8, u32, u32)> {
-    let mut values: Vec<_> = r
+fn counts(source: &str, path: &Path) -> Vec<(u32, u8, u32, u32)> {
+    let mut values: Vec<_> = compute_source_report(source, path)
         .function_scores
-        .iter()
+        .into_iter()
         .map(|f| (f.node_count, f.max_depth, f.cognitive, f.cyclomatic))
         .collect();
+    assert!(!values.is_empty(), "no usable functions in {path:?}");
     values.sort_unstable();
     values
 }
@@ -272,37 +239,7 @@ fn tokens(source: &str) -> Vec<&str> {
     leaves
 }
 
-const NAMES: [&str; 7] = [
-    "counts", "seed", "survival", "dynamics", "tier", "delta", "tokens",
-];
-
-fn changes(
-    a: &GenomeReport,
-    b: &GenomeReport,
-    delta: bool,
-    tokens_changed: bool,
-) -> [bool; NAMES.len()] {
-    let mut seed = a.grid_size != b.grid_size;
-    let mut survival = false;
-    let mut dynamics = false;
-    for (x, y) in a.encoder_scores.iter().zip(&b.encoder_scores) {
-        assert_eq!(x.encoder, y.encoder);
-        seed |= x.density != y.density || x.components != y.components;
-        survival |= x.generations_survived != y.generations_survived;
-        dynamics |= x.peak_population != y.peak_population
-            || x.cycle_period != y.cycle_period
-            || x.growth_class != y.growth_class;
-    }
-    [
-        counts(a) != counts(b),
-        seed,
-        survival,
-        dynamics || survival,
-        a.tier != b.tier,
-        delta,
-        tokens_changed,
-    ]
-}
+const NAMES: [&str; 3] = ["counts", "delta", "tokens"];
 
 fn main() {
     let pairs: Vec<_> = FIXTURES.iter().map(|f| (f, variants(f))).collect();
@@ -311,14 +248,14 @@ fn main() {
     println!("file\tgroup\tedit\t{}", NAMES.join("\t"));
     for (fixture, cases) in pairs {
         let path = Path::new(fixture.path);
-        let base = report(fixture.source, path);
+        let base = counts(fixture.source, path);
         let original = tokens(fixture.source);
         for case in cases {
-            let after = report(&case.source, path);
+            let after = counts(&case.source, path);
             let delta = !analyze_delta(fixture.source, &case.source, path)
                 .unwrap()
                 .is_empty();
-            let changed = changes(&base, &after, delta, original != tokens(&case.source));
+            let changed = [base != after, delta, original != tokens(&case.source)];
             if case.group == Group::Repeat {
                 assert!(!changed.contains(&true), "non-reproducible measurement");
             }

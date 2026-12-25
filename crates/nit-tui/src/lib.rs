@@ -1,5 +1,5 @@
 //! TUI crate: event loop, widgets, agent runners (Claude/Codex), swarm
-//! orchestration, and source code visualization.
+//! orchestration, and source review.
 //!
 //! No `unsafe` is permitted anywhere in this crate — shell-outs to `codex`,
 //! `claude`, and `git` are spawned directly as subprocesses, never via a shell.
@@ -32,12 +32,6 @@ pub mod fuzzy_search_runner;
 pub mod pty;
 pub mod shell_cwd;
 pub mod syntax;
-
-pub mod gol_render;
-pub mod petri_dish;
-pub mod seed_render;
-pub mod seed_runtime;
-pub mod seed_snapshot;
 
 pub mod compile_gate_worker;
 pub mod genome_worker;

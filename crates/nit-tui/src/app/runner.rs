@@ -19,14 +19,11 @@ use crate::codex_runner::{CodexRunner, CodexRunnerConfig, CodexRuntimeMode};
 use crate::file_tree;
 use crate::file_tree_runner::{FileTreeEvent, FileTreeRunner};
 use crate::file_watcher::FileWatcher;
-use crate::petri_dish::PetriDishRuntime;
-use crate::seed_runtime::SeedRuntime;
 use crate::swarm::SwarmRuntime;
 use crate::syntax::SyntaxRuntime;
 use crate::system_stats::SystemStats;
 use crate::theme::Theme;
 use crate::vitals::VitalsState;
-use crate::widgets::{protocol_picker, rule_picker};
 
 use super::*;
 
@@ -41,8 +38,6 @@ pub(crate) const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 pub(super) const JOB_TICK: Duration = Duration::from_millis(120);
 
 pub(super) const CHORD_TIMEOUT: Duration = Duration::from_millis(300);
-
-pub(super) const INSPECTOR_JUMP_TIMEOUT: Duration = Duration::from_millis(1500);
 
 pub(super) const INITIAL_SIZE_SETTLE: Duration = Duration::from_millis(80);
 
@@ -225,11 +220,8 @@ pub(super) fn run_loop(
     // triggers the walk via the EVALUATE button in the gate monitor's
     // FILESCORES sub-view (`Action::WorkspaceScanStart`).
     workspace_scan.load_cache(state);
-    // Dry walk: count code files + stale reports so the EVAL button can
-    // show "stale/total" before the operator clicks. This walk is cheap
-    // (filesystem traversal + mtime lookups, no tree-sitter or GoL) — the
-    // CPU cost we were avoiding lives in the per-file genome eval, not in
-    // the walk itself.
+    // Count code files and stale reports using mtimes so the EVAL button
+    // can show "stale/total" without parsing the workspace on launch.
     let (stale, total) = crate::workspace_scan::WorkspaceScanRuntime::count_workspace(state);
     state.agents.workspace_scan_stale_files = stale;
     state.agents.workspace_scan_total_files = total;
@@ -327,11 +319,7 @@ pub(super) fn run_loop(
     // so the popup title bar follows `cd` instead of staying pinned to the
     // spawn dir.
     let mut popup_cwd_probe = crate::shell_cwd::ShellCwdProbe::new();
-    let (mut seed_runtime, mut gol_petri) = spawn_app_runtimes(state);
     let mut vitals = VitalsState::default();
-    let mut last_gol_generation = state.visualizer.generation;
-    let mut last_gol_running = state.visualizer.running;
-    let mut last_gol_paused = state.visualizer.paused;
     let mut last_status_text = state.status.clone();
     let mut last_agent_event_epoch = state.agents.event_epoch;
     let initial_size = settle_initial_terminal_size(terminal, INITIAL_SIZE_SETTLE)?;
@@ -431,7 +419,6 @@ pub(super) fn run_loop(
                         continue;
                     }
                     let station_tab_switch = state.station_chat_center()
-                        && state.change_review_active()
                         && key.code == crossterm::event::KeyCode::F(6)
                         && key.modifiers.is_empty();
                     if is_job_pause_key(&key) && !station_tab_switch {
@@ -501,14 +488,6 @@ pub(super) fn run_loop(
                         }
                         continue;
                     }
-                    if state.rule_picker.open && rule_picker::handle_key(&key, state) {
-                        needs_redraw = true;
-                        continue;
-                    }
-                    if state.protocol_picker.open && protocol_picker::handle_key(&key, state) {
-                        needs_redraw = true;
-                        continue;
-                    }
                     if state.definition_popup.is_some() {
                         let screen = terminal.size().unwrap_or_default();
                         if handle_definition_popup_key(&key, state, screen) {
@@ -567,21 +546,6 @@ pub(super) fn run_loop(
                     if state.show_substrate_overlay && handle_substrate_overlay_key(&key, state) {
                         needs_redraw = true;
                         continue;
-                    }
-                    let petri_visible = gol_petri.as_ref().is_some_and(|p| p.is_visible());
-                    if petri_visible && state.command_line.is_none() && state.prompt.is_none() {
-                        let screen = terminal.size().unwrap_or_default();
-                        let handled = if let (Some(petri), Some(seed_runtime)) =
-                            (gol_petri.as_mut(), seed_runtime.as_mut())
-                        {
-                            petri.handle_key(&key, state, seed_runtime, screen)
-                        } else {
-                            false
-                        };
-                        if handled {
-                            needs_redraw = true;
-                            continue;
-                        }
                     }
                     // Switch the central surface before the shell or chat consumes F6.
                     if station_tab_switch
@@ -658,8 +622,8 @@ pub(super) fn run_loop(
                             continue;
                         }
                     }
-                    if state.change_review_active() && state.focus == PaneId::Visualizer {
-                        let area = layout::split(terminal.size().unwrap_or_default()).visualizer;
+                    if state.focus == PaneId::Changes {
+                        let area = layout::split(terminal.size().unwrap_or_default()).changes;
                         if change_followup::key(state, &swarm, key, &mut clipboard) {
                             needs_redraw = true;
                             continue;
@@ -923,7 +887,6 @@ pub(super) fn run_loop(
 
         // job tick
         if last_job.elapsed() >= JOB_TICK {
-            state.tick_job(0.03);
             tick_agent_turn_liveness(state);
             // Sync the idle-sleep guard with the current in-flight count.
             // 120ms cadence is plenty fast — the worst case is "turn started
@@ -1102,41 +1065,14 @@ pub(super) fn run_loop(
         needs_redraw |= syntax.poll_results(editor_id, state.editor_buffer().version());
         needs_redraw |= syntax.poll_results(notes_id, state.notes_buffer().version());
 
-        if state.change_review_active() && state.visualizer.pending_run {
-            state.show_change_review = false;
-        }
-        if state.change_review_active() {
-            let generation = state.change_review.preview_generation;
-            review_runtime.tick(&state.workspace_root, &mut state.change_review);
-            if generation != state.change_review.preview_generation
-                && state
-                    .ui_selection
-                    .is_some_and(|s| s.pane == nit_core::UiSelectionPane::ChangesPatch)
-            {
-                reset_ui_selection(state, &mut input_state);
-            }
-        } else if seed_runtime.is_none() {
-            seed_runtime = Some(SeedRuntime::new(state));
-            gol_petri = Some(PetriDishRuntime::new(state));
-        }
-        let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(seed_runtime) = seed_runtime.as_mut() {
-                if !state.change_review_active() || state.visualizer.running {
-                    seed_runtime.tick(state);
-                }
-            }
-            if let Some(petri) = gol_petri.as_mut() {
-                petri.tick(state);
-            }
-        }));
-        if let Err(err) = tick_result {
-            tracing::error!("Runtime panic: {:?}", err);
-            let now = Instant::now();
-            vitals.record_diag_event(now, DiagSeverity::Error);
-            vitals.mark_fatal(now);
-            state.visualizer.paused = true;
-            state.visualizer.paused_by_attractor = false;
-            state.status = Some("Petri dish paused (error)".into());
+        let generation = state.change_review.preview_generation;
+        review_runtime.tick(&state.workspace_root, &mut state.change_review);
+        if generation != state.change_review.preview_generation
+            && state
+                .ui_selection
+                .is_some_and(|s| s.pane == nit_core::UiSelectionPane::ChangesPatch)
+        {
+            reset_ui_selection(state, &mut input_state);
         }
         let now = Instant::now();
         if state.status != last_status_text {
@@ -1147,17 +1083,6 @@ pub(super) fn run_loop(
                 }
             }
             last_status_text = state.status.clone();
-        }
-        if state.visualizer.generation != last_gol_generation {
-            last_gol_generation = state.visualizer.generation;
-            vitals.record_job_event(now);
-        }
-        if state.visualizer.running != last_gol_running
-            || state.visualizer.paused != last_gol_paused
-        {
-            last_gol_running = state.visualizer.running;
-            last_gol_paused = state.visualizer.paused;
-            vitals.record_job_event(now);
         }
         if let Some(message) = state.agents.pending_legacy_notes_alert.take() {
             state.agents.alerts.push(AgentAlert {
@@ -1242,11 +1167,9 @@ pub(super) fn run_loop(
         // iteration wakes at the frame boundary (see input-poll timeout).
         // In review mode an idle editor only needs periodic telemetry and
         // watcher updates. Input and bus events still request the next frame.
-        let idle_review = state.change_review_active()
-            && state.focus != PaneId::Notes
+        let idle_review = state.focus != PaneId::Notes
             && !state.terminal_popup.visible
             && !state.terminal_pane_active
-            && !state.visualizer.running
             && state.agents.active_turns.is_empty()
             && !workspace_scan.is_scanning();
         let animating = gate_monitor_view::verification::animating(state);
@@ -1280,12 +1203,7 @@ pub(super) fn run_loop(
             let now = Instant::now();
             let dt = now.saturating_duration_since(last_vitals_sample);
             last_vitals_sample = now;
-            let vitals_snapshot = vitals.tick(
-                now,
-                dt,
-                is_lab_job_running(state),
-                current_agent_state(state),
-            );
+            let vitals_snapshot = vitals.tick(now, dt, false, current_agent_state(state));
             // Update file watcher when the active editor file changes.
             let current_path = state.editor_buffer().path().cloned();
             if current_path != last_watched_path {
@@ -1378,8 +1296,6 @@ pub(super) fn run_loop(
                 &popup_theme,
                 syntax,
                 &system_stats,
-                &mut seed_runtime,
-                &mut gol_petri,
                 fuzzy_runtime.preview_model.as_ref(),
                 &mut fuzzy_runtime.preview_scroll_delta,
                 terminal_pane.as_ref(),
@@ -1598,16 +1514,6 @@ pub(super) fn settle_initial_terminal_size(
     }
     terminal.resize(size)?;
     Ok(size)
-}
-
-fn spawn_app_runtimes(state: &mut AppState) -> (Option<SeedRuntime>, Option<PetriDishRuntime>) {
-    if state.change_review_active() {
-        return (None, None);
-    }
-    (
-        Some(SeedRuntime::new(state)),
-        Some(PetriDishRuntime::new(state)),
-    )
 }
 
 /// Per-tick multiway lifecycle: start a pending `@multiway` search, surface its

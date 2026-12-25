@@ -310,9 +310,6 @@ pub(super) fn mouse_drag_allowed(state: &AppState, anchor: MouseSelectAnchor) ->
     if state.command_line.is_some() || state.prompt.is_some() {
         return false;
     }
-    if state.rule_picker.open || state.protocol_picker.open {
-        return false;
-    }
     drag_target_for_modal(state, anchor.target).unwrap_or(true)
 }
 

@@ -1,32 +1,15 @@
-//! Tree-sitter language detection and parsing for the seed encoders.
+//! Tree-sitter grammars for source review and guard checks.
 //!
-//! `SeedLanguage` is duplicated here (rather than reused from `nit-syntax`)
-//! to avoid a dependency cycle — `nit-syntax` already depends on
-//! `nit-core`. The variant set tracks `nit_syntax::LanguageId`, minus:
-//!   - `PlainText` (enum-only sentinel),
-//!   - `Dockerfile` (highlight-only build-file grammar),
-//!   - `Wolfram` (highlighting wires a vendored grammar in `nit-syntax`,
-//!     but the seed encoders skip it: that grammar is a generic operator
-//!     parser with no semantic nodes, so it yields little genome signal;
-//!     its status-bar label is still set in `LANGUAGES`).
-//!
-//! `Dotenv` rides on the bash grammar — `.env` files are shell-style
-//! `KEY=value` assignments, and the bash parser produces a usable AST
-//! for them. `is_code: false` in `LANGUAGES` keeps the workspace scan
-//! from genome-scoring config files in practice, but the parser arm is
-//! wired so a `Buffer` opened from `.env` still gets a tree.
-//!
-//! Path → variant resolution delegates to [`crate::languages`], the
-//! single source of truth for label / extension / filename mapping. Only
-//! the `tree_sitter_<lang>::LANGUAGE` references stay here, because those
-//! crate dependencies cannot live inside `nit_core::languages`.
+//! Nit core cannot depend on the syntax highlighter, which imports core.
+//! Both use the same language labels from [`crate::languages`]. Dotenv
+//! assignments use Bash syntax. Dockerfile and Wolfram are highlight-only.
 
 use std::path::Path;
 
 use tree_sitter::{Parser, Tree};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SeedLanguage {
+pub(crate) enum SourceLanguage {
     Rust,
     Python,
     JavaScript,
@@ -60,11 +43,7 @@ pub(crate) enum SeedLanguage {
     Dotenv,
 }
 
-impl SeedLanguage {
-    /// Map a `LANGUAGES` label back to a `SeedLanguage` variant. Returns
-    /// `None` for labels the seed encoders do not parse: `dockerfile`
-    /// (build configuration) and `wolfram` (highlight-only vendored grammar with
-    /// no semantic nodes to encode).
+impl SourceLanguage {
     pub(crate) fn from_label(label: &str) -> Option<Self> {
         Some(match label {
             "rust" => Self::Rust,
@@ -102,9 +81,10 @@ impl SeedLanguage {
         })
     }
 
-    fn detect(file_path: Option<&Path>) -> Option<Self> {
-        let info = crate::languages::detect_by_path(file_path?)?;
-        Self::from_label(info.label)
+    pub(crate) fn detect(path: &Path) -> Result<Self, &'static str> {
+        crate::languages::detect_by_path(path)
+            .and_then(|info| Self::from_label(info.label))
+            .ok_or("unsupported language")
     }
 
     pub(crate) fn ts_language(self) -> tree_sitter::Language {
@@ -148,10 +128,42 @@ impl SeedLanguage {
     }
 }
 
-pub(crate) fn seed_parse(text: &str, file_path: Option<&Path>) -> Option<(Tree, SeedLanguage)> {
-    let lang = SeedLanguage::detect(file_path)?;
+/// The editor can use partial trees while the user is still typing.
+pub(crate) fn parse(text: &str, path: &Path) -> Result<Tree, &'static str> {
+    let lang = SourceLanguage::detect(path)?;
     let mut parser = Parser::new();
-    parser.set_language(&lang.ts_language()).ok()?;
-    let tree = parser.parse(text, None)?;
-    Some((tree, lang))
+    parser
+        .set_language(&lang.ts_language())
+        .map_err(|_| "parser unavailable")?;
+    parser.parse(text, None).ok_or("parser unavailable")
+}
+
+/// Reports and diffs require a complete tree before emitting any counts.
+pub(crate) fn parse_complete(text: &str, path: &Path) -> Result<Tree, &'static str> {
+    let tree = parse(text, path)?;
+    if tree.root_node().has_error() {
+        return Err("syntax error");
+    }
+    Ok(tree)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_analysis_grammar_loads() {
+        let mut parser = Parser::new();
+        for language in crate::languages::LANGUAGES {
+            let label = language.label;
+            if matches!(label, "dockerfile" | "wolfram") {
+                continue;
+            }
+            let grammar = SourceLanguage::from_label(label)
+                .unwrap_or_else(|| panic!("missing grammar for {label}"));
+            parser
+                .set_language(&grammar.ts_language())
+                .unwrap_or_else(|err| panic!("{label}: {err}"));
+        }
+    }
 }

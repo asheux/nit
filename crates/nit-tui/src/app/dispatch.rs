@@ -1179,7 +1179,7 @@ fn append_genome_observations(out: &mut String, mut rows: Vec<(&Path, &nit_core:
     }
     for (path, report) in rows.iter().take(MAX_FILES) {
         out.push_str(&format!("- {path:?}: "));
-        if report.is_source_only() && report.recommendations.is_empty() {
+        if report.recommendations.is_empty() {
             let count = report.function_scores.len();
             out.push_str(&format!(
                 "{count} function{}",

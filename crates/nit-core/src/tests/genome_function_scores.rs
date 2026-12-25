@@ -1,12 +1,8 @@
-//! Per-function structural-metric tests. Exercise the
-//! `function_scores` field on a report — verifies cognitive complexity
-//! grows with nested control flow, that closures are recorded as
-//! independent entries, and that the worst-offender bubbles to position
-//! zero in the sorted slice.
+//! Function metrics, nesting weights and ordering in source reports.
 
 use std::path::Path;
 
-use crate::genome_report::{analyze_function_scores, compute_genome_report_fast};
+use crate::genome_report::{analyze_function_scores, compute_source_report};
 
 #[test]
 fn source_analysis_distinguishes_missing_grammar_parse_error_and_no_functions() {
@@ -32,8 +28,8 @@ fn source_analysis_matches_editor_metrics_for_valid_functions() {
     assert_eq!(scores.len(), 1);
     assert_eq!(scores[0].cyclomatic, 2);
     assert_eq!(scores[0].cognitive, 3);
-    let report = compute_genome_report_fast(code, path);
-    assert!(!report.has_measurements());
+    let report = compute_source_report(code, path);
+    assert_eq!(report.function_scores.len(), 1);
     assert_eq!(scores[0].node_count, report.function_scores[0].node_count);
     assert_eq!(scores[0].cognitive, report.function_scores[0].cognitive);
 }
@@ -45,14 +41,11 @@ fn add(a: i32, b: i32) -> i32 {
     a + b
 }
 "#;
-    let report = compute_genome_report_fast(code, Path::new("flat.rs"));
-    if let Some(score) = report.function_scores.first() {
-        assert!(
-            score.cognitive < 5,
-            "flat fn should score low cognitive, got {}",
-            score.cognitive
-        );
-    }
+    let report = compute_source_report(code, Path::new("flat.rs"));
+    assert_eq!(report.function_scores.len(), 1);
+    let score = &report.function_scores[0];
+    assert_eq!((score.cognitive, score.cyclomatic), (0, 0));
+    assert!(score.node_count > 0);
 }
 
 #[test]
@@ -81,22 +74,14 @@ fn simple(items: &[i32]) -> i32 {
     acc
 }
 "#;
-    let nested_report = compute_genome_report_fast(nested, Path::new("nested.rs"));
-    let flat_report = compute_genome_report_fast(flat, Path::new("flat.rs"));
-    let nested_top = nested_report
-        .function_scores
-        .first()
-        .map(|s| s.cognitive)
-        .unwrap_or(0);
-    let flat_top = flat_report
-        .function_scores
-        .first()
-        .map(|s| s.cognitive)
-        .unwrap_or(0);
-    assert!(
-        nested_top > flat_top,
-        "nested cognitive ({nested_top}) should exceed flat ({flat_top})"
-    );
+    let nested_report = compute_source_report(nested, Path::new("nested.rs"));
+    let flat_report = compute_source_report(flat, Path::new("flat.rs"));
+    assert_eq!(nested_report.function_scores.len(), 1);
+    assert_eq!(flat_report.function_scores.len(), 1);
+    let nested = &nested_report.function_scores[0];
+    let flat = &flat_report.function_scores[0];
+    assert_eq!((nested.cognitive, nested.cyclomatic), (10, 4));
+    assert_eq!((flat.cognitive, flat.cyclomatic), (1, 1));
 }
 
 #[test]
@@ -120,29 +105,23 @@ fn hard(items: &[i32]) -> i32 {
     acc
 }
 "#;
-    let report = compute_genome_report_fast(code, Path::new("sort.rs"));
+    let report = compute_source_report(code, Path::new("sort.rs"));
     let scores = &report.function_scores;
-    if scores.len() >= 2 {
-        assert!(
-            scores[0].cognitive >= scores[1].cognitive,
-            "function_scores must be sorted by cognitive desc"
-        );
-    }
+    assert_eq!(scores.len(), 2);
+    assert!(scores[0].cognitive > scores[1].cognitive);
+    assert!(scores[0].start_line > scores[1].start_line);
 }
 
 #[test]
 fn empty_file_yields_no_function_scores() {
-    let report = compute_genome_report_fast("", Path::new("empty.rs"));
+    let report = compute_source_report("", Path::new("empty.rs"));
     assert!(report.function_scores.is_empty());
+    assert!(report.recommendations.is_empty());
 }
 
 #[test]
 fn python_lambda_keyword_does_not_count_as_a_second_function() {
-    let scores = crate::genome_report::analyze_function_scores(
-        "f = lambda x: x\n",
-        std::path::Path::new("a.py"),
-    )
-    .unwrap();
+    let scores = analyze_function_scores("f = lambda x: x\n", Path::new("a.py")).unwrap();
     assert_eq!(scores.len(), 1);
     assert_eq!(scores[0].kind, "lambda");
 }

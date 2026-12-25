@@ -65,14 +65,13 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
             &[
                 ("Ctrl+Q", " quit (confirm if dirty)"),
                 ("Ctrl+S", " save"),
-                ("Ctrl+T", " focus NITTree or return to center (lab: toggle tree)"),
-                ("F6", " switch Chat / Editor in station, pause / resume in GoL"),
+                ("Ctrl+T", " focus NITTree or return to center"),
+                ("F6", " switch Chat / Editor in station"),
                 ("Ctrl+P", " fuzzy file search"),
                 ("Ctrl+F", " content search"),
                 ("F4 / Ctrl+Shift+T", " open / close terminal popup"),
                 ("F1 / ?", " toggle help"),
                 (":changes", " review working changes or recent commits"),
-                (":gol", " open the GoL visualizer"),
                 (":verification", " open the verification panel"),
                 (":skills", " browse agent playbooks"),
                 (":quality [stats|files|live]", " review source and workspace scans"),
@@ -80,11 +79,9 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
                 ("Ctrl+1/2/3", " focus Editor / Agent Ops / Agent Chat"),
                 (
                     "Ctrl+H/J/K/L",
-                    " focus panes (left/down/up/right; not in Visualizer)",
+                    " focus panes (left/down/up/right)",
                 ),
-                ("Ctrl+B", " toggle debug mode (non-Visualizer focus)"),
-                ("Ctrl+Enter", " run GoL Petri Dish"),
-                ("Ctrl+^ / Ctrl+6", " show hidden Petri Dish"),
+                ("Ctrl+B", " toggle debug mode"),
                 (":", " command prompt (Normal mode)"),
             ],
         ),
@@ -111,7 +108,7 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
         (
             "NITTREE",
             &[
-                ("Esc / q", " return to center (lab: close tree)"),
+                ("Esc / q", " return to center"),
                 ("j/k / Up/Down", " move selection"),
                 ("PageUp/PageDown", " jump by page"),
                 ("Home/End", " jump to top/bottom"),
@@ -134,24 +131,9 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
                 (":e / :edit <path>", " open file at path (workspace-relative)"),
                 (":<N>", " jump to line N (e.g. `:56` jumps to line 56)"),
                 (":help / :commands", " open this help overlay"),
-                (":run", " run GoL Petri Dish"),
-                (":tree / :nittree / :explore", " focus NITTree or return to center (lab: toggle tree)"),
+                (":tree / :nittree / :explore", " focus NITTree or return to center"),
                 (":find / :ff", " open fuzzy file search"),
                 (":grep / :rg / :search", " open content search"),
-                (
-                    ":gol run|hide|show|stop",
-                    " GoL Petri Dish controls (alias: :life ...)",
-                ),
-                (
-                    ":petri hide|show",
-                    " GoL Petri Dish visibility (alias for :gol hide|show)",
-                ),
-                (":gol rule [id|B/S]", " set rule / show current"),
-                (":gol rules", " list GoL rules"),
-                (
-                    ":gol seed | :gol encoder",
-                    " cycle seed view/encoder (aliases: :seed view|encoder)",
-                ),
             ],
         ),
         (
@@ -225,45 +207,6 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
                 ("Ctrl+↑/↓", " scroll chat thread"),
             ],
         ),
-        (
-            "VISUALIZER (FOCUSED)",
-            &[
-                ("Ctrl+E", " cycle encoder"),
-                ("Ctrl+V", " toggle view (GENOME ↔ PLATE)"),
-                ("Ctrl+R", " cycle seed view (genome/plate/map/stats)"),
-                (
-                    "Ctrl+M",
-                    " cycle plate render (solid/half/braille/tissue/heat)",
-                ),
-                ("Ctrl+Y", " toggle seed source"),
-                ("Ctrl+A", " apply seed proposal"),
-                ("Ctrl+G", " toggle seed search"),
-                ("Ctrl+N", " snapshot seed"),
-                ("Ctrl+Shift+V", " cycle seed overlays"),
-                ("Arrows / HJKL", " move genome inspector (Visualizer focus)"),
-                ("Home / End", " inspector jump to edges"),
-                ("0 / $", " inspector jump to edges (fallback)"),
-                ("G + digits + Enter", " jump to genome index"),
-                ("C", " center inspector"),
-                ("I", " toggle inspector"),
-            ],
-        ),
-        (
-            "PETRI DISH (POPUP)",
-            &[
-                ("Esc", " close popup"),
-                ("Space", " pause/resume"),
-                ("Enter", " step one generation"),
-                ("+ / -", " speed up/down"),
-                ("S", " snapshot sim"),
-                ("Ctrl+R", " reseed from current code"),
-                ("T", " toggle wrap mode"),
-                ("O", " cycle auto-stop"),
-                ("G", " toggle rule search"),
-                ("A", " apply best rule"),
-                ("H", " hide popup (sim keeps running)"),
-            ],
-        ),
     ];
 
     let total: usize = sections.iter().map(|(_, rows)| rows.len() + 1).sum();
@@ -324,13 +267,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn help_distinguishes_station_navigation_and_lab_controls() {
+    fn help_describes_station_navigation() {
         let rows: Vec<_> = build_lines(&Theme::default())
             .into_iter()
             .map(|line| line.to_string())
             .collect();
         for (key, words) in [
-            ("F6", &["Chat / Editor", "pause / resume", "GoL"][..]),
+            ("F6", &["Chat / Editor"][..]),
             ("Ctrl+T", &["focus NITTree", "return to center"][..]),
             ("Enter / click", &["open a file", "directory"][..]),
             ("R", &["refresh tree"][..]),

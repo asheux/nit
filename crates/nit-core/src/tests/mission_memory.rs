@@ -75,9 +75,9 @@ fn tokenize_splits_snake_case() {
 
 #[test]
 fn path_tokens_splits_paths() {
-    let toks = path_tokens(&["crates/nit-gol/src/catalog.rs".to_string()]);
+    let toks = path_tokens(&["crates/nit-utils/src/catalog.rs".to_string()]);
     assert!(toks.contains(&"crates".to_string()));
-    assert!(toks.contains(&"nit-gol".to_string()));
+    assert!(toks.contains(&"nit-utils".to_string()));
     assert!(toks.contains(&"src".to_string()));
     assert!(toks.contains(&"catalog".to_string()));
 }
@@ -88,10 +88,10 @@ fn build_index_from_corpus_fixture() {
     write_fixture_mission(
         &root,
         "mis-001",
-        "refactor nit-gol module",
+        "refactor nit-utils module",
         "parallel",
-        &["crates/nit-gol/src/catalog.rs"],
-        &["File-by-file refactor of nit-gol"],
+        &["crates/nit-utils/src/catalog.rs"],
+        &["File-by-file refactor of nit-utils"],
     );
     write_fixture_mission(
         &root,
@@ -106,7 +106,7 @@ fn build_index_from_corpus_fixture() {
 
     assert_eq!(idx.missions.len(), 2);
     let titles: Vec<&str> = idx.missions.iter().map(|m| m.title.as_str()).collect();
-    assert!(titles.contains(&"refactor nit-gol module"));
+    assert!(titles.contains(&"refactor nit-utils module"));
     assert!(titles.contains(&"audit orchestration docs"));
     for m in &idx.missions {
         assert!(!m.tags.is_empty(), "mission {} has no tags", m.mission_id);
@@ -143,7 +143,7 @@ fn retrieve_returns_expected_ordering() {
         "mis-001",
         "refactor catalog module",
         "parallel",
-        &["crates/nit-gol/src/catalog.rs"],
+        &["crates/nit-utils/src/catalog.rs"],
         &["Heavy catalog refactor with dedupe"],
     );
     write_fixture_mission(
@@ -188,7 +188,7 @@ fn retrieve_path_bonus_boosts_file_overlap() {
         "mis-001",
         "generic work",
         "parallel",
-        &["crates/nit-gol/src/catalog.rs"],
+        &["crates/nit-utils/src/catalog.rs"],
         &["refactor"],
     );
     write_fixture_mission(
@@ -201,7 +201,7 @@ fn retrieve_path_bonus_boosts_file_overlap() {
     );
 
     let idx = build_index(&root);
-    let scope_tokens = path_tokens(&["crates/nit-gol/src/catalog.rs".to_string()]);
+    let scope_tokens = path_tokens(&["crates/nit-utils/src/catalog.rs".to_string()]);
     let hits = retrieve_similar(&idx, "refactor", &scope_tokens, &[], 5);
 
     assert!(!hits.is_empty());
@@ -216,7 +216,7 @@ fn retrieve_excludes_listed_missions() {
         "mis-001",
         "refactor catalog module",
         "parallel",
-        &["crates/nit-gol/src/catalog.rs"],
+        &["crates/nit-utils/src/catalog.rs"],
         &["Heavy catalog refactor"],
     );
     write_fixture_mission(
@@ -224,7 +224,7 @@ fn retrieve_excludes_listed_missions() {
         "mis-002",
         "refactor catalog module again",
         "parallel",
-        &["crates/nit-gol/src/catalog.rs"],
+        &["crates/nit-utils/src/catalog.rs"],
         &["Another catalog refactor"],
     );
 
@@ -296,16 +296,16 @@ fn idf_weight_decreases_with_frequency() {
 #[test]
 fn idf_weight_prefers_rare_matches() {
     // Corpus where "refactor" appears in every mission (df=3/3) and
-    // "lifehash" only appears in mis-001 (df=1/3). Plain Jaccard would tie
+    // "cursor" only appears in mis-001 (df=1/3). Plain Jaccard would tie
     // common/rare matches; IDF weighting must rank the rare match higher.
     let root = temp_dir("mm-idf-rare-wins");
     write_fixture_mission(
         &root,
         "mis-001",
-        "refactor lifehash encoder",
+        "refactor cursor motion",
         "parallel",
-        &["crates/nit-core/src/lifehash.rs"],
-        &["restructured lifehash"],
+        &["crates/nit-core/src/cursor.rs"],
+        &["restructured cursor"],
     );
     write_fixture_mission(
         &root,
@@ -325,7 +325,7 @@ fn idf_weight_prefers_rare_matches() {
     );
 
     let idx = build_index(&root);
-    let hits = retrieve_similar(&idx, "lifehash refactor", &[], &[], 5);
+    let hits = retrieve_similar(&idx, "cursor refactor", &[], &[], 5);
 
     assert!(!hits.is_empty());
     assert_eq!(hits[0].mission.mission_id, "mis-001");

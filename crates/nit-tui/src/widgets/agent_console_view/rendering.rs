@@ -263,7 +263,7 @@ pub fn render_pane(
                 label,
                 Style::default()
                     .fg(theme.background)
-                    .bg(theme.seed.accent_2)
+                    .bg(theme.accent_2)
                     .add_modifier(Modifier::BOLD),
             ));
         }

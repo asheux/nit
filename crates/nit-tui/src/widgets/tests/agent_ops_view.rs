@@ -837,7 +837,7 @@ fn roster_backend_palette_stays_on_primary_theme_colors() {
     );
     assert_ne!(
         roster_inventory_backend_accent(BackendInventoryBackend::Local, &theme),
-        theme.seed.accent_2
+        theme.accent_2
     );
 }
 
@@ -848,7 +848,6 @@ fn diagnostics_view_summarizes_state_and_dedupes_runtime_info_noise() {
         Buffer::empty("x", None),
         Buffer::empty("n", None),
     );
-    state.visualizer.running = true;
     state
         .agents
         .diag_events
@@ -874,7 +873,7 @@ fn diagnostics_view_summarizes_state_and_dedupes_runtime_info_noise() {
     let lines = diagnostics_lines(&state, 96);
 
     assert!(lines.iter().any(|line| line.contains(" Summary")));
-    assert!(lines.iter().any(|line| line.contains("gol/running")));
+    assert!(lines.iter().any(|line| line.contains("1 warn")));
     assert!(lines.iter().any(|line| line.contains(" Recent issues")));
     assert!(lines
         .iter()

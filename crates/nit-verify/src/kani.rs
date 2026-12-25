@@ -268,6 +268,16 @@ fn add(total: &mut usize, n: usize) -> Result<()> {
     Ok(())
 }
 
+fn passed_summary(checks: usize, satisfied: usize, covers: usize) -> String {
+    let noun = if checks == 1 { "check" } else { "checks" };
+    let mut text = format!("{checks} Kani {noun} passed");
+    if covers > 0 {
+        let noun = if covers == 1 { "goal" } else { "goals" };
+        text.push_str(&format!(" · {satisfied}/{covers} cover {noun} satisfied"));
+    }
+    text
+}
+
 fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
     let export: Export = serde_json::from_slice(data)?;
     export.validate()?;
@@ -290,11 +300,10 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
             report.checks.push(Check {
                 harness_assertion: false,
                 property: h.name,
-                description: format!(
-                    "{} Kani checks, {}/{} cover goals satisfied",
+                description: passed_summary(
                     h.checks.total,
                     h.covers.satisfied.len(),
-                    h.covers.total
+                    h.covers.total,
                 ),
                 location: format!("{}:{}", h.file, h.line),
                 status: "SUCCESS".into(),
@@ -318,7 +327,12 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
     // Missing coverage vetoes a proof, but does not negate a counterexample.
     if counts.failed > 0 {
         ensure!(code == 1, "inconsistent Kani exit status");
-        report.reason = format!("{} Kani harnesses failed.", counts.failed);
+        let noun = if counts.failed == 1 {
+            "harness"
+        } else {
+            "harnesses"
+        };
+        report.reason = format!("{} Kani {noun} failed", counts.failed);
         return Ok(Verdict::Counterexample);
     }
     ensure!(code == 0, "Kani exited {code}");
@@ -326,9 +340,10 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
         counts.covers_total == counts.covers_satisfied,
         "unsatisfied Kani cover goal"
     );
-    report.reason = format!(
-        "All {} Kani checks passed, {} cover goals satisfied.",
-        counts.checks_total, counts.covers_total
+    report.reason = passed_summary(
+        counts.checks_total,
+        counts.covers_satisfied,
+        counts.covers_total,
     );
     Ok(Verdict::Verified)
 }
@@ -399,6 +414,16 @@ mod tests {
                 reason: String::new(),
             },
         )
+    }
+
+    #[test]
+    fn summary_shows_only_requested_coverage() {
+        assert_eq!(passed_summary(67, 0, 0), "67 Kani checks passed");
+        assert_eq!(
+            passed_summary(1, 1, 1),
+            "1 Kani check passed · 1/1 cover goal satisfied"
+        );
+        assert!(passed_summary(1, 1, 2).contains("1/2 cover goals"));
     }
 
     #[test]

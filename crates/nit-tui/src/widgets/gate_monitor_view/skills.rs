@@ -31,8 +31,6 @@ pub(super) fn pane_focused(state: &AppState) -> bool {
         && state.search_prompt.is_none()
         && !state.show_help
         && !state.fuzzy_search.open
-        && !state.rule_picker.open
-        && !state.protocol_picker.open
         && state.definition_popup.is_none()
         && !state.agents.artifacts_popup_open
         && !state.agents.global_archive_open

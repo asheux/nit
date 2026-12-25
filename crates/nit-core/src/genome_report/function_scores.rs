@@ -3,42 +3,43 @@
 
 use std::path::Path;
 
-use crate::seed::encoders::{
-    ast_features::{classify_role, seed_parse, RoleBand},
-    SeedLanguage,
-};
+use crate::source::{parse, parse_complete};
 
 use super::FunctionScore;
-#[cfg(any(test, feature = "genome-study"))]
-use super::{GenomeRecommendation, RecommendationSeverity};
 
-/// Analyze source without running the grid encoders or simulation. An empty
+/// Analyze one source file. An empty
 /// result means the selected grammar recognized no function-like nodes.
 /// A successful parse does not imply that the source compiles.
 pub fn analyze_function_scores(
     text: &str,
     file_path: &Path,
 ) -> Result<Vec<FunctionScore>, &'static str> {
-    let Some((tree, _)) = seed_parse(text, Some(file_path)) else {
-        let grammar = crate::languages::detect_by_path(file_path)
-            .and_then(|lang| SeedLanguage::from_label(lang.label));
-        return Err(match grammar {
-            None => "unsupported language",
-            Some(_) => "parser unavailable",
-        });
-    };
-    if tree.root_node().has_error() {
-        return Err("syntax error");
-    }
+    let tree = parse_complete(text, file_path)?;
     Ok(scores_from_tree(&tree))
 }
 
 /// Best-effort editor analysis, including partial syntax trees. Use
 /// [`analyze_function_scores`] when callers must distinguish a parse error.
 pub fn compute_function_scores(text: &str, file_path: &Path) -> Vec<FunctionScore> {
-    seed_parse(text, Some(file_path))
-        .map(|(tree, _)| scores_from_tree(&tree))
+    parse(text, file_path)
+        .map(|tree| scores_from_tree(&tree))
         .unwrap_or_default()
+}
+
+// Preserve the source metric across grammars. Names such as
+// `for_declaration` are declarations even if they contain a control keyword.
+fn is_control_flow(kind: &str) -> bool {
+    if kind.contains("declaration") || kind.contains("definition") {
+        return false;
+    }
+    matches!(
+        kind,
+        "return_expression" | "break_expression" | "continue_expression"
+    ) || [
+        "if_", "match_", "switch_", "while_", "for_", "loop_", "try_", "catch_",
+    ]
+    .iter()
+    .any(|token| kind.contains(token))
 }
 
 // Each node contributes its totals once to its direct parent. Nested
@@ -73,7 +74,7 @@ fn scores_from_tree(tree: &tree_sitter::Tree) -> Vec<FunctionScore> {
     let mut cursor = tree.walk();
     'walk: loop {
         let node = cursor.node();
-        let control = node.is_named() && classify_role(node.kind()) == RoleBand::ControlFlow;
+        let control = node.is_named() && is_control_flow(node.kind());
         if control {
             // Control depth saturates at u8::MAX. Starting at the 256th
             // enclosing branch, this node no longer gains nesting weight.
@@ -146,37 +147,6 @@ fn is_function_kind(kind: &str) -> bool {
     )
 }
 
-#[cfg(any(test, feature = "genome-study"))]
-pub(super) fn surface_top_offender_recommendation(
-    function_scores: &[FunctionScore],
-    recommendations: &mut Vec<GenomeRecommendation>,
-) {
-    let Some(worst) = function_scores.first() else {
-        return;
-    };
-    const COGNITIVE_WARN: u32 = 25;
-    if worst.cognitive < COGNITIVE_WARN {
-        return;
-    }
-    recommendations.push(GenomeRecommendation {
-        metric: "cognitive_complexity".into(),
-        severity: RecommendationSeverity::Warning,
-        message: format!(
-            "Function at lines {}-{} has a nesting-weighted score of {} ({} control-flow nodes, max depth {}). Check whether splitting it would clarify the logic.",
-            worst.start_line,
-            worst.end_line,
-            worst.cognitive,
-            worst.cyclomatic,
-            worst.max_depth,
-        ),
-        // Use the `start-end` separator so the recommendations dedupe pass
-        // (in `recommendations.rs::demote_findings_inside_critical_fns`)
-        // can parse the range. A colon would have left this rec to slip
-        // past the dedupe.
-        location: Some(format!("{}-{}", worst.start_line, worst.end_line)),
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,9 +163,8 @@ mod tests {
             if !node.is_named() {
                 continue;
             }
-            let kind_str = node.kind();
-            let role_band = classify_role(kind_str);
-            if role_band == RoleBand::ControlFlow {
+            let control = is_control_flow(node.kind());
+            if control {
                 cyclomatic += 1;
                 cognitive += 1 + cf_depth as u32;
             }
@@ -203,7 +172,7 @@ mod tests {
             if rel_depth > max_depth {
                 max_depth = rel_depth;
             }
-            let next_cf = if role_band == RoleBand::ControlFlow {
+            let next_cf = if control {
                 cf_depth.saturating_add(1)
             } else {
                 cf_depth
@@ -225,7 +194,7 @@ mod tests {
     }
 
     fn assert_equivalent(text: &str, path: &str) {
-        let (tree, _) = seed_parse(text, Some(Path::new(path))).unwrap();
+        let tree = parse_complete(text, Path::new(path)).unwrap();
         assert!(!tree.root_node().has_error());
         let mut expected = Vec::new();
         let mut stack = vec![tree.root_node()];

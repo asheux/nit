@@ -1,6 +1,5 @@
 use super::*;
 use crate::{actions::Action, buffer::JumpEntry, io};
-use nit_gol::Rule;
 
 use super::jumplist::{apply_step as jumplist_apply_step, JumpDirection};
 
@@ -99,7 +98,7 @@ fn cycle_focus(state: &mut AppState, forward: bool) {
             PaneId::FileTree,
             PaneId::JobOutput,
             state.station_center_tab().pane(),
-            PaneId::Visualizer,
+            PaneId::Changes,
             PaneId::GateMonitor,
         ]
     } else {
@@ -360,9 +359,7 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
             } else {
                 buf.mark_clean();
                 state.status = Some("Saved".into());
-                // Request background genome evaluation for the saved file.
-                // The TUI layer picks this up and dispatches to GenomeWorker
-                // so the UI never blocks on GoL simulation.
+                // The TUI dispatches source analysis to a background worker.
                 if let Some(file_path) = state.editor_buffer().path().cloned() {
                     state.genome_save_eval_pending = Some(file_path);
                 }
@@ -671,92 +668,6 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
                 cmd.insert(ch);
             }
         }
-        Action::VisualizerReseed => {
-            state.visualizer.seed = state.visualizer.seed.wrapping_add(1);
-            state.visualizer.pending_reseed = true;
-        }
-        Action::VisualizerApply => {
-            if state.visualizer.seed_search_active {
-                state.visualizer.pending_apply = true;
-            } else {
-                state.visualizer.variant = state.visualizer.variant.wrapping_add(1);
-                state.visualizer.pending_reseed = true;
-            }
-        }
-        Action::VisualizerToggleSearch => {
-            state.visualizer.seed_search_active = !state.visualizer.seed_search_active;
-            state.status = Some(format!(
-                "Seed search {}",
-                on_off(state.visualizer.seed_search_active)
-            ));
-        }
-        Action::VisualizerToggleWrap => {
-            state.visualizer.wrap = !state.visualizer.wrap;
-        }
-        Action::VisualizerToggleSeedSource => {
-            state.visualizer.seed_source = GolSeedSource::Editor;
-            state.status = Some("Seed source: Editor (only)".into());
-        }
-        Action::VisualizerSnapshot => {
-            state.visualizer.pending_snapshot = true;
-        }
-        Action::VisualizerPause => {
-            state.visualizer.paused = !state.visualizer.paused;
-            state.visualizer.paused_by_attractor = false;
-        }
-        Action::VisualizerCycleAutoStop => {
-            state.visualizer.auto_stop_policy = state.visualizer.auto_stop_policy.next();
-            state.status = Some(format!("Auto-stop: {}", state.visualizer.auto_stop_policy));
-        }
-        Action::VisualizerSpeedUp => {
-            state.visualizer.tick_ms = state.visualizer.tick_ms.saturating_sub(10).max(30);
-        }
-        Action::VisualizerSpeedDown => {
-            state.visualizer.tick_ms = (state.visualizer.tick_ms + 10).min(1000);
-        }
-        Action::VisualizerRun => {
-            state.visualizer.pending_run = true;
-            state.visualizer.pending_snapshot = true;
-            state.status = Some("Petri dish queued".into());
-        }
-        Action::VisualizerStop => {
-            state.visualizer.pending_close = true;
-            state.status = Some("Petri dish closing".into());
-        }
-        Action::PetriShow => {
-            state.visualizer.pending_show = true;
-            state.status = Some("Petri dish showing".into());
-        }
-        Action::VisualizerCycleRenderMode => {
-            state.visualizer.seed_plate_mode = state.visualizer.seed_plate_mode.next();
-            state.status = Some(format!(
-                "Plate mode: {}",
-                state.visualizer.seed_plate_mode.label()
-            ));
-        }
-        Action::VisualizerToggleAgeShading => {
-            state.visualizer.age_shading = !state.visualizer.age_shading;
-            state.status = Some(format!(
-                "Age shading: {}",
-                on_off(state.visualizer.age_shading)
-            ));
-        }
-        Action::VisualizerToggleTrails => {
-            state.visualizer.trails = !state.visualizer.trails;
-            state.status = Some(format!("Trails: {}", on_off(state.visualizer.trails)));
-        }
-        Action::VisualizerToggleBBox => {
-            state.visualizer.overlay_bbox = !state.visualizer.overlay_bbox;
-            state.status = Some(format!("BBox: {}", on_off(state.visualizer.overlay_bbox)));
-        }
-        Action::VisualizerToggleHeat => {
-            state.visualizer.overlay_heat = !state.visualizer.overlay_heat;
-            state.status = Some(format!("Heat: {}", on_off(state.visualizer.overlay_heat)));
-        }
-        Action::VisualizerToggleScanlines => {
-            state.visualizer.scanlines = !state.visualizer.scanlines;
-            state.status = Some(format!("Scanlines: {}", on_off(state.visualizer.scanlines)));
-        }
         Action::GateMonitorToggleSubView => {
             let target = match state.gate_monitor_sub_view {
                 GateMonitorSubView::Verification => GateMonitorSubView::Skills,
@@ -789,171 +700,6 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
             };
             state.substrate_overlay_scroll = 0;
         }
-        Action::VisualizerCycleSeedView => {
-            state.visualizer.seed_view = state.visualizer.seed_view.next();
-            state.status = Some(format!("Seed view: {}", state.visualizer.seed_view.label()));
-        }
-        Action::VisualizerToggleSeedView => {
-            state.visualizer.seed_view = state.visualizer.seed_view.toggle_plate();
-            state.status = Some(format!("Seed view: {}", state.visualizer.seed_view.label()));
-        }
-        Action::VisualizerCycleSeedOverlays => {
-            cycle_seed_overlays(&mut state.visualizer);
-            state.status = Some(format!(
-                "Overlays: {}",
-                seed_overlay_label(&state.visualizer)
-            ));
-        }
-        Action::VisualizerInspectLeft => {
-            move_inspector(state, -1, 0);
-        }
-        Action::VisualizerInspectRight => {
-            move_inspector(state, 1, 0);
-        }
-        Action::VisualizerInspectUp => {
-            move_inspector(state, 0, -1);
-        }
-        Action::VisualizerInspectDown => {
-            move_inspector(state, 0, 1);
-        }
-        Action::VisualizerInspectHome => {
-            set_inspector_pos(state, 0, 0);
-        }
-        Action::VisualizerInspectEnd => {
-            let (w, h) = inspector_dims(state);
-            if w > 0 && h > 0 {
-                set_inspector_pos(state, w - 1, h - 1);
-            }
-        }
-        Action::VisualizerInspectCenter => {
-            let (w, h) = inspector_dims(state);
-            if w > 0 && h > 0 {
-                set_inspector_pos(state, w / 2, h / 2);
-            }
-        }
-        Action::VisualizerInspectToggle => {
-            state.visualizer.inspector_enabled = !state.visualizer.inspector_enabled;
-            state.status = Some(format!(
-                "Inspector: {}",
-                on_off(state.visualizer.inspector_enabled)
-            ));
-        }
-        Action::VisualizerInspectJump(idx) => {
-            jump_inspector_to_index(state, idx);
-        }
-        Action::VisualizerCycleEncoder => {
-            state.visualizer.seed_encoder = state.visualizer.seed_encoder.next();
-            state.visualizer.pending_reseed = true;
-            state.status = Some(format!(
-                "Encoder: {}",
-                state.visualizer.seed_encoder.label()
-            ));
-        }
-        Action::VisualizerCycleSymmetry => {
-            state.visualizer.seed_params.symmetry = state.visualizer.seed_params.symmetry.next();
-            state.visualizer.pending_reseed = true;
-            state.status = Some(format!(
-                "Symmetry: {}",
-                state.visualizer.seed_params.symmetry.label()
-            ));
-        }
-        Action::SetGolRuleById(id) => {
-            if let Some(named) = state.rule_catalog.find_by_id(&id) {
-                apply_rule_selection(state, SelectedRule::from_named(named), true);
-            } else {
-                state.status = Some(format!("Unknown GoL rule id: {id}"));
-            }
-        }
-        Action::SetGolRuleByString(text) => match Rule::parse(&text) {
-            Ok(rule) => {
-                let mut selected = SelectedRule::from_rule(rule);
-                if let Some(named) = state.rule_catalog.find_by_rule(rule) {
-                    selected.id = Some(named.id.clone());
-                    selected.name = Some(named.name.clone());
-                }
-                apply_rule_selection(state, selected, true);
-            }
-            Err(err) => {
-                state.status = Some(format!("Invalid GoL rule '{text}': {err}"));
-            }
-        },
-        Action::OpenRulePicker => {
-            if matches!(state.visualizer.rule_mode, RuleMode::Protocol(_)) {
-                state.status = Some("Rule picker disabled in protocol mode".into());
-            } else {
-                state.rule_picker.open = true;
-                state.rule_picker.query.clear();
-                state.rule_picker.selected = state
-                    .rule_catalog
-                    .index_of_selected(&state.gol_rule_selected)
-                    .unwrap_or(0);
-            }
-        }
-        Action::OpenProtocolPicker => {
-            state.protocol_picker.open = true;
-            state.protocol_picker.selected = 0;
-            state.protocol_picker.custom_input.clear();
-            state.protocol_picker.custom_error = None;
-            state.protocol_picker.custom_preview = None;
-        }
-        Action::CloseModal => {
-            state.rule_picker.open = false;
-            state.rule_picker.query.clear();
-            state.rule_picker.selected = 0;
-            state.protocol_picker.open = false;
-            state.protocol_picker.custom_error = None;
-            state.protocol_picker.custom_preview = None;
-        }
-        Action::ApplySelectedRuleFromPicker => {
-            let matches = state.rule_catalog.filter_indices(&state.rule_picker.query);
-            if matches.is_empty() {
-                state.status = Some("No rules match filter".into());
-                state.rule_picker.open = false;
-            } else {
-                let idx = state
-                    .rule_picker
-                    .selected
-                    .min(matches.len().saturating_sub(1));
-                if let Some(named) = state.rule_catalog.get(matches[idx]) {
-                    apply_rule_selection(state, SelectedRule::from_named(named), true);
-                }
-                state.rule_picker.open = false;
-            }
-        }
-        Action::ApplySelectedProtocolFromPicker => {
-            let presets = crate::rule_protocol::builtin_protocols(&state.rule_catalog);
-            let idx = state
-                .protocol_picker
-                .selected
-                .min(presets.len().saturating_add(1).saturating_sub(1));
-            if idx < presets.len() {
-                let preset = &presets[idx];
-                apply_protocol_selection(state, preset.mode.clone(), Some(preset.name.clone()));
-                state.status = Some(format!("Protocol set to {}", preset.name));
-                state.protocol_picker.open = false;
-                state.protocol_picker.custom_error = None;
-            } else {
-                match crate::rule_protocol::parse_protocol_spec(
-                    &state.protocol_picker.custom_input,
-                    &state.rule_catalog,
-                ) {
-                    Ok(mut protocol) => {
-                        protocol.reset();
-                        apply_protocol_selection(
-                            state,
-                            RuleMode::Protocol(protocol),
-                            Some("Custom".into()),
-                        );
-                        state.status = Some("Protocol set to Custom".into());
-                        state.protocol_picker.open = false;
-                        state.protocol_picker.custom_error = None;
-                    }
-                    Err(err) => {
-                        state.protocol_picker.custom_error = Some(err);
-                    }
-                }
-            }
-        }
         Action::ToggleSyntax => {
             state.settings.highlight.enabled = !state.settings.highlight.enabled;
         }
@@ -964,8 +710,6 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
         Action::ToggleFileTree => state.toggle_file_tree(),
         Action::OpenSearchPopup(mode) => {
             state.show_help = false;
-            state.rule_picker.open = false;
-            state.protocol_picker.open = false;
             state.fuzzy_search.open(mode, state.workspace_root.clone());
             if !state.station_chat_center() {
                 state.focus = PaneId::Editor;
@@ -990,7 +734,6 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
                 }
                 state.active_editor_buffer_id = buffer_id;
                 state.select_station_center(StationCenterTab::Editor);
-                state.visualizer.pending_reseed = true;
                 state.status = Some(format!("Opened {}", path.display()));
             } else {
                 match io::load_to_string(&path) {
@@ -1019,7 +762,6 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
                         }
                         state.select_station_center(StationCenterTab::Editor);
                         state.mode = Mode::Normal;
-                        state.visualizer.pending_reseed = true;
                         state.status = Some(format!("Opened {}", path.display()));
                     }
                     Err(err) => {

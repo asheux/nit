@@ -283,9 +283,6 @@ pub(super) fn handle_file_tree_key(
     if state.file_tree.prompt.is_some() {
         return handle_file_tree_prompt_key(key, state);
     }
-    if is_petri_show_key(key, state) {
-        return false;
-    }
     if state.station_chat_center()
         && (matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
             || map_focus_hotkey(key).is_some()

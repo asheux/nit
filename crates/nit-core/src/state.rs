@@ -1,17 +1,13 @@
 use crate::{
     actions::Action,
     buffer::{Buffer, JumpEntry, JumpList},
-    config::{GolSeedSource, Settings},
-    gol_rules::{RuleCatalog, SelectedRule},
+    config::Settings,
     mode::Mode,
     pane::{PaneId, StationCenterTab},
     prompt::Prompt,
-    rule_protocol::{RuleMode, RuleRef},
     search::{FuzzySearchState, SearchMode},
-    seed::{SeedEncoderId, SeedParams, SeedPreviewMode, SeedStats, SeedViewMode},
     viewport::Viewport,
 };
-use nit_gol::{AttractorEvent, AutoStopPolicy, Rule};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -25,9 +21,7 @@ pub mod file_tree;
 pub mod jumplist;
 pub mod multipane;
 mod multiway_view;
-mod pickers;
 mod text_input;
-mod visualizer;
 pub use action_apply::apply_action;
 pub use agent_types::{
     AgentAlert, AgentAlertSeverity, AgentChannel, AgentConsoleRow, AgentConsoleRowKind,
@@ -45,19 +39,11 @@ pub use multiway_view::{
     MultiwayHeader, MultiwayNodeStatus, MultiwayNodeView, MultiwaySearchMood, MultiwaySource,
     MultiwayView, PendingMultiway,
 };
-pub use pickers::{ProtocolPickerState, RulePickerState};
 pub use text_input::{smart_case_insensitive, CommandLine, EditorSearch, SearchPrompt};
 mod change_review;
 pub use change_review::{ChangeReview, ChangedFile, ReviewCommit};
 
-pub use visualizer::{GolRenderMode, VisualizerMode, VisualizerRuleEntry, VisualizerState};
-
-use cmd_line::{apply_protocol_selection, apply_rule_selection, handle_command_line};
-use visualizer::{
-    cycle_seed_overlays, inspector_dims, jump_inspector_to_index, move_inspector,
-    seed_overlay_label, set_inspector_pos,
-};
-
+use cmd_line::handle_command_line;
 use defaults::{
     artifacts_popup_last_max_scroll_default, chat_input_scroll_default,
     claude_max_parallel_turns_default, codex_max_parallel_turns_default,
@@ -153,7 +139,6 @@ impl LogBuffer {
 #[derive(Copy, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct JobState {
     pub paused: bool,
-    pub progress: f32,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -200,7 +185,7 @@ pub struct Intervention {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AppState {
-    /// Active station tab, or `None` for the standalone GoL layout.
+    /// Active center tab when using the station layout.
     #[serde(skip)]
     pub center_tab: Option<StationCenterTab>,
     pub workspace_root: PathBuf,
@@ -228,9 +213,6 @@ pub struct AppState {
     pub focus: PaneId,
     pub logs: LogBuffer,
     pub job: JobState,
-    pub visualizer: VisualizerState,
-    #[serde(skip)]
-    pub show_change_review: bool,
     #[serde(skip)]
     pub change_review: ChangeReview,
     pub metrics: Metrics,
@@ -244,7 +226,6 @@ pub struct AppState {
     pub verification: crate::VerificationPanel,
     pub settings: Settings,
     pub debug: bool,
-    pub gol_rule_selected: SelectedRule,
     pub file_tree: FileTreeState,
     pub fuzzy_search: FuzzySearchState,
     /// Vim-style in-editor search (set by `*` / `#`, navigated by `n` / `N`).
@@ -280,19 +261,11 @@ pub struct AppState {
     pub syntax_status: String,
     #[serde(skip)]
     pub syntax_debug: Option<SyntaxDebugInfo>,
-    #[serde(skip)]
-    pub rule_catalog: RuleCatalog,
-    #[serde(skip)]
-    pub rule_picker: RulePickerState,
-    #[serde(skip)]
-    pub protocol_picker: ProtocolPickerState,
-    #[serde(skip)]
-    pub rule_persistence: crate::rule_config::RulePersistence,
     /// In-memory hot tier of the genome report cache, hydrated at launch from
     /// the file-per-report disk tier under `.nit/genome/v1/<shard>/`. Read by
     /// the agent ops UI, dispatch landscape builder, and source review.
     #[serde(skip)]
-    pub genome_reports: crate::genome_report_cache::GenomeReportMap,
+    pub genome_reports: crate::GenomeReportMap,
     /// Last source analysis summary for the current session.
     #[serde(skip)]
     pub last_genome_diff: Option<String>,
@@ -571,89 +544,6 @@ pub struct ActionOutcome {
     pub state_changed: bool,
 }
 
-/// Construct the visualizer subtree of a fresh `AppState`. Conway-on-B3/S23
-/// is the canonical default rule, and the seed-overlay defaults
-/// (`halo` + `inset` ON, others OFF) match the first preset that
-/// `cycle_seed_overlays` cycles through — so a freshly opened lab and a
-/// post-cycle lab match.
-fn default_visualizer_state(settings: &Settings) -> VisualizerState {
-    VisualizerState {
-        seed: 1,
-        variant: 0,
-        mode: VisualizerMode::SimOnly,
-        seed_encoder: SeedEncoderId::TokenSpectrum,
-        seed_view: SeedViewMode::Genome,
-        seed_plate_mode: SeedPreviewMode::Solid,
-        seed_params: SeedParams::default(),
-        seed_stats: SeedStats::default(),
-        seed_hash: 0,
-        input_hash: 0,
-        seed_search_active: false,
-        seed_search_rps: 0,
-        render_mode: GolRenderMode::HalfBlock,
-        running: false,
-        age_shading: true,
-        trails: true,
-        overlay_bbox: false,
-        overlay_heat: false,
-        scanlines: false,
-        paused: false,
-        paused_by_attractor: false,
-        wrap: settings.gol.wrap,
-        rule: "B3/S23".to_string(),
-        rule_mode: RuleMode::Fixed(RuleRef {
-            id: None,
-            rule: Rule::conway(),
-            name: None,
-        }),
-        protocol_name: None,
-        generation: 0,
-        alive: 0,
-        period: None,
-        auto_stop_policy: AutoStopPolicy::Fixed,
-        last_attractor: None,
-        tick_ms: settings.gol.tick_ms,
-        seed_source: settings.gol.seed_source,
-        search_rps: 0,
-        leaderboard: Vec::new(),
-        last_score: None,
-        seed_show_grid: false,
-        seed_show_bbox: false,
-        seed_show_halo: true,
-        seed_show_components: false,
-        seed_show_inset: true,
-        seed_scanline: false,
-        seed_zoom: 1,
-        inspector_enabled: true,
-        inspect_ascii_x: 0,
-        inspect_ascii_y: 0,
-        inspect_lifehash_x: 0,
-        inspect_lifehash_y: 0,
-        inspect_hilbert_x: 0,
-        inspect_hilbert_y: 0,
-        inspect_ascii_hash: 0,
-        inspect_lifehash_hash: 0,
-        inspect_hilbert_hash: 0,
-        seed_snapshots_written: 0,
-        seed_snapshots_dropped: 0,
-        seed_snapshot_queue_depth: 0,
-        seed_last_snapshot_path: None,
-        snapshots_written: 0,
-        snapshots_dropped: 0,
-        snapshot_queue_depth: 0,
-        last_snapshot_path: None,
-        petri_hidden: false,
-        pending_reseed: false,
-        pending_apply: false,
-        pending_snapshot: false,
-        pending_run: false,
-        pending_close: false,
-        pending_hide: false,
-        pending_show: false,
-        pending_rule_change: false,
-    }
-}
-
 impl AppState {
     pub fn station_chat_center(&self) -> bool {
         self.center_tab.is_some() && self.multipane.is_none()
@@ -732,14 +622,7 @@ impl AppState {
         self.focus = pane;
     }
 
-    pub fn change_review_active(&self) -> bool {
-        self.show_change_review
-    }
-
     pub fn new(workspace_root: PathBuf, editor: Buffer, notes: Buffer) -> Self {
-        let settings = Settings::default();
-        let rule_catalog = RuleCatalog::default();
-        let gol_rule_selected = SelectedRule::default();
         let file_tree = FileTreeState {
             root: workspace_root.clone(),
             ..FileTreeState::default()
@@ -748,7 +631,6 @@ impl AppState {
             root: workspace_root.clone(),
             ..FuzzySearchState::default()
         };
-        let visualizer = default_visualizer_state(&settings);
         Self {
             center_tab: None,
             launched_with_file_path: false,
@@ -762,12 +644,7 @@ impl AppState {
             mode: Mode::Normal,
             focus: PaneId::Editor,
             logs: LogBuffer::new(DEFAULT_LOG_CAPACITY),
-            job: JobState {
-                paused: false,
-                progress: 0.0,
-            },
-            visualizer,
-            show_change_review: false,
+            job: JobState { paused: false },
             change_review: ChangeReview::default(),
             metrics: Metrics {
                 last_render_ms: 0,
@@ -779,9 +656,8 @@ impl AppState {
             status: None,
             verification_status: None,
             verification: crate::VerificationPanel::default(),
-            settings,
+            settings: Settings::default(),
             debug: false,
-            gol_rule_selected,
             file_tree,
             fuzzy_search,
             editor_search: EditorSearch::default(),
@@ -796,10 +672,6 @@ impl AppState {
             logs_scroll: 0,
             syntax_status: String::new(),
             syntax_debug: None,
-            rule_catalog,
-            rule_picker: RulePickerState::default(),
-            protocol_picker: ProtocolPickerState::default(),
-            rule_persistence: crate::rule_config::RulePersistence::default(),
             genome_reports: HashMap::new(),
             last_genome_diff: None,
             genome_computing: false,
@@ -830,36 +702,6 @@ impl AppState {
             multipane: None,
             terminal_popup: TerminalPopupState::default(),
         }
-    }
-
-    pub fn init_rules(
-        &mut self,
-        rule_catalog: RuleCatalog,
-        selected: SelectedRule,
-        persistence: crate::rule_config::RulePersistence,
-    ) {
-        self.rule_catalog = rule_catalog;
-        self.rule_persistence = persistence;
-        let _ = self.set_gol_rule(selected, false);
-        self.visualizer.pending_rule_change = false;
-    }
-
-    pub fn set_gol_rule(&mut self, selected: SelectedRule, persist: bool) -> Result<bool, String> {
-        let changed = self.gol_rule_selected.rule != selected.rule;
-        self.gol_rule_selected = selected;
-        self.visualizer.rule = self.gol_rule_selected.rule.to_string();
-        self.visualizer.rule_mode =
-            RuleMode::Fixed(RuleRef::from_selected(&self.gol_rule_selected));
-        self.visualizer.protocol_name = None;
-        if changed {
-            self.visualizer.pending_rule_change = true;
-        }
-        if persist {
-            let canonical = self.gol_rule_selected.rule.to_string();
-            crate::persist_rule_selection(&self.rule_persistence, &canonical)
-                .map_err(|err| err.to_string())?;
-        }
-        Ok(changed)
     }
 
     pub fn buffer_mut(&mut self, id: usize) -> Option<&mut Buffer> {
@@ -986,16 +828,6 @@ impl AppState {
             // When paused, keep the currently visible log window stable by increasing the
             // "scroll from bottom" offset as new lines arrive.
             self.logs_scroll = self.logs_scroll.saturating_add(1);
-        }
-    }
-
-    pub fn tick_job(&mut self, delta: f32) {
-        if self.job.paused {
-            return;
-        }
-        self.job.progress += delta;
-        if self.job.progress >= 1.0 {
-            self.job.progress = 0.0;
         }
     }
 }

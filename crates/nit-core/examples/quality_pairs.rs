@@ -3,8 +3,8 @@
 //! For https://github.com/jkoppel/QuixBugs at 4257f44b0ff1181dedaedee6a447e133219fcebf,
 //! set Q to the checkout and run once for each language:
 //!
-//!     cargo run --locked -p nit-core --features genome-study --example genome_pairs -- "$Q/python_programs" "$Q/correct_python_programs"
-//!     cargo run --locked -p nit-core --features genome-study --example genome_pairs -- "$Q/java_programs" "$Q/correct_java_programs"
+//!     cargo run --locked -p nit-core --example quality_pairs -- "$Q/python_programs" "$Q/correct_python_programs"
+//!     cargo run --locked -p nit-core --example quality_pairs -- "$Q/java_programs" "$Q/correct_java_programs"
 //!
 //! The corrected directory defines the sample. Use the original files verbatim.
 //! Module documentation, packages and imports can differ alongside the fixes,
@@ -14,13 +14,11 @@
 //! These are exploratory results. Several edits were inspected while
 //! developing the detector, and both languages cover the same algorithms.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nit_core::compute_genome_report;
 use nit_core::genome_report::{analyze_function_scores, delta::analyze_delta};
 use serde::Serialize;
 
@@ -31,11 +29,6 @@ struct Coverage {
     structure_compared: usize,
     structure_changed: usize,
     structure_unavailable: BTreeMap<String, &'static str>,
-    both_simulated: usize,
-    tier_higher: usize,
-    tier_lower: usize,
-    tier_same: usize,
-    measured_tiers_by_file: BTreeMap<String, [String; 2]>,
     delta_analyzed: usize,
     delta_flagged: usize,
     delta_flagged_with_unchanged_structure: usize,
@@ -80,19 +73,6 @@ impl Coverage {
             }
         };
 
-        let old = compute_genome_report(before, path);
-        let new = compute_genome_report(after, path);
-        if old.has_measurements() && new.has_measurements() {
-            self.both_simulated += 1;
-            self.measured_tiers_by_file
-                .insert(name.into(), [old.tier.to_string(), new.tier.to_string()]);
-            match new.tier.cmp(&old.tier) {
-                Ordering::Greater => self.tier_higher += 1,
-                Ordering::Less => self.tier_lower += 1,
-                Ordering::Equal => self.tier_same += 1,
-            }
-        }
-
         match analyze_delta(before, after, path) {
             Ok(changes) => {
                 self.delta_analyzed += 1;
@@ -130,7 +110,7 @@ impl Coverage {
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let [buggy, corrected] = args.as_slice() else {
-        return Err("usage: genome_pairs <buggy-dir> <corrected-dir>".into());
+        return Err("usage: quality_pairs <buggy-dir> <corrected-dir>".into());
     };
 
     let mut coverage = Coverage::default();

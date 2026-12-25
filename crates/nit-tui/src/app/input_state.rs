@@ -16,7 +16,7 @@ pub(super) enum FocusDir {
 pub(super) fn focus_by_direction(state: &AppState, dir: FocusDir) -> PaneId {
     use FocusDir::*;
     // The sidebar and the active center tab exchange physical slots in
-    // the station. The explicit labs retain their original pane geometry.
+    // the station.
     let station = state.station_chat_center();
     let upper_left = if station {
         PaneId::FileTree
@@ -30,11 +30,11 @@ pub(super) fn focus_by_direction(state: &AppState, dir: FocusDir) -> PaneId {
     };
     match (state.focus, dir) {
         (pane, Right) if pane == upper_left || pane == PaneId::JobOutput => center,
-        (PaneId::Visualizer | PaneId::GateMonitor, Left) => center,
+        (PaneId::Changes | PaneId::GateMonitor, Left) => center,
         (PaneId::JobOutput, Up) => upper_left,
         (pane, Down) if pane == upper_left => PaneId::JobOutput,
-        (PaneId::GateMonitor, Up) => PaneId::Visualizer,
-        (PaneId::Visualizer, Down) => PaneId::GateMonitor,
+        (PaneId::GateMonitor, Up) => PaneId::Changes,
+        (PaneId::Changes, Down) => PaneId::GateMonitor,
         (pane, dir) if pane == center => {
             let buffer = state.editor_buffer();
             let cursor_row = buffer
@@ -46,7 +46,7 @@ pub(super) fn focus_by_direction(state: &AppState, dir: FocusDir) -> PaneId {
             match dir {
                 Left if !top_half => PaneId::JobOutput,
                 Left | Up => upper_left,
-                Right if top_half => PaneId::Visualizer,
+                Right if top_half => PaneId::Changes,
                 Right => PaneId::GateMonitor,
                 Down => PaneId::JobOutput,
             }
@@ -79,7 +79,6 @@ pub(super) struct InputState {
     pub(super) normal_last_time: Instant,
     pub(super) pending_insert: Option<(char, Instant)>,
     pub(super) deferred_key: Option<KeyEvent>,
-    pub(super) visualizer_jump: Option<InspectorJump>,
     pub(super) last_selection: Option<SelectionSignature>,
     pub(super) mouse_select_anchor: Option<MouseSelectAnchor>,
     pub(super) last_ui_selection: Option<UiSelectionSignature>,
@@ -94,7 +93,6 @@ impl InputState {
             normal_last_time: Instant::now(),
             pending_insert: None,
             deferred_key: None,
-            visualizer_jump: None,
             last_selection: None,
             mouse_select_anchor: None,
             last_ui_selection: None,
@@ -146,53 +144,6 @@ impl InputState {
     pub(super) fn take_deferred(&mut self) -> Option<KeyEvent> {
         self.deferred_key.take()
     }
-
-    pub(super) fn start_visualizer_jump(&mut self) {
-        self.visualizer_jump = Some(InspectorJump {
-            value: 0,
-            digits: 0,
-            started: Instant::now(),
-        });
-    }
-
-    /// Append a base-10 digit to the in-flight visualizer jump (e.g. typing
-    /// `1234<enter>` jumps to generation 1234). Caps digit count at 18 to
-    /// stay inside `u64`. Idle resets the timeout.
-    pub(super) fn push_visualizer_digit(&mut self, digit: u8) {
-        let Some(jump) = self.visualizer_jump.as_mut() else {
-            return;
-        };
-        if jump.digits >= 18 {
-            return;
-        }
-        jump.value = jump.value.saturating_mul(10).saturating_add(digit as u64);
-        jump.digits += 1;
-        jump.started = Instant::now();
-    }
-
-    pub(super) fn pop_visualizer_digit(&mut self) {
-        let Some(jump) = self.visualizer_jump.as_mut() else {
-            return;
-        };
-        if jump.digits == 0 {
-            return;
-        }
-        jump.value /= 10;
-        jump.digits -= 1;
-        jump.started = Instant::now();
-    }
-
-    /// Drops the visualizer jump if no key has touched it for
-    /// `INSPECTOR_JUMP_TIMEOUT`. Called once per frame from the input pump
-    /// so half-typed jumps don't linger indefinitely.
-    pub(super) fn expire_visualizer_jump(&mut self) {
-        let Some(jump) = self.visualizer_jump.as_ref() else {
-            return;
-        };
-        if Instant::now().duration_since(jump.started) >= INSPECTOR_JUMP_TIMEOUT {
-            self.visualizer_jump = None;
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -224,12 +175,6 @@ pub(super) struct UiSelectionSignature {
     pub(super) start_col: usize,
     pub(super) end_line: usize,
     pub(super) end_col: usize,
-}
-
-pub(super) struct InspectorJump {
-    pub(super) value: u64,
-    pub(super) digits: u8,
-    pub(super) started: Instant,
 }
 
 pub(super) fn is_normal_mode(state: &AppState) -> bool {

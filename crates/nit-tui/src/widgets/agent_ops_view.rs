@@ -6118,8 +6118,6 @@ fn diagnostics_lines(state: &AppState, width: usize) -> Vec<String> {
         .cloned()
         .collect::<Vec<_>>();
     out.push(" Summary".into());
-    push_wrapped_kv_line(&mut out, "app", "gol", usable);
-    push_wrapped_kv_line(&mut out, "job", diagnostics_job_status(state), usable);
     if let Some(path) = diagnostics_log_file_path(state) {
         push_wrapped_kv_line(&mut out, "log", path.as_str(), usable);
     }
@@ -6172,16 +6170,6 @@ fn diagnostics_lines(state: &AppState, width: usize) -> Vec<String> {
         }
     }
     out
-}
-
-fn diagnostics_job_status(state: &AppState) -> &'static str {
-    if !state.visualizer.running {
-        "gol/idle"
-    } else if state.visualizer.paused {
-        "gol/paused"
-    } else {
-        "gol/running"
-    }
 }
 
 fn format_diagnostic_event(event: &nit_core::AgentDiagnosticEvent) -> String {

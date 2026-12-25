@@ -13,7 +13,6 @@ Start with the task in front of you. The labels in bold match what you will see 
 | Check who is working on a file or what an agent assumed | [Shared workspace information](SUBSTRATE.md) · [Try the coordination tools](SUBSTRATE_TESTING.md) |
 | Compare candidate changes in separate Git worktrees | [Multiway runs](MULTIWAY.md) |
 | Review changes and reproduce the quality experiments | [Source review](QUALITY.md) · [Development plan](ROADMAP.md) |
-| Explore a code visualization | [Code as a seed](SEEDS.md) · [Simulation rules](RULES.md) |
 | Understand process permissions, network use and saved transcripts | [Security and local data](SECURITY.md) |
 | Tune terminal performance or understand the token measurements | [Measurements](PERF.md) · [Configuration](ENVIRONMENT.md) |
 | Check a new installation or validate a source change | [Hands-on checks](SMOKE_TEST.md) · [Contributor checks](REPO_HEALTH.md) |

@@ -427,34 +427,26 @@ fn explicit_prompt_mission_overrides_roster_default_mission() {
 }
 
 #[test]
-fn legacy_cached_report_exposes_no_simulation_in_propose_dispatch() {
-    // Setup: workspace with one scope file, `state.genome_reports` has its
-    // report (as would be the case after `WorkspaceScanRuntime::hydrate`
-    // loaded it from `.nit/genome/`). The propose-role augment must pull
-    // that report into the dispatch prompt.
+fn propose_dispatch_distinguishes_unavailable_analysis_from_zero_functions() {
     let mut state = state_for_test_in_workspace("propose-landscape");
-    let rel = "src/lib.rs".to_string();
-    let abs = state.workspace_root.join(&rel);
-    fs::create_dir_all(abs.parent().unwrap()).unwrap();
-    fs::write(&abs, "fn main() {}\n").unwrap();
-    state.genome_reports.insert(
-        abs.clone(),
-        seeded_genome_report(abs.clone(), nit_core::GenomeTier::Oscillator),
-    );
-
-    // Drive the core landscape builder — this is what both swarm and shadow
-    // paths ultimately call.
-    let section = super::super::dispatch::build_propose_genome_landscape(
-        &state,
-        std::slice::from_ref(&rel),
-        Some("propose"),
-    )
-    .expect("landscape section should be produced when reports exist");
+    let scope = ["broken.rs".to_owned(), "constants.rs".to_owned()];
+    for (rel, source) in scope.iter().zip(["fn parse({", "const N: usize = 3;"]) {
+        let path = state.workspace_root.join(rel);
+        let report = nit_core::compute_source_report(source, &path);
+        state.genome_reports.insert(path, report);
+    }
+    let section =
+        super::super::dispatch::build_propose_genome_landscape(&state, &scope, Some("propose"))
+            .expect("landscape section should be produced when reports exist");
     assert!(section.contains("GENOME LANDSCAPE"));
-    assert!(section.contains("src/lib.rs"));
-    assert!(!section.contains("tier") && !section.contains("consistency"));
-    assert!(!section.contains("0.42"));
-    assert!(section.contains("source analysis unavailable"));
+    assert!(
+        section.contains("\"broken.rs\": source analysis unavailable"),
+        "{section}"
+    );
+    assert!(
+        section.contains("\"constants.rs\": 0 functions"),
+        "{section}"
+    );
 }
 
 #[test]
@@ -480,13 +472,7 @@ fn landscape_prioritizes_three_function_ranges_across_scope_without_scoring_pres
     let third = section.find("\"b.rs\" lines 2-2").unwrap();
     assert!(first < second && second < third);
     assert_eq!(section.matches("3 functions").count(), 2);
-    for misleading in [
-        "tier IV",
-        "1.00",
-        "THRESHOLDS BREACHED",
-        "MANDATORY",
-        "worst-scoring",
-    ] {
+    for misleading in ["THRESHOLDS BREACHED", "MANDATORY", "worst-scoring"] {
         assert!(!section.contains(misleading), "{section}");
     }
     state.settings.genome.genome_context_enabled = false;
@@ -546,9 +532,7 @@ fn shadow_proposer_prompt_receives_genome_landscape() {
         "prompt was: {}",
         dispatch.prompt
     );
-    assert!(dispatch.prompt.contains("main.rs"));
-    assert!(dispatch.prompt.contains("1 function"));
-    assert!(!dispatch.prompt.contains("tier"));
+    assert!(dispatch.prompt.contains("\"main.rs\": 1 function"));
 }
 
 #[test]
@@ -770,7 +754,7 @@ fn lab_template_augments_all_landscape_roles() {
             "lab-template {role} dispatch missing landscape"
         );
         assert!(
-            dispatch.prompt.contains("src/lib.rs") && !dispatch.prompt.contains("tier"),
+            dispatch.prompt.contains("src/lib.rs") && dispatch.prompt.contains("1 function"),
             "lab-template {role} dispatch must include source context only"
         );
     }
@@ -808,7 +792,7 @@ fn swarm_review_role_receives_genome_landscape() {
         "review framing should require actionable evidence"
     );
     assert!(section.contains("src/lib.rs"));
-    assert!(!section.contains("tier") && !section.contains("consistency"));
+    assert!(section.contains("1 function"));
 
     // And the runtime-wide augment helper must now include review in its
     // eligible-role set. Build a SwarmRuntime with a run that has
@@ -841,5 +825,4 @@ fn swarm_review_role_receives_genome_landscape() {
         .prompt
         .contains("Trace relevant paths in the current source"));
     assert!(dispatch.prompt.contains("1 function"));
-    assert!(!dispatch.prompt.contains("tier"));
 }

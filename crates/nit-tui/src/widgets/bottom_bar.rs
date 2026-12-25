@@ -22,7 +22,7 @@ pub fn render(
     let pane_title = match state.focus {
         PaneId::FileTree => "NITTREE",
         PaneId::Editor if !state.station_chat_center() && state.file_tree.open => "NITTREE",
-        PaneId::Visualizer if state.change_review_active() => "CHANGES",
+        PaneId::Changes => "CHANGES",
         PaneId::GateMonitor => match state.gate_monitor_sub_view {
             GateMonitorSubView::Verification => "VERIFICATION",
             GateMonitorSubView::Skills => "NITSKILLS",

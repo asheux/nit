@@ -6,10 +6,6 @@ edition = "2021"
 license = "MIT"
 rust-version.workspace = true
 
-[features]
-# Reproduce historical measurements in the research examples only.
-genome-study = []
-
 [dependencies]
 ropey = { workspace = true }
 unicode-segmentation = { workspace = true }
@@ -20,18 +16,12 @@ serde = { workspace = true, features = ["derive"] }
 # `mission_memory` — format decision is recorded in
 # docs/SWARM.md "Serialization format" (do not swap to a binary format).
 serde_json = { workspace = true }
-# `blake3` powers `nit_utils::hashing::stable_hash_bytes`, used by the
-# genome report cache for shard selection and the collision-suffix on
-# encoded report filenames (see `genome_storage::schema`).
-blake3 = { workspace = true }
 # `nit-utils` provides `fs::write_atomic` (tmp+fsync+rename) — required by
 # the genome report cache to avoid the half-write hole that a crash
 # mid-persist would otherwise leave behind.
 nit-utils = { path = "../nit-utils" }
-nit-gol = { path = "../nit-gol" }
-toml = { workspace = true }
 
-# Tree-sitter parsers (used by the seed encoders + genome report AST analysis).
+# Tree-sitter parsers (used by source analysis and guard checks).
 # Versions pinned for reproducibility; CI uses --locked. Workspace shares
 # the same tree-sitter 0.25 ABI as nit-syntax. Editor-only grammars such
 # as Dockerfile and Wolfram do not participate in genome analysis.
@@ -66,22 +56,8 @@ tree-sitter-make = "1.1"
 tree-sitter-lean4 = "0.3"
 tree-sitter-swift = "0.7"
 # AWK has no crates.io grammar; it is vendored at `vendor/tree-sitter-awk`
-# (see nit-syntax's Cargo.toml). The seed encoders score it like any other
-# language.
+# (see nit-syntax's Cargo.toml).
 tree-sitter-awk = { path = "../../vendor/tree-sitter-awk" }
 
-[[example]]
-name = "genome_study"
-required-features = ["genome-study"]
-
-[[example]]
-name = "quality_bench"
-required-features = ["genome-study"]
-
-[[example]]
-name = "genome_pairs"
-required-features = ["genome-study"]
-
-[[example]]
-name = "genome_corpus"
-required-features = ["genome-study"]
+[dev-dependencies]
+toml = { workspace = true }

@@ -1,5 +1,5 @@
 //! A local review queue. Rank changed functions by observed syntax, without
-//! running a build, simulation or model, or assigning a correctness verdict.
+//! running a build or model, or assigning a correctness verdict.
 use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
 use nit_core::genome_report::analyze_function_scores;

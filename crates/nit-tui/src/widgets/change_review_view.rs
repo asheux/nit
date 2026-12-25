@@ -126,7 +126,7 @@ fn branch_label(review: &ChangeReview) -> Cow<'_, str> {
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let review = &state.change_review;
-    let focused = state.focus == PaneId::Visualizer;
+    let focused = state.focus == PaneId::Changes;
     frame.render_widget(
         Block::default()
             .borders(Borders::ALL)

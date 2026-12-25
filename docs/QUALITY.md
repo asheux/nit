@@ -24,13 +24,13 @@ The CLI considers up to 64 files, preferring likely code over deletions and know
 
 ## Why Nit retired simulation scores
 
-In the comparison below, the simulation tier gave little useful information about whether an edit affected behavior. Nit removed simulated ranking, retries, reviewer turns and thresholds from coding workflows. Old cache entries are ignored. Replace any explicit `genome` verification gate with a [real check](SWARM.md#verification-gates). The optional [visualizer](SEEDS.md) remains independent.
+The old simulation tier changed for just one of 16 Rust edits that broke a checked output. Nit removed the scoring code and ignores cache entries containing those scores. Replace any explicit `genome` verification gate with a [real check](SWARM.md#verification-gates).
 
-A release build on one Apple Silicon Mac analyzed three Rust files containing 34 function-like nodes. Median time over seven alternating warm in-memory batches was **4.09 ms for source analysis and 116.72 ms including the old simulation**. The benchmark asserts equal function ranges and counts. It excludes disk, Git, process startup and UI costs. This is a local measurement of the editor analysis path.
+The following results are historical. At revision `2e46add`, a release build on one Apple Silicon Mac analyzed three Rust files containing 34 function-like nodes. Median time over seven alternating warm in-memory batches was **4.09 ms for source analysis and 116.72 ms including the old simulation**. The benchmark checked that both paths produced equal function ranges and counts. It excluded disk, Git, process startup and UI costs.
 
 ### Paired Rust edits
 
-The study compiles four Nit files and variants, then checks selected outputs with independent assertions. A failure witnesses a behavior change. Passing establishes agreement only for those inputs. The table counts pairs in which a signal changed or a substitution was flagged.
+The study compiled four Nit files and their variants, then checked selected outputs with independent assertions. A failure witnesses a behavior change. Passing establishes agreement only for those inputs. The table counts pairs in which a signal changed or a substitution was flagged.
 
 | Edit group | Pairs | Token sequence | Structural counts | Simulation lifetime | Simulation tier | Substitution |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -43,7 +43,7 @@ The substitution detector initially flagged 10 of 16 failing edits. We added bit
 
 ### External repair pairs
 
-The [QuixBugs benchmark](https://github.com/jkoppel/QuixBugs/tree/4257f44b0ff1181dedaedee6a447e133219fcebf) supplies faulty and corrected versions of the same 40 algorithms in each language. The study compares the sources without running them.
+The [QuixBugs benchmark](https://github.com/jkoppel/QuixBugs/tree/4257f44b0ff1181dedaedee6a447e133219fcebf) supplies faulty and corrected versions of the same 40 algorithms in each language. The study compared the sources without running them.
 
 | Language | Structural counts changed | Additional pairs with substitutions | Pairs with two measured tiers | Higher / lower / tied after repair |
 | --- | ---: | ---: | ---: | ---: |
@@ -52,19 +52,24 @@ The [QuixBugs benchmark](https://github.com/jkoppel/QuixBugs/tree/4257f44b0ff118
 
 No substitution fired on the 40 added-comment controls per language. Comparing whitespace-separated words flagged every repair and every added comment. Many files were too small for the old simulation. Some pairs also change package declarations, imports or documentation. These measurements describe **edit coverage**. We inspected cases during development, so neither dataset estimates accuracy on future defects. The languages share algorithms.
 
-### Reproduce
+## Run the source analysis examples
 
-The recorded measurement used revision `2e46add`. Later changes to the inputs can change the function counts and timings. From the repository root, use the pinned Rust toolchain with `rustc` available. The optional feature builds the historical comparator for research. The editor never invokes it.
+In a trusted Nit checkout, run these commands from the repository root with the pinned Rust toolchain. `quality_bench` times seven warm batches of source analysis. `quality_edits` invokes `rustc` and runs probes on three of the four original Rust modules. The fourth module was removed with the visualizer, leaving 27 pairs across text truncation, line indexing and model discovery. It reports changes to structural counts, substitution hints and token sequences. The examples omit the retired simulation columns. Results can change as the source files evolve.
 
 ```sh
-cargo build -p nit-core --features genome-study --release --locked --examples
+cargo build -p nit-core --release --locked --examples
 target/release/examples/quality_bench crates/nit/src/verify.rs crates/nit-verify/src/cbmc.rs crates/nit-verify/src/kani.rs
-target/release/examples/genome_study
+target/release/examples/quality_edits
+```
+
+For the paired Python and Java comparison, `quality_pairs` reads the two directories and prints JSON. It never runs the downloaded programs.
+
+```sh
 Q=$(mktemp -d)
 git clone https://github.com/jkoppel/QuixBugs.git "$Q"
 git -C "$Q" checkout --detach 4257f44b0ff1181dedaedee6a447e133219fcebf
-target/release/examples/genome_pairs "$Q/python_programs" "$Q/correct_python_programs"
-target/release/examples/genome_pairs "$Q/java_programs" "$Q/correct_java_programs"
+target/release/examples/quality_pairs "$Q/python_programs" "$Q/correct_python_programs"
+target/release/examples/quality_pairs "$Q/java_programs" "$Q/correct_java_programs"
 ```
 
 ## Research context

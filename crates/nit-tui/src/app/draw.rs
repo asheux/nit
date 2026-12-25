@@ -17,8 +17,6 @@ use ratatui::{
 use crate::{
     fuzzy_preview_runner::PreviewModel,
     layout,
-    petri_dish::PetriDishRuntime,
-    seed_runtime::SeedRuntime,
     swarm::SwarmRuntime,
     syntax::SyntaxRuntime,
     system_stats::SystemStats,
@@ -27,8 +25,7 @@ use crate::{
     widgets::{
         agent_console_view, agent_ops_view, artifacts_history_popup, artifacts_popup, bottom_bar,
         definition_popup, editor_view, file_tree_view, fuzzy_search_popup, gate_monitor_view,
-        help_overlay, multiway_popup, rule_picker, substrate_overlay, terminal_view, top_bar,
-        visualizer_view,
+        help_overlay, multiway_popup, substrate_overlay, terminal_view, top_bar,
     },
 };
 
@@ -45,8 +42,6 @@ pub(super) fn draw(
     popup_theme: &Theme,
     syntax: &mut SyntaxRuntime,
     system_stats: &SystemStats,
-    seed_runtime: &mut Option<SeedRuntime>,
-    gol_petri: &mut Option<PetriDishRuntime>,
     fuzzy_preview: Option<&PreviewModel>,
     fuzzy_preview_scroll_delta: &mut i32,
     terminal_pane: Option<&crate::pty::PtySession>,
@@ -93,7 +88,6 @@ pub(super) fn draw(
                 f,
                 layout.center_tabs,
                 state.station_center_tab(),
-                state.change_review_active(),
                 panel_theme,
             );
         }
@@ -267,22 +261,7 @@ pub(super) fn draw(
             agent_ops_view::render(f, layout.job, state, swarm, panel_theme);
             None
         };
-        if state.change_review_active() {
-            crate::widgets::change_review_view::render(f, layout.visualizer, state, panel_theme);
-        } else {
-            let viz_inner_width = layout.visualizer.width.saturating_sub(2) as usize;
-            let viz_inner_height = layout.visualizer.height.saturating_sub(2) as usize;
-            let viz_grid_rows = viz_inner_height.saturating_sub(1);
-            let (grid_w, grid_h) = crate::seed_render::grid_size_for_mode(
-                viz_inner_width,
-                viz_grid_rows,
-                state.visualizer.seed_plate_mode,
-            );
-            if let Some(seed_runtime) = seed_runtime.as_mut() {
-                seed_runtime.ensure_size(grid_w, grid_h, state);
-                visualizer_view::render(f, layout.visualizer, state, theme, seed_runtime);
-            }
-        }
+        crate::widgets::change_review_view::render(f, layout.changes, state, panel_theme);
         let syntax_status = syntax.status_label_for(editor_id, state.editor_buffer().version());
         let syntax_debug = {
             let latest = syntax.latest_snapshot_for(editor_id);
@@ -298,13 +277,6 @@ pub(super) fn draw(
         gate_monitor_view::render(f, layout.gate, state, workspace_scan, panel_theme);
         bottom_bar::render(f, layout.bottom, state, panel_theme, system_stats);
 
-        if let (Some(petri), Some(seed_runtime)) = (gol_petri.as_mut(), seed_runtime.as_mut()) {
-            petri.handle_pending_requests(state, seed_runtime, screen);
-            petri.render(f, screen, state, theme);
-        }
-        if state.rule_picker.open {
-            rule_picker::render(f, screen, state, popup_theme);
-        }
         if state.agents.global_archive_open {
             let area = dynamic_popup_rect(screen, artifacts_history_popup::preferred_size(screen));
             artifacts_history_popup::render(f, area, state, popup_theme);
@@ -422,7 +394,6 @@ pub(super) fn draw(
         // Cursor: only set it when we actually want a visible caret. If we don't set a cursor,
         // ratatui will hide it; calling `set_cursor(0, 0)` makes it look like the cursor is
         // jumping to the top-left corner.
-        let petri_visible = gol_petri.as_ref().is_some_and(|p| p.is_visible());
         let cursor = if state.terminal_popup.visible {
             terminal_popup_cursor
         } else if let Some((x, y)) = command_cursor {
@@ -438,11 +409,7 @@ pub(super) fn draw(
             None
         } else if state.agents.artifacts_popup_open {
             artifacts_popup_cursor
-        } else if petri_visible
-            || state.rule_picker.open
-            || state.agents.global_archive_open
-            || state.tree_focused()
-        {
+        } else if state.agents.global_archive_open || state.tree_focused() {
             None
         } else if state.focus == PaneId::Editor {
             editor_cursor.map(|pos| (pos.x, pos.y))

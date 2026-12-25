@@ -8,7 +8,6 @@
 
 pub mod editor;
 pub mod genome;
-pub mod gol;
 pub mod highlight;
 pub mod power;
 pub mod settings;
@@ -16,10 +15,6 @@ pub mod swarm;
 
 pub use editor::EditorConfig;
 pub use genome::AgentGenomeConfig;
-pub use gol::{
-    GolConfig, GolRuleConfig, GolRulesConfig, GolSearchConfig, GolSearchIntensity, GolSeedSource,
-    GolSnapshotsConfig, GolUserRule, SnapshotPrunePolicy,
-};
 pub use highlight::{HighlightConfig, HighlightEngine};
 pub use power::PowerConfig;
 pub use settings::Settings;

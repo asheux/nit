@@ -51,8 +51,7 @@ const USER_PROMPT_BG_BACKGROUND_PCT: u8 = 80;
 /// disagree on the label widths.
 pub(crate) const CHAT_TAB_AGENT_LABEL: &str = " AGENT CHAT ";
 pub(crate) const CHAT_TAB_TERMINAL_LABEL: &str = " TERMINAL ";
-/// Single-space gap between the two pill buttons (matches the
-/// visualizer pane's title-button spacing).
+/// Single-space gap between the two pill buttons.
 const CHAT_TAB_SEP_WIDTH: u16 = 1;
 
 /// Which tab a click on the chat-pane title row maps to.
@@ -68,8 +67,6 @@ pub enum ChatPaneTab {
 /// non-tab columns. `col_in_rect` is the column relative to the
 /// chat pane rect's left edge (i.e. `mouse.column - layout.notes.x`).
 ///
-/// Mirrors `visualizer_view::title_button_hit`'s "subtract 1 for the
-/// border corner, then walk fixed-width labels left-to-right" pattern.
 /// `col_in_rect == 0` is the border corner — never a tab hit.
 pub fn chat_tab_at_column(col_in_rect: u16) -> Option<ChatPaneTab> {
     if col_in_rect == 0 {
@@ -96,7 +93,7 @@ pub fn chat_tab_at_column(col_in_rect: u16) -> Option<ChatPaneTab> {
 /// math used by `chat_tab_at_column` always matches what the operator
 /// sees on screen.
 ///
-/// Buttons are styled to match the visualizer pane: the active tab is
+/// The active tab is
 /// a solid pill (`bg = title_color`, `fg = background`, BOLD), the
 /// inactive tab keeps the same outline but uses muted text
 /// so it reads as a clickable button while staying secondary. `focused`
@@ -435,8 +432,7 @@ pub fn render(
     } else {
         Style::default().fg(theme.border)
     };
-    // Two-tab title bar — mirrors the visualizer pane's ROSTER /
-    // MISSIONS / DAG / … tab styling. AGENT CHAT is the active tab on
+    // AGENT CHAT is the active tab on
     // this surface because the chat console is only rendered when the
     // inline terminal pane is inactive (`draw.rs` swaps to a TERMINAL-
     // active title when `terminal_pane_active`). Both labels are
@@ -855,7 +851,7 @@ pub fn render(
                 label,
                 Style::default()
                     .fg(theme.background)
-                    .bg(theme.seed.accent_2)
+                    .bg(theme.accent_2)
                     .add_modifier(Modifier::BOLD),
             ));
         }
@@ -1757,9 +1753,10 @@ pub(super) fn thread_lines<'a>(
             }
             ThreadRowKind::ArtifactLink => artifact_link_line(&row.text, theme),
             ThreadRowKind::Breather => breather_line(&row.text, theme),
-            ThreadRowKind::StatusHeader => status_header_line(&row.text, theme),
+            ThreadRowKind::StatusHeader | ThreadRowKind::StatusSubRow => {
+                muted_status_line(&row.text, theme)
+            }
             ThreadRowKind::StatusRow => status_row_line(&row.text, theme),
-            ThreadRowKind::StatusSubRow => status_sub_row_line(&row.text, theme),
         })
         .collect()
 }
@@ -2241,19 +2238,10 @@ fn user_prompt_bg(theme: &Theme) -> Color {
     )
 }
 
-fn status_header_line(text: &str, theme: &Theme) -> Line<'static> {
-    let trimmed = text.trim();
-    let is_rule = !trimmed.is_empty() && trimmed.chars().all(|ch| ch == '─');
-    let bg = theme.list_background();
-    if is_rule {
-        return Line::from(Span::styled(
-            text.to_string(),
-            theme.status_idle_style().bg(bg),
-        ));
-    }
+fn muted_status_line(text: &str, theme: &Theme) -> Line<'static> {
     Line::from(Span::styled(
         text.to_string(),
-        theme.status_idle_style().bg(bg),
+        theme.status_idle_style().bg(theme.list_background()),
     ))
 }
 
@@ -2266,110 +2254,6 @@ fn status_row_line(text: &str, theme: &Theme) -> Line<'static> {
     Line::from(Span::styled(
         text.to_string(),
         Style::default().fg(theme.foreground).bg(bg),
-    ))
-}
-
-fn status_sub_row_line(text: &str, theme: &Theme) -> Line<'static> {
-    let trimmed = text.trim_start();
-    let bg = theme.list_background();
-    let is_swarm_meta =
-        trimmed.starts_with("Swarm") || trimmed.starts_with("Verify") || trimmed.starts_with("• ");
-    if is_swarm_meta {
-        return Line::from(Span::styled(
-            text.to_string(),
-            theme.status_idle_style().bg(bg),
-        ));
-    }
-    // Genome retry header: "↳ genome retry 1/10"
-    if let Some(genome_rest) = trimmed.strip_prefix("\u{21b3} ") {
-        if genome_rest.starts_with("genome retry") {
-            let leading = text.len() - text.trim_start().len();
-            let indent: String = text.chars().take(leading).collect();
-            return Line::from(vec![
-                Span::styled(
-                    format!("{indent}\u{21b3} "),
-                    Style::default().fg(theme.warning).bg(bg),
-                ),
-                Span::styled(
-                    genome_rest.to_string(),
-                    Style::default()
-                        .fg(theme.warning)
-                        .bg(bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]);
-        }
-    }
-    // Genome retry file row: "  ↓ mod.rs III Failing c=0.33"
-    if trimmed.starts_with("\u{2193} ")
-        || trimmed.starts_with("\u{2191} ")
-        || trimmed.starts_with("\u{2014} ")
-        || trimmed.starts_with("+ ")
-    {
-        let leading = text.len() - text.trim_start().len();
-        let indent: String = text.chars().take(leading).collect();
-        let arrow = &trimmed[..trimmed.char_indices().nth(1).map(|(i, _)| i).unwrap_or(1)];
-        let rest = trimmed[arrow.len()..].trim_start();
-        let arrow_color = match arrow {
-            "\u{2191}" => theme.success, // ↑ improved
-            "\u{2193}" => theme.error,   // ↓ degraded
-            "+" => theme.title_focused,  // + new
-            _ => theme.border,           // — unchanged
-        };
-        // Color the quality label if present.
-        let quality_color = if rest.contains("Failing") {
-            theme.error
-        } else if rest.contains("Minimum") {
-            theme.warning
-        } else if rest.contains("Standard") {
-            theme.foreground
-        } else if rest.contains("Excellent") {
-            theme.title_focused
-        } else if rest.contains("Exceptional") {
-            theme.success
-        } else {
-            theme.foreground
-        };
-        return Line::from(vec![
-            Span::styled(
-                format!("{indent}{arrow} "),
-                Style::default().fg(arrow_color).bg(bg),
-            ),
-            Span::styled(rest.to_string(), Style::default().fg(quality_color).bg(bg)),
-        ]);
-    }
-    // Genome shadow stage: "↳ file.rs Quality delta (tier N, c=X.XX)"
-    // Color-code the file name based on quality delta.
-    if let Some(genome_rest) = trimmed.strip_prefix("↳ ") {
-        if genome_rest.contains("(tier ") {
-            let leading = text.len() - text.trim_start().len();
-            let indent: String = text.chars().take(leading).collect();
-            if let Some(space_idx) = genome_rest.find(' ') {
-                let file_name = &genome_rest[..space_idx];
-                let rest = &genome_rest[space_idx..];
-                let file_color = if rest.contains("improved") {
-                    theme.accent
-                } else if rest.contains("degraded") {
-                    theme.error
-                } else if rest.contains("new") {
-                    theme.title
-                } else {
-                    theme.foreground
-                };
-                return Line::from(vec![
-                    Span::styled(format!("{indent}↳ "), theme.status_idle_style().bg(bg)),
-                    Span::styled(
-                        file_name.to_string(),
-                        Style::default().fg(file_color).bg(bg),
-                    ),
-                    Span::styled(rest.to_string(), theme.status_idle_style().bg(bg)),
-                ]);
-            }
-        }
-    }
-    Line::from(Span::styled(
-        text.to_string(),
-        theme.status_idle_style().bg(bg),
     ))
 }
 
@@ -2650,8 +2534,7 @@ fn message_matches_context(
 
 /// Defense-in-depth pane scope: drop messages whose author / sender
 /// resolves to a different pane. Keeps the renderer correct even if a
-/// dispatch-side caller forgets to pane-scope (e.g. an `@all` fallback,
-/// a stray genome-retry diagnostic, or a future feature). When
+/// dispatch-side caller forgets to pane-scope (e.g. an `@all` fallback). When
 /// `pane_idx` is `None` (single-pane), every message passes.
 fn message_matches_pane(msg: &AgentMessage, pane_idx: Option<usize>) -> bool {
     let Some(pane) = pane_idx else {
@@ -2751,18 +2634,6 @@ pub(super) fn format_message_rows(
         && matches!(msg.channel, nit_core::AgentChannel::Broadcast)
     {
         return Vec::new();
-    }
-
-    // Genome retry messages render as a compact multi-line table.
-    if msg.kind.as_deref() == Some("genome-retry") {
-        return msg
-            .text
-            .lines()
-            .map(|line| ThreadRow {
-                text: pad_line_right(line, width),
-                kind: ThreadRowKind::StatusSubRow,
-            })
-            .collect();
     }
 
     // Multipane system messages (e.g. "selected agent → ...") carry an

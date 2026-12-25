@@ -13,7 +13,7 @@ fn fixture() -> (AppState, std::path::PathBuf) {
         "fn simple() {}\nfn one() { if true {} }\nfn two() { if true { if true {} } }\nfn three() { if true { if true { if true {} } } }",
         &path,
     );
-    assert!(!report.has_measurements());
+    assert_eq!(report.function_scores.len(), 4);
     state.genome_reports.insert(path.clone(), report);
     (state, path)
 }
@@ -28,13 +28,12 @@ fn render_text(state: &AppState) -> String {
 }
 
 #[test]
-fn function_signals_survive_skipped_simulations_and_show_top_three_in_order() {
+fn function_signals_show_three_highest_nesting_weighted_counts() {
     let (mut state, _) = fixture();
     state.gate_monitor_sub_view = GateMonitorSubView::Stats;
     let stats = render_text(&state);
-    assert!(!stats.contains("Simulation"));
-    assert!(!stats.contains("tier"));
-    assert!(!stats.contains("Consistency"));
+    assert!(stats.starts_with("Function review signals"));
+    assert!(stats.contains("Flow nodes"));
     assert!(stats.contains("Nesting-weighted"));
     let rows: Vec<_> = stats
         .lines()
@@ -50,7 +49,7 @@ fn function_signals_survive_skipped_simulations_and_show_top_three_in_order() {
 }
 
 #[test]
-fn source_reports_show_function_ranges_in_place_of_simulation_presets() {
+fn files_and_stats_show_the_same_function_range_and_weighted_count() {
     let (mut state, path) = fixture();
     let report = nit_core::genome_report::compute_source_report(
         "fn first() {}\nfn second() { if true {} }",
@@ -59,12 +58,12 @@ fn source_reports_show_function_ranges_in_place_of_simulation_presets() {
     state.genome_reports.insert(path, report);
     state.gate_monitor_sub_view = GateMonitorSubView::FileScores;
     let files = render_text(&state);
-    assert!(files.contains("1  L2–2"), "{files}");
+    assert!(files.contains("1  L2–2  路径.rs"), "{files}");
     state.gate_monitor_sub_view = GateMonitorSubView::Stats;
     let stats = render_text(&state);
-    assert!(stats.contains("Function review"));
-    for text in [stats, files] {
-        assert!(!text.contains("Simulation"));
-        assert!(!text.contains("unmeasured"));
-    }
+    let first = stats.lines().nth(2).unwrap();
+    assert_eq!(
+        first.split_whitespace().collect::<Vec<_>>(),
+        ["2-2", "1", "1"]
+    );
 }
