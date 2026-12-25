@@ -2,7 +2,7 @@ use crate::{process::Runner, Check, Report, Verdict};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[cfg(test)]
 mod tests;
@@ -56,7 +56,7 @@ struct Property {
     trace: Vec<Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Location {
     file: String,
@@ -66,14 +66,89 @@ struct Location {
     property_id: Option<String>,
 }
 
+// Keep structured locations for coverage. A formatted report location is
+// display text, not a lossless encoding of a CBMC source site.
+type ProofSite = (Location, String);
+type Site<'a> = (&'a str, &'a str, &'a str, &'a str);
+
 impl Location {
-    fn site(&self) -> Result<String> {
+    fn key<'a>(&'a self, description: &'a str) -> Site<'a> {
+        (&self.file, &self.function, &self.line, description)
+    }
+
+    fn consistent_id(&self) -> bool {
+        let (Some(id), Some(class)) = (&self.property_id, &self.property_class) else {
+            return false;
+        };
+        let Some((prefix, n)) = id.rsplit_once('.') else {
+            return false;
+        };
+        class.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            && prefix == format!("{}.{class}", self.function)
+            && n.parse::<u32>().is_ok_and(|i| i > 0 && i.to_string() == n)
+    }
+
+    fn validate(&self) -> Result<()> {
         ensure!(
             !self.file.is_empty() && !self.function.is_empty() && self.line.parse::<u32>()? > 0,
             "incomplete CBMC source location"
         );
-        Ok(format!("{}:{} ({})", self.file, self.line, self.function))
+        Ok(())
     }
+}
+
+fn cpp_file(name: &str) -> bool {
+    matches!(name.rsplit_once('.'), Some((_, "cpp" | "cc" | "cxx")))
+}
+
+fn simple_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+// CBMC 6 can qualify a helper only in --cover. Accept the observed integer
+// signature grammar, never strip an arbitrary suffix or select an overload
+// by matching line numbers. Exact comparisons do not need this fallback.
+fn cpp_names<'a>(
+    report: &Report,
+    proof: &[ProofSite],
+    goals: &'a [Goal],
+) -> Option<HashMap<(&'a str, &'a str), &'a str>> {
+    if !cpp_file(&report.harness)
+        || !proof
+            .iter()
+            .all(|(loc, _)| simple_name(&loc.function) && loc.consistent_id())
+    {
+        return None;
+    }
+    let mut names = HashMap::new();
+    for goal in goals {
+        let loc = &goal.source_location;
+        let function = loc.function.as_str();
+        let file = loc.file.as_str();
+        let bare = if let Some((name, args)) = function.split_once('(') {
+            if !cpp_file(file)
+                || !report.inputs_blake3.contains_key(file)
+                || !args
+                    .strip_suffix(')')?
+                    .split(',')
+                    .all(|ty| matches!(ty, "signed_int" | "unsigned_int"))
+            {
+                return None;
+            }
+            name
+        } else {
+            function
+        };
+        if !simple_name(bare)
+            || names
+                .insert((file, bare), function)
+                .is_some_and(|prev| prev != function)
+        {
+            return None;
+        }
+    }
+    Some(names)
 }
 
 // CBMC 6 creates these properties during unwinding. They have no
@@ -157,7 +232,7 @@ fn expected_coverage_warning(text: &str) -> bool {
         && text.ends_with(" (missing source location)"))
 }
 
-fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
+fn results(code: i32, data: &[u8], report: &mut Report) -> Result<(Verdict, Vec<ProofSite>)> {
     let evidence = parse(data, false)?;
     let version = evidence.program.context("missing CBMC version")?;
     // Official builds append a parenthesized revision to the numeric version.
@@ -185,6 +260,7 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
         }
     }
     let mut ids = HashSet::new();
+    let mut sites = Vec::new();
     let mut assertions = 0;
     let mut failure = false;
     for p in props {
@@ -210,9 +286,14 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
             assertions += 1;
         }
         let failed = p.status == "FAILURE";
+        loc.validate()?;
+        let location = format!("{}:{} ({})", loc.file, loc.line, loc.function);
+        if !unwind {
+            sites.push((loc, p.description.clone()));
+        }
         report.checks.push(Check {
             harness_assertion,
-            location: loc.site()?,
+            location,
             property: p.property,
             description: p.description,
             status: p.status.clone(),
@@ -228,16 +309,16 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
             "inconsistent CBMC failure"
         );
         report.reason = "CBMC found a failing execution.".into();
-        return Ok(Verdict::Counterexample);
+        return Ok((Verdict::Counterexample, sites));
     }
     ensure!(code == 0 && status == "success", "inconsistent CBMC result");
     ensure!(assertions > 0, "no explicit assertions in the harness");
-    Ok(Verdict::Verified)
+    Ok((Verdict::Verified, sites))
 }
 
 // Coverage alone disables unwinding assertions. It can only veto a
 // successful proof, never turn an insufficient bound into success.
-fn coverage(data: &[u8], report: &Report) -> Result<()> {
+fn coverage(data: &[u8], report: &Report, proof: &[ProofSite]) -> Result<()> {
     let evidence = parse(data, true)?;
     ensure!(
         evidence.program.as_ref() == Some(&report.checker),
@@ -261,23 +342,35 @@ fn coverage(data: &[u8], report: &Report) -> Result<()> {
             !id.is_empty()
                 && ids.insert(id)
                 && loc.property_class.as_deref() == Some("coverage")
-                && loc.property_id.as_deref() == Some(id),
+                && loc.property_id.as_deref() == Some(id)
+                && loc.consistent_id(),
             "invalid coverage goal ID"
         );
-        covered.push((loc.site()?, goal.description.as_str()));
+        loc.validate()?;
+        covered.push(loc.key(&goal.description));
     }
-    let mut expected: Vec<_> = report
-        .checks
-        .iter()
-        .filter(|c| !bound_check(&c.property))
-        .map(|c| (c.location.clone(), c.description.as_str()))
-        .collect();
+    let mut expected: Vec<_> = proof.iter().map(|(loc, desc)| loc.key(desc)).collect();
     expected.sort_unstable();
     covered.sort_unstable();
-    ensure!(
-        covered == expected,
-        "proof and coverage properties do not match"
-    );
+    // Property IDs carry a second copy of the function name. Even an
+    // exact site match must not hide a contradictory C++ assertion ID.
+    if cpp_file(&report.harness) {
+        for (loc, _) in proof {
+            if loc.property_class.as_deref() == Some("assertion") {
+                ensure!(loc.consistent_id(), "invalid C++ assertion ID");
+            }
+        }
+    }
+    if expected == covered {
+        return Ok(());
+    }
+    const MISMATCH: &str = "proof and coverage properties do not match";
+    let names = cpp_names(report, proof, &goals).context(MISMATCH)?;
+    for (file, function, _, _) in &mut expected {
+        *function = names.get(&(*file, *function)).context(MISMATCH)?;
+    }
+    expected.sort_unstable();
+    ensure!(covered == expected, MISMATCH);
     Ok(())
 }
 
@@ -297,11 +390,11 @@ fn run(runner: &Runner<'_>, report: &Report, flags: &[&str]) -> Result<(i32, Vec
 
 pub(super) fn check(runner: &Runner<'_>, report: &mut Report) -> Result<Verdict> {
     let (code, messages) = run(runner, report, &["--unwinding-assertions", "--trace"])?;
-    let verdict = results(code, &messages, report)?;
+    let (verdict, sites) = results(code, &messages, report)?;
     if verdict == Verdict::Verified {
         let (code, messages) = run(runner, report, &["--cover", "assertion"])?;
         ensure!(code == 0, "CBMC coverage failed");
-        coverage(&messages, report)?;
+        coverage(&messages, report, &sites)?;
         report.reason = "All reported properties hold and all assertion sites were reached in the coverage pass.".into();
     }
     Ok(verdict)
