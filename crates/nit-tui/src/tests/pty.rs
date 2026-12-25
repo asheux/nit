@@ -94,6 +94,30 @@ fn toggle_key_matches_ctrl_backslash_only() {
     )));
 }
 
+#[test]
+fn failed_resize_retries_the_same_dimensions_then_skips_duplicates() {
+    let old = PtySize { rows: 24, cols: 80 };
+    let requested = PtySize { rows: 38, cols: 96 };
+    let current = Mutex::new(old);
+    let error = resize_if_changed(&current, requested, || {
+        Err(io::ErrorKind::Interrupted.into())
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(*lock(&current), old);
+
+    let mut calls = 0;
+    for _ in 0..2 {
+        resize_if_changed(&current, requested, || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(calls, 1);
+    assert_eq!(*lock(&current), requested);
+}
+
 // The spawn-based smoke tests need a real pty; they degrade to a no-op when the
 // sandbox has no `/dev/ptmx` so `cargo test` stays green in restricted CI.
 #[cfg(unix)]
