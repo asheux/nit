@@ -86,6 +86,12 @@ jobs:
           test "$result" = 1
           target/debug/nit verify --trusted-lean crates/nit-verify/proofs/GuardDomain.lean --theorem GuardDomain.representatives
           target/debug/nit verify --trusted-lean crates/nit-verify/proofs/Recovery.lean --theorem Recovery.safeRecovery
+          for theorem in Progress.tight Progress.stall Renewal.ofRanks Renewal.characterization; do
+            target/debug/nit verify --trusted-lean crates/nit-verify/proofs/Progress.lean --theorem "$theorem"
+          done
+          for theorem in Visible.byRepresentative Visible.distinguish; do
+            target/debug/nit verify --trusted-lean crates/nit-verify/proofs/Visible.lean --theorem "$theorem"
+          done
           python3 scripts/bench_verify_languages.py
           python3 scripts/check_guard_domains.py target/debug/nit --native
           python3 -m venv "$RUNNER_TEMP/terminal"
