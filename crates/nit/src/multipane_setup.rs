@@ -23,7 +23,7 @@ pub(crate) fn run_multipane(
 ) -> anyhow::Result<()> {
     let cwd = launch_directory(path, args.cwd)?;
     validate_family(selection, args.backend.as_deref())?;
-    let roster = bootstrap::selected_agents(selection);
+    let roster = bootstrap::selected_agents(selection, &codex_config, &claude_config);
     validate_backend(&roster, args.backend.as_deref());
 
     let pane_count = usize::from(args.panes);
@@ -223,7 +223,8 @@ mod tests {
         ])
         .unwrap();
         let selection = cli.agents.unwrap();
-        let roster = bootstrap::selected_agents(selection);
+        let roster =
+            bootstrap::selected_agents(selection, &Default::default(), &Default::default());
         assert_eq!(sorted_backend_ids(&roster), ["local"]);
         assert!(!roster.codex_cli_available && !roster.claude_cli_available);
         for backend in ["codex", "Claude", "GEMINI"] {

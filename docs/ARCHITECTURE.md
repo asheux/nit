@@ -48,7 +48,9 @@ If Codex reports `model_not_found`, choose a model your account can use or resta
 
 ## Providers and saved records
 
-Codex uses its CLI. In the default `auto` mode nit selects MCP (Model Context Protocol) when the installed CLI provides the server command, and uses `codex exec` on versions that provide only the execution path. Claude uses its CLI and follows its account permissions. The local option is a mock for exploring the interface. Nit reads Gemini model names from a local package catalog. Gemini is visible in the roster for discovery only. Explicit requests for unsupported or disabled providers stop before dispatch.
+Nit uses the same Codex executable for discovery and every turn, even when the CLI is installed in `~/.local/bin` outside your `PATH`. In the default `auto` mode nit selects MCP (Model Context Protocol) when the installed CLI provides the server command, and uses `codex exec` on versions that provide only the execution path. If MCP startup fails, Nit marks waiting turns as failed. It retries the connection without replaying them. After stopping MCP, start it again before resubmitting your request.
+
+Claude uses its CLI and follows its account permissions. The local option is a mock for exploring the interface. Nit reads Gemini model names from a local package catalog. Gemini is visible in the roster for discovery only. Explicit requests for unsupported or disabled providers stop before dispatch.
 
 The MCP bridge accepts one JSON object per line up to 1 MiB. It supports `ping`, `nit_skill`, `emit_signal`, `assert_claim` and `assert_assumption`. Only requests with IDs receive replies. Claims and assumptions require a positive integer `ttl_gens` and a string `rationale`.
 

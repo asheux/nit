@@ -402,6 +402,8 @@ fn station_launch_shows_chat_for_directories_and_editor_for_files() {
             &mut state,
             Some(AgentsArg::Local),
             target.map(PathBuf::as_path),
+            &Default::default(),
+            &Default::default(),
         );
         assert_eq!(
             state.gate_monitor_sub_view,
@@ -446,7 +448,13 @@ fn station_expands_codex_once_and_respects_user_choice_during_model_refresh() {
         Buffer::empty("editor", None),
         Buffer::empty("notes", None),
     );
-    crate::bootstrap::configure_app_state(&mut state, Some(AgentsArg::Codex), Some(root.path()));
+    crate::bootstrap::configure_app_state(
+        &mut state,
+        Some(AgentsArg::Codex),
+        Some(root.path()),
+        &Default::default(),
+        &Default::default(),
+    );
     assert_eq!(
         state.agents.roster_selected_backend,
         Some(AgentLaneKind::Codex)
@@ -483,7 +491,13 @@ fn station_expands_codex_once_and_respects_user_choice_during_model_refresh() {
         .agents
         .roster_expanded_backend_kinds
         .contains(&AgentLaneKind::Codex));
-    crate::bootstrap::configure_app_state(&mut state, Some(AgentsArg::Local), Some(root.path()));
+    crate::bootstrap::configure_app_state(
+        &mut state,
+        Some(AgentsArg::Local),
+        Some(root.path()),
+        &Default::default(),
+        &Default::default(),
+    );
     assert!(state.agents.roster_expanded_backend_kinds.is_empty());
     assert_ne!(
         state.agents.roster_selected_backend,

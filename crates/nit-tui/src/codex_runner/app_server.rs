@@ -111,7 +111,7 @@ impl Rpc {
     fn spawn(cwd: &Path, agent: &str, config: &CodexRunnerConfig) -> Result<Self, String> {
         let mut args = Vec::new();
         args::push_nit_mcp_config_args(&mut args, config, agent);
-        let mut command = Command::new("codex");
+        let mut command = config.command();
         command
             .current_dir(cwd)
             .args(args)

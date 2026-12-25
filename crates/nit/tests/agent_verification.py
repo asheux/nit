@@ -23,12 +23,13 @@ import pyte
 COLS, ROWS = 247, 72
 
 
-# The only executable on Nit’s PATH. Never evaluate the prompt or invoke
+# The isolated Codex fixture. Never evaluate the prompt or invoke
 # project code. A command_execution mentioning a source is not a write.
 CODEX = r'''#!/bin/sh
 set -eu
 [ "$(pwd -P)" = "$FIXTURE_ROOT" ] || exit 2
 case " $* " in
+    *" help mcp-server "*) echo probed >> "$HOME/probes"; exit 2 ;;
     *" exec "*) ;;
     *) echo "codex-cli 0.100.0"; exit 0 ;;
 esac
@@ -232,7 +233,7 @@ def exercise_proof(terminal, home):
     terminal.quit()
 
 
-def run(binary, base, cbmc=None):
+def run(binary, base, cbmc=None, *, fallback=False):
     workspace, home = base / "workspace", base / "home"
     for directory in ("workspace", "home", "codex-home", "bin", "tmp", "cache", "config", "state", "data"):
         (base / directory).mkdir(parents=True)
@@ -243,7 +244,10 @@ def run(binary, base, cbmc=None):
         slug="gpt-fixture", display_name="Fixture Writer", visibility="list", context_window=8192,
     )
     (base / "codex-home/models_cache.json").write_text(json.dumps({"models": [model]}))
-    fixture = base / "bin/codex"
+    # Some graphical terminals omit ~/.local/bin. Auto must probe and run
+    # the same executable that the roster discovered there.
+    fixture = home / ".local/bin/codex" if fallback else base / "bin/codex"
+    fixture.parent.mkdir(parents=True, exist_ok=True)
     fixture.write_text(CODEX)
     fixture.chmod(0o700)
     # No inherited credentials, executable search path, Git settings or user profiles.
@@ -259,13 +263,22 @@ def run(binary, base, cbmc=None):
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         proof = prepare_proof(workspace, base / "bin/cbmc", cbmc) if cbmc else []
-        cmd = [binary, "--agents", "codex", "--codex-runtime", "exec", *proof, str(workspace)]
+        mode = "auto" if fallback else "exec"
+        cmd = [binary, "--agents", "codex", "--codex-runtime", mode, *proof, str(workspace)]
         with subprocess.Popen(
             cmd, cwd=workspace, env=env, start_new_session=True, stdin=slave, stdout=slave, stderr=slave
         ) as editor:
             try:
                 terminal = Terminal(master, editor)
-                if cbmc:
+                if fallback:
+                    terminal.wait("READY", steady=0.5)
+                    terminal.send("CreateGuard\r")
+                    terminal.wait("CONSTANT IF", "Reported by gpt-fixture", "change.py:3", turns=1)
+                    assert (home / "probes").read_text().splitlines() == ["probed"]
+                    assert (home / "turns").read_text().splitlines() == ["create"]
+                    print("Auto probed and launched Codex from outside PATH.")
+                    terminal.quit()
+                elif cbmc:
                     exercise_proof(terminal, home)
                 else:
                     exercise(terminal, workspace, home)
@@ -285,6 +298,8 @@ if __name__ == "__main__":
     nit = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve())
+    with tempfile.TemporaryDirectory() as temp:
+        run(nit, Path(temp).resolve(), fallback=True)
     if args.cbmc:
         with tempfile.TemporaryDirectory() as temp:
             run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True))

@@ -115,7 +115,12 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
-    let (mut app_state, theme, log_receiver) = prepare_app_state(cli.path.as_deref(), cli.agents)?;
+    let (mut app_state, theme, log_receiver) = prepare_app_state(
+        cli.path.as_deref(),
+        cli.agents,
+        &codex_runner_config,
+        &claude_runner_config,
+    )?;
     let root = &app_state.workspace_root;
     app_state.verification_status = Some("Verification ready".into());
     app_state.verification.enabled = true;
@@ -157,6 +162,8 @@ fn main() -> anyhow::Result<()> {
 fn prepare_app_state(
     target_path: Option<&Path>,
     agents: Option<AgentsArg>,
+    codex: &nit_tui::codex_runner::CodexRunnerConfig,
+    claude: &nit_tui::claude_runner::ClaudeRunnerConfig,
 ) -> anyhow::Result<(AppState, Theme, mpsc::Receiver<String>)> {
     let (workspace_root, editor_buffer) = open_target(target_path)?;
     let theme = Theme::load(find_theme().as_deref());
@@ -171,7 +178,7 @@ fn prepare_app_state(
     let notes_buffer = load_notes(&workspace_root);
     let mut state = AppState::new(workspace_root, editor_buffer, notes_buffer);
     state.substrate = SubstrateState::load(&state.workspace_root);
-    bootstrap::configure_app_state(&mut state, agents, target_path);
+    bootstrap::configure_app_state(&mut state, agents, target_path, codex, claude);
 
     Ok((state, theme, log_receiver))
 }

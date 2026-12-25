@@ -14,12 +14,13 @@ pub(crate) fn build_runner_configs(
     let runtime_mode = CodexRuntimeMode::from(cli.codex_runtime);
     let max_turns = cli.codex_max_parallel_turns as usize;
     let codex = CodexRunnerConfig {
+        executable: agents::provider_executable("codex"),
         sandbox: cli.codex_sandbox.map(|s| s.as_str().to_string()),
         approval_policy: Some(cli.codex_approval_policy.as_str().to_string()),
         max_parallel_turns: max_turns,
         mcp_backchannel_socket: None,
     };
-    let executable = agents::claude_executable();
+    let executable = agents::provider_executable("claude");
     let claude = ClaudeRunnerConfig {
         search_path: executable
             .as_deref()
@@ -33,8 +34,16 @@ pub(crate) fn build_runner_configs(
 
 /// Discovery describes what is installed. Only enable turns for providers
 /// the operator selected, including when a previous session is restored.
-pub(crate) fn selected_agents(selection: AgentsArg) -> nit_core::AgentsState {
-    let mut roster = agents::init_agents(selection);
+pub(crate) fn selected_agents(
+    selection: AgentsArg,
+    codex: &CodexRunnerConfig,
+    claude: &ClaudeRunnerConfig,
+) -> nit_core::AgentsState {
+    let mut roster = agents::init_agents(
+        selection,
+        codex.executable.is_some(),
+        claude.executable.clone(),
+    );
     restrict_providers(&mut roster, selection);
     roster
 }
@@ -49,9 +58,11 @@ pub(crate) fn configure_app_state(
     state: &mut AppState,
     agent_selection: Option<AgentsArg>,
     target_path: Option<&Path>,
+    codex: &CodexRunnerConfig,
+    claude: &ClaudeRunnerConfig,
 ) {
     let selection = agent_selection.unwrap_or(AgentsArg::All);
-    state.agents = selected_agents(selection);
+    state.agents = selected_agents(selection, codex, claude);
     if matches!(selection, AgentsArg::All | AgentsArg::Codex) {
         state
             .agents
