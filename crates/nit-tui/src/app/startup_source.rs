@@ -29,7 +29,7 @@ struct Sample {
 }
 
 enum Update {
-    Progress(Box<WorkspaceCoverage>),
+    Progress(usize),
     Done(Box<Sample>),
     Invalidated,
 }
@@ -63,9 +63,7 @@ impl Request {
             }
             if coverage.visited > 0 && Instant::now() >= next {
                 next = Instant::now() + Duration::from_millis(80);
-                return updates
-                    .send(Update::Progress(Box::new(coverage.clone())))
-                    .is_ok();
+                return updates.send(Update::Progress(coverage.visited)).is_ok();
             }
             true
         };
@@ -280,11 +278,11 @@ impl SourceWatch {
         let panel = &mut state.verification;
         // An invalidation queued behind Done must supersede it.
         match rx.try_iter().last().map_or_else(|| rx.try_recv(), Ok) {
-            Ok(Update::Progress(mut coverage)) => {
-                coverage.running_since = panel.coverage.running_since;
-                let label = format!("Checking saved source · {} files", coverage.visited);
-                panel.coverage = *coverage;
-                Some(label)
+            Ok(Update::Progress(visited)) => {
+                // The scope and start time are already installed by run().
+                // Model evidence belongs only to a completed, revalidated batch.
+                panel.coverage.visited = visited;
+                Some(format!("Checking saved source · {visited} files"))
             }
             Ok(Update::Done(result)) => {
                 panel.coverage = result.coverage;
@@ -476,11 +474,8 @@ fn check_scope(
                 continue;
             }
         };
-        if crate::file_watcher::is_model_file(&path) && coverage.models.len() >= MAX_ISSUES {
-            coverage.truncated = true;
-            issue(&mut coverage, relative, "model limit");
-            continue;
-        }
+        // The file and byte budgets apply to models too. The number of
+        // diagnostic examples shown in the pane must not limit verification.
         let analysis = Analysis::read(
             previous.remove(&path),
             &text,
@@ -1099,6 +1094,47 @@ mod tests {
         );
         assert_eq!(many.coverage.visited, MAX_FILES);
         assert!(many.coverage.truncated);
+    }
+
+    #[test]
+    fn late_model_is_checked_cached_and_invalidated_beyond_the_issue_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let paths: Vec<_> = (0..=MAX_ISSUES)
+            .map(|i| root.join(format!("case-{i}.nit-model.json")))
+            .collect();
+        let safe = r#"{"version":1,"initial":"a","states":["a","b"],"events":["go"],
+            "forbidden":["b"],"transitions":[{"from":"a","event":"go","to":"a"},
+            {"from":"b","event":"go","to":"b"}]}"#;
+        for path in &paths {
+            std::fs::write(path, safe).unwrap();
+        }
+        let mut cache = Cache::new();
+        let scan = |cache: &mut Cache| {
+            check(&root, paths.iter().cloned().map(Ok), cache, |_| true)
+                .unwrap()
+                .coverage
+        };
+        let clean = scan(&mut cache);
+        assert_eq!(clean.models.len(), paths.len());
+        assert_eq!(clean.model_problems(), 0);
+        assert!(unchanged(&root, &cache, None));
+
+        // Preserve length. The final model must participate in digest audits.
+        std::fs::write(
+            paths.last().unwrap(),
+            safe.replace(r#""to":"a""#, r#""to":"b""#),
+        )
+        .unwrap();
+        assert!(!unchanged(&root, &cache, None));
+        let changed = scan(&mut cache);
+        assert_eq!(changed.model_problems(), 1);
+        assert_eq!(
+            changed.models[MAX_ISSUES].verdict,
+            VerificationVerdict::Counterexample
+        );
+        assert!(!changed.truncated);
+        assert_eq!(changed.skipped, 0);
     }
 
     #[test]

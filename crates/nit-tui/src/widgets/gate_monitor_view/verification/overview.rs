@@ -327,9 +327,53 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
         );
     }
     if !c.models.is_empty() {
+        use VerificationVerdict::{Counterexample, Inconclusive, Verified};
+        // Bound per-frame wrapping while preserving the entire scan for JSON.
+        const DISPLAY_LIMIT: usize = 32;
+        let total = c.models.len();
+        let problems = c.model_problems();
+        let failures = c
+            .models
+            .iter()
+            .filter(|m| m.verdict == Counterexample)
+            .count();
         add("State models · saved definitions only", title);
-        for m in &c.models {
-            let style = if m.verdict == VerificationVerdict::Verified {
+        add(
+            &format!(
+                "{} · {} passed · {} · {} inconclusive",
+                count(total, "model", "models"),
+                total - problems,
+                count(failures, "counterexample", "counterexamples"),
+                problems - failures
+            ),
+            if problems > 0 {
+                body.fg(theme.warning)
+            } else {
+                body
+            },
+        );
+        if total > DISPLAY_LIMIT {
+            let muted = body.fg(theme.muted);
+            add(
+                &format!(
+                    "Showing {DISPLAY_LIMIT} · {} omitted from view",
+                    total - DISPLAY_LIMIT
+                ),
+                muted,
+            );
+            if c.scope == ScanScope::Workspace {
+                add(
+                    "List all results from a new scan with nit verify --workspace --json",
+                    muted,
+                );
+            }
+        }
+        let shown = [Counterexample, Inconclusive, Verified]
+            .into_iter()
+            .flat_map(|verdict| c.models.iter().filter(move |m| m.verdict == verdict))
+            .take(DISPLAY_LIMIT);
+        for m in shown {
+            let style = if m.verdict == Verified {
                 body
             } else {
                 body.fg(theme.warning)
@@ -401,4 +445,78 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
     }
     add("", body);
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nit_core::verification::ModelEvidence;
+    use VerificationVerdict::{Counterexample, Inconclusive, Verified};
+
+    fn sample(n: usize) -> WorkspaceCoverage {
+        WorkspaceCoverage {
+            scope: ScanScope::Workspace,
+            visited: n,
+            models: (0..n)
+                .map(|i| ModelEvidence {
+                    path: format!("case-{i}.nit-model.json"),
+                    digest: String::new(),
+                    verdict: Verified,
+                    detail: format!("detail-{i}"),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn text(c: &WorkspaceCoverage) -> String {
+        report(c, 100, &Theme::default())
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn model_display_limit_preserves_totals_and_prioritizes_late_findings() {
+        let mut c = sample(4096);
+        c.models[4094].verdict = Inconclusive;
+        c.models[4095].verdict = Counterexample;
+        let rows = text(&c);
+        assert!(rows.contains("4096 models · 4094 passed · 1 counterexample · 1 inconclusive"));
+        assert!(rows.contains("Showing 32 · 4064 omitted from view"));
+        assert!(rows.contains("nit verify --workspace --json"));
+        assert!(!rows.contains("Partial scan"));
+        assert_eq!(rows.matches(".nit-model.json").count(), 32);
+        assert_eq!(rows.matches("detail-").count(), 32);
+        assert!(rows.contains(concat!(
+            "case-4095.nit-model.json\ndetail-4095\n",
+            "case-4094.nit-model.json\ndetail-4094\n",
+            "case-0.nit-model.json"
+        )));
+        assert_eq!(c.models.len(), 4096);
+        assert_eq!(c.models[0].verdict, Verified);
+    }
+
+    #[test]
+    fn scan_and_display_limits_are_independent_and_agent_scope_has_no_workspace_hint() {
+        let mut c = sample(32);
+        let rows = text(&c);
+        assert_eq!(rows.matches(".nit-model.json").count(), 32);
+        assert!(!rows.contains("omitted"));
+        assert!(!rows.contains("--workspace"));
+        c = sample(33);
+        c.scope = ScanScope::Agent("Codex".into());
+        c.truncated = true;
+        for m in &mut c.models {
+            m.verdict = Inconclusive;
+        }
+        c.models[32].verdict = Counterexample;
+        let rows = text(&c);
+        assert!(rows.contains("Partial scan"));
+        assert!(rows.contains("Showing 32 · 1 omitted from view"));
+        assert!(rows.contains("case-32.nit-model.json"));
+        assert!(!rows.contains("case-31.nit-model.json"));
+        assert!(!rows.contains("--workspace"));
+    }
 }
