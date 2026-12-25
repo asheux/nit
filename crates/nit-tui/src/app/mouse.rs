@@ -242,7 +242,9 @@ fn scroll_main_layout_panes(
         return true;
     }
     if point_in_rect(mouse.column, mouse.row, layout.gate) {
-        if gate_monitor_view::skills::wheel(state, layout.gate, point, delta) {
+        if gate_monitor_view::verification::wheel(state, layout.gate, point, delta)
+            || gate_monitor_view::skills::wheel(state, layout.gate, point, delta)
+        {
             return true;
         }
         // Prefer the cached max_scroll populated during render. Fall back to
@@ -1173,7 +1175,9 @@ pub(super) fn handle_mouse_down_with_swarm(
                 return true;
             }
         }
-        if gate_monitor_view::skills::click(state, layout.gate, point) {
+        if gate_monitor_view::verification::click(state, layout.gate, point)
+            || gate_monitor_view::skills::click(state, layout.gate, point)
+        {
             input_state.mouse_select_anchor = None;
             return true;
         }

@@ -294,7 +294,9 @@ pub(super) fn run_loop(
     // Keep the MCP listener alive for the lifetime of the run loop.
     #[cfg(unix)]
     let _mcp_backchannel_keepalive = mcp_backchannel;
-    let mut startup_proof = proof.clone().map(super::startup_proof::StartupProof::start);
+    let mut startup_proof = proof
+        .clone()
+        .map(|plan| super::startup_proof::StartupProof::start(state, plan));
     let startup_source = (startup_proof.is_none() && state.verification_status.is_some())
         .then(|| super::startup_source::start(state));
     let mut swarm = SwarmRuntime::with_proof(proof);
@@ -632,6 +634,15 @@ pub(super) fn run_loop(
                         let screen = terminal.size().unwrap_or_default();
                         let tree_area = layout::split_for_state(screen, state).tree;
                         if handle_file_tree_key(&key, state, syntax, tree_area) {
+                            needs_redraw = true;
+                            continue;
+                        }
+                    }
+                    if state.focus == PaneId::GateMonitor {
+                        let gate =
+                            layout::split_for_state(terminal.size().unwrap_or_default(), state)
+                                .gate;
+                        if gate_monitor_view::verification::handle_key(state, key, gate) {
                             needs_redraw = true;
                             continue;
                         }
@@ -1176,7 +1187,7 @@ pub(super) fn run_loop(
         // never authorizes completion of a swarm or initiates a writer.
         let verification = startup_proof
             .as_mut()
-            .and_then(|worker| worker.tick())
+            .and_then(|worker| worker.tick(state))
             .or_else(|| startup_source.as_ref()?.try_recv().ok());
         if let Some(label) = verification {
             state.verification_status = Some(label);

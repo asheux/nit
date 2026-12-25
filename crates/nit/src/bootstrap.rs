@@ -48,9 +48,6 @@ pub(crate) fn configure_app_state(
     }
     state.mode = Mode::Normal;
     state.show_change_review = review_on_launch;
-    if review_on_launch {
-        state.gate_monitor_sub_view = nit_core::GateMonitorSubView::Skills;
-    }
 
     migrate_legacy_notes(state);
 

@@ -3,13 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod cbmc;
+pub mod certificate;
 mod control;
 pub use control::ControlReport;
 mod kani;
 mod process;
 
 use anyhow::{bail, ensure, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -17,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Verified,
@@ -25,7 +26,8 @@ pub enum Verdict {
     Inconclusive,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Check {
     pub property: String,
     /// Explicit CBMC assertion whose reported source file is the pinned harness.
@@ -33,11 +35,12 @@ pub struct Check {
     pub description: String,
     pub location: String,
     pub status: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub witness: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Report {
     pub verdict: Verdict,
     pub checker: String,
@@ -134,6 +137,15 @@ fn read(path: &Path, remaining: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn validate_bounds(unwind: u32, timeout_secs: u64) -> Result<()> {
+    ensure!((1..=1024).contains(&unwind), "unwind must be 1..=1024");
+    ensure!(
+        (1..=600).contains(&timeout_secs),
+        "timeout must be 1..=600 seconds"
+    );
+    Ok(())
+}
+
 impl Plan {
     pub fn new(
         harness: &Path,
@@ -141,11 +153,7 @@ impl Plan {
         unwind: u32,
         timeout_secs: u64,
     ) -> Result<Self> {
-        ensure!((1..=1024).contains(&unwind), "unwind must be 1..=1024");
-        ensure!(
-            (1..=600).contains(&timeout_secs),
-            "timeout must be 1..=600 seconds"
-        );
+        validate_bounds(unwind, timeout_secs)?;
         ensure!(sources.len() <= 128, "too many proof inputs");
         let rust = match harness.extension().and_then(|e| e.to_str()) {
             Some("rs") => true,
@@ -249,6 +257,10 @@ impl Plan {
 
     pub fn unwind(&self) -> u32 {
         self.unwind
+    }
+
+    pub fn timeout_secs(&self) -> u64 {
+        self.timeout.as_secs()
     }
 
     /// Recheck the requested paths and the pinned harness without invoking a checker.

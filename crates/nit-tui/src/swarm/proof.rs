@@ -5,6 +5,7 @@ use std::sync::{
     Arc,
 };
 use std::thread::{Builder, JoinHandle};
+use std::time::{Duration, Instant};
 
 use nit_core::{AppState, MissionPhase};
 use nit_verify::{Plan, Report, Verdict};
@@ -17,7 +18,19 @@ use super::{
 
 pub(super) struct Pending {
     cancel: Arc<AtomicBool>,
-    worker: Option<JoinHandle<Report>>,
+    worker: Option<JoinHandle<(Report, Duration)>>,
+}
+
+#[cfg(test)]
+impl Pending {
+    pub(super) fn completed(report: Report) -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: Some(std::thread::spawn(move || {
+                (report, Duration::from_millis(45))
+            })),
+        }
+    }
 }
 
 impl Drop for Pending {
@@ -68,9 +81,10 @@ impl SwarmRuntime {
         self.proof_reports.remove(mid);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
-        let worker = Builder::new()
-            .name("nit-proof".into())
-            .spawn(move || plan.verify(&stop));
+        let worker = Builder::new().name("nit-proof".into()).spawn(move || {
+            let started = Instant::now();
+            (plan.verify(&stop), started.elapsed())
+        });
         let Ok(worker) = worker else {
             push_system_alert_to_mission(state, mid, "Cannot start local proof worker.".into());
             return false;
@@ -82,6 +96,9 @@ impl SwarmRuntime {
                 worker: Some(worker),
             },
         );
+        if !state.verification.missions.contains(mid) {
+            state.verification.missions.push(mid.clone());
+        }
         run.stage = SwarmStage::Proving;
         update_mission_phase(state, mid, MissionPhase::Verify);
         update_mission_status(state, run, None);
@@ -105,7 +122,7 @@ impl SwarmRuntime {
             .map(|(mid, _)| mid.clone())
             .collect::<Vec<_>>()
         {
-            let mut result = self
+            let finished = self
                 .proofs_pending
                 .remove(&mid)
                 .and_then(|mut p| p.worker.take())
@@ -113,9 +130,20 @@ impl SwarmRuntime {
             let Some(mut run) = self.runs.remove(&mid) else {
                 continue;
             };
-            if let (Some(plan), Some(report)) = (&self.proof, &mut result) {
-                plan.revalidate(report);
-            }
+            let result = finished.map(|(mut report, elapsed)| {
+                if let Some(plan) = &self.proof {
+                    plan.revalidate(&mut report);
+                    // Retain each attempt, including counterexamples sent for repair.
+                    crate::verification::record(
+                        state,
+                        &report,
+                        Some(&mid),
+                        elapsed,
+                        plan.timeout_secs(),
+                    );
+                }
+                report
+            });
             let summary = result
                 .as_ref()
                 .map(Report::summary)
@@ -153,6 +181,11 @@ impl SwarmRuntime {
             self.completed_runs.insert(mid.clone(), run);
             updates.push((mid, None));
         }
+        // Aborting a mission can also drop its worker between polls.
+        state
+            .verification
+            .missions
+            .retain(|mid| self.proofs_pending.contains_key(mid));
         updates
     }
 }

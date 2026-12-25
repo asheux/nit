@@ -73,7 +73,9 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
                 ("F1 / ?", " toggle help"),
                 (":changes", " review working changes or recent commits"),
                 (":gol", " open the GoL visualizer"),
+                (":verification", " open the verification panel"),
                 (":skills", " browse agent playbooks"),
+                (":quality [stats|files|live]", " review source and workspace scans"),
                 ("Tab/Shift+Tab", " focus panes"),
                 ("Ctrl+1/2/3", " focus Editor / Agent Ops / Agent Chat"),
                 (

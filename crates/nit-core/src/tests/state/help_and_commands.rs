@@ -4,6 +4,31 @@
 use super::*;
 
 #[test]
+fn verification_is_the_default_and_commands_focus_each_monitor_view() {
+    use GateMonitorSubView::{FileScores, Live, Skills, Stats, Verification};
+
+    let (_root, mut state) = empty_state("monitor-commands");
+    assert_eq!(state.gate_monitor_sub_view, Verification);
+    for (command, expected) in [
+        (":skills", Skills),
+        (":verification", Verification),
+        (":quality", Stats),
+        (":quality files", FileScores),
+        (":quality live", Live),
+        (":quality stats", Stats),
+        (":verification", Verification),
+    ] {
+        state.focus = PaneId::Editor;
+        state.gate_monitor_scroll = 7;
+        assert!(!handle_command_line(&mut state, command));
+        assert_eq!(state.focus, PaneId::GateMonitor);
+        assert_eq!(state.gate_monitor_sub_view, expected);
+        assert_eq!(state.gate_monitor_scroll, 0);
+        assert!(!state.agents.workspace_scan_requested);
+    }
+}
+
+#[test]
 fn run_aliases_start_the_visualizer_and_reject_unknown_targets() {
     let (_root, mut state) = empty_state("cmd-gol-run");
     for command in [

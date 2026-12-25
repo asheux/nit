@@ -29,7 +29,12 @@ pub mod seed;
 pub mod skills;
 pub mod state;
 pub mod substrate;
+pub mod verification;
 pub mod viewport;
+
+pub use verification::{
+    PropertyEvidence, VerificationPanel, VerificationRecord, VerificationVerdict,
+};
 
 #[cfg(test)]
 pub(crate) mod test_helpers;

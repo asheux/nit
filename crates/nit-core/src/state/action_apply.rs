@@ -78,6 +78,21 @@ fn should_auto_pair(buf: &Buffer, opener: char) -> bool {
     true
 }
 
+pub(super) fn set_monitor_view(state: &mut AppState, target: GateMonitorSubView) {
+    if target == GateMonitorSubView::Skills {
+        state.skill_reader_open = false;
+        state.skill_filter.clear();
+        state.skill_filter_editing = false;
+        state.selected_skill = 0;
+    } else if state.gate_monitor_sub_view == target {
+        return;
+    }
+    state.gate_monitor_sub_view = target;
+    state.gate_monitor_scroll = 0;
+    state.gate_monitor_last_max_scroll = gate_monitor_max_scroll_default();
+    state.ui_selection = None;
+}
+
 fn cycle_focus(state: &mut AppState, forward: bool) {
     let order = if state.station_chat_center() {
         [
@@ -743,28 +758,13 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
             state.status = Some(format!("Scanlines: {}", on_off(state.visualizer.scanlines)));
         }
         Action::GateMonitorToggleSubView => {
-            state.gate_monitor_sub_view = match state.gate_monitor_sub_view {
-                GateMonitorSubView::Stats => GateMonitorSubView::FileScores,
-                GateMonitorSubView::FileScores => GateMonitorSubView::Live,
-                GateMonitorSubView::Live => GateMonitorSubView::Skills,
-                GateMonitorSubView::Skills => GateMonitorSubView::Stats,
+            let target = match state.gate_monitor_sub_view {
+                GateMonitorSubView::Verification => GateMonitorSubView::Skills,
+                _ => GateMonitorSubView::Verification,
             };
-            state.gate_monitor_scroll = 0;
+            set_monitor_view(state, target);
         }
-        Action::GateMonitorSetSubView(target) => {
-            if target == GateMonitorSubView::Skills {
-                state.skill_reader_open = false;
-                state.skill_filter.clear();
-                state.skill_filter_editing = false;
-                state.gate_monitor_scroll = 0;
-                state.selected_skill = 0;
-                state.ui_selection = None;
-            }
-            if state.gate_monitor_sub_view != target {
-                state.gate_monitor_sub_view = target;
-                state.gate_monitor_scroll = 0;
-            }
-        }
+        Action::GateMonitorSetSubView(target) => set_monitor_view(state, target),
         Action::WorkspaceScanStart => {
             // The runner picks this up on the next tick, calls rescan, and
             // sets the status based on the actual outcome (walk found work
@@ -772,13 +772,7 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
             // status here would stick when the cache is fully fresh and
             // nothing gets queued.
             state.agents.workspace_scan_requested = true;
-            // Auto-jump to FILESCORES so the operator can watch tiers
-            // update as the scan progresses. No-op if they're already
-            // looking at it (mirrors the GateMonitorSetSubView guard).
-            if state.gate_monitor_sub_view != crate::state::GateMonitorSubView::FileScores {
-                state.gate_monitor_sub_view = crate::state::GateMonitorSubView::FileScores;
-                state.gate_monitor_scroll = 0;
-            }
+            set_monitor_view(state, GateMonitorSubView::FileScores);
         }
         Action::ShowSubstrate => {
             state.show_substrate_overlay = true;

@@ -240,6 +240,8 @@ pub struct AppState {
     /// Single-pane launch checks. Never restore a verdict from a saved session.
     #[serde(skip)]
     pub verification_status: Option<String>,
+    #[serde(skip)]
+    pub verification: crate::VerificationPanel,
     pub settings: Settings,
     pub debug: bool,
     pub gol_rule_selected: SelectedRule,
@@ -432,10 +434,12 @@ impl TerminalPopupState {
     }
 }
 
-/// Sub-view toggle for the CODE STRUCTURAL QUALITY pane.
+/// Verification is the default. `:skills` and `:quality` open secondary views.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GateMonitorSubView {
     #[default]
+    Verification,
+    Skills,
     Stats,
     /// Persisted reports from `.nit/genome/` — the whole workspace.
     FileScores,
@@ -443,7 +447,6 @@ pub enum GateMonitorSubView {
     /// queued after a file-watcher invalidation. Session-local, shrinks
     /// to empty as the scan drains.
     Live,
-    Skills,
 }
 
 /// Sub-tab inside the substrate inspector popup overlay.
@@ -775,6 +778,7 @@ impl AppState {
             show_help: false,
             status: None,
             verification_status: None,
+            verification: crate::VerificationPanel::default(),
             settings,
             debug: false,
             gol_rule_selected,
