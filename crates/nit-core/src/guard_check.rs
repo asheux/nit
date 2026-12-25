@@ -41,6 +41,8 @@ type Values = [i64; MAX_VARIABLES];
 
 /// Return up to `limit` fully checked guards in source order. Ignore unknown
 /// languages, malformed files and guards outside the supported fragment.
+/// This best-effort helper also returns an empty list on timeout. Use
+/// [`analyze_detailed`] when absence of results is evidence of coverage.
 #[must_use]
 pub fn check(text: &str, path: &Path, limit: usize) -> Vec<GuardCheck> {
     if limit == 0 || text.len() > MAX_BYTES || !text.contains("if") {
@@ -119,7 +121,6 @@ fn analyze_with_budget(
     limit: usize,
     budget: Duration,
 ) -> Result<Vec<GuardCheck>, AnalysisError> {
-    use SourceLanguage::*;
     if text.len() > MAX_BYTES {
         return Err("file too large".into());
     }
@@ -141,8 +142,27 @@ fn analyze_with_budget(
             Some(options),
         )
         .ok_or("analysis timeout")?;
-    if tree.root_node().has_error() {
-        return Err(parser_error(tree.root_node(), text, &expired));
+    // Tree-sitter polls cooperatively. A small parse may never poll, and
+    // the last guard or diagnostic can finish after the last traversal poll.
+    // Check once at the publication boundary, including syntax-only results.
+    let result = collect_guards(tree.root_node(), text, lang, limit, &expired);
+    if expired() {
+        Err("analysis timeout".into())
+    } else {
+        result
+    }
+}
+
+fn collect_guards(
+    root: Node<'_>,
+    text: &str,
+    lang: SourceLanguage,
+    limit: usize,
+    expired: &impl Fn() -> bool,
+) -> Result<Vec<GuardCheck>, AnalysisError> {
+    use SourceLanguage::*;
+    if root.has_error() {
+        return Err(parser_error(root, text, expired));
     }
     let mut results = Vec::new();
     if limit == 0
@@ -170,7 +190,7 @@ fn analyze_with_budget(
     }
 
     // Iterative traversal even for arbitrarily deep surrounding syntax.
-    let mut cursor = tree.walk();
+    let mut cursor = root.walk();
     while !expired() {
         let node = cursor.node();
         if matches!(
@@ -859,8 +879,34 @@ fn signed_decimal(raw: &str) -> Option<i64> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn expired_parses_cannot_publish_empty_success() {
+        for (source, path, limit) in [
+            ("void f() { if (true) {} }", "sample.cpp", 0),
+            ("int x;", "sample.cpp", 1),
+            ("{}", "sample.json", 1),
+        ] {
+            assert_eq!(
+                analyze_with_budget(source, Path::new(path), limit, Duration::ZERO),
+                Err(AnalysisError::Other("analysis timeout")),
+                "{path}, limit {limit}",
+            );
+            assert_eq!(
+                analyze_with_budget(source, Path::new(path), limit, Duration::MAX),
+                Ok(vec![]),
+            );
+        }
+    }
+
+    // Assert grammar semantics without depending on worker scheduling.
+    // An unexpected parse failure must not look like an unsupported guard.
+    fn fixture(source: &str, path: &Path, limit: usize) -> Vec<GuardCheck> {
+        analyze_with_budget(source, path, limit, Duration::MAX)
+            .unwrap_or_else(|err| panic!("{path:?}: {err:?} in {source}"))
+    }
+
     fn rust(guard: &str) -> Vec<GuardCheck> {
-        check(
+        fixture(
             &format!("fn f(x: i32) {{ if {guard} {{}} }}"),
             Path::new("f.rs"),
             1,
@@ -900,7 +946,7 @@ mod tests {
             let _ = &raw mut raw;
             if (0..2).contains(&raw) {}
         }";
-        let guards = analyze(source, path, 1).unwrap();
+        let guards = fixture(source, path, 1);
         assert_eq!(guards[0].variable, "raw");
         assert_eq!(
             analyze("fn f() { g(&raw const ); }", path, 1),
@@ -911,7 +957,7 @@ mod tests {
     #[test]
     fn rust_ranges_use_the_correct_endpoint_and_match_guard_location() {
         let source = "fn f(arg: Option<i32>) { match arg {\n    Some(x) if (1..=1).contains(&x) => {}, _ => {} } }";
-        let found = analyze(source, Path::new("f.rs"), 1).unwrap();
+        let found = fixture(source, Path::new("f.rs"), 1);
         assert_eq!((found[0].line, found[0].column), (2, 13));
         assert_eq!(found[0].when_true, Some(1));
         assert_eq!(rust("(1..1).contains(&x)")[0].when_true, None);
@@ -946,7 +992,7 @@ mod tests {
     #[test]
     fn python_two_sided_literal_bounds_are_one_guard() {
         let path = Path::new("f.py");
-        let python = |expr| analyze(&format!("if {expr}:\n    pass\n"), path, 1).unwrap();
+        let python = |expr| fixture(&format!("if {expr}:\n    pass\n"), path, 1);
         assert_eq!(python("0 <= x < 1")[0].when_true, Some(0));
         assert_eq!(python("1 >= x > 0")[0].when_true, Some(1));
         assert_eq!(python("-1 < x < 0")[0].when_true, None);
@@ -966,7 +1012,7 @@ mod tests {
         for path in [Path::new("render.c"), Path::new("render.cpp")] {
             let guards = |condition: &str| {
                 let source = format!("void render(int columns) {{\n    if {condition} {{}}\n}}");
-                analyze(&source, path, 1).unwrap()
+                fixture(&source, path, 1)
             };
             let expected = guards("(columns < 60 && columns >= 60)");
             assert_eq!(expected[0].when_true, None);
@@ -988,7 +1034,7 @@ mod tests {
         for path in [Path::new("f.c"), Path::new("f.cpp")] {
             let guards = |condition: &str| {
                 let source = format!("void f(int x) {{ if {condition} {{}} }}");
-                analyze(&source, path, 1)
+                analyze_with_budget(&source, path, 1, Duration::MAX)
             };
             for condition in [
                 "(x < 0 && /* check */ x >= 0 || ready())",
@@ -998,7 +1044,10 @@ mod tests {
             ] {
                 assert_eq!(guards(condition), Ok(vec![]), "{path:?}: {condition}");
             }
-            assert_eq!(guards("(x < 0 && /* missing */ )"), Err("syntax error"));
+            assert!(matches!(
+                guards("(x < 0 && /* missing */ )"),
+                Err(AnalysisError::Syntax { .. })
+            ));
             let comments = "/**/".repeat(MAX_GUARD_NODES);
             assert_eq!(guards(&format!("({comments}x < 0 && x >= 0)")), Ok(vec![]));
             assert_eq!(guards(&format!("{comments}(x < 0 && x >= 0)")), Ok(vec![]));
@@ -1007,7 +1056,7 @@ mod tests {
             "void f() { if constexpr /* compile time */ (x > 0 && x < 1) {} }",
             "void f() { if (int x = f(); /* init */ x > 0 && x < 1) {} }",
         ] {
-            assert_eq!(analyze(code, Path::new("f.cpp"), 1), Ok(vec![]));
+            assert!(fixture(code, Path::new("f.cpp"), 1).is_empty());
         }
     }
 
@@ -1027,7 +1076,7 @@ mod tests {
             ("ts", "function f(x: number) { if (-2 < x && x < 0) {} }"),
             ("tsx", "if (-2 < x && x < 0) {}"),
         ] {
-            let found = check(code, Path::new(&format!("f.{ext}")), 1);
+            let found = fixture(code, Path::new(&format!("f.{ext}")), 1);
             assert_eq!(found.len(), 1, "{ext}");
             assert_eq!(found[0].variable, "x");
             assert_eq!(found[0].when_true, Some(-1), "{ext}");
@@ -1083,14 +1132,14 @@ mod tests {
     #[test]
     fn respects_grouping_precedence_and_strict_equality() {
         let js = "if (x !== 1 || x === 1 && x !== 2) {}\nif ((x !== 1 || x === 1) && x !== 2) {}";
-        let found = check(js, Path::new("f.js"), 2);
+        let found = fixture(js, Path::new("f.js"), 2);
         assert_eq!(found.len(), 2);
         assert!(found[0].when_true.is_some());
         assert_eq!(found[0].when_false, None);
         assert!(found[1].when_true.is_some_and(|x| x != 2));
         assert_eq!(found[1].when_false, Some(2));
         let py = "if x < 0 or x >= 0:\n    pass\nelif x == 0 and x != 0:\n    pass\n";
-        let found = check(py, Path::new("f.py"), 2);
+        let found = fixture(py, Path::new("f.py"), 2);
         assert_eq!(found[0].when_false, None);
         assert_eq!(found[1].when_true, None);
     }
@@ -1173,7 +1222,7 @@ mod tests {
             ("go", "package p\nfunc f() { if !a.b && x > 0 {} }\n"),
             ("rs", "fn f() { if !a.b && x > 0 {} }"),
         ] {
-            let found = check(source, Path::new(&format!("f.{ext}")), 1);
+            let found = fixture(source, Path::new(&format!("f.{ext}")), 1);
             assert_eq!(found.len(), 1, "{ext}");
             assert_eq!(
                 found[0].assignments.as_ref().unwrap().0.as_deref(),
@@ -1205,8 +1254,8 @@ mod tests {
         ] {
             assert!(rust(expr).is_empty(), "{expr}");
         }
-        assert!(check("if (a?.b || c) {}", Path::new("f.js"), 1).is_empty());
-        assert!(check("void f() { if (a->b || c) {} }", Path::new("f.c"), 1).is_empty());
+        assert!(fixture("if (a?.b || c) {}", Path::new("f.js"), 1).is_empty());
+        assert!(fixture("void f() { if (a->b || c) {} }", Path::new("f.c"), 1).is_empty());
     }
 
     #[test]

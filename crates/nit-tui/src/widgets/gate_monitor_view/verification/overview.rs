@@ -322,7 +322,7 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
     );
     if c.truncated {
         add(
-            "Partial scan · a file, byte or condition limit was reached.",
+            "Partial scan · a file, byte, condition or time limit was reached.",
             body.fg(theme.warning),
         );
     }
