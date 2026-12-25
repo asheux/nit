@@ -467,6 +467,8 @@ fn workspace_distinguishes_event_labels_from_trace_markers() {
             format!(r#"Public outputs differ · {event:?} · "0" vs "1""#)
         );
     }
+    let at_wrap = format!("{}  A", "x".repeat(29));
+    assert!(preview("wait", true, &at_wrap).contains(r"\x20\x20A"));
     let lengthy = preview(&"\\".repeat(128), false, &"\"".repeat(128));
     assert!(lengthy.contains("see --model --json"));
     assert!(!lengthy.contains('\\'));

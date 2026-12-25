@@ -628,7 +628,12 @@ fn check_scope(
 // mistaken for a separator, an empty trace or an omission marker. Keep
 // complete labels so an abbreviated witness never looks replayable.
 fn quoted_label(label: &str) -> String {
-    let encoded = format!("{label:?}");
+    let mut encoded = format!("{label:?}");
+    // At a line break, padding can swallow even preserved trailing spaces.
+    // A literal backslash is already doubled by Debug before this rewrite.
+    if label.starts_with(' ') || label.ends_with(' ') || label.contains("  ") {
+        encoded = encoded.replace(' ', r"\x20");
+    }
     if encoded.chars().count() <= 132 {
         encoded
     } else {
@@ -894,6 +899,11 @@ mod tests {
             super::model_trace(&vec!["wait".to_owned(); 6]),
             "wait → wait → wait → wait → wait … (6 events total, see --model --json)"
         );
+        for spaced in [" room", "room ", "room  A"] {
+            let quoted = super::model_label(spaced);
+            assert!(quoted.contains(r"\x20") && !quoted.contains(' '));
+            assert_ne!(quoted, super::model_label(&spaced.replace(' ', r"\x20")));
+        }
         assert_eq!(super::model_label("x · y"), r#""x · y""#);
         assert!(!super::model_label("x\u{202e}y").contains('\u{202e}'));
     }
