@@ -554,6 +554,8 @@ pub(super) fn maybe_dispatch_codex_turn(
     let cwd = turn_workspace(state, &model, mission_id.as_deref());
     let ok = codex.send(CodexCommand::RunTurn {
         model: model.clone(),
+        auto: !read_only && state.workspace_access.unattended(&cwd),
+        workspace_edits: !read_only && state.workspace_access.allows_edits(&cwd),
         cwd,
         mission_id: mission_id.clone(),
         resume_thread_id,
@@ -1029,6 +1031,8 @@ pub(super) fn maybe_dispatch_claude_turn(
     // the cold-spawn fallback inside the runner.
     let ok = claude.send(ClaudeCommand::RunTurn {
         model: model.clone(),
+        auto: !read_only && state.workspace_access.unattended(&cwd),
+        workspace_edits: !read_only && state.workspace_access.allows_edits(&cwd),
         cwd,
         mission_id: mission_id.clone(),
         resume_session_id,

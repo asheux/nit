@@ -233,6 +233,10 @@ fn header_separates_work_status_from_live_health_at_different_widths() {
         }
     }
     state.status = Some("Save failed: permission denied (os error 13)".into());
+    state.workspace_access = nit_core::state::WorkspaceAccess::Unattended(root.into());
+    assert!(draw(40, &vitals, &state)[0].contains("AUTO"));
+    state.workspace_access = nit_core::state::WorkspaceAccess::Ask;
+    assert!(!draw(40, &vitals, &state)[0].contains("AUTO"));
     vitals.criticality = LabCriticality::Crit;
     vitals.reason = "No heartbeat";
     vitals.hb_age = Some(Duration::from_secs(12));

@@ -136,6 +136,16 @@ class Terminal:
     def send(self, keys):
         os.write(self.master, keys.encode("ascii"))
 
+    def click(self, label):
+        # Resolve the actual painted button instead of hard-coding a screen position.
+        self.wait(label)
+        for y, line in enumerate(self.screen.display, 1):
+            if label in line:
+                x = line.index(label) + 1 + len(label) // 2
+                self.send(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m")
+                return
+        raise AssertionError(f"Missing button {label!r}")
+
     def pump(self):
         if select.select([self.master], [], [], 0.05)[0]:
             self.stream.feed(os.read(self.master, 65536))
@@ -373,7 +383,7 @@ def exercise_proof(terminal, home):
 
 def run(
     binary, base, cbmc=None, *, fallback=False, swarm=False,
-    codex=None, scenario=None, auto_swarm=False, second_agent=False,
+    codex=None, scenario=None, auto_swarm=False, second_agent=False, extra_args=(),
 ):
     workspace, home = base / "workspace", base / "home"
     for directory in ("workspace", "home", "codex-home", "bin", "tmp", "cache", "config", "state", "data"):
@@ -410,7 +420,7 @@ def run(
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         proof = prepare_proof(workspace, base / "bin/cbmc", cbmc) if cbmc else []
         mode = "auto" if fallback else "exec"
-        cmd = [binary, "--agents", "codex", "--codex-runtime", mode, *proof, str(workspace)]
+        cmd = [binary, "--agents", "codex", "--codex-runtime", mode, *extra_args, *proof, str(workspace)]
         with subprocess.Popen(
             cmd, cwd=workspace, env=env, start_new_session=True, stdin=slave, stdout=slave, stderr=slave
         ) as editor:

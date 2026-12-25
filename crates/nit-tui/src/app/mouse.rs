@@ -1010,6 +1010,31 @@ pub(super) fn handle_mouse_down_with_swarm(
             return true;
         }
     }
+    if state.multipane.is_none() && layout.notes.contains(point) {
+        let area = layout.notes;
+        let (x, y) = (mouse.column, mouse.row);
+        if let Some(choice) = agent_console_view::workspace_choice_hit(area, state, x, y) {
+            input_state.mouse_select_anchor = None;
+            state.focus = PaneId::Notes;
+            input_state.access_choice = Some(choice);
+            return true;
+        }
+        // A click on the access prompt must not select an underlying
+        // recipient or change which task receives the pending draft.
+        if matches!(
+            state.workspace_access,
+            nit_core::state::WorkspaceAccess::Pending { .. }
+                | nit_core::state::WorkspaceAccess::ConfirmAuto { .. }
+        ) {
+            return true;
+        }
+        if agent_console_view::auto_toggle_hit(area, state, x, y) {
+            input_state.mouse_select_anchor = None;
+            state.focus = PaneId::Notes;
+            super::chat_input::workspace_access::toggle(state, swarm);
+            return true;
+        }
+    }
     if agent_console_view::select_agent_button_at(
         state,
         swarm,

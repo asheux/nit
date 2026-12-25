@@ -59,6 +59,8 @@ fn queue_len_returns_to_zero_after_cancel_all_with_queued_turns() {
     state.agents.rebuild_agents_index();
 
     let pending = |lane: &str, mission: &str| super::ClaudeCommand::RunTurn {
+        auto: false,
+        workspace_edits: false,
         model: lane.into(),
         cwd: ".".into(),
         mission_id: Some(mission.into()),
@@ -819,6 +821,8 @@ sys.stdin.read()
     let mut runner = ClaudeRunner::spawn_with_pool(config, Some(pool));
     let cwd = tempfile::tempdir().unwrap();
     let send = |prompt: &str, session| ClaudeCommand::RunTurn {
+        auto: false,
+        workspace_edits: false,
         model: "sonnet".into(),
         cwd: cwd.path().into(),
         mission_id: None,
@@ -1127,4 +1131,33 @@ fn one_shot_prompt_input_is_private_and_complete_at_first_read() {
     let mut received = String::new();
     file.read_to_string(&mut received).unwrap();
     assert_eq!(received.strip_suffix('\n'), Some(prompt.as_str()));
+}
+
+#[test]
+fn claude_access_modes_do_not_cross_turns_or_override_advisory_tools() {
+    let config = ClaudeRunnerConfig::default();
+    for (scoped, auto, mode) in [(false, true, "auto"), (true, false, "acceptEdits")] {
+        let mut args = Vec::new();
+        add_tool_permissions(&mut args, false, &config.for_turn(false, scoped, auto));
+        assert_eq!(args, ["--permission-mode", mode]);
+        let mut read_args = Vec::new();
+        add_tool_permissions(&mut read_args, true, &config.for_turn(true, scoped, auto));
+        assert!(has_arg(&read_args, "Read,Glob,Grep"));
+        assert!(!has_arg(&read_args, "--permission-mode"));
+        assert!(config
+            .for_turn(false, false, false)
+            .permission_mode
+            .is_none());
+    }
+    let fixed = ClaudeRunnerConfig {
+        permission_mode: Some("manual".into()),
+        ..config
+    };
+    assert_eq!(
+        fixed
+            .for_turn(false, false, true)
+            .permission_mode
+            .as_deref(),
+        Some("manual")
+    );
 }

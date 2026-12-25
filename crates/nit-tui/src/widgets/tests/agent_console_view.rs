@@ -1058,6 +1058,90 @@ fn breather_rows_suppress_turn_metrics_when_queued_in_narrow_layout() {
 }
 
 #[test]
+fn writer_activity_counts_only_this_missions_reported_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = test_state();
+    state.workspace_root = dir.path().into();
+    state.agents.agents = vec![make_lane(
+        "planner",
+        "Planner",
+        "Codex",
+        AgentLaneKind::Codex,
+        AgentStatus::Idle,
+    )];
+    let mut swarm = SwarmRuntime::default();
+    let (mid, _) = swarm
+        .start(
+            &mut state,
+            "planner".into(),
+            vec!["planner".into()],
+            SwarmSize::Count(2),
+            Some("parallel".into()),
+            None,
+            "Implement the feature".into(),
+        )
+        .unwrap();
+    state.agents.selected_mission = Some(mid.clone());
+    let writer = format!("planner#swarm-{mid}-clone-01");
+    let plan = AgentBusEvent::TurnCompleted {
+        agent_id: "planner".into(),
+        mission_id: Some(mid.clone()),
+        thread_id: None,
+        token_count: None,
+        message: serde_json::json!({
+            "version": 2, "template": "parallel",
+            "tasks": [{ "id": "integrate", "agent_id": writer, "role": "integrate",
+                "title": "Implement", "prompt": "Implement", "writes": true }]
+        })
+        .to_string(),
+    };
+    swarm.handle_event(&mut state, &plan);
+    swarm.set_scope_files_for_test(&mid, vec!["planned.rs".into()]);
+    let render = |state: &AppState, swarm: &SwarmRuntime, width| {
+        super::breather::breather_rows_for_user_prompt(state, Some(swarm), false, width, false)
+            .into_iter()
+            .map(|row| row.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(!render(&state, &swarm, 80).contains("edits reported"));
+    let start = AgentBusEvent::TurnStarted {
+        agent_id: writer.clone(),
+        mission_id: Some(mid.clone()),
+        resume_thread_id: None,
+    };
+    start.apply(&mut state);
+    swarm.handle_event(&mut state, &start);
+    AgentBusEvent::TurnHeartbeat {
+        agent_id: writer.clone(),
+        mission_id: Some(mid.clone()),
+    }
+    .apply(&mut state);
+    state
+        .genome_mission_modified
+        .entry("another".into())
+        .or_default()
+        .insert("other.rs".into());
+    let initial = render(&state, &swarm, 80);
+    assert!(initial.contains("No edits reported"), "{initial}");
+    for _ in 0..2 {
+        AgentBusEvent::FileWrite {
+            agent_id: writer.clone(),
+            mission_id: Some(mid.clone()),
+            path: dir.path().join("file.rs"),
+        }
+        .apply(&mut state);
+    }
+    let updated = render(&state, &swarm, 80);
+    assert!(
+        updated.contains("Mission edits reported in 1 file"),
+        "{updated}"
+    );
+    assert_eq!(initial.lines().count(), updated.lines().count());
+    assert!(render(&state, &swarm, 25).contains("Edit reports · 1 file"));
+}
+
+#[test]
 fn breather_rows_include_swarm_assigned_agents_even_when_idle() {
     let mut state = test_state();
     state.agents.messages.clear();

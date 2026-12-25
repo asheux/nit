@@ -30,7 +30,7 @@ pub struct ClaudeRunnerConfig {
     /// Use the same interpreter search path that succeeded during discovery.
     pub search_path: Option<std::ffi::OsString>,
     pub max_parallel_turns: usize,
-    /// Claude CLI `--permission-mode` value (e.g. `"dangerously-skip-permissions"` for headless).
+    /// Explicit Claude CLI `--permission-mode`, if configured.
     pub permission_mode: Option<String>,
 }
 
@@ -46,6 +46,18 @@ impl Default for ClaudeRunnerConfig {
 }
 
 impl ClaudeRunnerConfig {
+    fn for_turn(&self, read_only: bool, workspace_edits: bool, auto: bool) -> Self {
+        let mut config = self.clone();
+        if !read_only && config.permission_mode.is_none() {
+            if auto {
+                config.permission_mode = Some("auto".into());
+            } else if workspace_edits {
+                config.permission_mode = Some("acceptEdits".into());
+            }
+        }
+        config
+    }
+
     fn command(&self) -> Command {
         let mut cmd = Command::new(
             self.executable
@@ -75,6 +87,8 @@ pub enum ClaudeCommand {
         /// Restrict the turn to read-only tools (no Write/Edit/Bash). Used for
         /// shadow advisory agents that must not modify the workspace.
         read_only: bool,
+        workspace_edits: bool,
+        auto: bool,
         /// Override for `--max-turns`. When `None` the runner uses
         /// `DEFAULT_MAX_TURNS`. Integrator tasks run real verify loops
         /// (clippy → test → fmt → fix → re-check) and routinely need more
@@ -344,6 +358,8 @@ fn runner_loop(
                     effort,
                     prompt,
                     read_only,
+                    workspace_edits,
+                    auto,
                     max_turns,
                 } = cmd
                 else {
@@ -369,6 +385,11 @@ fn runner_loop(
                     &prompt,
                 );
                 seq = seq.wrapping_add(1);
+                // The warm pool was spawned with the original CLI permissions.
+                // A temporary grant must never leak to a later turn or reuse a
+                // worker with a different policy.
+                let turn_config = config.for_turn(read_only, workspace_edits, auto);
+                let same_mode = config.permission_mode == turn_config.permission_mode;
                 active.push(spawn_turn_worker(
                     &event_tx,
                     seq,
@@ -381,8 +402,8 @@ fn runner_loop(
                     prompt,
                     read_only,
                     max_turns,
-                    config.clone(),
-                    pool.clone(),
+                    turn_config,
+                    if same_mode { pool.clone() } else { None },
                     live.clone(),
                 ));
             }

@@ -805,6 +805,26 @@ pub(super) fn run_loop(
                         &mut clipboard,
                         theme,
                     );
+                    if let Some(choice) = input_state.access_choice.take() {
+                        // Mouse and keyboard choices share one consent check, including
+                        // the workspace, pending draft and active mission guards.
+                        if matches!(
+                            state.workspace_access,
+                            nit_core::state::WorkspaceAccess::Pending { .. }
+                                | nit_core::state::WorkspaceAccess::ConfirmAuto { .. }
+                        ) {
+                            super::agent_station::handle_agent_console_key(
+                                choice,
+                                state,
+                                &mut vitals,
+                                Some(&codex_runner),
+                                Some(&claude_runner),
+                                &mut swarm,
+                                &mut shadow,
+                                &mut clipboard,
+                            );
+                        }
+                    }
                     // Coalesce pending scroll events to prevent phantom-offset
                     // lag from trackpad momentum scrolling. Without this, each
                     // queued scroll event triggers a full render cycle, so

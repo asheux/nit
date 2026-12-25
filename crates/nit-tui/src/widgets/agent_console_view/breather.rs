@@ -16,6 +16,7 @@ use std::time::Instant;
 use nit_core::{
     AgentConsoleRow as ThreadRow, AgentConsoleRowKind as ThreadRowKind, AgentStatus, AppState,
 };
+use unicode_width::UnicodeWidthStr;
 
 use super::{
     agent_roster_label, append_swarm_meta_footer_rows, ecg_indicator, fit_left, fit_right,
@@ -541,11 +542,41 @@ pub(super) fn breather_rows_for_user_prompt(
     let animating = !matches!(label.as_ref(), "Done" | "Aborted" | "Failed" | "Error");
     let ecg = ecg_indicator(state.metrics.frame_count, seed_id, pulse_on, animating);
 
-    let mut rows = Vec::new();
-    rows.push(ThreadRow {
+    let mut rows = vec![ThreadRow {
         text: format!("{ecg} {label}"),
         kind: ThreadRowKind::Breather,
-    });
+    }];
+    if let Some(mid) =
+        swarm_mission_id.filter(|mid| swarm.is_some_and(|s| s.has_running_writer(mid)))
+    {
+        // FileWrite events are mission-wide provider reports. A runner pulse
+        // says nothing about edits, and some tools never report file paths.
+        let reported = state
+            .genome_mission_modified
+            .get(mid)
+            .map_or(0, |files| files.len());
+        let activity = match reported {
+            0 => "No edits reported".to_owned(),
+            1 => "Mission edits reported in 1 file".to_owned(),
+            n => format!("Mission edits reported in {n} files"),
+        };
+        if rows[0].text.width() + 3 + activity.width() <= width {
+            rows[0].text.push_str(" · ");
+            rows[0].text.push_str(&activity);
+        } else {
+            let compact = match reported {
+                0 => activity,
+                1 => "Edit reports · 1 file".to_owned(),
+                n => format!("Edit reports · {n} files"),
+            };
+            if compact.width() <= width {
+                rows.push(ThreadRow {
+                    text: compact,
+                    kind: ThreadRowKind::StatusSubRow,
+                });
+            }
+        }
+    }
 
     let elap_w = 6usize;
     let hb_w = 4usize;

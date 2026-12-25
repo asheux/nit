@@ -22,11 +22,13 @@ mod breather;
 mod finished;
 mod rendering;
 mod reply;
+mod workspace_access;
 
 pub use breather::{
     build_pane_thread_rows_with_breathers, build_pane_thread_rows_with_breathers_for_pane,
 };
 pub use rendering::render_pane;
+pub use workspace_access::{auto_toggle_hit, workspace_choice_hit};
 
 pub struct ChatCursor {
     pub x: u16,
@@ -688,6 +690,11 @@ pub fn render(
         .collect::<Vec<_>>();
     let input_max_row = layout.input_inner_height.saturating_sub(1);
     if layout.input_boxed {
+        let switch = workspace_access::switch_rect(layout.input_chunk, state);
+        let footer_width = layout
+            .input_chunk
+            .width
+            .saturating_sub(2 + switch.map_or(0, |area| area.width));
         let queued_count = state
             .agents
             .selected_context_agent()
@@ -701,10 +708,7 @@ pub fn render(
             && state.station_chat_center()
             && crate::app::followup_mission(state, swarm).is_none()
         {
-            queued_prompt_receipt(
-                state,
-                usize::from(layout.input_chunk.width.saturating_sub(2)),
-            )
+            queued_prompt_receipt(state, usize::from(footer_width))
         } else {
             None
         };
@@ -805,9 +809,9 @@ pub fn render(
                 .iter()
                 .any(|lane| crate::app::chat_lane_runnable(state, lane))
         {
-            let setup = if layout.input_chunk.width >= 51 {
+            let setup = if footer_width >= 51 {
                 " Set up Codex or Claude CLI · nit --agents all ."
-            } else if layout.input_chunk.width >= 24 {
+            } else if footer_width >= 24 {
                 " nit --agents codex . "
             } else {
                 " Set up CLI "
@@ -815,10 +819,18 @@ pub fn render(
             input_block.title_bottom(Line::styled(setup, Style::default().fg(theme.muted)))
         } else if let Some(receipt) = queued_receipt {
             input_block.title_bottom(Line::styled(receipt, Style::default().fg(theme.accent)))
+        } else if state.workspace_access.allows_edits(&state.workspace_root) && footer_width >= 17 {
+            input_block.title_bottom(Line::styled(
+                " Workspace edits ",
+                Style::default().fg(theme.accent),
+            ))
         } else {
             input_block
         };
         frame.render_widget(input_block, layout.input_chunk);
+        if let Some(area) = switch {
+            workspace_access::render_switch(frame, area, state, theme);
+        }
     }
     let input_bg = if focused {
         let mut bg = dim_bg_towards(theme.cursor_line_bg, theme.background, 75);
@@ -843,6 +855,9 @@ pub fn render(
         layout.input_area,
     );
 
+    if workspace_access::render(frame, inner, layout.input_chunk, state, theme) {
+        return None;
+    }
     if focused && cursor_visible(state) {
         let cursor_visible_in_window = layout.cursor_line_all >= layout.input_window_start
             && layout.cursor_line_all

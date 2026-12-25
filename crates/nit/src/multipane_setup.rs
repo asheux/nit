@@ -15,6 +15,7 @@ use crate::workspace::{find_theme, load_notes};
 
 pub(crate) fn run_multipane(
     args: MultipaneArgs,
+    access: nit_core::state::WorkspaceAccess,
     path: Option<PathBuf>,
     selection: AgentsArg,
     runtime_mode: CodexRuntimeMode,
@@ -28,7 +29,7 @@ pub(crate) fn run_multipane(
 
     let pane_count = usize::from(args.panes);
 
-    let (state, theme, log_receiver) = bootstrap_state(
+    let (mut state, theme, log_receiver) = bootstrap_state(
         args.backend.as_deref(),
         cwd,
         roster,
@@ -36,6 +37,7 @@ pub(crate) fn run_multipane(
         &args.terminal_commands,
     )?;
 
+    state.workspace_access = access.for_root(&state.workspace_root);
     let (codex_config, claude_config) = clamp_runner_concurrency(codex_config, claude_config);
 
     run(

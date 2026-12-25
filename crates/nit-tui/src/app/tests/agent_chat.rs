@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[path = "workspace_access.rs"]
+mod workspace_access;
+
 fn select_test_recipient(
     state: &mut AppState,
 ) -> (
