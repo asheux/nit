@@ -7,103 +7,132 @@
 //! whole module is gated with `#[cfg(unix)]` so non-Unix builds keep compiling
 //! with MCP disabled.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::mpsc::Sender;
+use std::sync::{mpsc::Sender, Arc, Weak};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use nit_core::AgentBusEvent;
 use nit_mcp::protocol::{BackchannelRequest, BackchannelResponse};
 
+const MAX_FRAME: usize = 4 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 16;
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct McpBackchannel {
     pub socket_path: String,
-    _listener_handle: thread::JoinHandle<()>,
+    // Only the station owns the sender. On drop the socket disappears and
+    // the listener and idle readers wind down without joining on the UI thread.
+    _events: Arc<Sender<AgentBusEvent>>,
+    _directory: tempfile::TempDir,
 }
 
 impl McpBackchannel {
-    /// Bind a per-process UDS under `/tmp` and spawn an accept loop. Each
-    /// incoming connection is handled on its own thread so a slow client cannot
-    /// block new `tools/call` requests from arriving.
-    pub fn spawn(event_tx: Sender<AgentBusEvent>) -> std::io::Result<Self> {
-        let socket_path = format!("/tmp/nit-mcp-{}.sock", std::process::id());
-        // Stale socket from a prior run with the same pid (possible on
-        // wraparound) would cause `bind` to fail EADDRINUSE.
-        let _ = std::fs::remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path)?;
-        let path_for_return = socket_path.clone();
-        let handle = thread::Builder::new()
+    pub fn spawn(event_tx: Sender<AgentBusEvent>) -> io::Result<Self> {
+        // Short paths fit sockaddr_un even on macOS. Never unlink another
+        // station's socket or allow other users to connect to the event bus.
+        let directory = tempfile::Builder::new()
+            .prefix("nit-mcp-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let path = directory.path().join("listener.sock");
+        let listener = UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        let events = Arc::new(event_tx);
+        let tx = Arc::downgrade(&events);
+        thread::Builder::new()
             .name("nit-mcp-backchannel".into())
-            .spawn(move || accept_loop(listener, event_tx))?;
+            .spawn(move || accept_loop(listener, tx))?;
         Ok(Self {
-            socket_path: path_for_return,
-            _listener_handle: handle,
+            socket_path: path.to_string_lossy().into_owned(),
+            _events: events,
+            _directory: directory,
         })
     }
 }
 
-impl Drop for McpBackchannel {
-    fn drop(&mut self) {
-        // Best-effort cleanup. The listener thread is not joined; it exits
-        // naturally when the Sender half of the event channel drops.
-        let _ = std::fs::remove_file(&self.socket_path);
-    }
-}
-
-fn accept_loop(listener: UnixListener, event_tx: Sender<AgentBusEvent>) {
-    for conn in listener.incoming() {
-        let Ok(stream) = conn else {
-            // Transient accept errors must not kill the listener.
+fn accept_loop(listener: UnixListener, events: Weak<Sender<AgentBusEvent>>) {
+    while events.strong_count() > 0 {
+        let Ok((stream, _)) = listener.accept() else {
+            // Polling bounds shutdown latency even if no more clients arrive.
+            thread::sleep(Duration::from_millis(25));
             continue;
         };
-        let tx = event_tx.clone();
+        // One weak handle in this loop and one per active connection.
+        if events.weak_count() > MAX_CONNECTIONS {
+            continue;
+        }
+        let tx = events.clone();
         let _ = thread::Builder::new()
             .name("nit-mcp-conn".into())
             .spawn(move || handle_connection(stream, tx));
     }
 }
 
-fn handle_connection(stream: UnixStream, event_tx: Sender<AgentBusEvent>) {
-    let Some((mut reader, mut writer)) = split_stream(stream) else {
-        return;
-    };
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return;
-    }
-    let raw = line.trim();
-    if raw.is_empty() {
+fn handle_connection(mut stream: UnixStream, events: Weak<Sender<AgentBusEvent>>) {
+    if stream.set_nonblocking(false).is_err()
+        || stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .is_err()
+        || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
+    {
         return;
     }
-    let req: BackchannelRequest = match serde_json::from_str(raw) {
-        Ok(r) => r,
-        Err(err) => {
-            let _ = write_response(
-                &mut writer,
-                &BackchannelResponse {
-                    request_id: 0,
-                    ok: false,
-                    error: Some(format!("parse error: {err}")),
-                },
-            );
+
+    // Short reads let idle connections notice shutdown. Bound the entire
+    // frame's lifetime as well, including clients sending a byte at a time.
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let mut buf = [0u8; 8192];
+    let mut line = Vec::new();
+    let req = loop {
+        if events.strong_count() == 0 || Instant::now() >= deadline {
             return;
         }
+        let len = match stream.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue
+            }
+            Err(_) => return,
+        };
+        let newline = buf[..len].iter().position(|&c| c == b'\n');
+        let count = newline.map_or(len, |i| i + 1);
+        if line.len() + count > MAX_FRAME {
+            break Err("back-channel request exceeds 4 MiB".into());
+        }
+        line.extend_from_slice(&buf[..count]);
+        if newline.is_some() {
+            break serde_json::from_slice(&line).map_err(|err| format!("parse error: {err}"));
+        }
     };
-    let (request_id, event) = backchannel_to_event(req);
-    let send_ok = event_tx.send(event).is_ok();
-    let resp = BackchannelResponse {
-        request_id,
-        ok: send_ok,
-        error: (!send_ok).then(|| "nit event channel closed".to_string()),
-    };
-    let _ = write_response(&mut writer, &resp);
-}
 
-// Clone the stream handle so the reader can own a `BufReader` while the writer
-// keeps the original stream for the response. Returns `None` when the clone
-// fails (rare; usually means the peer already closed the socket).
-fn split_stream(stream: UnixStream) -> Option<(BufReader<UnixStream>, UnixStream)> {
-    let reader_stream = stream.try_clone().ok()?;
-    Some((BufReader::new(reader_stream), stream))
+    let resp = match req {
+        Ok(req) => {
+            let (request_id, event) = backchannel_to_event(req);
+            let ok = events.upgrade().is_some_and(|tx| tx.send(event).is_ok());
+            BackchannelResponse {
+                request_id,
+                ok,
+                error: (!ok).then(|| "nit event channel closed".to_string()),
+            }
+        }
+        Err(error) => BackchannelResponse {
+            request_id: 0,
+            ok: false,
+            error: Some(error),
+        },
+    };
+    let _ = write_response(&mut stream, &resp);
 }
 
 fn write_response<W: Write>(w: &mut W, resp: &BackchannelResponse) -> std::io::Result<()> {

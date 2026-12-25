@@ -36,6 +36,8 @@ A swarm can finish with no verification commands configured. Check which command
 
 ## Providers and saved records
 
-Codex uses its CLI. In the default `auto` mode nit selects MCP (Model Context Protocol) when the installed CLI provides the server command, and uses `codex exec` on versions that provide only the execution path. Claude uses its CLI and follows its account permissions. The local option is a mock for exploring the interface. A detected Gemini entry can appear in the roster, but this build has no Gemini turn runner.
+Codex uses its CLI. In the default `auto` mode nit selects MCP (Model Context Protocol) when the installed CLI provides the server command, and uses `codex exec` on versions that provide only the execution path. Claude uses its CLI and follows its account permissions. The local option is a mock for exploring the interface. Nit reads Gemini model names from a local package catalog. Gemini is visible in the roster for discovery only. Explicit requests for unsupported or disabled providers stop before dispatch.
+
+The MCP bridge accepts one JSON object per line up to 1 MiB. It supports `ping`, `nit_skill`, `emit_signal`, `assert_claim` and `assert_assumption`. Only requests with IDs receive replies. Claims and assumptions require a positive integer `ttl_gens` and a string `rationale`.
 
 Agent records may contain prompts, replies, paths, patches and command output. Mission records live under `.nit/agents/runs/` and swarm task output under `.nit/swarm/` in the workspace. Inspect those files before sharing the directory. [Security and local data](SECURITY.md)
