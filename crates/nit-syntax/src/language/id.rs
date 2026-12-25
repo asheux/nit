@@ -27,6 +27,7 @@ pub enum LanguageId {
     Go,
     C,
     Cpp,
+    CSharp,
     Java,
     Ruby,
     Lua,
@@ -70,6 +71,7 @@ const LABELS: &[(LanguageId, &str)] = &[
     (LanguageId::Go, "go"),
     (LanguageId::C, "c"),
     (LanguageId::Cpp, "cpp"),
+    (LanguageId::CSharp, "csharp"),
     (LanguageId::Java, "java"),
     (LanguageId::Ruby, "ruby"),
     (LanguageId::Lua, "lua"),
@@ -92,7 +94,7 @@ const LABELS: &[(LanguageId, &str)] = &[
 impl LanguageId {
     /// Every variant that ships a grammar slot (excludes [`Self::PlainText`]).
     /// Used by `captures::config` to build per-language highlight configs.
-    pub const ALL: [LanguageId; 33] = [
+    pub const ALL: [LanguageId; 34] = [
         Self::Rust,
         Self::Python,
         Self::JavaScript,
@@ -109,6 +111,7 @@ impl LanguageId {
         Self::Go,
         Self::C,
         Self::Cpp,
+        Self::CSharp,
         Self::Java,
         Self::Ruby,
         Self::Lua,

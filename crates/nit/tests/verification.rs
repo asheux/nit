@@ -263,3 +263,147 @@ fn certificate_inspection_is_offline_and_separate_from_the_verdict() {
     let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(info["integrity"], "error");
 }
+
+#[test]
+fn proof_modes_do_not_consume_conflicting_or_ignored_options() {
+    for flags in [
+        vec!["--claim-policy", "main.c"],
+        vec!["--workspace", "--unwind", "4"],
+        vec!["--model", "order.json", "--timeout", "7"],
+        vec![
+            "--model",
+            "order.json",
+            "--trusted-lean",
+            "foo",
+            "--theorem",
+            "bar",
+        ],
+        vec!["--observations", "rows.json"],
+        vec!["--workspace", "--observations", "rows.json"],
+        vec!["--workspace", "--theorem", "ignored"],
+        vec!["--model", "m.json", "--theorem", "ignored"],
+        vec!["--claim-policy", "--observations", "rows.json"],
+        vec!["--inspect-certificate", "c", "--theorem", "ignored"],
+        vec!["main.c", "--observations", "rows.json"],
+        vec!["main.c", "--theorem", "ignored"],
+        vec!["--branch-certificate"],
+        vec!["--branch-certificate", "--model", "m.json"],
+        vec!["--branch-certificate", "--claim-policy"],
+        vec!["--branch-certificate", "--inspect-certificate", "c"],
+        vec!["--branch-certificate", "main.c"],
+        vec!["--workspace", "--branch-certificate", "--json"],
+        vec![
+            "--workspace",
+            "--branch-certificate",
+            "--observations",
+            "rows.json",
+        ],
+        vec!["--trusted-lean", "foo.lean"],
+        vec!["--theorem", "example"],
+        vec!["--workspace", "--inspect-certificate", "cert.json"],
+    ] {
+        let out = nit().arg("verify").args(&flags).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{flags:?}");
+        assert!(
+            out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("Usage:"),
+            "{flags:?}"
+        );
+    }
+}
+
+#[test]
+fn lean_is_explicit_and_never_uses_a_workspace_toolchain() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("lean-toolchain"), "invalid").unwrap();
+    let out = expect_report(
+        nit()
+            .env("ELAN_HOME", root.path())
+            .env("PATH", root.path())
+            .args(["verify", "--claim-policy", "--json"]),
+        2,
+        "inconclusive",
+    );
+    assert!(out["reason"].as_str().unwrap().contains("unavailable"));
+}
+
+#[test]
+#[ignore = "requires Lean 4.36.0"]
+fn lean_proves_the_model_and_matches_the_linked_admission_predicate() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("Claims.lean"),
+        "#eval IO.println \"forged\"",
+    )
+    .unwrap();
+    let report = expect_report(
+        nit()
+            .current_dir(dir.path())
+            .env("LEAN_PATH", dir.path())
+            .args(["verify", "--claim-policy", "--json"]),
+        0,
+        "verified",
+    );
+    assert_eq!(report["compared_rows"], 128);
+    assert_eq!(report["mismatches"], 0);
+    assert_eq!(report["theorems"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "requires Lean 4.36.0"]
+fn lean_requires_an_actual_local_theorem_and_audited_axioms() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.lean");
+    let run = |name: &str, code: i32| {
+        expect_report(
+            nit().current_dir(dir.path()).args([
+                "verify",
+                "--trusted-lean",
+                "input.lean",
+                "--theorem",
+                name,
+                "--json",
+            ]),
+            code,
+            if code == 0 {
+                "verified"
+            } else {
+                "inconclusive"
+            },
+        )
+    };
+    fs::write(
+        &input,
+        r#"
+#eval IO.println "fake result"
+theorem valid (x : Nat) : x + 0 = x := by rfl
+axiom assumptionOnly : False
+theorem invalid : False := assumptionOnly
+def program := 1
+"#,
+    )
+    .unwrap();
+    let proof = run("valid", 0);
+    assert_eq!(proof["theorem"], "valid");
+    assert!(proof["statement"].as_str().unwrap().contains("Nat"));
+    assert_eq!(
+        run("invalid", 2)["reason"],
+        "unapproved axiom assumptionOnly"
+    );
+    for name in ["program", "assumptionOnly", "missing", "Nat.add_comm"] {
+        run(name, 2);
+    }
+    fs::write(
+        &input,
+        "prelude\nimport Init.Prelude\naxiom propext : False\ntheorem fake : False := propext\n",
+    )
+    .unwrap();
+    run("fake", 2);
+    fs::write(
+        &input,
+        "theorem standard (p : Prop) : p ∨ ¬ p := Classical.em p\n",
+    )
+    .unwrap();
+    run("standard", 0);
+    fs::write(input, "theorem valid : False := by sorry").unwrap();
+    run("valid", 2);
+}

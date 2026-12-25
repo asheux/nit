@@ -204,7 +204,9 @@ impl Harness {
             "insufficient loop or recursion bound"
         );
         ensure!(
-            c.total > 0 && c.unreachable.is_empty(),
+            // A failing invariant can prevent later assertions from running.
+            // Preserve a validated failure, but never certify a partial success.
+            c.total > 0 && (c.unreachable.is_empty() || self.n_failed > 0),
             "empty or unreachable checks in {}: {:?}",
             self.name,
             c.unreachable
@@ -221,7 +223,10 @@ impl Harness {
                 && c.other.is_empty()
                 && c.failure.len() == self.n_failed
                 && self.n_failed == self.failed_properties.len()
-                && c.success.checked_add(self.n_failed) == Some(c.total)
+                && c.success
+                    .checked_add(self.n_failed)
+                    .and_then(|n| n.checked_add(c.unreachable.len()))
+                    == Some(c.total)
                 && c.total.checked_add(self.covers.total) == Some(self.n_properties)
                 && self.outcome.verdict.as_deref() == Some(verdict),
             "inconclusive Kani checks in {}",
@@ -250,6 +255,12 @@ impl Harness {
             );
         }
         ensure!(ids.len() == cov.total, "inconsistent Kani cover totals");
+        for id in &c.unreachable {
+            ensure!(
+                !id.trim().is_empty() && ids.insert(id),
+                "invalid Kani unreachable property ID"
+            );
+        }
         let mut failures = HashSet::new();
         for id in &c.failure {
             ensure!(
@@ -291,6 +302,7 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
     export.validate()?;
     report.checker = format!("Kani {}", export.tools.kani);
     let mut counts = Summary::default();
+    let mut unreachable = 0;
     let mut names = HashSet::new();
     for h in export.harnesses {
         ensure!(
@@ -303,6 +315,7 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
         add(&mut counts.covers_satisfied, h.covers.satisfied.len())?;
         add(&mut counts.checks_total, h.checks.total)?;
         add(&mut counts.checks_success, h.checks.success)?;
+        add(&mut unreachable, h.checks.unreachable.len())?;
         if h.n_failed == 0 {
             counts.successful += 1;
             report.checks.push(Check {
@@ -341,6 +354,11 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
             "harnesses"
         };
         report.reason = format!("{} Kani {noun} failed", counts.failed);
+        if unreachable != 0 {
+            report
+                .reason
+                .push_str(&format!(" · {unreachable} unreachable"));
+        }
         return Ok(Verdict::Counterexample);
     }
     ensure!(code == 0, "Kani exited {code}");
@@ -516,6 +534,46 @@ mod tests {
         let h = &mut data["harnesses"][0];
         h["failed_properties"][0]["id"] = json!("proof.cover.1");
         assert!(parse(1, &data.to_string()).is_err());
+    }
+
+    #[test]
+    fn failed_invariant_can_make_later_checks_unreachable() {
+        let mut data = evidence();
+        let summary = &mut data["summary"];
+        summary["failed"] = json!(1);
+        summary["successful"] = json!(0);
+        summary["checks_total"] = json!(4);
+        let h = &mut data["harnesses"][0];
+        h["outcome"]["verdict"] = json!("FAILURE");
+        h["n_failed"] = json!(1);
+        h["n_properties"] = json!(4);
+        h["checks"]["total"] = json!(4);
+        h["checks"]["failure"] = json!(["proof.panic.1"]);
+        h["checks"]["unreachable"] = json!(["proof.panic.2", "proof.panic.3"]);
+        h["failed_properties"] = json!([{"id":"proof.panic.1", "file":"proof.rs", "line":"2",
+            "description":"fuel conserved", "class":"panic", "status":"FAILURE"}]);
+        assert_eq!(
+            parse(1, &data.to_string()).unwrap(),
+            Verdict::Counterexample
+        );
+        assert!(parse(0, &data.to_string()).is_err());
+        for ids in [
+            json!(["proof.panic.2"]),
+            json!(["proof.panic.1", "proof.panic.3"]),
+            json!(["proof.panic.2", "proof.panic.2"]),
+            json!(["proof.panic.2", " "]),
+        ] {
+            data["harnesses"][0]["checks"]["unreachable"] = ids;
+            assert!(parse(1, &data.to_string()).is_err());
+        }
+        // Even internally consistent counts cannot rescue a partial success.
+        let mut data = evidence();
+        data["summary"]["checks_total"] = json!(2);
+        let h = &mut data["harnesses"][0];
+        h["n_properties"] = json!(2);
+        h["checks"]["total"] = json!(2);
+        h["checks"]["unreachable"] = json!(["proof.panic.1"]);
+        assert!(parse(0, &data.to_string()).is_err());
     }
 
     #[test]

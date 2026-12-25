@@ -1,0 +1,932 @@
+//! Exhaustive safety and optional recovery checks for a finite transition table.
+//! Observations are supplied data. Their provenance, the choice of abstraction
+//! and its correspondence to any program are outside this check.
+use crate::Verdict;
+use anyhow::{ensure, Context, Result};
+use serde::de::{value::MapAccessDeserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::marker::PhantomData;
+
+const MAX_STATES: usize = 16_384;
+const MAX_EVENTS: usize = 1_024;
+const MAX_ROWS: usize = 131_072;
+const MAX_LABEL: usize = 128;
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub verdict: Verdict,
+    pub model_verdict: Verdict,
+    pub observations_verdict: Option<Verdict>,
+    pub scope: &'static str,
+    pub model_blake3: String,
+    pub observations_blake3: Option<String>,
+    pub states: usize,
+    pub events: usize,
+    pub forbidden_states: usize,
+    pub reachable_states: usize,
+    pub transitions: usize,
+    pub compared_rows: usize,
+    pub mismatched_rows: usize,
+    pub initial: Option<String>,
+    pub witness: Option<Witness>,
+    pub recovery: Option<Recovery>,
+    pub mismatch: Option<Mismatch>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Witness {
+    /// A shortest event sequence from the initial state, possibly empty.
+    pub events: Vec<String>,
+    pub forbidden: String,
+}
+
+/// Recovery asks whether *some* finite sequence can reach the goal from
+/// each reachable state. It does not require every execution to reach it.
+#[derive(Debug, Serialize)]
+pub struct Recovery {
+    pub goal: String,
+    pub recoverable_states: usize,
+    pub witness: Option<RecoveryWitness>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecoveryWitness {
+    /// A shortest trace from the initial state to a state with no path to the goal.
+    pub events: Vec<String>,
+    pub state: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Mismatch {
+    pub from: String,
+    pub event: String,
+    pub expected: String,
+    pub actual: String,
+    /// Events reaching 'from' in the model. None means it is unreachable.
+    pub model_prefix: Option<Vec<String>>,
+}
+
+fn preview(events: &[String]) -> String {
+    // Keep labels intact, even if quoting them expands the display text.
+    let mut shown = events.len().min(5);
+    let mut text = format!("{:?}", &events[..shown]);
+    while shown > 1 && text.len() > 240 {
+        shown -= 1;
+        text = format!("{:?}", &events[..shown]);
+    }
+    if shown < events.len() {
+        text.push_str(" … (full trace in JSON)");
+    }
+    text
+}
+
+impl Report {
+    pub fn summary(&self) -> String {
+        let title = if self.recovery.is_some() {
+            "finite-state safety and recovery"
+        } else {
+            "finite-state safety"
+        };
+        let mut out = format!("{:?} · {title}\n{}", self.verdict, self.scope);
+        if let Some(error) = &self.error {
+            out.push_str(&format!("\n{error}"));
+        }
+        if self.model_verdict != Verdict::Inconclusive {
+            out.push_str(&format!(
+                "\nModel {:?} · {}/{} states reachable · {} events · {} transitions",
+                self.model_verdict,
+                self.reachable_states,
+                self.states,
+                self.events,
+                self.transitions
+            ));
+        }
+        if let Some(w) = &self.witness {
+            let n = w.events.len();
+            out.push_str(&format!(
+                "\nForbidden state {:?} after {n} events",
+                w.forbidden
+            ));
+            if n > 0 {
+                out.push_str(&format!(" · {}", preview(&w.events)));
+            }
+        }
+        if let Some(recovery) = &self.recovery {
+            out.push_str(&format!(
+                "\nRecovery · {}/{} reachable states have a finite path to {:?}. This does not guarantee eventual arrival.",
+                recovery.recoverable_states, self.reachable_states, recovery.goal
+            ));
+            if let Some(w) = &recovery.witness {
+                out.push_str(&format!(
+                    "\nCannot reach the goal from {:?} · shortest trace {}",
+                    w.state,
+                    preview(&w.events)
+                ));
+            }
+        }
+        match &self.mismatch {
+            Some(m) => {
+                let replay = match &m.model_prefix {
+                    Some(prefix) => format!(
+                        "Shortest prefix {}, then {:?} from {:?}.",
+                        preview(prefix),
+                        m.event,
+                        m.from
+                    ),
+                    None => format!(
+                        "Event {:?} from {:?} (unreachable in the model).",
+                        m.event, m.from
+                    ),
+                };
+                out.push_str(&format!(
+                    "\nObservations differ in {}/{} rows. {replay} Expected {:?}, got {:?}.",
+                    self.mismatched_rows, self.compared_rows, m.expected, m.actual
+                ));
+            }
+            None if self.observations_verdict == Some(Verdict::Verified) => {
+                out.push_str(&format!(
+                    "\nAll {} supplied rows agree.",
+                    self.compared_rows
+                ));
+            }
+            None if self.observations_verdict.is_none() => {
+                out.push_str("\nNo observations supplied.")
+            }
+            None => out.push_str("\nObservation comparison inconclusive."),
+        }
+        crate::visible(&out, 3000)
+    }
+}
+
+// Serde's derived structs also accept positional arrays. Require JSON objects
+// at the document and row boundaries without losing duplicate-key detection.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Map<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Map<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Map(PhantomData))
+    }
+}
+
+// Stop during parsing, before even a large array of empty labels is allocated.
+fn limited<'de, D: Deserializer<'de>, T: Deserialize<'de>, const N: usize>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    struct Array<T, const N: usize>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for Array<T, N> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "an array of 1 to {N} entries")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut values = Vec::new();
+            while let Some(item) = seq.next_element()? {
+                if values.len() == N {
+                    return Err(A::Error::invalid_length(N + 1, &self));
+                }
+                values.push(item);
+            }
+            if values.is_empty() {
+                return Err(A::Error::invalid_length(0, &self));
+            }
+            Ok(values)
+        }
+    }
+    d.deserialize_seq(Array::<T, N>(PhantomData))
+}
+
+// An omitted goal opts out. An explicit null must not silently disable recovery.
+fn recovery_label<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Model {
+    version: u8,
+    initial: String,
+    #[serde(deserialize_with = "limited::<_, _, MAX_STATES>")]
+    states: Vec<String>,
+    #[serde(deserialize_with = "limited::<_, _, MAX_EVENTS>")]
+    events: Vec<String>,
+    #[serde(deserialize_with = "limited::<_, _, MAX_STATES>")]
+    forbidden: Vec<String>,
+    #[serde(default, deserialize_with = "recovery_label")]
+    recover_to: Option<String>,
+    #[serde(deserialize_with = "limited::<_, _, MAX_ROWS>")]
+    transitions: Vec<Object<Row>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observations {
+    version: u8,
+    #[serde(deserialize_with = "limited::<_, _, MAX_ROWS>")]
+    transitions: Vec<Object<Row>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Row {
+    from: String,
+    event: String,
+    to: String,
+}
+
+type Index<'a> = BTreeMap<&'a str, usize>;
+
+fn index<'a>(labels: &'a [String], field: &str) -> Result<Index<'a>> {
+    let mut ids = Index::new();
+    for (id, name) in labels.iter().enumerate() {
+        ensure!(
+            !name.trim().is_empty()
+                && name.len() <= MAX_LABEL
+                && !name.chars().any(char::is_control),
+            "invalid {field} label at index {id}, expected 1–{MAX_LABEL} bytes of printable text"
+        );
+        ensure!(
+            ids.insert(name.as_str(), id).is_none(),
+            "duplicate {field} label {name:?}"
+        );
+    }
+    Ok(ids)
+}
+
+/// Dense state-major layout makes validation and traversal independent of row order.
+fn table(states: &Index, events: &Index, rows: &[Object<Row>]) -> Result<Vec<usize>> {
+    let size = states.len() * events.len();
+    ensure!(size <= MAX_ROWS, "more than {MAX_ROWS} state/event pairs");
+    ensure!(
+        rows.len() == size,
+        "expected {size} transitions, got {}",
+        rows.len()
+    );
+    let mut next = vec![usize::MAX; size];
+    for (i, Object(row)) in rows.iter().enumerate() {
+        let get = |ids: &Index, key: &str, field: &str| {
+            ids.get(key)
+                .copied()
+                .with_context(|| format!("unknown {field} in row {i}"))
+        };
+        let from = get(states, &row.from, "from")?;
+        let event = get(events, &row.event, "event")?;
+        let slot = &mut next[from * events.len() + event];
+        ensure!(*slot == usize::MAX, "duplicate state/event pair in row {i}");
+        *slot = get(states, &row.to, "to")?;
+    }
+    // Exactly 'size' distinct, in-domain entries imply a total table.
+    Ok(next)
+}
+
+/// Reverse BFS gives shortest distances to the goal in linear time. The
+/// goal needs zero events and states without a path retain usize::MAX.
+fn recovery_distances(next: &[usize], width: usize, goal: usize) -> Vec<usize> {
+    let mut incoming = vec![Vec::new(); next.len() / width];
+    for (i, &to) in next.iter().enumerate() {
+        incoming[to].push(i / width);
+    }
+    let mut distances = vec![usize::MAX; incoming.len()];
+    distances[goal] = 0;
+    let mut queue = VecDeque::from([goal]);
+    while let Some(to) = queue.pop_front() {
+        for &from in &incoming[to] {
+            if distances[from] == usize::MAX {
+                distances[from] = distances[to] + 1;
+                queue.push_back(from);
+            }
+        }
+    }
+    distances
+}
+
+// Check the search result using only the original transition rows. This is
+// the certificate in proofs/Recovery.lean. A finite distance must descend
+// to the goal. An unranked state cannot leave the unranked set.
+fn valid_recovery(
+    next: &[usize],
+    width: usize,
+    goal: usize,
+    distances: &[usize],
+    start: usize,
+    order: &[usize],
+) -> bool {
+    let states = next.len() / width;
+    if distances.len() != states || distances.get(goal) != Some(&0) {
+        return false;
+    }
+    let mut inside = vec![false; states];
+    for &state in order {
+        if state >= states || inside[state] {
+            return false;
+        }
+        inside[state] = true;
+    }
+    inside[start]
+        && next.chunks_exact(width).enumerate().all(|(s, edges)| {
+            if inside[s] && edges.iter().any(|&t| !inside[t]) {
+                return false;
+            }
+            match distances[s] {
+                0 => s == goal,
+                usize::MAX => edges.iter().all(|&t| distances[t] == usize::MAX),
+                n => n < states && edges.iter().any(|&t| distances[t] == n - 1),
+            }
+        })
+}
+
+fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> Result<()> {
+    let Object(model) = serde_json::from_slice::<Object<Model>>(bytes)?;
+    ensure!(model.version == 1, "expected version 1");
+    let states = index(&model.states, "state")?;
+    let events = index(&model.events, "event")?;
+    let &start = states
+        .get(model.initial.as_str())
+        .context("unknown initial state")?;
+    // Membership also enforces the state label length and character rules.
+    let recovery_goal = model
+        .recover_to
+        .as_deref()
+        .map(|key| states.get(key).copied().context("unknown recover_to state"))
+        .transpose()?;
+    let forbidden = index(&model.forbidden, "forbidden")?;
+    ensure!(
+        forbidden.keys().all(|key| states.contains_key(key)),
+        "unknown forbidden state"
+    );
+    let next = table(&states, &events, &model.transitions)?;
+
+    // A FIFO traversal visits each reachable state exactly once. Event order
+    // in the model breaks shortest-path ties, including ties between violations.
+    let width = events.len();
+    let mut order = vec![start];
+    let mut parent = vec![None; states.len()];
+    let mut cursor = 0;
+    while cursor < order.len() {
+        let from = order[cursor];
+        cursor += 1;
+        for event in 0..width {
+            let to = next[from * width + event];
+            if to != start && parent[to].is_none() {
+                parent[to] = Some((from, event));
+                order.push(to);
+            }
+        }
+    }
+    let trace = |mut state: usize| {
+        let mut path = Vec::new();
+        while let Some((prev, event)) = parent[state] {
+            path.push(model.events[event].clone());
+            state = prev;
+        }
+        path.reverse();
+        path
+    };
+    let recovery = if let Some(goal) = recovery_goal {
+        let distances = recovery_distances(&next, width, goal);
+        ensure!(
+            valid_recovery(&next, width, goal, &distances, start, &order),
+            "recovery search failed validation"
+        );
+        Some((goal, distances))
+    } else {
+        None
+    };
+    report.states = states.len();
+    report.events = width;
+    report.transitions = next.len();
+    report.initial = Some(model.initial);
+    report.reachable_states = order.len();
+    report.forbidden_states = forbidden.len();
+    if let Some(&bad) = order
+        .iter()
+        .find(|&&s| forbidden.contains_key(model.states[s].as_str()))
+    {
+        report.witness = Some(Witness {
+            events: trace(bad),
+            forbidden: model.states[bad].clone(),
+        });
+        report.model_verdict = Verdict::Counterexample;
+    } else {
+        report.model_verdict = Verdict::Verified;
+    }
+    if let Some((goal, distances)) = recovery {
+        // Forward BFS order chooses a shortest way to lose recovery. Ignore
+        // states that cannot be reached from the initial state.
+        let stuck = order
+            .iter()
+            .copied()
+            .filter(|&s| distances[s] == usize::MAX);
+        let witness = stuck.clone().next().map(|state| RecoveryWitness {
+            state: model.states[state].clone(),
+            events: trace(state),
+        });
+        let recoverable_states = order.len() - stuck.count();
+        if witness.is_some() {
+            report.model_verdict = Verdict::Counterexample;
+        }
+        report.recovery = Some(Recovery {
+            goal: model.states[goal].clone(),
+            recoverable_states,
+            witness,
+        });
+    }
+
+    if let Some(data) = observations {
+        let Object(obs) = serde_json::from_slice::<Object<Observations>>(data)?;
+        ensure!(obs.version == 1, "expected version 1");
+        let actual = table(&states, &events, &obs.transitions)?;
+        // Prefer a shortest reachable disagreement. Also compare unreachable
+        // rows, without presenting those as traces from the initial state.
+        let unreachable = (0..states.len()).filter(|&s| s != start && parent[s].is_none());
+        for from in order.iter().copied().chain(unreachable) {
+            for event in 0..width {
+                let i = from * width + event;
+                report.compared_rows += 1;
+                if next[i] == actual[i] {
+                    continue;
+                }
+                report.mismatched_rows += 1;
+                if report.mismatch.is_none() {
+                    report.mismatch = Some(Mismatch {
+                        from: model.states[from].clone(),
+                        event: model.events[event].clone(),
+                        expected: model.states[next[i]].clone(),
+                        actual: model.states[actual[i]].clone(),
+                        model_prefix: (from == start || parent[from].is_some())
+                            .then(|| trace(from)),
+                    });
+                }
+            }
+        }
+        report.observations_verdict = Some(if report.mismatch.is_some() {
+            Verdict::Counterexample
+        } else {
+            Verdict::Verified
+        });
+    }
+    report.verdict = if report.mismatch.is_some() {
+        Verdict::Counterexample
+    } else {
+        report.model_verdict
+    };
+    Ok(())
+}
+
+/// Check safety and optional recovery over all finite event sequences. If
+/// observations are given, compare every possible input pair. Invalid documents
+/// yield an inconclusive report. Oversized inputs are refused before hashing.
+pub fn check(model: &[u8], observations: Option<&[u8]>) -> Result<Report> {
+    ensure!(
+        model.len() <= crate::MAX_BYTES as usize
+            && observations.is_none_or(|data| data.len() <= crate::MAX_BYTES as usize),
+        "each input must be at most 8 MiB"
+    );
+    let digest = |data: &[u8]| blake3::hash(data).to_string();
+    let mut report = Report {
+        verdict: Verdict::Inconclusive,
+        model_verdict: Verdict::Inconclusive,
+        observations_verdict: observations.map(|_| Verdict::Inconclusive),
+        scope: "Checks the model and any supplied rows only. No software implementation was run or proved.",
+        model_blake3: digest(model),
+        observations_blake3: observations.map(digest),
+        states: 0,
+        events: 0,
+        forbidden_states: 0,
+        reachable_states: 0,
+        transitions: 0,
+        compared_rows: 0,
+        mismatched_rows: 0,
+        initial: None,
+        witness: None,
+        recovery: None,
+        mismatch: None,
+        error: None,
+    };
+    if let Err(error) = evaluate(&mut report, model, observations) {
+        let input = if report.model_verdict == Verdict::Inconclusive {
+            "model"
+        } else {
+            "observations"
+        };
+        let reason = error
+            .to_string()
+            .chars()
+            .take(300)
+            .flat_map(char::escape_debug)
+            .collect::<String>();
+        report.error = Some(format!("Invalid {input}. {reason}"));
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use Verdict::{Counterexample, Inconclusive, Verified};
+
+    fn model() -> Value {
+        json!({
+            "version": 1, "initial": "locked",
+            "states": ["locked", "open", "breach"], "events": ["unlock", "try"],
+            "forbidden": ["breach"],
+            "transitions": [
+                {"from":"locked", "event":"unlock", "to":"open"},
+                {"from":"locked", "event":"try", "to":"locked"},
+                {"from":"open", "event":"unlock", "to":"open"},
+                {"from":"open", "event":"try", "to":"locked"},
+                {"from":"breach", "event":"unlock", "to":"breach"},
+                {"from":"breach", "event":"try", "to":"breach"}
+            ]
+        })
+    }
+
+    fn run(model: &Value, obs: Option<&Value>) -> Report {
+        let bytes = obs.map(|o| serde_json::to_vec(o).unwrap());
+        check(&serde_json::to_vec(model).unwrap(), bytes.as_deref()).unwrap()
+    }
+
+    #[test]
+    fn every_three_state_two_event_table_matches_direct_word_enumeration() {
+        // A shortest path cannot repeat a state, so two events suffice here.
+        let mut m = model();
+        let words = [
+            vec![],
+            vec![0],
+            vec![1],
+            vec![0, 0],
+            vec![0, 1],
+            vec![1, 0],
+            vec![1, 1],
+        ];
+        for mut code in 0..3usize.pow(6) {
+            let mut next = [0; 6];
+            for (i, to) in next.iter_mut().enumerate() {
+                *to = code % 3;
+                code /= 3;
+                m["transitions"][i]["to"] = m["states"][*to].clone();
+            }
+            let end = |start: usize, word: &[usize]| {
+                word.iter()
+                    .fold(start, |state, &event| next[state * 2 + event])
+            };
+            let expected = words.iter().find(|word| end(0, word) == 2);
+            let report = run(&m, None);
+            assert!(report.recovery.is_none());
+            match expected {
+                None => {
+                    assert_eq!(report.verdict, Verified);
+                    assert!(report.witness.is_none());
+                }
+                Some(word) => {
+                    assert_eq!(report.verdict, Counterexample);
+                    let w = report.witness.unwrap();
+                    assert_eq!(w.forbidden, "breach");
+                    let names = word
+                        .iter()
+                        .map(|&i| m["events"][i].as_str().unwrap())
+                        .collect::<Vec<_>>();
+                    assert_eq!(w.events, names);
+                }
+            }
+
+            // Search words forward from each possible start independently
+            // of the checker's reverse graph, including the empty word.
+            let reachable: Vec<_> = (0..3)
+                .filter(|&state| words.iter().any(|word| end(0, word) == state))
+                .collect();
+            for goal in 0..3 {
+                let distances: [usize; 3] = std::array::from_fn(|state| {
+                    words
+                        .iter()
+                        .find(|word| end(state, word) == goal)
+                        .map_or(usize::MAX, Vec::len)
+                });
+                assert_eq!(recovery_distances(&next, 2, goal), distances);
+                let lost = words
+                    .iter()
+                    .find(|word| distances[end(0, word)] == usize::MAX);
+                let mut with_goal = m.clone();
+                with_goal["recover_to"] = m["states"][goal].clone();
+                let report = run(&with_goal, None);
+                let verdict = if expected.is_some() || lost.is_some() {
+                    Counterexample
+                } else {
+                    Verified
+                };
+                assert_eq!(report.model_verdict, verdict);
+                assert_eq!(report.verdict, verdict);
+                assert_eq!(report.witness.is_some(), expected.is_some());
+                assert_eq!(report.reachable_states, reachable.len());
+                let recovery = report.recovery.unwrap();
+                assert_eq!(recovery.goal, m["states"][goal]);
+                assert_eq!(
+                    recovery.recoverable_states,
+                    reachable
+                        .iter()
+                        .filter(|&&s| distances[s] != usize::MAX)
+                        .count()
+                );
+                assert_eq!(recovery.witness.is_some(), lost.is_some());
+                if let Some(word) = lost {
+                    let w = recovery.witness.unwrap();
+                    assert_eq!(w.state, m["states"][end(0, word)]);
+                    let names: Vec<_> = word
+                        .iter()
+                        .map(|&i| m["events"][i].as_str().unwrap())
+                        .collect();
+                    assert_eq!(w.events, names);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_rejects_corrupted_certificates_and_incomplete_forward_searches() {
+        // start -> goal or trap. Only the trap has no path to goal.
+        let next = [1, 2, 1, 1, 2, 2];
+        let valid = [1, 0, usize::MAX];
+        let check = |dist: &[usize], order: &[usize]| valid_recovery(&next, 2, 1, dist, 0, order);
+        assert!(check(&valid, &[0, 1, 2]));
+        for bad in [
+            [0, 0, usize::MAX],
+            [2, 0, usize::MAX],
+            [1, 0, 1],
+            [1, 1, 0],
+            [usize::MAX, 0, usize::MAX],
+        ] {
+            assert!(!check(&bad, &[0, 1, 2]));
+        }
+        for bad in [&[0, 1][..], &[1, 2], &[0, 1, 2, 1], &[0, 1, 3]] {
+            assert!(!check(&valid, bad));
+        }
+    }
+
+    #[test]
+    fn recovery_is_possible_despite_loops_and_fails_when_the_release_is_missing() {
+        let mut m = model();
+        m["recover_to"] = json!("locked");
+        // Repeated unlocks may stay open forever, and unreachable breach
+        // has no exit. Each reachable state can still get back to locked.
+        let report = run(&m, None);
+        assert_eq!(report.verdict, Verified);
+        assert_eq!(report.recovery.unwrap().recoverable_states, 2);
+
+        m["transitions"][3]["to"] = json!("open");
+        let obs = json!({"version": 1, "transitions": m["transitions"]});
+        let report = run(&m, Some(&obs));
+        assert_eq!(report.verdict, Counterexample);
+        assert_eq!(report.model_verdict, Counterexample);
+        assert_eq!(report.observations_verdict, Some(Verified));
+        assert!(report.witness.is_none());
+        let text = report.summary();
+        assert!(!text.contains("Forbidden"));
+        assert!(text.contains("1/2 reachable states"));
+        assert!(text.contains(r#"shortest trace ["unlock"]"#));
+        let recovery = report.recovery.unwrap();
+        assert_eq!(recovery.recoverable_states, 1);
+        let w = recovery.witness.unwrap();
+        assert_eq!(w.state, "open");
+        assert_eq!(w.events, ["unlock"]);
+
+        let report = run(&m, Some(&json!({})));
+        assert_eq!(report.verdict, Inconclusive);
+        assert_eq!(report.model_verdict, Counterexample);
+        assert!(report.recovery.unwrap().witness.is_some());
+    }
+
+    #[test]
+    fn only_a_known_non_null_recovery_goal_is_accepted() {
+        let mut m = model();
+        for value in [
+            Value::Null,
+            json!(false),
+            json!(1),
+            json!(["open"]),
+            json!(""),
+            json!(" "),
+            json!("open\n"),
+            json!("a".repeat(MAX_LABEL + 1)),
+            json!("other"),
+        ] {
+            m["recover_to"] = value;
+            let report = run(&m, None);
+            assert_eq!(report.verdict, Inconclusive);
+            assert_eq!(report.model_verdict, Inconclusive);
+            assert!(report.recovery.is_none());
+            assert!(report.error.unwrap().starts_with("Invalid model"));
+        }
+        m["recover_to"] = json!("open");
+        let duplicate = m.to_string().replacen('{', r#"{"recover_to":"locked","#, 1);
+        assert_eq!(
+            check(duplicate.as_bytes(), None).unwrap().verdict,
+            Inconclusive
+        );
+    }
+
+    #[test]
+    fn initial_violation_survives_agreement_and_inconclusive_observations() {
+        let mut m = model();
+        m["forbidden"] = json!(["open", "locked"]);
+        let mut obs = json!({"version": 1, "transitions": m["transitions"]});
+        let report = run(&m, Some(&obs));
+        assert_eq!(report.verdict, Counterexample);
+        assert_eq!(report.observations_verdict, Some(Verified));
+        let w = report.witness.unwrap();
+        assert_eq!(w.forbidden, "locked");
+        assert!(w.events.is_empty());
+
+        obs["transitions"].as_array_mut().unwrap().pop();
+        let report = run(&m, Some(&obs));
+        assert_eq!(report.verdict, Inconclusive);
+        assert_eq!(report.model_verdict, Counterexample);
+        assert!(report.witness.is_some());
+    }
+
+    #[test]
+    fn compares_all_rows_and_prefers_a_reachable_difference() {
+        let m = model();
+        let mut obs = json!({"version": 1, "transitions": m["transitions"]});
+        obs["transitions"].as_array_mut().unwrap().reverse();
+        let report = run(&m, Some(&obs));
+        assert_eq!(report.verdict, Verified);
+        assert_eq!((report.reachable_states, report.compared_rows), (2, 6));
+        assert_eq!(report.mismatched_rows, 0);
+        assert_eq!(
+            report.model_blake3,
+            blake3::hash(m.to_string().as_bytes()).to_string()
+        );
+        let old_hash = report.observations_blake3;
+
+        obs["transitions"][0]["to"] = json!("open");
+        let report = run(&m, Some(&obs));
+        assert_eq!(report.verdict, Counterexample);
+        assert_eq!(report.model_verdict, Verified);
+        assert_eq!(report.observations_verdict, Some(Counterexample));
+        assert_ne!(report.observations_blake3, old_hash);
+        assert!(report.summary().contains("unreachable"));
+        assert_eq!(report.mismatched_rows, 1);
+        assert!(report.mismatch.unwrap().model_prefix.is_none());
+
+        obs["transitions"][2]["to"] = json!("breach");
+        let report = run(&m, Some(&obs));
+        assert_eq!(report.compared_rows, 6);
+        assert_eq!(report.mismatched_rows, 2);
+        assert!(report.summary().contains("2/6 rows"));
+        assert!(report
+            .summary()
+            .contains(r#"Shortest prefix ["unlock"], then "try" from "open""#));
+        let mismatch = report.mismatch.unwrap();
+        assert_eq!(mismatch.from, "open");
+        assert_eq!(mismatch.event, "try");
+        assert_eq!(mismatch.expected, "locked");
+        assert_eq!(mismatch.actual, "breach");
+        assert_eq!(mismatch.model_prefix.unwrap(), ["unlock"]);
+
+        obs["transitions"][5]["to"] = json!("locked");
+        let report = run(&m, Some(&obs));
+        assert_eq!(report.mismatched_rows, 3);
+        assert!(report
+            .summary()
+            .contains(r#"Shortest prefix [], then "unlock" from "locked""#));
+    }
+
+    #[test]
+    fn invalid_rows_never_pass_or_generate_partial_comparisons() {
+        let m = model();
+        for invalid in [
+            json!({"from":"?","event":"try","to":"locked"}),
+            json!({"from":"open","event":"?","to":"locked"}),
+            json!({"from":"open","event":"try","to":"?"}),
+            json!({"from":"open","event":"try","to":"locked","extra":true}),
+            json!(["open", "try", "locked"]),
+            json!({"from":"open","event":"try"}),
+            m["transitions"][0].clone(),
+        ] {
+            let mut changed = m.clone();
+            changed["transitions"][0]["to"] = json!("breach");
+            changed["transitions"][3] = invalid;
+            assert_eq!(run(&changed, None).verdict, Inconclusive);
+            let obs = json!({"version": 1, "transitions": changed["transitions"]});
+            let report = run(&m, Some(&obs));
+            assert_eq!(report.verdict, Inconclusive);
+            assert_eq!(report.model_verdict, Verified);
+            assert_eq!(report.compared_rows, 0);
+            assert_eq!(report.mismatched_rows, 0);
+            assert!(report.mismatch.is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_and_incomplete_documents() {
+        let m = model();
+        for (key, value) in [
+            ("version", json!(2)),
+            ("unknown", json!(1)),
+            ("initial", json!("?")),
+            ("states", json!([])),
+            ("events", json!(["unlock", "unlock"])),
+            ("forbidden", json!([])),
+            ("forbidden", json!(["open", "open"])),
+            ("forbidden", json!(["?"])),
+            ("states", json!(["locked", "locked", "open"])),
+            (
+                "transitions",
+                json!(m["transitions"].as_array().unwrap()[..5]),
+            ),
+        ] {
+            let mut changed = m.clone();
+            changed[key] = value;
+            assert_eq!(run(&changed, None).verdict, Inconclusive);
+        }
+        let bytes = m.to_string();
+        let rows = &m["transitions"];
+        for invalid in [
+            format!("[1,{rows}]"),
+            format!(r#"{{"version":1,"version":1,"transitions":{rows}}}"#),
+            format!(r#"{{"version":2,"transitions":{rows}}}"#),
+            format!(r#"{{"version":1,"transitions":{rows},"extra":null}}"#),
+            format!(r#"{{"version":1,"transitions":{rows}}}"#).replacen(
+                r#""to":"#,
+                r#""to":"locked","to":"#,
+                1,
+            ),
+            String::new(),
+        ] {
+            let report = check(bytes.as_bytes(), Some(invalid.as_bytes())).unwrap();
+            assert_eq!(report.verdict, Inconclusive);
+            assert!(report.error.unwrap().starts_with("Invalid observations"));
+        }
+    }
+
+    #[test]
+    fn maximum_depth_cycle_has_a_complete_witness_and_short_summary() {
+        let states: Vec<_> = (0..MAX_STATES).map(|i| i.to_string()).collect();
+        let rows: Vec<_> = (0..MAX_STATES)
+            .map(|i| json!({"from": states[i], "event": "→", "to": states[(i + 1) % MAX_STATES]}))
+            .collect();
+        let m = json!({
+            "version": 1, "initial": "0", "states": states, "events": ["→"],
+            "forbidden": [states.last().unwrap()], "transitions": rows
+        });
+        let report = run(&m, None);
+        assert_eq!(report.verdict, Counterexample);
+        assert_eq!(report.reachable_states, MAX_STATES);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["witness"]["events"].as_array().unwrap().len(),
+            MAX_STATES - 1
+        );
+        assert!(report.summary().len() < 500);
+
+        let mut m = m;
+        m["recover_to"] = json!("0");
+        let mut obs = json!({"version": 1, "transitions": rows});
+        obs["transitions"][MAX_STATES - 1]["to"] = json!("1");
+        let report = run(&m, Some(&obs));
+        let text = report.summary();
+        assert!(text.len() < 900);
+        assert!(text.contains(r#"… (full trace in JSON), then "→""#));
+        assert_eq!(report.recovery.unwrap().recoverable_states, MAX_STATES);
+        assert_eq!(report.mismatched_rows, 1);
+        assert_eq!(
+            report.mismatch.unwrap().model_prefix.unwrap().len(),
+            MAX_STATES - 1
+        );
+    }
+
+    #[test]
+    fn label_array_byte_and_domain_limits() {
+        assert!(index(&["a".repeat(MAX_LABEL)], "state").is_ok());
+        for bad in [" ".into(), "a\nb".into(), "a".repeat(MAX_LABEL + 1)] {
+            assert!(index(&[bad], "state").is_err());
+        }
+        let mut m = model();
+        let mut data = serde_json::to_vec(&m).unwrap();
+        data.resize(crate::MAX_BYTES as usize, b' ');
+        assert_eq!(check(&data, None).unwrap().verdict, Verified);
+        data.push(b' ');
+        assert!(check(&data, None).is_err());
+        assert!(check(b"{}", Some(&data)).is_err());
+        m["events"] = json!(vec!["try"; MAX_EVENTS + 1]);
+        assert!(run(&m, None).error.unwrap().contains("array"));
+        m["states"] = json!((0..MAX_STATES).map(|i| i.to_string()).collect::<Vec<_>>());
+        m["initial"] = json!("0");
+        m["forbidden"] = json!(["1"]);
+        m["events"] = json!(["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+        assert!(run(&m, None).error.unwrap().contains("state/event pairs"));
+    }
+}

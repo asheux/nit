@@ -220,7 +220,7 @@ fn capture_verification_turn(state: &mut AppState, agent: &str) {
         };
         // Lexical checks only. The source worker validates physical paths
         // and reads the saved bytes away from the UI thread.
-        if !crate::workspace_scan::is_code_file(relative)
+        if !crate::file_watcher::is_verification_file(relative)
             || relative.parent().is_none_or(|parent| {
                 parent.iter().any(|part| {
                     crate::file_watcher::is_excluded_directory(

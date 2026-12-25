@@ -36,11 +36,15 @@ pub(super) struct CodexReasoningLevel {
 }
 
 pub(super) fn read_and_sort_entries() -> anyhow::Result<(PathBuf, Vec<CodexModelEntry>)> {
-    let home = std::env::var("HOME").context("HOME not set")?;
-    let path = PathBuf::from(home).join(".codex").join("models_cache.json");
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|path| path.join(".codex")))
+        .context("cannot locate the Codex home directory")?;
+    let path = home.join("models_cache.json");
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let cache: CodexModelsCache =
-        serde_json::from_str(&raw).context("parse ~/.codex/models_cache.json")?;
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
 
     let mut entries: Vec<_> = cache
         .models

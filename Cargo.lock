@@ -842,6 +842,7 @@ dependencies = [
  "tree-sitter-awk",
  "tree-sitter-bash",
  "tree-sitter-c",
+ "tree-sitter-c-sharp",
  "tree-sitter-cpp",
  "tree-sitter-css",
  "tree-sitter-elixir",
@@ -907,6 +908,7 @@ dependencies = [
  "tree-sitter-awk",
  "tree-sitter-bash",
  "tree-sitter-c",
+ "tree-sitter-c-sharp",
  "tree-sitter-containerfile",
  "tree-sitter-cpp",
  "tree-sitter-css",
@@ -948,6 +950,7 @@ dependencies = [
  "crossterm",
  "ctrlc",
  "getrandom",
+ "libc",
  "metal",
  "nit-core",
  "nit-mcp",
@@ -1876,6 +1879,16 @@ name = "tree-sitter-c"
 version = "0.24.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a9b2eb57a55fed6b00812912e730b7a275cf4fe98bfd6a5d76263d4438371728"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-c-sharp"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08c32d24994e063f731000657d74dec6910ee6b1bcffa5db3c8f5deba97e3830"
 dependencies = [
  "cc",
  "tree-sitter-language",

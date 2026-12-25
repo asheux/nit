@@ -271,6 +271,12 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
         ('◇', "READY", theme.accent)
     } else if panel.workspace_snapshot.is_some() {
         ('◇', "SCAN REPORT", theme.accent)
+    } else if scan.model_problems() + scan.text_warnings > 0 {
+        ('!', "REVIEW", theme.warning)
+    } else if !scan.models.is_empty() {
+        ('◇', "MODEL CHECK", theme.accent)
+    } else if scan.text_only > 0 && scan.parsed == 0 {
+        ('◇', "TEXT ONLY", theme.accent)
     } else if scan.parsed == 0 {
         ('◇', "NO FILES PARSED", theme.warning)
     } else {

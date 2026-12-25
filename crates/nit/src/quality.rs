@@ -2,13 +2,15 @@
 //! running a build or model, or assigning a correctness verdict.
 use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
-use nit_core::genome_report::analyze_function_scores;
 use nit_core::genome_report::delta::{analyze_delta, is_generated, ReviewChange};
+use nit_core::genome_report::{analyze_function_scores, FunctionScore};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+mod batch;
 
 const MAX_FILES: usize = 64;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -83,8 +85,13 @@ impl Quality {
         } else {
             self.files
                 .iter()
-                .cloned()
-                .map(|p| (p, Scope::Whole))
+                .filter_map(|path| {
+                    if self.json && path.to_str().is_none() {
+                        non_utf8_paths += 1;
+                        return None;
+                    }
+                    Some((path.clone(), Scope::Whole))
+                })
                 .collect()
         };
         let mut review = Review {
@@ -102,7 +109,6 @@ impl Quality {
             files_over_limit: files.len().saturating_sub(MAX_FILES),
         };
         let mut remaining = MAX_TOTAL_BYTES;
-        let mut baseline_budget = MAX_TOTAL_BYTES;
         let mut files: Vec<_> = files.into_iter().collect();
         if files.len() > MAX_FILES {
             // Prefer reviewable code when a large patch also removes or generates files.
@@ -112,8 +118,24 @@ impl Quality {
                     || !nit_core::languages::detect_by_path(path).is_some_and(|lang| lang.is_code)
             });
         }
-        for (path, scope) in files.into_iter().take(MAX_FILES) {
-            match inspect(root, &path, scope, &mut remaining, &mut baseline_budget) {
+        // Only ask Git for patches after applying the source limits and
+        // excluding deleted, unparseable and generated files.
+        let sources: Vec<_> = files
+            .into_iter()
+            .take(MAX_FILES)
+            .map(|(path, scope)| {
+                let source = read_source(root, &path, scope, &mut remaining);
+                (path, scope, source)
+            })
+            .collect();
+        let modified: Vec<_> = sources
+            .iter()
+            .filter(|(_, scope, src)| matches!(scope, Scope::Modified) && src.is_ok())
+            .map(|(path, _, _)| path.as_path())
+            .collect();
+        let mut changes = batch::Changes::new(root, &modified);
+        for (path, scope, source) in sources {
+            match source.and_then(|src| inspect(&path, scope, src, &mut changes)) {
                 Ok(mut candidates) => {
                     if let Some(reason) = candidates.comparison_error {
                         review.comparison_skipped.push(Skipped { path, reason });
@@ -201,30 +223,22 @@ struct Inspection {
 
 // A missing or invalid baseline should never hide current source locations.
 fn substitutions(
-    root: &Path,
     path: &Path,
     text: &str,
-    budget: &mut u64,
+    changes: &mut batch::Changes<'_>,
 ) -> Result<Vec<ReviewChange>> {
-    let spec = format!("HEAD:./{}", path.to_str().context("invalid Git path")?);
-    let limit = MAX_FILE_BYTES.min(*budget);
-    ensure!(limit > 0, "baseline budget exhausted");
-    *budget -= limit;
-    let old = git_limited(root, &["cat-file", "blob", &spec], None, limit)
-        .context("HEAD source missing or exceeds baseline budget")?;
-    *budget += limit - old.len() as u64;
+    let old = changes.baseline(path)?;
     let before = std::str::from_utf8(&old).context("baseline is not UTF-8")?;
     ensure!(!before.contains('\0'), "binary baseline");
     analyze_delta(before, text, path).map_err(anyhow::Error::msg)
 }
 
-fn inspect(
-    root: &Path,
-    path: &Path,
-    scope: Scope,
-    remaining: &mut u64,
-    baseline_budget: &mut u64,
-) -> Result<Inspection> {
+struct Source {
+    text: String,
+    scores: Vec<FunctionScore>,
+}
+
+fn read_source(root: &Path, path: &Path, scope: Scope, remaining: &mut u64) -> Result<Source> {
     ensure!(!matches!(scope, Scope::Deleted), "file deleted");
     let file = root.join(path);
     let meta = file.symlink_metadata().context("file missing or deleted")?;
@@ -238,31 +252,23 @@ fn inspect(
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= limit, "file grew beyond review limit");
     *remaining -= bytes.len() as u64;
-    let text = std::str::from_utf8(&bytes).context("not UTF-8")?;
+    let text = String::from_utf8(bytes).context("not UTF-8")?;
     ensure!(!text.contains('\0'), "binary data");
-    ensure!(!is_generated(text, path), "generated or minified file");
-    let scores = analyze_function_scores(text, path).map_err(anyhow::Error::msg)?;
+    ensure!(!is_generated(&text, path), "generated or minified file");
+    let scores = analyze_function_scores(&text, path).map_err(anyhow::Error::msg)?;
     ensure!(!scores.is_empty(), "no recognized functions");
+    Ok(Source { text, scores })
+}
+
+fn inspect(
+    path: &Path,
+    scope: Scope,
+    Source { text, scores }: Source,
+    changes: &mut batch::Changes<'_>,
+) -> Result<Inspection> {
     let changed = match scope {
         Scope::Deleted | Scope::Whole => None,
-        Scope::Modified => {
-            let patch = git(
-                root,
-                &[
-                    "diff",
-                    "--no-color",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-renames",
-                    "--unified=0",
-                    "--inter-hunk-context=0",
-                    "HEAD",
-                    "--",
-                ],
-                Some(path),
-            )?;
-            Some(hunks(&patch)?)
-        }
+        Scope::Modified => Some(changes.ranges(path)?),
     };
     let mut candidates: Vec<_> = scores
         .into_iter()
@@ -292,7 +298,7 @@ fn inspect(
     candidates.sort_by_key(|c| c.start_line);
     let mut comparison_error = None;
     if changed.is_some() {
-        match substitutions(root, path, text, baseline_budget) {
+        match substitutions(path, &text, changes) {
             Ok(edits) => {
                 let mut by_range = BTreeMap::new();
                 for (i, row) in candidates.iter().enumerate() {
@@ -424,12 +430,17 @@ fn git(root: &Path, args: &[&str], path: Option<&Path>) -> Result<Vec<u8>> {
     git_limited(root, args, path, MAX_GIT_OUTPUT)
 }
 
-fn git_limited(root: &Path, args: &[&str], path: Option<&Path>, limit: u64) -> Result<Vec<u8>> {
+fn git_limited<'p>(
+    root: &Path,
+    args: &[&str],
+    paths: impl IntoIterator<Item = &'p Path>,
+    limit: u64,
+) -> Result<Vec<u8>> {
     let mut child = Command::new("git")
         .current_dir(root)
         .args(["--no-pager", "--literal-pathspecs"])
         .args(args)
-        .args(path)
+        .args(paths)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

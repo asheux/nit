@@ -7,7 +7,8 @@ pub const HISTORY_LIMIT: usize = 32;
 pub const MAX_VERIFICATION_TURNS: usize = 32;
 pub const MAX_TURN_PATHS: usize = 4096;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VerificationVerdict {
     Verified,
     Counterexample,
@@ -68,12 +69,33 @@ pub enum ExportNotice {
     Failed(String),
 }
 
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct LanguageCoverage {
+    pub parsed: usize,
+    pub conditions: usize,
+    pub constant: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ModelEvidence {
+    pub path: String,
+    pub digest: String,
+    pub verdict: VerificationVerdict,
+    pub detail: String,
+}
+
 /// File counts describe this batch. Guard counts describe only the
 /// independent conditions that received a model.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct WorkspaceCoverage {
+    #[serde(skip)]
     pub scope: ScanScope,
     pub paths: Vec<String>,
+    pub languages: std::collections::BTreeMap<&'static str, LanguageCoverage>,
+    pub text_only: usize,
+    pub text_warnings: usize,
+    pub models: Vec<ModelEvidence>,
+    #[serde(skip)]
     pub running_since: Option<Instant>,
     pub visited: usize,
     pub issues: Vec<String>,
@@ -85,6 +107,15 @@ pub struct WorkspaceCoverage {
     pub guard_files: usize,
     pub truncated: bool,
     pub unavailable: bool,
+}
+
+impl WorkspaceCoverage {
+    pub fn model_problems(&self) -> usize {
+        self.models
+            .iter()
+            .filter(|m| m.verdict != VerificationVerdict::Verified)
+            .count()
+    }
 }
 
 #[derive(Clone, Debug, Default)]

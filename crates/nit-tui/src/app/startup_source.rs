@@ -2,8 +2,10 @@
 //! input bytes recorded in the certificate are part of the branch model.
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use nit_core::genome_report::delta::is_generated;
-use nit_core::guard_check::{self, GuardCheck};
-use nit_core::verification::{ScanScope, VerificationTurn, WorkspaceCoverage};
+use nit_core::guard_check::{self, AnalysisError, GuardCheck};
+use nit_core::verification::{
+    ModelEvidence, ScanScope, VerificationTurn, VerificationVerdict, WorkspaceCoverage,
+};
 use nit_core::{AppState, VerificationRecord};
 use nit_verify::{certificate::GUARD_CHECKER, Check, Report, Verdict};
 use std::collections::HashMap;
@@ -27,7 +29,7 @@ struct Sample {
 }
 
 enum Update {
-    Progress(WorkspaceCoverage),
+    Progress(Box<WorkspaceCoverage>),
     Done(Box<Sample>),
     Invalidated,
 }
@@ -61,7 +63,9 @@ impl Request {
             }
             if coverage.visited > 0 && Instant::now() >= next {
                 next = Instant::now() + Duration::from_millis(80);
-                return updates.send(Update::Progress(coverage.clone())).is_ok();
+                return updates
+                    .send(Update::Progress(Box::new(coverage.clone())))
+                    .is_ok();
             }
             true
         };
@@ -76,7 +80,7 @@ impl Request {
             // Normalize separators and internal "." components before turning
             // reported paths into certificate input names. Keep ".." and
             // symlinks intact for read_source to reject.
-            let paths = turn.paths.iter().map(|p| p.components().collect());
+            let paths = turn.paths.iter().map(|p| Ok(p.components().collect()));
             check_scope(&root, paths, cache, coverage, progress)
         } else {
             check(
@@ -141,9 +145,18 @@ impl SourceWatch {
         let _ = std::thread::Builder::new()
             .name("nit-source-check".into())
             .spawn(move || {
-                let mut cache = Cache::new();
+                // A one-file turn must not evict the last workspace scan or
+                // revalidate unrelated files. Both caches retain digests and
+                // bounded results only. Each pass rereads its actual inputs.
+                let mut workspace = Cache::new();
+                let mut agent = Cache::new();
                 for request in rx {
-                    request.scan(&mut cache);
+                    let cache = if request.turn.is_some() {
+                        &mut agent
+                    } else {
+                        &mut workspace
+                    };
+                    request.scan(cache);
                 }
             });
         Self {
@@ -217,7 +230,10 @@ impl SourceWatch {
 
     pub(super) fn changed(&mut self, state: &mut AppState, path: &Path) {
         let Some(active) = &self.active else { return };
-        if !crate::workspace_scan::is_code_file(path) || !path.starts_with(&state.workspace_root) {
+        let Ok(relative) = path.strip_prefix(&state.workspace_root) else {
+            return;
+        };
+        if !crate::file_watcher::is_verification_file(relative) {
             return;
         }
         // Turn paths arrive sorted and deduplicated. Unrelated edits never
@@ -267,7 +283,7 @@ impl SourceWatch {
             Ok(Update::Progress(mut coverage)) => {
                 coverage.running_since = panel.coverage.running_since;
                 let label = format!("Checking saved source · {} files", coverage.visited);
-                panel.coverage = coverage;
+                panel.coverage = *coverage;
                 Some(label)
             }
             Ok(Update::Done(result)) => {
@@ -309,8 +325,10 @@ type Cache = HashMap<PathBuf, Analysis>;
 
 struct Analysis {
     digest: blake3::Hash,
-    guards: Result<Vec<GuardCheck>, &'static str>,
+    guards: Result<Vec<GuardCheck>, AnalysisError>,
     more: bool,
+    warning: Option<String>,
+    model: Option<ModelEvidence>,
 }
 
 impl Analysis {
@@ -321,14 +339,20 @@ impl Analysis {
                 old.digest == digest
                     && match &old.guards {
                         Ok(found) => !old.more || found.len() >= limit,
-                        Err(reason) => *reason == "syntax error",
+                        Err(reason) => matches!(reason, AnalysisError::Syntax { .. }),
                     }
             })
             .unwrap_or_else(|| Self {
                 digest,
                 // One extra match distinguishes a full report from a truncated
                 // one. Continue checking syntax after the evidence cap.
-                guards: guard_check::analyze(text, path, limit + 1),
+                guards: if crate::file_watcher::is_model_file(path) {
+                    Ok(Vec::new())
+                } else {
+                    guard_check::analyze_detailed(text, path, limit + 1)
+                },
+                warning: crate::file_watcher::text_warning(text),
+                model: crate::file_watcher::is_model_file(path).then(|| check_model(text, digest)),
                 more: false,
             });
         if let Ok(guards) = &mut analysis.guards {
@@ -348,6 +372,7 @@ fn unchanged(root: &Path, cache: &Cache, group: Option<usize>) -> bool {
     let mut remaining = MAX_BYTES;
     cache.iter().enumerate().all(|(i, (path, analysis))| {
         if group.is_some_and(|g| i % AUDIT_GROUPS != g)
+            && analysis.model.is_none()
             && !analysis
                 .guards
                 .as_ref()
@@ -366,7 +391,7 @@ fn matches_input(root: &Path, path: &Path, analysis: &Analysis, remaining: &mut 
 
 fn check(
     root: &Path,
-    paths: impl Iterator<Item = PathBuf>,
+    paths: impl Iterator<Item = Result<PathBuf, PathBuf>>,
     cache: &mut Cache,
     progress: impl FnMut(&WorkspaceCoverage) -> bool,
 ) -> Option<Sample> {
@@ -379,7 +404,7 @@ fn check(
 
 fn check_scope(
     root: &Path,
-    paths: impl Iterator<Item = PathBuf>,
+    paths: impl Iterator<Item = Result<PathBuf, PathBuf>>,
     cache: &mut Cache,
     mut coverage: WorkspaceCoverage,
     mut progress: impl FnMut(&WorkspaceCoverage) -> bool,
@@ -418,6 +443,19 @@ fn check_scope(
             break;
         }
         coverage.visited += 1;
+        let path = match path {
+            Ok(path) => path,
+            Err(path) => {
+                let relative = path.strip_prefix(root).unwrap_or(Path::new("<external>"));
+                let label = if relative.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    relative
+                };
+                issue(&mut coverage, label, "could not traverse workspace");
+                continue;
+            }
+        };
         let relative = path.strip_prefix(root).unwrap_or(Path::new("<external>"));
         let Some(name) = relative.to_str().filter(|name| {
             name.len() <= 256
@@ -438,6 +476,11 @@ fn check_scope(
                 continue;
             }
         };
+        if crate::file_watcher::is_model_file(&path) && coverage.models.len() >= MAX_ISSUES {
+            coverage.truncated = true;
+            issue(&mut coverage, relative, "model limit");
+            continue;
+        }
         let analysis = Analysis::read(
             previous.remove(&path),
             &text,
@@ -446,16 +489,37 @@ fn check_scope(
         );
         coverage.truncated |= analysis.more;
         let entry = cache.entry(path.clone()).or_insert(analysis);
+        if let Some(warning) = &entry.warning {
+            coverage.text_warnings += 1;
+            if coverage.issues.len() < MAX_ISSUES {
+                coverage.issues.push(format!("{warning} · {name}"));
+            }
+        }
+        if let Some(model) = &entry.model {
+            coverage.models.push(ModelEvidence {
+                path: name.to_owned(),
+                ..model.clone()
+            });
+            continue;
+        }
         let guards = match &entry.guards {
             Ok(guards) => {
                 coverage.parsed += 1;
                 guards
             }
+            Err(AnalysisError::Other("unsupported language")) => {
+                coverage.text_only += 1;
+                continue;
+            }
             Err(reason) => {
-                issue(&mut coverage, relative, reason);
+                issue(&mut coverage, relative, *reason);
                 continue;
             }
         };
+        let label = nit_core::languages::detect_by_path(&path).map_or("unknown", |info| info.label);
+        let language = coverage.languages.entry(label).or_default();
+        language.parsed += 1;
+        language.conditions += guards.len();
         if guards.is_empty() {
             continue;
         }
@@ -486,6 +550,7 @@ fn check_scope(
             if !passes {
                 report.verdict = Verdict::Counterexample;
                 coverage.constant += 1;
+                language.constant += 1;
             }
             report.checks.push(Check {
                 property: format!("if #{} · both outcomes possible", report.checks.len() + 1),
@@ -511,7 +576,7 @@ fn check_scope(
         ScanScope::Agent(agent) => format!("Files reported by {agent}"),
         _ => "Workspace".to_owned(),
     };
-    let counts = format!(
+    let mut counts = format!(
         "{scope} · {} scanned · {} parsed · {} · {} skipped{}",
         coverage.visited,
         coverage.parsed,
@@ -527,10 +592,23 @@ fn check_scope(
             ""
         }
     );
+    if coverage.text_only + coverage.text_warnings > 0 {
+        counts.push_str(&format!(
+            " · {} text only · {} text warnings",
+            coverage.text_only, coverage.text_warnings
+        ));
+    }
+    if !coverage.models.is_empty() {
+        counts.push_str(&format!(
+            " · {} models · {} model issues",
+            coverage.models.len(),
+            coverage.model_problems()
+        ));
+    }
     if report.checks.is_empty() {
         return Some(Sample {
             coverage,
-            label: format!("Syntax · {counts}"),
+            label: counts,
             record: None,
         });
     }
@@ -551,30 +629,111 @@ fn check_scope(
     })
 }
 
+fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
+    let (verdict, detail) = match nit_verify::model::check(text.as_bytes(), None) {
+        Ok(report) => {
+            let verdict = match report.model_verdict {
+                Verdict::Verified => VerificationVerdict::Verified,
+                Verdict::Counterexample => VerificationVerdict::Counterexample,
+                Verdict::Inconclusive => VerificationVerdict::Inconclusive,
+            };
+            let trace = |events: &[String]| {
+                if events.is_empty() {
+                    return "initial state".to_string();
+                }
+                let prefix = events[..events.len().min(5)].join(" → ");
+                if events.len() > 5 {
+                    format!("{prefix} …")
+                } else {
+                    prefix
+                }
+            };
+            let detail = if let Some(w) = report.witness {
+                format!("Forbidden {} · {}", w.forbidden, trace(&w.events))
+            } else if let Some(recovery) = report.recovery {
+                if let Some(w) = recovery.witness {
+                    format!(
+                        "No route to {} from {} · {}",
+                        recovery.goal,
+                        w.state,
+                        trace(&w.events)
+                    )
+                } else {
+                    format!(
+                        "{} reachable · all can reach {} · no forbidden state reached",
+                        report.reachable_states, recovery.goal
+                    )
+                }
+            } else {
+                report.error.unwrap_or_else(|| {
+                    format!(
+                        "{} of {} states reachable · no forbidden state reached",
+                        report.reachable_states, report.states
+                    )
+                })
+            };
+            (verdict, detail)
+        }
+        Err(_) => (
+            VerificationVerdict::Inconclusive,
+            "Invalid model".to_owned(),
+        ),
+    };
+    ModelEvidence {
+        path: String::new(),
+        digest: digest.to_string(),
+        verdict,
+        detail: detail
+            .chars()
+            .take(512)
+            .map(|c| if unsafe_char(c) { ' ' } else { c })
+            .collect(),
+    }
+}
+
+mod saved;
+pub use saved::{scan_saved_sources, SavedScan};
+
 fn unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-fn issue(coverage: &mut WorkspaceCoverage, relative: &Path, reason: &str) {
-    let (index, label) = if reason == "syntax error" {
-        coverage.errors += 1;
-        (coverage.errors - 1, "Parser warning".to_owned())
-    } else {
-        coverage.skipped += 1;
-        coverage.truncated |= matches!(
-            reason,
-            "over 512 KiB" | "workspace byte limit" | "analysis timeout"
-        );
-        (coverage.issues.len(), format!("Skipped · {reason}"))
+fn issue(coverage: &mut WorkspaceCoverage, relative: &Path, reason: impl Into<AnalysisError>) {
+    let (index, label, suffix) = match reason.into() {
+        AnalysisError::Syntax { line, column } => {
+            coverage.errors += 1;
+            (
+                coverage.errors - 1,
+                "Parser warning".to_owned(),
+                format!(":{line}:{column}"),
+            )
+        }
+        AnalysisError::Other(reason) => {
+            coverage.skipped += 1;
+            coverage.truncated |= matches!(
+                reason,
+                "over 512 KiB" | "workspace byte limit" | "analysis timeout"
+            );
+            (
+                coverage.issues.len(),
+                format!("Skipped · {reason}"),
+                String::new(),
+            )
+        }
     };
     if index < MAX_ISSUES {
         // Keep parser warnings before skips, even when the list has filled.
-        let line = format!("{label} · {}", relative.display())
-            .chars()
-            .take(220)
-            .map(|c| if unsafe_char(c) { ' ' } else { c })
-            .collect();
+        let mut line = format!("{label} · ");
+        let budget = 220usize.saturating_sub(line.chars().count() + suffix.len());
+        let path = relative.to_string_lossy();
+        let mut chars = path.chars().map(|c| if unsafe_char(c) { ' ' } else { c });
+        line.extend(chars.by_ref().take(budget));
+        if chars.next().is_some() && budget > 0 {
+            line.pop();
+            line.push('…');
+        }
+        line.push_str(&suffix);
         coverage.issues.insert(index, line);
         coverage.issues.truncate(MAX_ISSUES);
     }
@@ -598,7 +757,7 @@ fn read_source(root: &Path, path: &Path, remaining: &mut u64) -> Result<String, 
         return Err(over);
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
+    crate::file_watcher::open_regular(path)
         .map_err(|_| "unreadable")?
         .take(limit + 1)
         .read_to_end(&mut bytes)
@@ -621,7 +780,7 @@ fn read_source(root: &Path, path: &Path, remaining: &mut u64) -> Result<String, 
 mod tests {
     use super::*;
 
-    fn scan(root: &Path, paths: impl Iterator<Item = PathBuf>) -> Sample {
+    fn scan(root: &Path, paths: impl Iterator<Item = Result<PathBuf, PathBuf>>) -> Sample {
         check(root, paths, &mut Cache::new(), |_| true).unwrap()
     }
 
@@ -633,7 +792,7 @@ mod tests {
         std::fs::write(&paths[0], "fn f(x:i32) { if x > 1 && x <= 10 {} }").unwrap();
         std::fs::write(&paths[1], "fn f() {}").unwrap();
         std::fs::write(&paths[2], "if x < 0 and x >= 0:\n    pass\n").unwrap();
-        let result = scan(&root, paths.into_iter());
+        let result = scan(&root, paths.into_iter().map(Ok));
         let record = result.record.unwrap();
         assert_eq!(record.harness, "empty.py");
         assert_eq!(record.inputs.len(), 2);
@@ -658,7 +817,10 @@ mod tests {
         std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
         let time = path.metadata().unwrap().modified().unwrap();
         let mut cache = Cache::new();
-        check(&root, std::iter::once(path.clone()), &mut cache, |_| true).unwrap();
+        check(&root, std::iter::once(Ok(path.clone())), &mut cache, |_| {
+            true
+        })
+        .unwrap();
         assert!(unchanged(&root, &cache, None));
         std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 2 {} }").unwrap();
         std::fs::File::options()
@@ -669,7 +831,7 @@ mod tests {
             .unwrap();
         assert!(!unchanged(&root, &cache, None));
         assert!((0..AUDIT_GROUPS).all(|g| !unchanged(&root, &cache, Some(g))));
-        let result = check(&root, std::iter::once(path), &mut cache, |_| true).unwrap();
+        let result = check(&root, std::iter::once(Ok(path)), &mut cache, |_| true).unwrap();
         assert_eq!(result.coverage.constant, 1);
     }
 
@@ -680,7 +842,7 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("check.rs");
         std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
-        let sample = scan(&root, std::iter::once(path));
+        let sample = scan(&root, std::iter::once(Ok(path)));
         assert!(sample.record.is_some());
         let (tx, rx) = crossbeam_channel::unbounded();
         tx.send(Update::Done(Box::new(sample))).unwrap();
@@ -880,7 +1042,7 @@ mod tests {
             format!("fn f() {{ if {name}1 && !{name}2 {{}} if enabled && !enabled {{}} }}"),
         )
         .unwrap();
-        let sample = scan(&root, std::iter::once(path));
+        let sample = scan(&root, std::iter::once(Ok(path)));
         assert_eq!(sample.coverage.guards, 2);
         assert_eq!(sample.coverage.constant, 1);
         let record = sample.record.unwrap();
@@ -925,13 +1087,16 @@ mod tests {
         assert_eq!(
             result.coverage.issues,
             [
-                "Parser warning · broken.rs",
+                "Parser warning · broken.rs:1:1",
                 "Skipped · generated or minified · skip.generated.rs",
             ]
         );
         assert_eq!(result.coverage.visited, 3);
         assert!(!result.coverage.truncated);
-        let many = scan(&root, (0..).map(|i| root.join(format!("missing{i}.rs"))));
+        let many = scan(
+            &root,
+            (0..).map(|i| Ok(root.join(format!("missing{i}.rs")))),
+        );
         assert_eq!(many.coverage.visited, MAX_FILES);
         assert!(many.coverage.truncated);
     }
@@ -945,13 +1110,14 @@ mod tests {
         issue(
             &mut coverage,
             Path::new(&format!("bad\n\u{202e}{}", "x".repeat(300))),
-            "syntax error",
+            AnalysisError::Syntax { line: 1, column: 1 },
         );
         assert_eq!(coverage.issues.len(), MAX_ISSUES);
         assert_eq!(coverage.skipped, 40);
         assert_eq!(coverage.errors, 1);
         assert!(coverage.issues[0].starts_with("Parser warning · bad  x"));
         assert_eq!(coverage.issues[0].chars().count(), 220);
+        assert!(coverage.issues[0].ends_with("…:1:1"));
     }
 
     #[test]
@@ -1002,7 +1168,7 @@ mod tests {
         let mut cache = Cache::new();
         let first = check(
             &root,
-            [full.clone(), extra.clone()].into_iter(),
+            [full.clone(), extra.clone()].into_iter().map(Ok),
             &mut cache,
             |_| true,
         )
@@ -1012,7 +1178,10 @@ mod tests {
         assert_eq!(first.coverage.guards, MAX_GUARDS);
         assert_eq!(first.coverage.guard_files, 1);
         assert_eq!(first.record.unwrap().inputs.len(), 1);
-        let second = check(&root, [extra, full].into_iter(), &mut cache, |_| true).unwrap();
+        let second = check(&root, [extra, full].into_iter().map(Ok), &mut cache, |_| {
+            true
+        })
+        .unwrap();
         assert_eq!(second.coverage.constant, 1);
         assert_eq!(second.coverage.guard_files, 2);
         let record = second.record.unwrap();
@@ -1065,3 +1234,6 @@ mod tests {
         assert!(state.verification.history.is_empty());
     }
 }
+
+#[cfg(test)]
+mod benchmark;

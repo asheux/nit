@@ -59,10 +59,20 @@ impl Runner<'_> {
     }
 
     pub fn run(&self, tool: &str, args: &[&str]) -> Result<(i32, Vec<u8>)> {
+        self.run_command(tool, self.command(tool)?, args)
+    }
+
+    /// Use the same deadline, output caps and process-group teardown for
+    /// tools with an absolute executable and a private environment.
+    pub(super) fn run_command(
+        &self,
+        tool: &str,
+        mut command: Command,
+        args: &[&str],
+    ) -> Result<(i32, Vec<u8>)> {
         self.ready()?;
         let stdout = tempfile::tempfile_in(self.dir)?;
         let stderr = tempfile::tempfile_in(self.dir)?;
-        let mut command = self.command(tool)?;
         command
             .current_dir(self.dir)
             .args(args)
@@ -76,6 +86,7 @@ impl Runner<'_> {
         }
         let mut child = command.spawn().with_context(|| match self.builtin {
             Some(_) => "Kani 0.69.0 bundle unavailable".into(),
+            None if tool == "lean" => "could not start the installed Lean toolchain".into(),
             None => format!("could not start {tool} from PATH"),
         })?;
         let code = self.wait(&mut child, &stdout, &stderr).inspect_err(|_| {
@@ -96,6 +107,12 @@ impl Runner<'_> {
                 "{tool} exited {code}: {} {}",
                 String::from_utf8_lossy(&contents(stderr)?),
                 String::from_utf8_lossy(&out)
+            );
+        }
+        if tool == "lean" && stderr.metadata()?.len() > 0 {
+            bail!(
+                "Lean diagnostic: {}",
+                String::from_utf8_lossy(&contents(stderr)?)
             );
         }
         Ok((code, out))

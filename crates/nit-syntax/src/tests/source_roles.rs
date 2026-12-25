@@ -105,6 +105,11 @@ fn every_language_paints_representative_tokens_on_open_edit_and_scroll() {
             &[("Reader", Type), ("42", Number)],
         ),
         (
+            "csharp",
+            "class Reader { public int Review(int item) { return item + 42; } }\n",
+            &[("Reader", Type), ("Review", Function), ("42", Number)],
+        ),
+        (
             "java",
             "class Reader { int review(int item) { return item + 42; } }\n",
             &[("Reader", Type), ("review", Method), ("42", Number)],

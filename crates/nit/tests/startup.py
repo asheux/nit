@@ -92,7 +92,7 @@ def test_startup(binary, base):
     catalog.parent.mkdir(parents=True)
     catalog.write_text("export const VALID_GEMINI_MODELS = new Set(['gemini-2.5-pro']);")
     env = dict(
-        os.environ, HOME=str(base), XDG_STATE_HOME=str(base / "state"),
+        os.environ, HOME=str(base), CODEX_HOME=str(base / ".codex"), XDG_STATE_HOME=str(base / "state"),
         XDG_DATA_HOME=str(base / "data"), TMPDIR=str(base), TERM="xterm-256color",
         PATH=str(base) + os.pathsep + "/usr/bin:/bin", XDG_CACHE_HOME=str(base / "cache"), NIT_NO_VERSION_CHECK="1",
     )

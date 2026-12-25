@@ -76,7 +76,7 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
-    /// Check a trusted proof harness with CBMC or Kani without starting the editor
+    /// Scan sources or check a model, Lean theorem, CBMC or Kani harness
     Verify(crate::verify::Verify),
     /// Prioritize functions for review in the working tree or named files
     Quality(crate::quality::Quality),

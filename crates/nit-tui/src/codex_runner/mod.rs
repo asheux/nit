@@ -1815,6 +1815,48 @@ fn append_stdout_line_capped(buf: &mut Vec<u8>, line: &[u8]) {
     buf.drain(0..drop_to);
 }
 
+// Exec may send a structured error directly or encode it in a message.
+// Retain a known diagnosis without copying request details into the UI.
+pub(crate) fn failure_label(code: &str) -> Option<&'static str> {
+    const MODEL: &str = "Failed · model unavailable for this account";
+    const RATE: &str = "Failed · provider rate limit";
+    match code {
+        "model_not_found" | "model_not_supported" | MODEL => Some(MODEL),
+        "rate_limit_exceeded" | RATE => Some(RATE),
+        _ => None,
+    }
+}
+
+fn exec_error_message(payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .pointer("/error/code")
+        .or_else(|| payload.get("code"))
+        .and_then(|code| failure_label(code.as_str()?))
+        .or_else(|| payload.get("message")?.as_str())
+        .or_else(|| payload.pointer("/error/message")?.as_str())
+}
+
+#[test]
+fn structured_error_codes_override_provider_details() {
+    use serde_json::json;
+    for (error, expected) in [
+        (
+            json!({"error":{"code":"model_not_supported"},"message":"private"}),
+            "Failed · model unavailable for this account",
+        ),
+        (
+            json!({"code":"rate_limit_exceeded","message":"private"}),
+            "Failed · provider rate limit",
+        ),
+        (
+            json!({"error":{"code":"unknown","message":"original failure"}}),
+            "original failure",
+        ),
+    ] {
+        assert_eq!(exec_error_message(&error), Some(expected));
+    }
+}
+
 fn push_json_error_capped(errors: &mut Vec<String>, msg: String) {
     if errors.len() >= JSON_ERRORS_CAP {
         errors.drain(0..JSON_ERRORS_CAP / 2);
@@ -1979,7 +2021,7 @@ impl ExecChanges {
                 let Some(path) = crate::runner_output::workspace_change(cwd, raw) else {
                     continue;
                 };
-                if !crate::workspace_scan::is_code_file(&path) {
+                if !crate::file_watcher::is_verification_file(&path) {
                     continue;
                 }
                 self.paths.insert(path);
@@ -2179,14 +2221,7 @@ fn run_exec_command(
                                 kind,
                                 Some("error" | "turn.failed" | "turn.cancelled" | "turn.aborted")
                             ) {
-                                let msg =
-                                    payload.get("message").and_then(|v| v.as_str()).or_else(|| {
-                                        payload
-                                            .get("error")
-                                            .and_then(|err| err.get("message"))
-                                            .and_then(|v| v.as_str())
-                                    });
-                                if let Some(msg) = msg {
+                                if let Some(msg) = exec_error_message(payload) {
                                     push_json_error_capped(&mut json_errors, msg.to_string());
                                     let _ = event_tx.send(AgentBusEvent::TurnLog {
                                         agent_id: model.clone(),

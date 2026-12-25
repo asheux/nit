@@ -99,3 +99,35 @@ mod tests {
         }
     }
 }
+
+// Exec can send the same failure in both an error and a final turn event.
+// Never echo provider payloads (possibly including request data) in this band.
+pub(super) fn provider_failure(message: &str) -> &'static str {
+    if message.len() <= 64 * 1024 {
+        for part in message.rsplit(" | ").take(4) {
+            let payload = serde_json::from_str::<serde_json::Value>(part).ok();
+            let code = payload
+                .as_ref()
+                .and_then(|v| v.pointer("/error/code")?.as_str())
+                .unwrap_or(part);
+            if let Some(label) = crate::codex_runner::failure_label(code) {
+                return label;
+            }
+        }
+    }
+    "Failed"
+}
+
+#[test]
+fn failed_turns_explain_model_rejection_without_replaying_payloads() {
+    let failure = r#"{"type":"error","status":400,"error":{"code":"model_not_found","message":"sensitive response"}}"#;
+    assert_eq!(
+        provider_failure(&format!("{failure} | {failure}")),
+        "Failed · model unavailable for this account"
+    );
+    assert_eq!(
+        provider_failure("Failed · provider rate limit | Failed · provider rate limit"),
+        "Failed · provider rate limit"
+    );
+    assert_eq!(provider_failure("unknown provider error"), "Failed");
+}

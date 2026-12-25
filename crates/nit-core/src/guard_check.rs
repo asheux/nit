@@ -5,8 +5,8 @@
 //! uses integer order. Equality requires an integer literal on one side. A Python
 //! chain `lo <= x < hi` denotes the conjunction of its two comparisons. Rust
 //! `(lo..hi).contains(&x)` and `(lo..=hi).contains(&x)` assume standard integer
-//! range membership. Literal bounds must be decimal i32 values. Each `if`, `elif` or
-//! Rust match-arm guard stands alone, independent of earlier arms and patterns.
+//! range membership. Literal bounds must be decimal i32 values. Each if/else-if
+//! condition or Rust match-arm guard stands alone, independent of earlier arms and patterns.
 //! This does not model source types, macro expansion or program reachability.
 
 use std::{
@@ -53,17 +53,86 @@ pub fn check(text: &str, path: &Path, limit: usize) -> Vec<GuardCheck> {
 /// An empty success means the parser accepted the file but no guards were
 /// reported. A timeout discards any partial results.
 pub fn analyze(text: &str, path: &Path, limit: usize) -> Result<Vec<GuardCheck>, &'static str> {
+    analyze_detailed(text, path, limit).map_err(|e| match e {
+        AnalysisError::Syntax { .. } => "syntax error",
+        AnalysisError::Other(reason) => reason,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnalysisError {
+    /// First parser recovery site, in one-based lines and character columns.
+    Syntax {
+        line: usize,
+        column: usize,
+    },
+    Other(&'static str),
+}
+
+impl From<&'static str> for AnalysisError {
+    fn from(reason: &'static str) -> Self {
+        Self::Other(reason)
+    }
+}
+
+fn parser_error(mut node: Node<'_>, text: &str, expired: &impl Fn() -> bool) -> AnalysisError {
+    // Follow the first erroneous subtree. Never retain text or accept guards
+    // from the surrounding partial tree, even if most of the file parsed.
+    let mut cursor = node.walk();
+    while !node.is_error() && !node.is_missing() {
+        if expired() {
+            return AnalysisError::Other("analysis timeout");
+        }
+        let child = node.children(&mut cursor).find(Node::has_error);
+        if expired() {
+            return AnalysisError::Other("analysis timeout");
+        }
+        let Some(child) = child else {
+            break;
+        };
+        node = child;
+    }
+    let line = node.start_position().row + 1;
+    let prefix = text.get(..node.start_byte()).unwrap_or_default();
+    let column = prefix
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
+    AnalysisError::Syntax { line, column }
+}
+
+/// Like [`analyze`], retaining parser locations for coverage diagnostics.
+pub fn analyze_detailed(
+    text: &str,
+    path: &Path,
+    limit: usize,
+) -> Result<Vec<GuardCheck>, AnalysisError> {
+    analyze_with_budget(text, path, limit, BUDGET)
+}
+
+fn analyze_with_budget(
+    text: &str,
+    path: &Path,
+    limit: usize,
+    budget: Duration,
+) -> Result<Vec<GuardCheck>, AnalysisError> {
     use SourceLanguage::*;
     if text.len() > MAX_BYTES {
-        return Err("file too large");
+        return Err("file too large".into());
     }
     let lang = SourceLanguage::detect(path)?;
-    let start = Instant::now();
     let mut parser = Parser::new();
     parser
         .set_language(&lang.ts_language())
         .map_err(|_| "parser unavailable")?;
-    let mut cancel = |_: &tree_sitter::ParseState| start.elapsed() >= BUDGET;
+    // Set up the fixed grammar before charging time to the input. A cold
+    // grammar page-in can exceed the entire budget on a busy CI runner.
+    let start = Instant::now();
+    let expired = || start.elapsed() >= budget;
+    let mut cancel = |_: &tree_sitter::ParseState| expired();
     let options = ParseOptions::new().progress_callback(&mut cancel);
     let tree = parser
         .parse_with_options(
@@ -73,13 +142,27 @@ pub fn analyze(text: &str, path: &Path, limit: usize) -> Result<Vec<GuardCheck>,
         )
         .ok_or("analysis timeout")?;
     if tree.root_node().has_error() {
-        return Err("syntax error");
+        return Err(parser_error(tree.root_node(), text, &expired));
     }
     let mut results = Vec::new();
     if limit == 0
         || !matches!(
             lang,
-            Rust | C | Cpp | Go | Java | JavaScript | TypeScript | Tsx | Python
+            Rust | C
+                | Cpp
+                | Go
+                | Java
+                | JavaScript
+                | TypeScript
+                | Tsx
+                | Python
+                | Php
+                | Ruby
+                | Kotlin
+                | Swift
+                | Lua
+                | Zig
+                | CSharp
         )
         || !text.contains("if")
     {
@@ -88,11 +171,19 @@ pub fn analyze(text: &str, path: &Path, limit: usize) -> Result<Vec<GuardCheck>,
 
     // Iterative traversal even for arbitrarily deep surrounding syntax.
     let mut cursor = tree.walk();
-    while start.elapsed() < BUDGET {
+    while !expired() {
         let node = cursor.node();
         if matches!(
             node.kind(),
-            "if_expression" | "if_statement" | "elif_clause" | "match_pattern"
+            "if_expression"
+                | "if_statement"
+                | "elif_clause"
+                | "match_pattern"
+                | "if"
+                | "elsif"
+                | "if_modifier"
+                | "else_if_clause"
+                | "elseif_statement"
         ) {
             if let Some(result) = check_guard(node, text, lang) {
                 results.push(result);
@@ -109,15 +200,64 @@ pub fn analyze(text: &str, path: &Path, limit: usize) -> Result<Vec<GuardCheck>,
             }
         }
     }
-    Err("analysis timeout")
+    Err("analysis timeout".into())
+}
+
+fn is_c_comment(node: Node<'_>, lang: SourceLanguage) -> bool {
+    matches!(lang, SourceLanguage::C | SourceLanguage::Cpp)
+        && node.is_extra()
+        && node.kind() == "comment"
+}
+
+// Keep every token except C/C++ comment extras, including anonymous operators
+// and delimiters. Accept only an exact match, never a prefix of a longer guard.
+fn exact_children<const N: usize>(node: Node<'_>, lang: SourceLanguage) -> Option<[Node<'_>; N]> {
+    let mut cursor = node.walk();
+    let mut tokens = node
+        .children(&mut cursor)
+        .filter(|n| !is_c_comment(*n, lang));
+    let mut children = [node; N];
+    for child in &mut children {
+        *child = tokens.next()?;
+    }
+    tokens.next().is_none().then_some(children)
 }
 
 fn check_guard(node: Node<'_>, text: &str, lang: SourceLanguage) -> Option<GuardCheck> {
     let condition = node.child_by_field_name("condition")?;
-    let keyword = condition.prev_sibling()?;
-    // Skip initializers and modifiers such as C++ 'if constexpr'. The node
-    // cap bounds recursive depth and the work per evaluation.
-    if !matches!(keyword.kind(), "if" | "elif") || condition.descendant_count() > MAX_GUARD_NODES {
+    // Bound recursive depth and evaluation work before skipping comments.
+    let mut remaining = MAX_GUARD_NODES.checked_sub(condition.descendant_count())?;
+    let mut before = condition.prev_sibling()?;
+    while is_c_comment(before, lang) {
+        remaining = remaining.checked_sub(1)?;
+        before = before.prev_sibling()?;
+    }
+    // Some grammars put the delimiters outside the condition field.
+    // Require the entire condition, not the first item of a condition list.
+    let keyword = match lang {
+        SourceLanguage::CSharp | SourceLanguage::Kotlin | SourceLanguage::Zig => {
+            if before.kind() != "(" || condition.next_sibling()?.kind() != ")" {
+                return None;
+            }
+            // Zig captures signal optional/error-union handling, not a Boolean test.
+            if lang == SourceLanguage::Zig
+                && node.children(&mut node.walk()).any(|child| {
+                    child.kind() == "payload"
+                        || (child.kind() == "else_clause"
+                            && child
+                                .children(&mut child.walk())
+                                .any(|n| n.kind() == "payload"))
+                })
+            {
+                return None;
+            }
+            before.prev_sibling()?
+        }
+        SourceLanguage::Swift if condition.next_sibling()?.kind() != "{" => return None,
+        _ => before,
+    };
+    // Skip initializers and modifiers such as C++ 'if constexpr'.
+    if !matches!(keyword.kind(), "if" | "elif" | "elsif" | "elseif") {
         return None;
     }
     let mut model = Model {
@@ -294,7 +434,7 @@ impl<'a> Model<'a> {
     }
 
     fn bind(&mut self, node: Node<'_>, text: &'a str, boolean: bool) -> Option<usize> {
-        let name = path_name(node, text)?;
+        let name = path_name(node, text, self.lang)?;
         for (i, other) in self.variables.iter().enumerate() {
             if name == other.name {
                 return (boolean == other.boolean).then_some(i);
@@ -325,34 +465,59 @@ impl<'a> Model<'a> {
     }
 
     fn parse(&mut self, node: Node<'_>, text: &'a str) -> Option<Guard> {
-        let node = unwrapped(node)?;
+        let node = unwrapped(node, self.lang)?;
+        if self.lang == SourceLanguage::Swift && swift_infix(node) {
+            let mut parts = Vec::new();
+            swift_parts(node, &mut parts)?;
+            return self.swift_guard(&parts, text);
+        }
+        // Kotlin's grammar represents the literal keywords as identifiers.
+        if self.lang == SourceLanguage::Kotlin && node.kind() == "identifier" {
+            match text.get(node.byte_range())? {
+                "true" => return Some(Guard::Bool(true)),
+                "false" => return Some(Guard::Bool(false)),
+                _ => {}
+            }
+        }
         match node.kind() {
+            "call_expression" if self.lang == SourceLanguage::Swift => {
+                return Some(Guard::Not(Box::new(
+                    self.parse(swift_negated(node)?, text)?,
+                )));
+            }
             "call_expression" if self.lang == SourceLanguage::Rust => {
                 return self.rust_range(node, text)
             }
-            "unary_expression" | "not_operator"
-                if node.child_count() == 2 && matches!(node.child(0)?.kind(), "!" | "not") =>
-            {
-                return Some(Guard::Not(Box::new(self.parse(node.child(1)?, text)?)));
+            "unary_expression"
+            | "not_operator"
+            | "unary"
+            | "unary_op_expression"
+            | "prefix_expression"
+            | "prefix_unary_expression" => {
+                let [op, inner] = exact_children(node, self.lang)?;
+                if !matches!(text.get(op.byte_range())?, "!" | "not") {
+                    return None;
+                }
+                return Some(Guard::Not(Box::new(self.parse(inner, text)?)));
             }
-            "true" | "false" | "boolean_literal" => {
+            "true" | "false" | "boolean_literal" | "boolean" => {
                 return match text.get(node.byte_range())? {
                     "true" | "True" => Some(Guard::Bool(true)),
                     "false" | "False" => Some(Guard::Bool(false)),
                     _ => None,
                 };
             }
-            "binary_expression" | "boolean_operator" | "comparison_operator" => {}
+            "binary_expression" | "boolean_operator" | "comparison_operator" | "binary" => {}
             _ => return Some(Guard::Flag(self.bind(node, text, true)?)),
         }
         if self.lang == SourceLanguage::Python
             && node.kind() == "comparison_operator"
             && node.child_count() == 5
         {
-            let middle = unwrapped(node.child(2)?)?;
+            let middle = unwrapped(node.child(2)?, self.lang)?;
             if middle.kind() != "identifier"
-                || decimal(unwrapped(node.child(0)?)?, text).is_none()
-                || decimal(unwrapped(node.child(4)?)?, text).is_none()
+                || decimal(unwrapped(node.child(0)?, self.lang)?, text).is_none()
+                || decimal(unwrapped(node.child(4)?, self.lang)?, text).is_none()
             {
                 return None;
             }
@@ -360,13 +525,8 @@ impl<'a> Model<'a> {
             let b = self.comparison(middle, node.child(3)?.kind(), node.child(4)?, text)?;
             return Some(Guard::And(Box::new(a), Box::new(b)));
         }
-        // Never interpret a prefix of a longer or unsupported expression.
-        if node.child_count() != 3 {
-            return None;
-        }
-        let left = node.child(0)?;
-        let op = node.child(1)?.kind();
-        let right = node.child(2)?;
+        let [left, operator, right] = exact_children(node, self.lang)?;
+        let op = operator.kind();
         if matches!(op, "&&" | "and" | "||" | "or") {
             let a = Box::new(self.parse(left, text)?);
             let b = Box::new(self.parse(right, text)?);
@@ -378,6 +538,40 @@ impl<'a> Model<'a> {
         }
 
         self.comparison(left, op, right, text)
+    }
+
+    // Swift defers operator precedence to the compiler. Split logical OR
+    // before AND, then require at most one comparison per remaining term.
+    fn swift_guard(&mut self, parts: &[Node<'_>], text: &'a str) -> Option<Guard> {
+        if let [atom] = parts {
+            return self.parse(*atom, text);
+        }
+        for op in ["||", "&&"] {
+            if let Some(i) = parts.iter().position(|node| node.kind() == op) {
+                let left = Box::new(self.swift_guard(&parts[..i], text)?);
+                let right = Box::new(self.swift_guard(&parts[i + 1..], text)?);
+                return Some(if op == "||" {
+                    Guard::Or(left, right)
+                } else {
+                    Guard::And(left, right)
+                });
+            }
+        }
+        match parts {
+            [left, op, right] => self.comparison(*left, text.get(op.byte_range())?, *right, text),
+            [minus, number, op, right]
+                if minus.kind() == "-" && number.kind() == "integer_literal" =>
+            {
+                let value = signed_decimal(text.get(minus.start_byte()..number.end_byte())?)?;
+                let name = self.bind(unwrapped(*right, self.lang)?, text, false)?;
+                self.compare_values(
+                    Operand::Literal(value),
+                    text.get(op.byte_range())?,
+                    Operand::Name(name),
+                )
+            }
+            _ => None,
+        }
     }
 
     fn rust_range(&mut self, call: Node<'_>, text: &'a str) -> Option<Guard> {
@@ -393,7 +587,7 @@ impl<'a> Model<'a> {
         {
             return None;
         }
-        let range = unwrapped(method.child_by_field_name("value")?)?;
+        let range = unwrapped(method.child_by_field_name("value")?, self.lang)?;
         let arg = args.child(1)?;
         if range.kind() != "range_expression"
             || range.child_count() != 3
@@ -409,8 +603,8 @@ impl<'a> Model<'a> {
         };
         let id = arg.child_by_field_name("value")?;
         if id.kind() != "identifier"
-            || decimal(unwrapped(range.child(0)?)?, text).is_none()
-            || decimal(unwrapped(range.child(2)?)?, text).is_none()
+            || decimal(unwrapped(range.child(0)?, self.lang)?, text).is_none()
+            || decimal(unwrapped(range.child(2)?, self.lang)?, text).is_none()
         {
             return None;
         }
@@ -426,17 +620,8 @@ impl<'a> Model<'a> {
         right: Node<'_>,
         text: &'a str,
     ) -> Option<Guard> {
-        let test: fn(i64, i64) -> bool = match op {
-            "<" => |x, y| x < y,
-            "<=" => |x, y| x <= y,
-            ">" => |x, y| x > y,
-            ">=" => |x, y| x >= y,
-            "==" | "===" => |x, y| x == y,
-            "!=" | "!==" => |x, y| x != y,
-            _ => return None,
-        };
         let mut operand = |node| {
-            let node = unwrapped(node)?;
+            let node = unwrapped(node, self.lang)?;
             Some(match decimal(node, text) {
                 Some(value) => Operand::Literal(value),
                 None => Operand::Name(self.bind(node, text, false)?),
@@ -444,6 +629,32 @@ impl<'a> Model<'a> {
         };
         let a = operand(left)?;
         let b = operand(right)?;
+        self.compare_values(a, op, b)
+    }
+
+    fn compare_values(&mut self, a: Operand, op: &str, b: Operand) -> Option<Guard> {
+        // Kotlin and Swift use === for identity. Ruby's === is case matching.
+        if matches!(op, "===" | "!==")
+            && !matches!(
+                self.lang,
+                SourceLanguage::JavaScript
+                    | SourceLanguage::TypeScript
+                    | SourceLanguage::Tsx
+                    | SourceLanguage::Php
+            )
+        {
+            return None;
+        }
+        let test: fn(i64, i64) -> bool = match op {
+            "<" => |x, y| x < y,
+            "<=" => |x, y| x <= y,
+            ">" => |x, y| x > y,
+            ">=" => |x, y| x >= y,
+            "==" | "===" => |x, y| x == y,
+            "!=" | "!==" => |x, y| x != y,
+            "~=" if self.lang == SourceLanguage::Lua => |x, y| x != y,
+            _ => return None,
+        };
         match (&a, &b) {
             (Operand::Name(i), Operand::Literal(c)) | (Operand::Literal(c), Operand::Name(i)) => {
                 self.variables[*i].constants.push(*c);
@@ -463,9 +674,73 @@ impl<'a> Model<'a> {
     }
 }
 
+// Swift represents !(condition) as a call. Accept only a literal bang
+// followed by a single, unlabeled expression in parentheses.
+fn swift_negated(call: Node<'_>) -> Option<Node<'_>> {
+    let suffix = call.child(1)?;
+    let args = suffix.child(0)?;
+    let arg = args.child(1)?;
+    if call.child_count() == 2
+        && call.child(0)?.kind() == "bang"
+        && call.child(0)?.end_byte() == suffix.start_byte()
+        && suffix.kind() == "call_suffix"
+        && suffix.child_count() == 1
+        && args.kind() == "value_arguments"
+        && args.child_count() == 3
+        && args.child(0)?.kind() == "("
+        && args.child(2)?.kind() == ")"
+        && arg.kind() == "value_argument"
+        && arg.child_count() == 1
+    {
+        arg.child(0)
+    } else {
+        None
+    }
+}
+
+// The Swift grammar can parse a > 0 && a < 2 as a > (0 && (a < 2)).
+// Keep explicit parentheses intact when flattening the infix sequence.
+fn swift_infix(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "conjunction_expression"
+            | "disjunction_expression"
+            | "comparison_expression"
+            | "equality_expression"
+            | "infix_expression"
+    ) || (node.kind() == "prefix_expression"
+        && node
+            .child(1)
+            .is_some_and(|child| child.kind() == "infix_expression"))
+}
+
+fn swift_parts<'t>(node: Node<'t>, parts: &mut Vec<Node<'t>>) -> Option<()> {
+    if !swift_infix(node) {
+        parts.push(node);
+    } else if node.kind() == "prefix_expression" {
+        // The grammar groups -9 <= x as -(9 <= x). Retain the minus
+        // token and accept it only on a contiguous decimal literal.
+        if node.child_count() != 2
+            || node.child(0)?.kind() != "-"
+            || node.child(1)?.child(0)?.kind() != "integer_literal"
+        {
+            return None;
+        }
+        parts.push(node.child(0)?);
+        swift_parts(node.child(1)?, parts)?;
+    } else if node.child_count() == 3 {
+        swift_parts(node.child(0)?, parts)?;
+        parts.push(node.child(1)?);
+        swift_parts(node.child(2)?, parts)?;
+    } else {
+        return None;
+    }
+    Some(())
+}
+
 // Exact dotted spelling keeps repeated occurrences canonical. Reject index
 // operations, calls, optional chaining, dereferences, tuple fields and escapes.
-fn path_name<'a>(mut node: Node<'_>, text: &'a str) -> Option<&'a str> {
+fn path_name<'a>(mut node: Node<'_>, text: &'a str, lang: SourceLanguage) -> Option<&'a str> {
     let name = text.get(node.byte_range())?;
     if name.len() > 128
         || !name.split('.').all(|part| {
@@ -478,9 +753,39 @@ fn path_name<'a>(mut node: Node<'_>, text: &'a str) -> Option<&'a str> {
     {
         return None;
     }
+    if lang == SourceLanguage::Php {
+        // Bare PHP names are constants. Only a literal $name is a variable.
+        return (node.kind() == "variable_name"
+            && node.child_count() == 2
+            && node.child(0)?.kind() == "$"
+            && node.child(1)?.kind() == "name")
+            .then_some(name);
+    }
+    if lang == SourceLanguage::Kotlin
+        && matches!(name.split('.').next()?, "null" | "true" | "false")
+    {
+        return None;
+    }
+    if lang == SourceLanguage::Swift {
+        while node.kind() == "navigation_expression" && node.child_count() == 2 {
+            let suffix = node.child(1)?;
+            if suffix.kind() != "navigation_suffix"
+                || suffix.child_count() != 2
+                || suffix.child(0)?.kind() != "."
+                || suffix.child(1)?.kind() != "simple_identifier"
+            {
+                return None;
+            }
+            node = node.child(0)?;
+        }
+        return (node.kind() == "simple_identifier").then_some(name);
+    }
     while matches!(
         node.kind(),
         "field_expression"
+            | "member_access_expression"
+            | "navigation_expression"
+            | "dot_index_expression"
             | "field_access"
             | "member_expression"
             | "attribute"
@@ -501,12 +806,19 @@ fn path_name<'a>(mut node: Node<'_>, text: &'a str) -> Option<&'a str> {
         .then_some(name)
 }
 
-fn unwrapped(mut node: Node<'_>) -> Option<Node<'_>> {
-    while matches!(node.kind(), "parenthesized_expression" | "condition_clause") {
-        if node.child_count() != 3 || node.child(0)?.kind() != "(" || node.child(2)?.kind() != ")" {
+fn unwrapped(mut node: Node<'_>, lang: SourceLanguage) -> Option<Node<'_>> {
+    while matches!(
+        node.kind(),
+        "parenthesized_expression"
+            | "condition_clause"
+            | "parenthesized_statements"
+            | "tuple_expression"
+    ) {
+        let [open, inner, close] = exact_children(node, lang)?;
+        if open.kind() != "(" || close.kind() != ")" {
             return None;
         }
-        node = node.child(1)?;
+        node = inner;
     }
     Some(node)
 }
@@ -524,10 +836,17 @@ fn decimal(node: Node<'_>, text: &str) -> Option<i64> {
             | "number"
             | "unary_expression"
             | "unary_operator"
+            | "unary"
+            | "prefix_expression"
+            | "prefix_unary_expression"
+            | "unary_op_expression"
     ) {
         return None;
     }
-    let raw = text.get(node.byte_range())?;
+    signed_decimal(text.get(node.byte_range())?)
+}
+
+fn signed_decimal(raw: &str) -> Option<i64> {
     let digits = raw.strip_prefix('-').unwrap_or(raw);
     if (digits.len() > 1 && digits.starts_with('0')) || !digits.bytes().all(|b| b.is_ascii_digit())
     {
@@ -639,6 +958,56 @@ mod tests {
         );
         for expr in ["x < 0 < x", "0 < f() < 1", "0 < x < y", "0 is x < 1"] {
             assert!(python(expr).is_empty(), "{expr}");
+        }
+    }
+
+    #[test]
+    fn c_and_cpp_comments_preserve_the_guard_and_keyword_location() {
+        for path in [Path::new("render.c"), Path::new("render.cpp")] {
+            let guards = |condition: &str| {
+                let source = format!("void render(int columns) {{\n    if {condition} {{}}\n}}");
+                analyze(&source, path, 1).unwrap()
+            };
+            let expected = guards("(columns < 60 && columns >= 60)");
+            assert_eq!(expected[0].when_true, None);
+            assert_eq!((expected[0].line, expected[0].column), (2, 5));
+            for condition in [
+                "(columns < 60 /* narrow */ && columns >= 60)",
+                "(columns < 60 && // wide\n columns >= 60)",
+                "/* size */ (/* start */ columns < 60 && columns >= 60 /* end */)",
+                "((/* width */ columns) < 60 && columns /* width */ >= /* limit */ 60)",
+                "(! /* narrow */ (columns >= 60) && columns >= 60)",
+            ] {
+                assert_eq!(guards(condition), expected, "{path:?}: {condition}");
+            }
+        }
+    }
+
+    #[test]
+    fn c_and_cpp_comments_cannot_hide_unsupported_syntax_or_bypass_limits() {
+        for path in [Path::new("f.c"), Path::new("f.cpp")] {
+            let guards = |condition: &str| {
+                let source = format!("void f(int x) {{ if {condition} {{}} }}");
+                analyze(&source, path, 1)
+            };
+            for condition in [
+                "(x < 0 && /* check */ x >= 0 || ready())",
+                "(x < 0 && x >= 0 /* comma */, ready())",
+                "(x < 0 && x + /* offset */ 1 >= 0)",
+                "(x < 0 && x >= 0 /* ok */ && x == x)",
+            ] {
+                assert_eq!(guards(condition), Ok(vec![]), "{path:?}: {condition}");
+            }
+            assert_eq!(guards("(x < 0 && /* missing */ )"), Err("syntax error"));
+            let comments = "/**/".repeat(MAX_GUARD_NODES);
+            assert_eq!(guards(&format!("({comments}x < 0 && x >= 0)")), Ok(vec![]));
+            assert_eq!(guards(&format!("{comments}(x < 0 && x >= 0)")), Ok(vec![]));
+        }
+        for code in [
+            "void f() { if constexpr /* compile time */ (x > 0 && x < 1) {} }",
+            "void f() { if (int x = f(); /* init */ x > 0 && x < 1) {} }",
+        ] {
+            assert_eq!(analyze(code, Path::new("f.cpp"), 1), Ok(vec![]));
         }
     }
 
@@ -891,3 +1260,6 @@ mod tests {
         assert!(rust(&format!("{}x < 1", "x > 0 && ".repeat(MAX_GUARD_NODES))).is_empty());
     }
 }
+
+#[cfg(test)]
+mod languages;

@@ -97,6 +97,7 @@ mod scroll;
 mod source_review;
 mod startup_proof;
 mod startup_source;
+pub use startup_source::{scan_saved_sources, SavedScan};
 mod terminal;
 mod ui_selection;
 mod vitals_log;

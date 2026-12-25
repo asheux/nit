@@ -28,7 +28,8 @@ pub use assumptions::{
     AssumptionTarget,
 };
 pub use claims::{
-    claims_conflict, targets_overlap, Claim, ClaimConflict, ClaimId, ClaimKind, ClaimTarget,
+    claim_blocks, claims_conflict, targets_overlap, Claim, ClaimConflict, ClaimId, ClaimKind,
+    ClaimTarget,
 };
 pub use signals::{Signal, SignalId, SignalKind, SignalTarget};
 
