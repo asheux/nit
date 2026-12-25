@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-use nit_core::{AgentsState, AppState, Mode, PaneId, SubstrateState};
+use nit_core::{AgentsState, AppState, Buffer, Mode, PaneId, SubstrateState};
 use nit_tui::claude_runner::ClaudeRunnerConfig;
 use nit_tui::codex_runner::{CodexRunnerConfig, CodexRuntimeMode};
 use nit_tui::multipane;
@@ -11,25 +11,22 @@ use nit_tui::{run, Theme};
 use crate::bootstrap;
 use crate::cli::{AgentsArg, MultipaneArgs};
 use crate::logging::{init_tracing, install_panic_hook, log_path_for_workspace};
-use crate::workspace::{find_theme, load_notes, open_target};
+use crate::workspace::{find_theme, load_notes};
 
 pub(crate) fn run_multipane(
     args: MultipaneArgs,
+    path: Option<PathBuf>,
     selection: AgentsArg,
     runtime_mode: CodexRuntimeMode,
     codex_config: CodexRunnerConfig,
     claude_config: ClaudeRunnerConfig,
 ) -> anyhow::Result<()> {
+    let cwd = launch_directory(path, args.cwd)?;
     validate_family(selection, args.backend.as_deref())?;
     let roster = bootstrap::selected_agents(selection);
     validate_backend(&roster, args.backend.as_deref());
 
     let pane_count = usize::from(args.panes);
-    let cwd = args
-        .cwd
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(std::env::current_dir)?;
 
     let (state, theme, log_receiver) = bootstrap_state(
         args.backend.as_deref(),
@@ -50,6 +47,20 @@ pub(crate) fn run_multipane(
         claude_config,
     )?;
     Ok(())
+}
+
+fn launch_directory(path: Option<PathBuf>, cwd: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    let dir = match (path, cwd) {
+        (Some(_), Some(_)) => anyhow::bail!("use either PATH before multipane or --cwd, not both"),
+        (Some(dir), None) | (None, Some(dir)) => dir,
+        (None, None) => std::env::current_dir()?,
+    };
+    anyhow::ensure!(
+        dir.is_dir(),
+        "multipane requires an existing directory: {}",
+        dir.display()
+    );
+    Ok(dir.canonicalize()?)
 }
 
 fn validate_family(selection: AgentsArg, backend: Option<&str>) -> anyhow::Result<()> {
@@ -90,15 +101,15 @@ fn bootstrap_state(
     pane_count: usize,
     terminal_commands: &[String],
 ) -> anyhow::Result<(AppState, Theme, mpsc::Receiver<String>)> {
-    let (workspace_root, editor_buffer) = open_target(Some(&cwd))?;
+    let editor_buffer = Buffer::empty("untitled", None);
     let theme = Theme::load(find_theme().as_deref());
 
     let (log_sender, log_receiver) = mpsc::channel::<String>();
-    init_tracing(log_sender, log_path_for_workspace(&workspace_root))?;
+    init_tracing(log_sender, log_path_for_workspace(&cwd))?;
     install_panic_hook();
-    let notes_buffer = load_notes(&workspace_root);
+    let notes_buffer = load_notes(&cwd);
 
-    let mut state = AppState::new(workspace_root, editor_buffer, notes_buffer);
+    let mut state = AppState::new(cwd.clone(), editor_buffer, notes_buffer);
     state.substrate = SubstrateState::load(&state.workspace_root);
     state.agents = roster;
     state.mode = Mode::Normal;
@@ -148,6 +159,37 @@ fn report_unknown_backend(backend: &str, known: &[String]) {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn multipane_requires_one_directory_and_resolves_it_for_the_grid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let file = dir.join("afile");
+        std::fs::write(&file, "ordinary file").unwrap();
+        for path in [file, dir.join("missing")] {
+            for result in [
+                launch_directory(Some(path.clone()), None),
+                launch_directory(None, Some(path.clone())),
+            ] {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("existing directory"));
+            }
+        }
+        let dir = dir.to_owned();
+        assert!(launch_directory(Some(dir.clone()), Some(dir.clone())).is_err());
+        for selected in [
+            launch_directory(Some(dir.clone()), None),
+            launch_directory(None, Some(dir.clone())),
+        ] {
+            assert_eq!(selected.unwrap(), dir.canonicalize().unwrap());
+        }
+        assert_eq!(
+            launch_directory(None, None).unwrap(),
+            std::env::current_dir().unwrap().canonicalize().unwrap()
+        );
+    }
 
     #[test]
     fn multipane_respects_the_configured_cap_even_with_more_panes() {

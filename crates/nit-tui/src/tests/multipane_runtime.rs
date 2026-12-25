@@ -59,6 +59,25 @@ fn fixture_state_no_backend() -> AppState {
 }
 
 #[test]
+fn failed_launch_is_consumed_and_never_falls_back_to_the_restored_cwd() {
+    let mut state = fixture_state_no_backend();
+    let valid = tempfile::tempdir().unwrap();
+    state.workspace_root = valid.path().join("removed");
+    let pane = &mut state.multipane.as_mut().unwrap().panes[0];
+    pane.cwd = valid.path().to_owned();
+    pane.terminal_active = true;
+    pane.terminal_command = Some("echo once".to_owned());
+    let mut terminals = std::collections::HashMap::new();
+    event_loop::reconcile_pane_terminals(&mut state, &mut terminals, Rect::new(0, 0, 120, 30));
+    assert!(terminals.is_empty());
+    let pane = &state.multipane.as_ref().unwrap().panes[0];
+    assert!(pane.terminal_command.is_none());
+    assert!(!pane.terminal_active);
+    assert_eq!(pane.cwd, valid.path());
+    assert!(state.status.unwrap().contains("existing directory"));
+}
+
+#[test]
 fn parse_abort_command_recognises_forms() {
     assert_eq!(parse_abort_command("/abort"), Some(AbortScope::Current));
     assert_eq!(parse_abort_command("@abort"), Some(AbortScope::Current));
