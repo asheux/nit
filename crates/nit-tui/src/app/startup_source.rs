@@ -80,7 +80,7 @@ impl Request {
             // Normalize separators and internal "." components before turning
             // reported paths into certificate input names. Keep ".." and
             // symlinks intact for read_source to reject.
-            let paths = turn.paths.iter().map(|p| p.components().collect());
+            let paths = turn.paths.iter().map(|p| Ok(p.components().collect()));
             check_scope(&root, paths, cache, coverage, progress)
         } else {
             check(
@@ -230,9 +230,10 @@ impl SourceWatch {
 
     pub(super) fn changed(&mut self, state: &mut AppState, path: &Path) {
         let Some(active) = &self.active else { return };
-        if !crate::file_watcher::is_verification_file(path)
-            || !path.starts_with(&state.workspace_root)
-        {
+        let Ok(relative) = path.strip_prefix(&state.workspace_root) else {
+            return;
+        };
+        if !crate::file_watcher::is_verification_file(relative) {
             return;
         }
         // Turn paths arrive sorted and deduplicated. Unrelated edits never
@@ -390,7 +391,7 @@ fn matches_input(root: &Path, path: &Path, analysis: &Analysis, remaining: &mut 
 
 fn check(
     root: &Path,
-    paths: impl Iterator<Item = PathBuf>,
+    paths: impl Iterator<Item = Result<PathBuf, PathBuf>>,
     cache: &mut Cache,
     progress: impl FnMut(&WorkspaceCoverage) -> bool,
 ) -> Option<Sample> {
@@ -403,7 +404,7 @@ fn check(
 
 fn check_scope(
     root: &Path,
-    paths: impl Iterator<Item = PathBuf>,
+    paths: impl Iterator<Item = Result<PathBuf, PathBuf>>,
     cache: &mut Cache,
     mut coverage: WorkspaceCoverage,
     mut progress: impl FnMut(&WorkspaceCoverage) -> bool,
@@ -442,6 +443,19 @@ fn check_scope(
             break;
         }
         coverage.visited += 1;
+        let path = match path {
+            Ok(path) => path,
+            Err(path) => {
+                let relative = path.strip_prefix(root).unwrap_or(Path::new("<external>"));
+                let label = if relative.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    relative
+                };
+                issue(&mut coverage, label, "could not traverse workspace");
+                continue;
+            }
+        };
         let relative = path.strip_prefix(root).unwrap_or(Path::new("<external>"));
         let Some(name) = relative.to_str().filter(|name| {
             name.len() <= 256
@@ -713,7 +727,7 @@ fn read_source(root: &Path, path: &Path, remaining: &mut u64) -> Result<String, 
         return Err(over);
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
+    crate::file_watcher::open_regular(path)
         .map_err(|_| "unreadable")?
         .take(limit + 1)
         .read_to_end(&mut bytes)
@@ -736,7 +750,7 @@ fn read_source(root: &Path, path: &Path, remaining: &mut u64) -> Result<String, 
 mod tests {
     use super::*;
 
-    fn scan(root: &Path, paths: impl Iterator<Item = PathBuf>) -> Sample {
+    fn scan(root: &Path, paths: impl Iterator<Item = Result<PathBuf, PathBuf>>) -> Sample {
         check(root, paths, &mut Cache::new(), |_| true).unwrap()
     }
 
@@ -748,7 +762,7 @@ mod tests {
         std::fs::write(&paths[0], "fn f(x:i32) { if x > 1 && x <= 10 {} }").unwrap();
         std::fs::write(&paths[1], "fn f() {}").unwrap();
         std::fs::write(&paths[2], "if x < 0 and x >= 0:\n    pass\n").unwrap();
-        let result = scan(&root, paths.into_iter());
+        let result = scan(&root, paths.into_iter().map(Ok));
         let record = result.record.unwrap();
         assert_eq!(record.harness, "empty.py");
         assert_eq!(record.inputs.len(), 2);
@@ -773,7 +787,10 @@ mod tests {
         std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
         let time = path.metadata().unwrap().modified().unwrap();
         let mut cache = Cache::new();
-        check(&root, std::iter::once(path.clone()), &mut cache, |_| true).unwrap();
+        check(&root, std::iter::once(Ok(path.clone())), &mut cache, |_| {
+            true
+        })
+        .unwrap();
         assert!(unchanged(&root, &cache, None));
         std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 2 {} }").unwrap();
         std::fs::File::options()
@@ -784,7 +801,7 @@ mod tests {
             .unwrap();
         assert!(!unchanged(&root, &cache, None));
         assert!((0..AUDIT_GROUPS).all(|g| !unchanged(&root, &cache, Some(g))));
-        let result = check(&root, std::iter::once(path), &mut cache, |_| true).unwrap();
+        let result = check(&root, std::iter::once(Ok(path)), &mut cache, |_| true).unwrap();
         assert_eq!(result.coverage.constant, 1);
     }
 
@@ -795,7 +812,7 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("check.rs");
         std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
-        let sample = scan(&root, std::iter::once(path));
+        let sample = scan(&root, std::iter::once(Ok(path)));
         assert!(sample.record.is_some());
         let (tx, rx) = crossbeam_channel::unbounded();
         tx.send(Update::Done(Box::new(sample))).unwrap();
@@ -995,7 +1012,7 @@ mod tests {
             format!("fn f() {{ if {name}1 && !{name}2 {{}} if enabled && !enabled {{}} }}"),
         )
         .unwrap();
-        let sample = scan(&root, std::iter::once(path));
+        let sample = scan(&root, std::iter::once(Ok(path)));
         assert_eq!(sample.coverage.guards, 2);
         assert_eq!(sample.coverage.constant, 1);
         let record = sample.record.unwrap();
@@ -1046,7 +1063,10 @@ mod tests {
         );
         assert_eq!(result.coverage.visited, 3);
         assert!(!result.coverage.truncated);
-        let many = scan(&root, (0..).map(|i| root.join(format!("missing{i}.rs"))));
+        let many = scan(
+            &root,
+            (0..).map(|i| Ok(root.join(format!("missing{i}.rs")))),
+        );
         assert_eq!(many.coverage.visited, MAX_FILES);
         assert!(many.coverage.truncated);
     }
@@ -1117,7 +1137,7 @@ mod tests {
         let mut cache = Cache::new();
         let first = check(
             &root,
-            [full.clone(), extra.clone()].into_iter(),
+            [full.clone(), extra.clone()].into_iter().map(Ok),
             &mut cache,
             |_| true,
         )
@@ -1127,7 +1147,10 @@ mod tests {
         assert_eq!(first.coverage.guards, MAX_GUARDS);
         assert_eq!(first.coverage.guard_files, 1);
         assert_eq!(first.record.unwrap().inputs.len(), 1);
-        let second = check(&root, [extra, full].into_iter(), &mut cache, |_| true).unwrap();
+        let second = check(&root, [extra, full].into_iter().map(Ok), &mut cache, |_| {
+            true
+        })
+        .unwrap();
         assert_eq!(second.coverage.constant, 1);
         assert_eq!(second.coverage.guard_files, 2);
         let record = second.record.unwrap();

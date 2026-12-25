@@ -950,6 +950,7 @@ dependencies = [
  "crossterm",
  "ctrlc",
  "getrandom",
+ "libc",
  "metal",
  "nit-core",
  "nit-mcp",

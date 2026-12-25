@@ -194,7 +194,9 @@ mod tests {
             fs::write(path, "").unwrap();
         }
         let ignored = vec!["private".into()];
-        let mut verification = startup_files(root, ignored.clone()).collect::<Vec<_>>();
+        let mut verification = startup_files(root, ignored.clone())
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
         verification.sort();
         assert_eq!(
             verification,
@@ -278,11 +280,51 @@ mod tests {
             fs::write(temp.path().join(format!("file{n}.newlang")), [0, 255]).unwrap();
         }
         // Even invalid UTF-8 is offered for the worker's bounded content check.
-        let mut walk = startup_files(temp.path(), vec![]);
+        let mut walk = startup_files(temp.path(), vec![]).map(Result::unwrap);
         let mut paths: std::collections::BTreeSet<_> = walk.by_ref().take(3).collect();
         assert_eq!(paths.len(), 3);
         paths.extend(walk);
         assert_eq!(paths.len(), 20);
+    }
+
+    #[test]
+    fn queued_directory_replaced_by_source_is_a_walk_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let mut files = startup_files(&root, Vec::new());
+        fs::remove_dir(&root).unwrap();
+        fs::write(&root, "now a regular file").unwrap();
+        assert_eq!(files.next(), Some(Err(root.clone())));
+        assert_eq!(files.next(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subdirectory_makes_an_otherwise_clean_scan_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let private = root.join("private");
+        fs::create_dir(&private).unwrap();
+        fs::write(root.join("ok.py"), "if x > 3 and x < 6: pass").unwrap();
+        fs::write(private.join("bad.py"), "if x > 7 and x < 6: pass").unwrap();
+        let scan = || crate::app::scan_saved_sources(root).unwrap();
+        assert_eq!(scan().status, "findings");
+
+        let original = private.metadata().unwrap().permissions();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        // Elevated users may still read mode 000 directories.
+        let blocked = fs::read_dir(&private).is_err();
+        let result = crate::app::scan_saved_sources(root);
+        fs::set_permissions(&private, original).unwrap();
+        if blocked {
+            let report = result.unwrap();
+            assert_eq!(report.status, "incomplete");
+            assert_eq!(report.coverage.parsed, 1);
+            assert_eq!(report.coverage.skipped, 1);
+            assert!(report.coverage.issues[0].contains("private"));
+        }
     }
 
     #[cfg(unix)]
@@ -299,7 +341,10 @@ mod tests {
         symlink(&outside, workspace.join("dir")).unwrap();
         symlink(&workspace, workspace.join("recursive")).unwrap();
         assert_eq!(startup_files(&workspace, vec![]).next(), None);
-        assert_eq!(startup_files(&workspace.join("dir"), vec![]).next(), None);
+        assert_eq!(
+            startup_files(&workspace.join("dir"), vec![]).next(),
+            Some(Err(workspace.join("dir")))
+        );
     }
 
     #[test]

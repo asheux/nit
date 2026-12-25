@@ -11,6 +11,7 @@ mod poll_loop;
 mod verification;
 mod walker;
 
+pub(crate) use gitignore::open_regular;
 pub use gitignore::parse_gitignore_dirs;
 pub(crate) use verification::{is_model_file, is_verification_file, text_warning};
 
@@ -112,6 +113,11 @@ pub fn walk_source_files(root: &Path, gitignored: &[String]) -> Vec<PathBuf> {
 }
 
 /// Visit source candidates and explicit safety models for on-demand verification.
-pub(crate) fn startup_files(root: &Path, ignored: Vec<String>) -> impl Iterator<Item = PathBuf> {
+/// An error carries the path that prevented a complete traversal. It must
+/// never be retried as a source file, even if its type has since changed.
+pub(crate) fn startup_files(
+    root: &Path,
+    ignored: Vec<String>,
+) -> impl Iterator<Item = Result<PathBuf, PathBuf>> {
     SourceTreeWalker::for_verification(root, ignored)
 }

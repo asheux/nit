@@ -11,8 +11,9 @@ fn identical_rewrite_reuses_guard_analysis() {
     let root = dir.path().canonicalize().unwrap();
     let path = root.join(TARGET);
     let mut cache = Cache::new();
-    let scan =
-        |cache: &mut Cache| check(&root, std::iter::once(path.clone()), cache, |_| true).unwrap();
+    let scan = |cache: &mut Cache| {
+        check(&root, std::iter::once(Ok(path.clone())), cache, |_| true).unwrap()
+    };
 
     std::fs::write(&path, GOOD).unwrap();
     assert_eq!(scan(&mut cache).coverage.constant, 0);
@@ -85,7 +86,7 @@ fn measure(
         };
         check_scope(
             root,
-            std::iter::once(root.join(TARGET)),
+            std::iter::once(Ok(root.join(TARGET))),
             cache,
             coverage,
             |_| true,

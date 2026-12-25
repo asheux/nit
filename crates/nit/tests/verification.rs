@@ -373,6 +373,18 @@ def program := 1
     for name in ["program", "assumptionOnly", "missing", "Nat.add_comm"] {
         run(name, 2);
     }
+    fs::write(
+        &input,
+        "prelude\nimport Init.Prelude\naxiom propext : False\ntheorem fake : False := propext\n",
+    )
+    .unwrap();
+    run("fake", 2);
+    fs::write(
+        &input,
+        "theorem standard (p : Prop) : p ∨ ¬ p := Classical.em p\n",
+    )
+    .unwrap();
+    run("standard", 0);
     fs::write(input, "theorem valid : False := by sorry").unwrap();
     run("valid", 2);
 }

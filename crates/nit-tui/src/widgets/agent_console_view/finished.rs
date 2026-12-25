@@ -105,14 +105,13 @@ mod tests {
 pub(super) fn provider_failure(message: &str) -> &'static str {
     if message.len() <= 64 * 1024 {
         for part in message.rsplit(" | ").take(4) {
-            if let Ok(payload) = serde_json::from_str::<serde_json::Value>(part) {
-                match payload.pointer("/error/code").and_then(|v| v.as_str()) {
-                    Some("model_not_found" | "model_not_supported") => {
-                        return "Failed · model unavailable for this account"
-                    }
-                    Some("rate_limit_exceeded") => return "Failed · provider rate limit",
-                    _ => {}
-                }
+            let payload = serde_json::from_str::<serde_json::Value>(part).ok();
+            let code = payload
+                .as_ref()
+                .and_then(|v| v.pointer("/error/code")?.as_str())
+                .unwrap_or(part);
+            if let Some(label) = crate::codex_runner::failure_label(code) {
+                return label;
             }
         }
     }
@@ -125,6 +124,10 @@ fn failed_turns_explain_model_rejection_without_replaying_payloads() {
     assert_eq!(
         provider_failure(&format!("{failure} | {failure}")),
         "Failed · model unavailable for this account"
+    );
+    assert_eq!(
+        provider_failure("Failed · provider rate limit | Failed · provider rate limit"),
+        "Failed · provider rate limit"
     );
     assert_eq!(provider_failure("unknown provider error"), "Failed");
 }

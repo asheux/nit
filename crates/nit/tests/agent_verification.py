@@ -35,6 +35,11 @@ esac
 prompt=$(/bin/cat)
 echo '{"type":"thread.started","thread_id":"local-session"}'
 case "$prompt" in
+    *RejectedModel*)
+        echo rejected >> "$HOME/turns"
+        echo '{"type":"error","error":{"code":"model_not_found","message":"sensitive response"}}'
+        echo '{"type":"turn.failed","error":{"code":"model_not_found","message":"sensitive response"}}'
+        exit 1 ;;
     *RepairGuard*) turn=repair; upper=3; kind=update ;;
     *ReadOnly*) turn=read ;;
     *CreateGuard*) turn=create; upper=0; kind=add ;;
@@ -125,12 +130,19 @@ def exercise(terminal, workspace, home):
     assert "x < 3" in (workspace / "change.py").read_text()
     print("Run 2 verified both outcomes for the repaired guard.")
 
+    terminal.send("RejectedModel\r")
+    terminal.wait("↳ Failed · model unavailable for this account", "Run 2 ", steady=0.5)
+    frame = "\n".join(terminal.screen.display)
+    assert frame.count("↳ Failed") == 1
+    assert "sensitive response" not in frame
+    print("Structured provider rejection was explained without echoing the response.")
+
     terminal.send(":verification\rv")
     terminal.wait(
         "CONSTANT IF", "Run 3 ", "Workspace", "3 files scanned",
         "3 conditions in 3 files", "other.js:1",
     )
-    assert (home / "turns").read_text().splitlines() == ["create", "read", "repair"]
+    assert (home / "turns").read_text().splitlines() == ["create", "read", "repair", "rejected"]
     assert not (workspace / "executed").exists()
     print("Manual v scanned Python, JavaScript and Go and found the unrelated JavaScript guard.")
     terminal.quit()
