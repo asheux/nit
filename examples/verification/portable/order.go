@@ -36,7 +36,7 @@ func main() {
 			rows = append(rows, map[string]string{"from": state, "event": event, "to": observe(state, effect)})
 		}
 	}
-	report := map[string]any{"version": 1, "transitions": rows}
+	report := map[string]any{"version": 2, "initial": "unpaid", "transitions": rows}
 	if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
 		panic(err)
 	}

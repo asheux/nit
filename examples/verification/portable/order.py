@@ -30,4 +30,4 @@ if __name__ == "__main__":
         for event in ("pay", "ship"):
             effect = handle(state in ("paid", "shipped"), state == "shipped", event, args.buggy)
             rows.append({"from": state, "event": event, "to": observe(state, effect)})
-    print(json.dumps({"version": 1, "transitions": rows}))
+    print(json.dumps({"version": 2, "initial": "unpaid", "transitions": rows}))

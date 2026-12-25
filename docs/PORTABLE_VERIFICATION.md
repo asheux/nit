@@ -65,7 +65,7 @@ With a complete version 2 or 3 observation table, read `observed_safety`. Nit st
 
 In the order example the first mismatched row says `ship` from `shipped` has a different effect. The observed witness gives a replay from a fresh instance, `pay → ship → ship`. In general a row mismatch and an unsafe trace can involve different events. The top-level `witness` still follows the reference model. `observations_verdict` still measures agreement. An unsafe model can agree exactly with unsafe rows.
 
-Nit reuses the safety result when the starts and all transitions match. Otherwise it searches the supplied table separately in linear time and space after indexing. This check covers forbidden states only. It trusts the supplied monitor’s labels. To catch a clock that is consistently wrong, include an independent clock in the monitored state. A monitor that reads the same incorrect clock as the implementation can miss the violation.
+Nit reuses the safety result when the starts and all transitions match. Otherwise it runs a separate breadth-first traversal of the supplied table and checks the visited states against the forbidden set. This check covers forbidden states only. It trusts the supplied monitor’s labels. To catch a clock that is consistently wrong, include an independent clock in the monitored state. A monitor that reads the same incorrect clock as the implementation can miss the violation.
 
 ### Detect stale observations on replay
 
