@@ -43,6 +43,8 @@ A version 1 model is a JSON object with integer `version` equal to 1, lists of d
 
 Breadth-first search starts at the initial state and visits each reachable state once. If a forbidden state is reachable, the first visit has a shortest event sequence. If the queue empties without a violation, the visited set contains the initial state, is closed under every event, and excludes the forbidden states. Induction on sequence length gives safety for this model. This says nothing about eventual progress, fairness, real time or hidden state. The traversal uses a dense transition table and predecessor links. Its work after indexing is linear in states plus transitions.
 
+The workspace summary uses `initial state` for a trace with no events. An event named `"initial state"` appears in quotes. Labels containing spaces or separators are quoted so a single event such as `"read → post"` stays distinct from two events. An ellipsis outside quotes marks omitted evidence. Use `nit verify --model FILE --json` to replay the full trace with the original labels.
+
 ### Check the actual starting state
 
 Two implementations can have identical transition tables and start in different states. Emit **version 2 observations** whenever the implementation exposes its starting state. Keep the model at version 1. For example, this is the complete observation document for a one-state, one-event system.
