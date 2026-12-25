@@ -59,6 +59,14 @@ Version 1 observations retain their row-only meaning. Consumers requiring startu
 
 A row mismatch shows a shortest prefix **from the model start** to the source of that row. If the observed start differs, the implementation may never reach that source. Diagnose the initial state first. An adapter should reject conflicting outcomes for the same state and event before deduplicating rows. Nit cannot detect an outcome that the adapter silently discarded.
 
+### Can the supplied rows actually reach a forbidden state?
+
+With a complete version 2 or 3 observation table, read `observed_safety`. Nit starts at `observed_initial` and follows the supplied transitions. It reports the number of states reached and a shortest `witness` to a state in the model’s forbidden set. The witness has zero events if the supplied start is itself forbidden. A null witness means that no forbidden state is reachable in that table. Nit omits this check when it has no supplied start or cannot complete the comparison, including when a snapshot pin is stale.
+
+In the order example the first mismatched row says `ship` from `shipped` has a different effect. The observed witness gives a replay from a fresh instance, `pay → ship → ship`. In general a row mismatch and an unsafe trace can involve different events. The top-level `witness` still follows the reference model. `observations_verdict` still measures agreement. An unsafe model can agree exactly with unsafe rows.
+
+Nit reuses the safety result when the starts and all transitions match. Otherwise it searches the supplied table separately in linear time and space after indexing. This check covers forbidden states only. It trusts the supplied monitor’s labels. To catch a clock that is consistently wrong, include an independent clock in the monitored state. A monitor that reads the same incorrect clock as the implementation can miss the violation.
+
 ### Detect stale observations on replay
 
 An unchanged set of rows can still agree after a source edit. To guard a replay, generate the rows and capture a reference from the **same stable checkout**. Include the emitter, its implementation and any local dependencies that affect the rows. In the order example one file contains both the emitter and the implementation.
