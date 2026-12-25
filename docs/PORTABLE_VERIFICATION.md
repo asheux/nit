@@ -98,6 +98,19 @@ Nit assigns the goal rank zero, then assigns a rank to a state once **all** its 
 
 The guarantee covers the submitted transitions. It says nothing about elapsed wall time or whether a program supplies events.
 
+### Will the service complete another cycle?
+
+Add `"must_recur": "free"` to a version 1 model to require infinitely many visits to `free` on **every** event stream. The first visit can happen at step zero. Each return needs at least one event. A self-loop on `free` counts as a return. Specify a short-lived completion state if a permanently idle system should fail this check.
+
+For example, a track can start free and then stay occupied forever if a release never comes. In that case `must_reach` passes at step zero. Even `recover_to` can pass if a release is always possible. The recurrence check finds the occupation event and a loop that never frees the track.
+
+Nit checks the initial arrival, then considers every outgoing event at the target and uses the same ranks to bound the next visit. Because each visit begins the next segment at the same state, this covers all later visits. No scheduler fairness or wall-clock deadline is assumed.
+
+- `recurrence.first_max_steps` and `first_longest` give the tight first bound and a trace from the initial state.
+- `recurrence.return_max_steps` and `return_longest` give the tight positive return bound and a trace starting at the target. They are null if either guarantee fails.
+- On failure, follow `recurrence.witness.prefix` from the initial state and repeat the nonempty `cycle` forever. The prefix includes a visit to the target if only the return failed.
+- The optional properties are independent. A workspace scan lists `recurrence` in `failed_properties` even if a separate first-arrival check passed.
+
 ### Can a public signal reveal a private choice?
 
 Use `visibility` to compare two distinct starting states in a deterministic version 1 model. Nit checks the output before any event, then after every prefix of every sequence of shared events. Choose starts that differ only in the fact intended to stay private. Describe everything an observer can see in the output labels.
