@@ -457,6 +457,11 @@ fn apply_backend_models_loaded(
             || lane.queue_len > 0
             || lane.current_mission.is_some()
             || roster.active_turns.contains_key(&lane.id)
+            // Intake runs on a separate lane. Its idle recipient must
+            // still exist when the original prompt resumes.
+            || roster.pending_intake.as_ref().is_some_and(|pending| {
+                pending.target_agent_id == lane.id
+            })
             || roster.claude_session_ids.contains_key(&lane.id)
             || roster
                 .missions

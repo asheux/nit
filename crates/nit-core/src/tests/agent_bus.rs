@@ -1223,6 +1223,43 @@ fn model_discovery_keeps_selected_backend_when_local_is_first() {
 }
 
 #[test]
+fn model_discovery_preserves_the_recipient_while_intake_is_running() {
+    let mut state = test_state();
+    add_claude_agent(&mut state, "claude");
+    state.agents.active_turns.clear();
+    let lane = state.agents.agents_get_mut("claude").unwrap();
+    lane.status = AgentStatus::Idle;
+    lane.queue_len = 0;
+    state.agents.selected_agent = Some("claude".into());
+    state.agents.pending_intake = Some(crate::state::PendingIntake {
+        mission_id: None,
+        prompt_msg_idx: 0,
+        channel: AgentChannel::Agent,
+        force_new: false,
+        raw_prompt: "Check the saved files".into(),
+        target_cwd: state.workspace_root.clone(),
+        target_agent_id: "claude".into(),
+        intake_agent_id: "claude#intake".into(),
+        started_at: std::time::Instant::now(),
+    });
+
+    discover_claude_models(&mut state, &["sonnet"]);
+    assert!(state.agents.agents_get("sonnet").is_some());
+    let pending = state.agents.pending_intake.take().unwrap();
+    assert!(state.agents.agents_get(&pending.target_agent_id).is_some());
+    assert_eq!(state.agents.selected_agent.as_deref(), Some("claude"));
+    assert_eq!(
+        state.agents.agents[state.agents.roster_selected].id,
+        "claude"
+    );
+
+    // Once intake is cancelled, an unused placeholder may be retired.
+    discover_claude_models(&mut state, &["sonnet"]);
+    assert!(state.agents.agents_get("claude").is_none());
+    assert_eq!(state.agents.selected_agent.as_deref(), Some("sonnet"));
+}
+
+#[test]
 fn model_discovery_replaces_unused_placeholder_only_when_models_available() {
     let mut state = test_state();
     add_claude_agent(&mut state, "claude");
