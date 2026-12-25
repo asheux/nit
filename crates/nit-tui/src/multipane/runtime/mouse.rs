@@ -30,16 +30,7 @@ pub(super) fn handle_mouse(
     area: Rect,
     mouse: MouseEvent,
 ) {
-    // The renderer reserves the top status strip and bottom hint row
-    // before painting panes (see `render_grid`). Click hit-tests must
-    // strip the same chrome — without this, `pane_at_point` returns
-    // the pane one row above the cursor, so clicking
-    // `Backend(Claude)` lands on `Backend(Codex)` etc.
-    let grid_area = if area.height >= 4 {
-        Rect::new(area.x, area.y + 1, area.width, area.height - 2)
-    } else {
-        area
-    };
+    let grid_area = super::render::grid_area(area);
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             handle_mouse_left_down(state, swarm, theme, clipboard, grid_area, mouse);

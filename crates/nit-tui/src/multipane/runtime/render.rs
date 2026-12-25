@@ -127,6 +127,15 @@ const DIR_SEARCH_DROPDOWN_MIN_ROWS: u16 = 3;
 const DIR_SEARCH_DROPDOWN_MAX_ROWS: u16 = 16;
 const DIR_SEARCH_INPUT_ROWS: u16 = 1;
 
+/// Pane geometry excludes both status strips when there is room for them.
+pub(super) fn grid_area(area: Rect) -> Rect {
+    if area.height >= 4 {
+        Rect::new(area.x, area.y + 1, area.width, area.height - 2)
+    } else {
+        area
+    }
+}
+
 pub(in crate::multipane) fn render_grid(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -142,32 +151,26 @@ pub(in crate::multipane) fn render_grid(
         return None;
     }
 
-    // Reserve 1 row each for the top status strip and bottom indicator
-    // when the terminal is tall enough; otherwise the panes get the
-    // full area and chrome is suppressed.
-    let chrome = area.height >= 4;
-    let grid_area = if chrome {
-        Rect::new(area.x, area.y + 1, area.width, area.height - 2)
-    } else {
-        area
-    };
-    if chrome {
+    let grid_area = grid_area(area);
+    let too_small = grid_too_small(state, area);
+    if grid_area != area {
         let top = Rect::new(area.x, area.y, area.width, 1);
         let bottom = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
         paint_top_strip(frame, top, state, theme);
         paint_bar(
             frame,
             bottom,
-            BOTTOM_HINT.to_string(),
+            if too_small {
+                "Resize to resume  ·  Ctrl+Q quit".to_owned()
+            } else {
+                BOTTOM_HINT.to_owned()
+            },
             bottom_strip_style(theme),
         );
     }
 
-    let too_small = grid_too_small(grid_area, cols, rows);
     if too_small {
-        let msg = format!(
-            "Terminal too small for {panes_len} panes — resize or relaunch with --panes <smaller>"
-        );
+        let msg = format!("Terminal too small for {panes_len} panes");
         paint_bar(frame, grid_area, msg, top_strip_style(theme));
         return None;
     }
@@ -215,7 +218,12 @@ fn bottom_strip_style(theme: &Theme) -> Style {
         .add_modifier(Modifier::DIM)
 }
 
-fn grid_too_small(area: Rect, cols: usize, rows: usize) -> bool {
+pub(super) fn grid_too_small(state: &AppState, area: Rect) -> bool {
+    let Some(mp) = state.multipane.as_ref() else {
+        return false;
+    };
+    let (cols, rows) = (mp.grid_cols, mp.grid_rows);
+    let area = grid_area(area);
     if cols == 0 || rows == 0 {
         return false;
     }
