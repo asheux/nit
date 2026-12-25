@@ -123,6 +123,7 @@ pub(crate) fn render(
     theme: &Theme,
     pending: &PendingApproval,
     scroll: usize,
+    y_held: bool,
 ) -> Layout {
     let screen = frame.size();
     if screen.width < MIN_WIDTH || screen.height < MIN_HEIGHT {
@@ -233,6 +234,8 @@ pub(crate) fn render(
     let for_turn = request.action == TURN_PERMISSION;
     let hint = if !ready {
         "PgDn to review more · ↑/↓ scroll"
+    } else if y_held {
+        "Click Allow or press Tab then Ctrl+Y"
     } else if max_scroll > 0 {
         "End of request · PgUp to review"
     } else if for_turn {
@@ -245,6 +248,8 @@ pub(crate) fn render(
         row(height - 3),
     );
     let label = match (ready, for_turn) {
+        (true, true) if y_held => " Allow for turn ",
+        (true, false) if y_held => " Allow once ",
         (true, true) => TURN,
         (true, false) => ALLOW,
         (false, true) => " Allow for turn (locked)",
@@ -301,7 +306,7 @@ mod tests {
         let mut layout = Layout::default();
         terminal
             .draw(|frame| {
-                layout = render(frame, &Theme::default(), pending, scroll);
+                layout = render(frame, &Theme::default(), pending, scroll, false);
             })
             .unwrap();
         let text = terminal

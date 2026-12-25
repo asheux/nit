@@ -16,7 +16,10 @@ pub(crate) struct ApprovalUi {
     size: Rect,
     // Block click-through and key repeats until a replacement frame lands.
     transitioning: bool,
-    last_choice: Option<std::time::Instant>,
+    last_click: Option<std::time::Instant>,
+    // Classic terminals send Press for both the original keystroke and any
+    // autorepeat. Elapsed time alone cannot prove the key was released.
+    y_held: bool,
 }
 
 impl ApprovalUi {
@@ -54,7 +57,7 @@ impl ApprovalUi {
         self.layout = self
             .shown
             .as_ref()
-            .map(|p| approval::render(frame, theme, p, self.scroll));
+            .map(|p| approval::render(frame, theme, p, self.scroll, self.y_held));
         self.shown.is_some()
     }
 
@@ -67,6 +70,17 @@ impl ApprovalUi {
         }
         if matches!(event, Event::Key(key) if crate::app::is_global_quit_key(key)) {
             return false;
+        }
+        let repeated = self.y_held;
+        if let Event::Key(key) = event {
+            if key.code == KeyCode::Char('y') {
+                if key.kind == KeyEventKind::Release {
+                    self.y_held = false;
+                } else if key.modifiers == KeyModifiers::CONTROL {
+                    // Also catch Ctrl+Y on the preceding workspace grant.
+                    self.y_held = true;
+                }
+            }
         }
         let Some(pending) = self.shown.as_ref() else {
             return self.transitioning;
@@ -83,7 +97,13 @@ impl ApprovalUi {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let press = key.kind == KeyEventKind::Press;
                 match (key.modifiers, key.code) {
-                    (KeyModifiers::CONTROL, KeyCode::Char('y')) if press => decision = Some(true),
+                    (KeyModifiers::CONTROL, KeyCode::Char('y')) if press && !repeated => {
+                        decision = Some(true)
+                    }
+                    (KeyModifiers::NONE, KeyCode::Tab) if press && self.y_held => {
+                        self.y_held = false;
+                        self.layout = None;
+                    }
                     (KeyModifiers::CONTROL, KeyCode::Char('n'))
                     | (KeyModifiers::NONE, KeyCode::Esc)
                         if press =>
@@ -113,14 +133,14 @@ impl ApprovalUi {
         }
         if let Some(allow) = decision {
             if !allow || layout.allow.is_some() {
-                // Some terminals emit held keys as repeated Press events.
-                // A double click or held key may decide only the first prompt.
-                let now = std::time::Instant::now();
-                let rapid = self.last_choice.replace(now).is_some_and(|at| {
-                    now.duration_since(at) < std::time::Duration::from_millis(400)
-                });
-                if allow && rapid {
-                    return true;
+                if matches!(event, Event::Mouse(_)) {
+                    let now = std::time::Instant::now();
+                    let rapid = self.last_click.replace(now).is_some_and(|at| {
+                        now.duration_since(at) < std::time::Duration::from_millis(500)
+                    });
+                    if allow && rapid {
+                        return true;
+                    }
                 }
                 self.queue.resolve(pending.id, allow);
                 self.transitioning = true;
@@ -195,7 +215,8 @@ mod tests {
             assert!(ui.consumes(&event));
             assert_eq!(current.decision(), None);
         }
-        ui.last_choice = None;
+        ui.consumes(&Event::Key(KeyCode::Tab.into()));
+        draw(&mut ui, 80, 24);
         assert!(ui.consumes(&answer()));
         assert_eq!(current.decision(), Some(true));
         assert!(ui.consumes(&answer()));
@@ -204,6 +225,33 @@ mod tests {
         assert_eq!(next.decision(), None);
         ui.consumes(&Event::Key(KeyCode::Esc.into()));
         assert_eq!(next.decision(), Some(false));
+    }
+
+    #[test]
+    fn delayed_press_is_still_a_repeat_until_release_or_explicit_rearm() {
+        for rearm in [KeyCode::Tab, KeyCode::Char('y')] {
+            let mut ui = ApprovalUi::default();
+            let first = ask(&ui, "one".into());
+            let second = ask(&ui, "two".into());
+            draw(&mut ui, 80, 24);
+            ui.consumes(&answer());
+            assert_eq!(first.decision(), Some(true));
+            draw(&mut ui, 80, 24);
+            // Keyboard approvals have no timer. Even with a long gap and a
+            // second fully drawn prompt, another Press alone cannot grant it.
+            ui.last_click =
+                std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
+            ui.consumes(&answer());
+            assert_eq!(second.decision(), None);
+            let mut key: KeyEvent = rearm.into();
+            if rearm != KeyCode::Tab {
+                key.kind = KeyEventKind::Release;
+            }
+            ui.consumes(&Event::Key(key));
+            draw(&mut ui, 80, 24);
+            ui.consumes(&answer());
+            assert_eq!(second.decision(), Some(true));
+        }
     }
 
     #[test]
