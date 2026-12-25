@@ -59,6 +59,15 @@ pub struct VerificationTurn {
     pub truncated: bool,
 }
 
+#[derive(Clone, Debug)]
+pub enum ExportNotice {
+    Saved {
+        path: std::path::PathBuf,
+        reveal: bool,
+    },
+    Failed(String),
+}
+
 /// File counts describe this batch. Guard counts describe only the
 /// independent conditions that received a model.
 #[derive(Clone, Debug, Default)]
@@ -113,7 +122,7 @@ pub struct VerificationPanel {
     pub scroll: usize,
     pub max_scroll: usize,
     pub expanded: bool,
-    pub notice: Option<String>,
+    pub notice: Option<ExportNotice>,
 }
 
 impl VerificationPanel {

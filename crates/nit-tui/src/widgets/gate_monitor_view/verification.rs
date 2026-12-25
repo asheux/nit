@@ -1,6 +1,7 @@
 //! Live, workspace-local proof view. The radial pattern identifies a specific
 //! record. Only a checker verdict controls the center symbol and color.
 mod detail;
+mod export;
 mod overview;
 mod seal;
 
@@ -140,6 +141,7 @@ enum Action {
     Newer,
     Detail,
     Export,
+    TogglePath,
     Live,
 }
 
@@ -170,7 +172,15 @@ fn buttons(area: Rect, panel: &VerificationPanel) -> Vec<(Rect, &'static str, Ac
         _ => " ↵ Scope ",
     };
     actions.push((label, Action::Detail));
-    if panel.enabled && panel.workspace_snapshot.is_none() {
+    if let Some(label) = export::path_label(panel) {
+        actions.push((label, Action::TogglePath));
+    }
+    if panel.enabled
+        && panel.workspace_snapshot.is_none()
+        && (panel.coverage.scope != ScanScope::Watching
+            || panel.coverage.unavailable
+            || panel.coverage.running_since.is_some())
+    {
         actions.push((
             if wide {
                 " w Scan report "
@@ -361,50 +371,53 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
         let pad = u16::from(body.width >= 18);
         body.x += pad;
         body.width = body.width.saturating_sub(2 * pad);
-        let mut lines = if let Some(scope) = &panel.workspace_snapshot {
-            let mut rows = overview::report(scope, body.width as usize, theme);
+        let idle_scope = panel.enabled
+            && record.is_none()
+            && scan.scope == ScanScope::Watching
+            && !scan.unavailable
+            && scan.running_since.is_none();
+        if idle_scope && !live && symbol == '◇' && body.width >= 70 && body.height >= 11 {
+            // Keep the idle mark alongside the scope when there is space.
+            // On small screens every column goes to the text.
+            let size = ((body.width - 50) / 2).min(13).min(body.height - 2);
+            let w = size * 2 + 1;
+            let gutter = ((body.width - w - 46) / 3).clamp(1, 6);
+            let seal_area = Rect::new(body.x + gutter, body.y + (body.height - size) / 2, w, size);
+            seal::render(frame, seal_area, None, symbol, color, theme, None);
+            let offset = 2 * gutter + w;
+            body.x += offset;
+            body.width -= offset;
+        }
+        let width = body.width as usize;
+        let mut lines = if idle_scope {
+            detail::scope(panel, width, theme)
+        } else if let Some(scope) = &panel.workspace_snapshot {
+            let mut rows = overview::report(scope, width, theme);
             if let Some(record) = record {
-                rows.extend(detail::lines(record, body.width as usize, theme));
+                rows.extend(detail::lines(record, width, theme));
             }
             rows
         } else if let Some(record) = record {
-            detail::lines(record, body.width as usize, theme)
-        } else if panel.harness.is_some() && !panel.agent_only {
-            let mut lines = vec![
-                Line::styled(
-                    format!(
-                        "{} · unwind {} · {} s",
-                        panel.checker, panel.unwind, panel.timeout_secs
-                    ),
-                    strong,
-                ),
-                Line::raw(format!(
-                    "Harness   {}",
-                    panel.harness.as_deref().unwrap_or_default()
-                )),
-            ];
-            lines.extend(
-                panel
-                    .inputs
-                    .iter()
-                    .map(|s| Line::raw(format!("Source    {s}"))),
-            );
-            lines
+            detail::lines(record, width, theme)
         } else if !panel.enabled {
             vec![Line::raw(
                 "Open the single-pane editor to verify saved files.",
             )]
+        } else if panel.harness.is_some() && !panel.agent_only {
+            detail::scope(panel, width, theme)
         } else {
-            overview::report(&panel.coverage, body.width as usize, theme)
+            overview::report(&panel.coverage, width, theme)
         };
         if let Some(note) = &panel.notice {
-            let mut message = crate::widgets::picker_utils::wrap_text(note, body.width as usize)
-                .into_iter()
-                .map(|s| Line::styled(s, Style::default().fg(theme.accent)))
-                .collect::<Vec<_>>();
+            let mut message = export::lines(note, width, theme);
             message.push(Line::raw(""));
             message.extend(lines);
             lines = message;
+        }
+        if idle_scope && lines.len() < usize::from(body.height) {
+            let offset = (body.height - lines.len() as u16) / 2;
+            body.y += offset;
+            body.height -= offset;
         }
         max_scroll = lines.len().saturating_sub(body.height as usize);
         let scroll = panel.scroll.min(max_scroll);
@@ -563,19 +576,10 @@ fn activate(state: &mut AppState, action: Action) {
         Action::Export => {
             let Some(r) = selected(p) else { return };
             let id = r.id;
-            let message = match crate::verification::export(r, &state.workspace_root) {
-                Ok(path) => format!("Saved {}", path.display()),
-                Err(e) => format!("Export failed · {e}"),
-            };
-            if p.workspace_snapshot.is_none() {
-                p.select(Some(id));
-            } else {
-                p.scroll = 0;
-            }
-            p.expanded = true;
-            p.notice = Some(message.clone());
-            state.status = Some(message);
+            let result = crate::verification::export(r, &state.workspace_root);
+            export::save(state, id, result);
         }
+        Action::TogglePath => export::toggle(p),
     }
 }
 
@@ -590,6 +594,9 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent, area: Rect) -> boo
         KeyCode::Char('w') => activate(state, Action::Workspace),
         KeyCode::Enter => activate(state, Action::Detail),
         KeyCode::Char('e') => activate(state, Action::Export),
+        KeyCode::Char('p') if export::path_label(p).is_some() => {
+            activate(state, Action::TogglePath)
+        }
         KeyCode::Char('l') | KeyCode::Home => activate(state, Action::Live),
         KeyCode::Esc if p.expanded => activate(state, Action::Detail),
         KeyCode::Left => activate(state, Action::Older),
@@ -713,6 +720,34 @@ mod tests {
     }
 
     #[test]
+    fn export_path_is_opt_in_and_dismissed_when_leaving_the_record() {
+        let mut s = state();
+        let area = Rect::new(3, 5, 100, 30);
+        let key = KeyEvent::new(KeyCode::Char('p'), crossterm::event::KeyModifiers::NONE);
+        s.verification.push(result(None));
+        assert!(!handle_key(&mut s, key, area));
+        let path = std::path::PathBuf::from("sample home")
+            .join("certificates")
+            .join("nit-sample.json");
+        export::save(&mut s, 1, Ok(path));
+        let compact = draw(&mut s, 98, 28);
+        assert!(compact.contains("nit-sample.json") && compact.contains("p Path"));
+        assert!(!compact.contains("sample home"));
+        let target = buttons(inner(area), &s.verification)
+            .into_iter()
+            .find(|(_, _, action)| matches!(action, Action::TogglePath))
+            .unwrap()
+            .0;
+        assert!(click(&mut s, area, Position::new(target.x, target.y)));
+        assert!(draw(&mut s, 98, 28).contains("sample home"));
+        assert!(handle_key(&mut s, key, area));
+        assert!(!draw(&mut s, 98, 28).contains("sample home"));
+        activate(&mut s, Action::Detail);
+        assert!(!handle_key(&mut s, key, area));
+        assert!(s.verification.notice.is_none());
+    }
+
+    #[test]
     fn scrollable_evidence_keeps_the_final_witness_digit() {
         let mut s = state();
         let mut run = result(None);
@@ -784,15 +819,19 @@ mod tests {
         activate(&mut s, Action::Detail);
         let details = draw(&mut s, 100, 24);
         for part in [
-            "reported by agents",
-            "without starting a check",
-            "up to 4,096 saved files",
-            "up to 512",
-            "syntax only",
+            "Auto · reported files on disk",
+            "Clear affected results · no rerun",
+            "On demand · press v",
+            "4,096 files · 512 conditions",
+            "Syntax only",
         ] {
             assert!(details.contains(part), "{details}");
         }
-        assert!(!details.contains("Certificate"));
+        assert!(!details.contains("Certificate") && !details.contains("Ready"));
+        assert!(!details.contains("Scan report"));
+        for width in [1, 19, 36, 69, 72, 83, 100] {
+            draw(&mut s, width, 16);
+        }
     }
 
     #[test]

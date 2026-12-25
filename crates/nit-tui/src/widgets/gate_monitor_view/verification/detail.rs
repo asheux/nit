@@ -1,6 +1,6 @@
 //! Compact evidence for the selected run. Counts come from the checker,
 //! since one Kani row can represent a whole harness.
-use nit_core::{VerificationRecord, VerificationVerdict};
+use nit_core::{VerificationPanel, VerificationRecord, VerificationVerdict};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -49,6 +49,37 @@ impl Evidence {
             self.rows.push(Line::raw(""));
         }
     }
+}
+
+pub(super) fn scope(panel: &VerificationPanel, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let body = Style::default().fg(theme.foreground);
+    let mut view = Evidence {
+        rows: Vec::new(),
+        width,
+        label: body.fg(theme.accent).add_modifier(Modifier::BOLD),
+    };
+    view.field("Agent edits", "Auto · reported files on disk", body);
+    view.field("Your saves", "Clear affected results · no rerun", body);
+    view.field("Workspace", "On demand · press v", body);
+    view.gap();
+    view.field("Scan limits", "4,096 files · 512 conditions", body);
+    view.field("No match", "Syntax only", body);
+    if let Some(harness) = &panel.harness {
+        view.gap();
+        view.field(
+            "Checker",
+            &format!(
+                "{} · unwind {} · {} s limit",
+                panel.checker, panel.unwind, panel.timeout_secs
+            ),
+            body,
+        );
+        view.field("Harness", harness, body);
+        for source in &panel.inputs {
+            view.field("Source", source, body);
+        }
+    }
+    view.rows
 }
 
 pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Vec<Line<'static>> {

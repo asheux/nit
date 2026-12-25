@@ -252,23 +252,6 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
         add("Scan unavailable.", body.fg(theme.warning));
         return rows;
     }
-    if matches!(c.scope, ScanScope::Watching) {
-        add(&scope, title);
-        add("Nit automatically checks saved files reported by agents. Press v to check the workspace.", body);
-        add(
-            "Saving a file yourself clears affected results without starting a check.",
-            body,
-        );
-        add(
-            "A workspace scan covers up to 4,096 saved files and up to 512 supported conditions.",
-            body,
-        );
-        add(
-            "If no condition matches, Nit reports syntax only.",
-            body.fg(theme.muted),
-        );
-        return rows;
-    }
     if c.running_since.is_some() {
         add(&scope, title);
         add("Checking saved files…", body);
