@@ -2,6 +2,7 @@
 //! the outer pattern, which is a visual cue for distinguishing records.
 use std::cell::RefCell;
 use std::f32::consts::TAU;
+use std::time::Duration;
 
 use ratatui::{layout::Rect, style::Color, Frame};
 
@@ -21,9 +22,25 @@ enum Ink {
     Strong,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cell {
+    x: u16,
+    y: u16,
+    ch: char,
+    ink: Ink,
+    angle: u8,
+}
+
 struct Seal {
     key: Key,
-    cells: Vec<(u16, u16, char, Ink)>,
+    cells: Vec<Cell>,
+}
+
+// One clockwise turn fills a byte, so the trail wraps across twelve o'clock.
+const TURN_MS: u128 = 2200;
+
+fn sweep(elapsed: Duration) -> u8 {
+    ((elapsed.as_millis() % TURN_MS) * 256 / TURN_MS) as u8
 }
 
 pub(super) fn render(
@@ -33,6 +50,7 @@ pub(super) fn render(
     symbol: char,
     color: Color,
     theme: &Theme,
+    elapsed: Option<Duration>,
 ) {
     let area = area.intersection(frame.size());
     if area.is_empty() {
@@ -53,6 +71,7 @@ pub(super) fn render(
         symbol,
         digest: digest.and_then(|s| s.as_bytes().try_into().ok()),
     };
+    let head = elapsed.filter(|_| digest.is_none()).map(sweep);
     // Keep only one raster. Repainting or changing themes needs no geometry.
     thread_local! {
         static LAST: RefCell<Option<Seal>> = const { RefCell::new(None) };
@@ -62,15 +81,20 @@ pub(super) fn render(
             *last = Some(Seal::new(key));
         }
         let top = area.y + (area.height - height) / 2;
-        for &(x, y, ch, ink) in &last.as_ref().unwrap().cells {
-            let fg = match ink {
-                Ink::Faint => theme.border,
-                Ink::Muted => theme.border_focused,
-                Ink::Strong => color,
+        for cell in &last.as_ref().unwrap().cells {
+            // Keep the mark fixed. Only the existing ring strokes catch the light.
+            let behind = head.map(|angle| angle.wrapping_sub(cell.angle));
+            let fg = match (cell.ink, behind) {
+                (Ink::Strong, _) => color,
+                (_, Some(0..=10)) => theme.foreground,
+                (_, Some(11..=32)) => color,
+                (_, Some(33..=52)) => theme.muted,
+                (Ink::Muted, _) | (_, Some(53..=72)) => theme.border_focused,
+                (Ink::Faint, _) => theme.border,
             };
             buffer
-                .get_mut(cx - height + x, top + y)
-                .set_char(ch)
+                .get_mut(cx - height + cell.x, top + cell.y)
+                .set_char(cell.ch)
                 .set_fg(fg);
         }
     });
@@ -112,7 +136,16 @@ impl Seal {
                 }
                 if mask != 0 {
                     let ch = char::from_u32(0x2800 + u32::from(mask)).unwrap();
-                    cells.push((col, row, ch, ink));
+                    let x = f32::from(col) - f32::from(key.height);
+                    let y = f32::from(2 * row + 1) - f32::from(key.height);
+                    let angle = ((x.atan2(-y) / TAU).rem_euclid(1.0) * 256.0) as u8;
+                    cells.push(Cell {
+                        x: col,
+                        y: row,
+                        ch,
+                        ink,
+                        angle,
+                    });
                 }
             }
         }
@@ -189,6 +222,69 @@ mod tests {
     use ratatui::{backend::TestBackend, Terminal};
 
     #[test]
+    fn sweep_moves_clockwise_without_changing_the_mark_or_pattern() {
+        let theme = Theme::default();
+        let mut term = Terminal::new(TestBackend::new(31, 15)).unwrap();
+        let mut draw = |digest: Option<&str>, elapsed| {
+            let symbol = if digest.is_some() { '✓' } else { '◇' };
+            term.draw(|f| render(f, f.size(), digest, symbol, theme.accent, &theme, elapsed))
+                .unwrap();
+            term.backend().buffer().clone()
+        };
+        let idle = draw(None, None);
+        let top = draw(None, Some(Duration::ZERO));
+        let right = draw(None, Some(Duration::from_millis(TURN_MS as u64 / 4)));
+        assert_eq!(top.get(15, 0).fg, theme.foreground);
+        assert_eq!(right.get(30, 7).fg, theme.foreground);
+        assert_ne!(top, right);
+        for frame in [&top, &right] {
+            for (before, after) in idle.content.iter().zip(&frame.content) {
+                assert_eq!(before.symbol(), after.symbol());
+                if before.fg == theme.accent {
+                    assert_eq!(before, after);
+                }
+            }
+        }
+        assert_eq!(top, draw(None, Some(Duration::from_millis(TURN_MS as u64))));
+        assert_eq!(idle, draw(None, None));
+        let digest = "ab".repeat(32);
+        assert_eq!(
+            draw(Some(&digest), None),
+            draw(Some(&digest), Some(Duration::ZERO))
+        );
+    }
+
+    #[test]
+    fn tiny_or_narrow_areas_keep_the_single_mark() {
+        let mut term = Terminal::new(TestBackend::new(11, 15)).unwrap();
+        let theme = Theme::default();
+        for area in [
+            Rect::new(1, 1, 1, 1),
+            Rect::new(2, 2, 6, 11),
+            Rect::new(8, 0, 9, 15),
+        ] {
+            term.draw(|f| {
+                render(
+                    f,
+                    area,
+                    None,
+                    '◇',
+                    theme.accent,
+                    &theme,
+                    Some(Duration::MAX),
+                )
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            let visible = area.intersection(buf.area);
+            let cx = visible.x + visible.width / 2;
+            let cy = visible.y + visible.height / 2;
+            assert_eq!(buf.get(cx, cy).symbol(), "◇");
+            assert_eq!(buf.content.iter().filter(|c| c.symbol() != " ").count(), 1);
+        }
+    }
+
+    #[test]
     fn identity_and_verdict_are_independent() {
         let key = Key {
             height: 15,
@@ -205,11 +301,11 @@ mod tests {
             symbol: '×', ..key
         })
         .cells;
-        let center = |cells: &[(u16, u16, char, Ink)]| {
+        let center = |cells: &[Cell]| {
             cells
                 .iter()
                 .copied()
-                .filter(|(x, y, _, _)| x.abs_diff(15) < 7 && y.abs_diff(7) < 4)
+                .filter(|c| c.x.abs_diff(15) < 7 && c.y.abs_diff(7) < 4)
                 .collect::<Vec<_>>()
         };
         assert_eq!(original, Seal::new(key).cells);
@@ -228,7 +324,7 @@ mod tests {
             for symbol in ['✓', '×', '?', '◇', '◌'] {
                 let digest = matches!(symbol, '✓' | '×' | '?').then_some(id.as_str());
                 for color in [Color::Green, Color::Cyan] {
-                    term.draw(|frame| render(frame, area, digest, symbol, color, &theme))
+                    term.draw(|frame| render(frame, area, digest, symbol, color, &theme, None))
                         .unwrap();
                     let buf = term.backend().buffer();
                     let mut has_mark = false;

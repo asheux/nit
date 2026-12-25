@@ -297,9 +297,11 @@ pub(super) fn run_loop(
     let mut startup_proof = proof
         .clone()
         .map(|plan| super::startup_proof::StartupProof::start(state, plan));
-    let startup_source = (startup_proof.is_none() && state.verification_status.is_some())
-        .then(|| super::startup_source::start(state));
-    let mut swarm = SwarmRuntime::with_proof(proof);
+    let mut startup_source = (startup_proof.is_none() && state.verification.enabled)
+        .then(|| super::startup_source::SourceWatch::start(state));
+    // A discovered property is strictly observational. Only an explicitly
+    // required or remembered proof is a mission completion condition.
+    let mut swarm = SwarmRuntime::with_proof(proof.filter(|_| !state.verification.builtin));
     let mut shadow = crate::shadow::ShadowRuntime::default();
     // Multiway best-first search (NIT_MULTIWAY): the flag is resolved once here
     // so a mid-session env change can't flip behaviour. The chat submit only
@@ -1183,12 +1185,22 @@ pub(super) fn run_loop(
             }
             last_agent_event_epoch = state.agents.event_epoch;
         }
+        // Drain file watcher notifications — reload any open buffers
+        // that changed on disk and route every event through the
+        // workspace-scan runtime for genome cache invalidation.
+        drain_file_watcher(
+            state,
+            syntax,
+            &file_watcher,
+            &mut workspace_scan,
+            startup_source.as_mut(),
+        );
         // Mission proof reports remain independent. A background result
         // never authorizes completion of a swarm or initiates a writer.
         let verification = startup_proof
             .as_mut()
             .and_then(|worker| worker.tick(state))
-            .or_else(|| startup_source.as_ref()?.try_recv().ok());
+            .or_else(|| startup_source.as_mut()?.tick(state));
         if let Some(label) = verification {
             state.verification_status = Some(label);
             needs_redraw = true;
@@ -1225,7 +1237,8 @@ pub(super) fn run_loop(
             && !state.visualizer.running
             && state.agents.active_turns.is_empty()
             && !workspace_scan.is_scanning();
-        let repaint_interval = if idle_review {
+        let animating = gate_monitor_view::verification::animating(state);
+        let repaint_interval = if idle_review && !animating {
             Duration::from_millis(250)
         } else {
             TICK_RATE
@@ -1273,10 +1286,6 @@ pub(super) fn run_loop(
                 last_watched_path = current_path;
             }
 
-            // Drain file watcher notifications — reload any open buffers
-            // that changed on disk and route every event through the
-            // workspace-scan runtime for genome cache invalidation.
-            drain_file_watcher(state, syntax, &file_watcher, &mut workspace_scan);
             drain_genome_results(state, &genome_worker, &mut workspace_scan);
             super::compile_gate::drain_compile_results(
                 state,

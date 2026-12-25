@@ -17,8 +17,13 @@ const AUDIT: Duration = Duration::from_secs(5);
 
 pub(super) struct StartupProof {
     status: Arc<Mutex<Mailbox>>,
-    stop: Sender<()>,
+    command: Sender<Command>,
     worker: Option<JoinHandle<()>>,
+}
+
+enum Command {
+    Verify,
+    Stop,
 }
 
 // Only the latest update may supply the current verdict. Keep earlier
@@ -96,7 +101,7 @@ impl StartupProof {
         state.verification_status = Some(Update::running(plan.harness()).apply(state));
         let status = Arc::new(Mutex::new(Mailbox::default()));
         let output = Arc::clone(&status);
-        let (stop, rx) = bounded(1);
+        let (command, rx) = bounded(1);
         let worker = Builder::new()
             .name("nit-proof-watch".into())
             .spawn(move || {
@@ -141,8 +146,12 @@ impl StartupProof {
                             output.lock().unwrap().publish(update);
                         }
                     }
-                    if rx.recv_timeout(POLL) != Err(RecvTimeoutError::Timeout) {
-                        break;
+                    match rx.recv_timeout(POLL) {
+                        Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                        // Re-enter the full snapshot and pin checks, even when
+                        // the files have not changed. Never overlap workers.
+                        Ok(Command::Verify) if active.is_none() => watch = Watch::default(),
+                        _ => {}
                     }
                 }
             })
@@ -154,20 +163,32 @@ impl StartupProof {
         }
         Self {
             status,
-            stop,
+            command,
             worker,
         }
     }
 
     pub(super) fn tick(&mut self, state: &mut AppState) -> Option<String> {
         let updates = std::mem::take(&mut *self.status.try_lock().ok()?);
-        updates.apply(state)
+        let label = updates.apply(state);
+        if std::mem::take(&mut state.verification.requested)
+            && state.verification.running_since.is_none()
+        {
+            let name = state.verification.harness.as_deref()?;
+            let update = if self.command.try_send(Command::Verify).is_ok() {
+                Update::running(name)
+            } else {
+                Update::failed("Proof inconclusive · checker unavailable".into())
+            };
+            return Some(update.apply(state));
+        }
+        label
     }
 }
 
 impl Drop for StartupProof {
     fn drop(&mut self) {
-        let _ = self.stop.try_send(());
+        let _ = self.command.send(Command::Stop);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -287,6 +308,9 @@ impl Watch {
                 let reason = match report.reason.as_str() {
                     s if s.starts_with("could not start cbmc from PATH") => {
                         "CBMC unavailable on PATH"
+                    }
+                    s if s.starts_with("Kani 0.69.0 bundle unavailable") => {
+                        "Kani bundle unavailable"
                     }
                     s if s.starts_with("could not start kani from PATH") => {
                         "Kani unavailable on PATH"

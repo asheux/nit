@@ -23,7 +23,7 @@ For independent reviews, `nit multipane --panes 4` opens four conversations. For
 
 In a fresh chat, try “Fix the parser offset, add regression tests and update the documentation.” Nit can choose a small team automatically, explain its choice and assign one writer. Use `@queue` to keep a request on one lane or `NIT_AUTO_SWARM=0` to disable inference. [How routing works](docs/SWARM.md#start-from-one-prompt)
 
-The single-pane editor starts checking on launch. Without a saved proof, the title shows a small local syntax sample. To check a specific property automatically, review a C/C++ or standalone Rust harness and run `nit --remember-proof --require-proof HARNESS --proof-source FILE .` once in a trusted workspace. Future launches run CBMC or Kani in the background and recheck saved changes. Swarms must pass a fresh proof to finish. Use `nit verify` for a one-off check. [Try a failing example and verify the fix](docs/VERIFICATION.md)
+The **Verification** pane opens with the single-pane editor. Nit checks saved files automatically. It can test whether supported integer conditions admit both outcomes, or run a reviewed CBMC or Kani proof. On this checkout, an installed Kani 0.69.0 bundle checks Nit's swarm-sizing arithmetic automatically. Click **Verify** or focus the pane and press `v` to rerun. Press Enter to inspect the evidence. Only an explicit or remembered proof gates a swarm. [See what Nit checks and try a failing example](docs/VERIFICATION.md)
 
 ### Review a change
 
@@ -43,7 +43,7 @@ This option requires a Codex CLI with `codex app-server` and a model your provid
 
 ### Give agents only the guidance they need
 
-The **NitSkills** pane opens with the editor. Its 17 playbooks cover code structure, swarm work, research and shared-workspace decisions. Select a playbook to preview it, or press Enter to read it in full. Click **Use skill** or press `a` to add a reference to your chat draft. When you send the draft, the agent can fetch that playbook. Swarm tasks receive their required instructions automatically. Use `:skills` to focus the pane, `/skills` in chat, or `nit skills NAME` from a shell. [Measured effect on prompt size](docs/PERF.md)
+Open **NitSkills** with `:skills`. Its 17 playbooks cover code structure, swarm work, research and shared-workspace decisions. Select a playbook to preview it, or press Enter to read it in full. Click **Use skill** or press `a` to add a reference to your chat draft. When you send the draft, the agent can fetch that playbook. Swarm tasks receive their required instructions automatically. Use `:skills` to focus the pane, `/skills` in chat, or `nit skills NAME` from a shell. [Measured effect on prompt size](docs/PERF.md)
 
 ## Install
 

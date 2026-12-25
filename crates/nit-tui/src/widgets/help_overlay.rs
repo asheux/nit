@@ -89,6 +89,15 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
             ],
         ),
         (
+            "VERIFICATION",
+            &[
+                ("v", " verify saved inputs again"),
+                ("Enter / Esc", " inspect evidence / return"),
+                ("← / → / l", " older / newer / live"),
+                ("e", " export the selected certificate"),
+            ],
+        ),
+        (
             "CHANGES",
             &[
                 ("j/k or ↑/↓", " select a changed file or a recent commit"),

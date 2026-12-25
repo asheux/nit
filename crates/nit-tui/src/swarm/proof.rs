@@ -98,6 +98,10 @@ impl SwarmRuntime {
         );
         if !state.verification.missions.contains(mid) {
             state.verification.missions.push(mid.clone());
+            state
+                .verification
+                .mission_since
+                .get_or_insert_with(std::time::Instant::now);
         }
         run.stage = SwarmStage::Proving;
         update_mission_phase(state, mid, MissionPhase::Verify);
@@ -186,6 +190,9 @@ impl SwarmRuntime {
             .verification
             .missions
             .retain(|mid| self.proofs_pending.contains_key(mid));
+        if state.verification.missions.is_empty() {
+            state.verification.mission_since = None;
+        }
         updates
     }
 }

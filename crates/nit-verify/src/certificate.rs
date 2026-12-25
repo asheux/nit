@@ -1,4 +1,4 @@
-//! Versioned, unsigned records of local bounded model checks. Anyone can
+//! Versioned, unsigned records of local verification checks. Anyone can
 //! reissue a record. Compare its ID against a separately retained value.
 
 use crate::{Report, Verdict};
@@ -8,8 +8,10 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 pub const MAX_BYTES: usize = 1024 * 1024;
+pub const GUARD_CHECKER: &str = "Nit integer guards";
 const SCHEMA: &str = "nit.verification.v1";
-const PROCEDURE: &str = "local_bounded_model_checking";
+const BMC_PROCEDURE: &str = "local_bounded_model_checking";
+const GUARD_PROCEDURE: &str = "integer_guard_partition_v1";
 const TRUST: &str = "Unsigned local evidence. No authentication or independent proof.";
 
 // V1 uses compact serde_json, struct fields in declaration order, sorted
@@ -78,21 +80,66 @@ fn canonical<R: Serialize, M: Serialize>(payload: Payload<R, M>) -> Result<(Stri
     Ok((id, bytes.0))
 }
 
-fn validate(report: &Report, timeout_secs: u64) -> Result<()> {
-    crate::validate_bounds(report.unwind, timeout_secs)?;
-    let inputs = &report.inputs_blake3;
-    // Snapshot errors can occur before there are any input digests.
+fn validate_guard_sources(report: &Report) -> Result<()> {
+    let mut first = None;
+    let mut failure = None;
+    for check in &report.checks {
+        // Both coordinates are one-based. Interpret relative paths consistently
+        // even when a record is inspected on a different platform.
+        let mut location = check.location.rsplitn(3, ':');
+        for _ in 0..2 {
+            location
+                .next()
+                .context("missing guard coordinate")?
+                .parse::<std::num::NonZeroU64>()
+                .context("invalid guard coordinate")?;
+        }
+        let file = location.next().context("missing guard source")?;
+        ensure!(
+            file.as_bytes().get(1) != Some(&b':')
+                && file
+                    .split(['/', '\\'])
+                    .all(|part| !matches!(part, "" | "." | ".."))
+                && report.inputs_blake3.contains_key(file),
+            "guard requires a relative source with an input digest"
+        );
+        first.get_or_insert(file);
+        if check.status == "FAILURE" {
+            failure.get_or_insert(file);
+        }
+    }
     ensure!(
-        (inputs.is_empty() && report.verdict == Verdict::Inconclusive)
-            || inputs.contains_key(&report.harness),
-        "missing harness digest"
+        failure.or(first) == Some(report.harness.as_str()),
+        "missing guards or wrong primary guard source"
     );
+    Ok(())
+}
+
+fn validate<M>(report: &Report, timeout_secs: u64, origin: &Origin<M>) -> Result<&'static str> {
+    let inputs = &report.inputs_blake3;
+    let procedure = if report.checker == GUARD_CHECKER {
+        ensure!(
+            report.unwind == 0 && timeout_secs == 0 && matches!(origin, Origin::WorkspaceWatch),
+            "integer guards require a workspace watch without model checker bounds"
+        );
+        validate_guard_sources(report)?;
+        GUARD_PROCEDURE
+    } else {
+        crate::validate_bounds(report.unwind, timeout_secs)?;
+        // Snapshot errors can occur before there are any input digests.
+        ensure!(
+            (inputs.is_empty() && report.verdict == Verdict::Inconclusive)
+                || inputs.contains_key(&report.harness),
+            "missing harness digest"
+        );
+        BMC_PROCEDURE
+    };
     ensure!(
         inputs.values().all(|digest| blake3::Hash::from_hex(digest)
             .is_ok_and(|hash| hash.to_hex().as_str() == digest)),
         "invalid input digest"
     );
-    Ok(())
+    Ok(procedure)
 }
 
 /// Return the payload's lowercase BLAKE3 ID and the complete certificate.
@@ -104,18 +151,19 @@ pub fn encode(
     completed_unix_ms: u64,
     timeout_secs: u64,
 ) -> Result<(String, Vec<u8>)> {
-    validate(report, timeout_secs)?;
+    let origin = match mission {
+        Some(mission) => Origin::Swarm { mission },
+        None => Origin::WorkspaceWatch,
+    };
+    let procedure = validate(report, timeout_secs, &origin)?;
     canonical(Payload {
         schema: SCHEMA.into(),
-        procedure: PROCEDURE.into(),
+        procedure: procedure.into(),
         trust: TRUST.into(),
         nit_verify_version: env!("CARGO_PKG_VERSION").into(),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
-        origin: match mission {
-            Some(mission) => Origin::Swarm { mission },
-            None => Origin::WorkspaceWatch,
-        },
+        origin,
         completed_unix_ms,
         elapsed_ms: elapsed.as_millis().try_into()?,
         timeout_secs,
@@ -130,16 +178,16 @@ pub fn inspect(bytes: &[u8]) -> Result<String> {
     let certificate: Certificate<Report, String> =
         serde_json::from_slice(bytes).context("invalid certificate")?;
     let payload = certificate.payload;
+    let procedure = validate(&payload.report, payload.timeout_secs, &payload.origin)?;
     ensure!(
         payload.schema == SCHEMA
-            && payload.procedure == PROCEDURE
+            && payload.procedure == procedure
             && payload.trust == TRUST
             && !payload.nit_verify_version.is_empty()
             && !payload.os.is_empty()
             && !payload.arch.is_empty(),
         "unsupported certificate schema or metadata"
     );
-    validate(&payload.report, payload.timeout_secs)?;
     let (id, expected) = canonical(payload)?;
     ensure!(certificate.id_blake3 == id, "certificate digest mismatch");
     // Also catches duplicate map keys, alternate escaping and trailing whitespace.
@@ -172,6 +220,105 @@ mod tests {
                 witness: vec!["x=42".into()],
             }],
             reason: "Assertion failed.".into(),
+        }
+    }
+
+    fn guard() -> Report {
+        Report {
+            verdict: Verdict::Verified,
+            checker: GUARD_CHECKER.into(),
+            harness: "src/main.rs".into(),
+            unwind: 0,
+            inputs_blake3: [(
+                "src/main.rs".into(),
+                blake3::hash(b"if x > 1 && x < 4 {}").to_string(),
+            )]
+            .into(),
+            checks: vec![Check {
+                property: "both outcomes".into(),
+                harness_assertion: false,
+                description: "x > 1 && x < 4".into(),
+                location: "src/main.rs:1:1".into(),
+                status: "SUCCESS".into(),
+                witness: vec!["true: x=2".into(), "false: x=1".into()],
+            }],
+            reason: "Both outcomes are possible.".into(),
+        }
+    }
+
+    #[test]
+    fn procedure_must_match_the_checker_even_after_reissuing() {
+        for (report, timeout, expected, other) in [
+            (guard(), 0, "integer_guard_partition_v1", BMC_PROCEDURE),
+            (
+                counterexample(),
+                30,
+                "local_bounded_model_checking",
+                GUARD_PROCEDURE,
+            ),
+        ] {
+            let (id, bytes) = encode(&report, None, Duration::ZERO, 1, timeout).unwrap();
+            assert_eq!(inspect(&bytes).unwrap(), id);
+            let mut cert: Certificate<Report, String> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(cert.payload.procedure, expected);
+            cert.payload.procedure = other.into();
+            let (_, reissued) = canonical(cert.payload).unwrap();
+            assert!(inspect(&reissued).is_err());
+        }
+    }
+
+    #[test]
+    fn guards_require_checked_sources_and_no_mission_or_bmc_bounds() {
+        let mut report = guard();
+        assert!(encode(&report, Some("m1"), Duration::ZERO, 1, 0).is_err());
+        assert!(encode(&report, None, Duration::ZERO, 1, 1).is_err());
+        let rejected =
+            |report: &Report| assert!(encode(report, None, Duration::ZERO, 1, 0).is_err());
+        report.unwind = 1;
+        rejected(&report);
+        report = guard();
+        report.checks.clear();
+        rejected(&report);
+        report = guard();
+        report.verdict = Verdict::Inconclusive;
+        report.inputs_blake3.clear();
+        rejected(&report);
+        report = guard();
+        report.checker = "CBMC".into();
+        rejected(&report);
+    }
+
+    #[test]
+    fn guard_locations_bind_the_first_failure_to_a_relative_source() {
+        let mut report = guard();
+        let mut other = guard().checks.pop().unwrap();
+        let file = r"src\other.rs";
+        other.location = format!("{file}:2:3");
+        report.checks.push(other);
+        let issue = |r: &Report| encode(r, None, Duration::ZERO, 1, 0);
+        assert!(issue(&report).is_err());
+        report
+            .inputs_blake3
+            .insert(file.into(), blake3::hash(b"source").to_string());
+        assert!(issue(&report).is_ok());
+        report.checks[1].status = "FAILURE".into();
+        report.verdict = Verdict::Counterexample;
+        assert!(issue(&report).is_err());
+        report.harness = file.into();
+        let (id, bytes) = issue(&report).unwrap();
+        assert_eq!(inspect(&bytes).unwrap(), id);
+        for (name, coords) in [
+            ("src/main.rs", "0:1"),
+            ("src/main.rs", "1"),
+            ("../outside.rs", "1:1"),
+            ("/tmp/file.rs", "1:1"),
+            (r"C:\tmp\file.rs", "1:1"),
+        ] {
+            report
+                .inputs_blake3
+                .insert(name.into(), blake3::hash(b"source").to_string());
+            report.checks[0].location = format!("{name}:{coords}");
+            assert!(issue(&report).is_err());
         }
     }
 

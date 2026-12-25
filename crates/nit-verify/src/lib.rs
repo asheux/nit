@@ -1,7 +1,8 @@
-//! Local model checking. The operator selects the harness and the input files.
+//! Local model checking with operator-selected inputs or a built-in property.
 //! Never take a command or a verdict from the project or from an agent.
 #![forbid(unsafe_code)]
 
+mod builtin;
 mod cbmc;
 pub mod certificate;
 mod control;
@@ -89,12 +90,13 @@ pub fn visible(message: &str, limit: usize) -> String {
         .collect()
 }
 
-/// A reviewable harness pinned before agents start. Only the explicitly
-/// listed implementation files may change between attempts.
+/// A reviewable harness pinned before agents start. Explicit plans allow
+/// implementation changes. Built-in plans pin every input.
 #[derive(Clone, Debug)]
 pub struct Plan {
     files: Vec<Input>,
     pinned: blake3::Hash,
+    builtin: Option<builtin::Builtin>,
     rust: bool,
     unwind: u32,
     timeout: Duration,
@@ -205,6 +207,7 @@ impl Plan {
         Ok(Self {
             files,
             pinned,
+            builtin: None,
             rust,
             unwind,
             timeout: Duration::from_secs(timeout_secs),
@@ -290,6 +293,10 @@ impl Plan {
             let hash = blake3::hash(&bytes);
             if name == self.harness() {
                 ensure!(hash == self.pinned, "harness changed after review: {name}");
+            } else if let Some(builtin) = &self.builtin {
+                // Compare the buffer we are about to stage, even if discovery
+                // or the watcher's most recent fingerprint saw approved bytes.
+                ensure!(hash == builtin.source, "built-in source changed: {name}");
             }
             if let Some(dir) = dest {
                 fs::write(dir.join(name), bytes)?;
@@ -334,10 +341,14 @@ impl Plan {
     }
 
     fn run(&self, cancel: &AtomicBool, deadline: Instant, report: &mut Report) -> Result<Verdict> {
-        let dir = tempfile::tempdir()?;
+        let dir = match &self.builtin {
+            Some(builtin) => builtin.scratch()?,
+            None => tempfile::tempdir()?,
+        };
         report.inputs_blake3 = self.snapshot(Some(dir.path()))?;
         let runner = process::Runner {
             dir: dir.path(),
+            builtin: self.builtin.as_ref(),
             deadline,
             cancel,
         };

@@ -13,6 +13,7 @@ pub mod genome_report;
 pub mod genome_report_cache;
 pub mod genome_storage;
 pub mod gol_rules;
+pub mod guard_check;
 pub mod io;
 pub mod languages;
 pub mod metabolism;

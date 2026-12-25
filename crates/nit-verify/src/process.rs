@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 pub(super) struct Runner<'a> {
     pub dir: &'a Path,
+    pub builtin: Option<&'a crate::builtin::Builtin>,
     pub deadline: Instant,
     pub cancel: &'a AtomicBool,
 }
@@ -24,18 +25,17 @@ impl Runner<'_> {
         Ok(())
     }
 
-    pub fn run(&self, tool: &str, args: &[&str]) -> Result<(i32, Vec<u8>)> {
-        self.ready()?;
-        let stdout = tempfile::tempfile()?;
-        let stderr = tempfile::tempfile()?;
+    fn command(&self, tool: &str) -> Result<Command> {
+        if let Some(builtin) = self.builtin {
+            ensure!(tool == "kani", "unexpected built-in checker");
+            let mut command = builtin
+                .command()
+                .context("Kani 0.69.0 bundle unavailable")?;
+            command.env("TMPDIR", self.dir);
+            return Ok(command);
+        }
         let mut command = Command::new(tool);
-        command
-            .current_dir(self.dir)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
-            .env_clear();
+        command.env_clear();
         // Kani, rustup and the system preprocessor need these. Don't
         // forward provider tokens or compiler flags from the editor.
         for key in [
@@ -55,14 +55,29 @@ impl Runner<'_> {
                 command.env(key, value);
             }
         }
+        Ok(command)
+    }
+
+    pub fn run(&self, tool: &str, args: &[&str]) -> Result<(i32, Vec<u8>)> {
+        self.ready()?;
+        let stdout = tempfile::tempfile_in(self.dir)?;
+        let stderr = tempfile::tempfile_in(self.dir)?;
+        let mut command = self.command(tool)?;
+        command
+            .current_dir(self.dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("could not start {tool} from PATH"))?;
+        let mut child = command.spawn().with_context(|| match self.builtin {
+            Some(_) => "Kani 0.69.0 bundle unavailable".into(),
+            None => format!("could not start {tool} from PATH"),
+        })?;
         let code = self.wait(&mut child, &stdout, &stderr).inspect_err(|_| {
             #[cfg(unix)]
             {

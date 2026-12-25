@@ -83,9 +83,39 @@ While that mission is active, Nit keeps direct commands such as `@all`, `@new` a
 
 ## Check saved inputs on launch
 
-Plain `nit` starts a background check in the single-pane editor. When there is no saved proof, Nit samples up to 32 code files once, with limits of 512 KiB per file and 4 MiB in total. The title shows how many parsed, had syntax errors or were skipped. This sample cannot establish correctness. It launches no checker and takes no verification instructions from the checkout.
+Run `nit .` in the single-pane editor. The lower-right **Verification** pane starts automatically. Its moving ring indicates work in progress. A stationary mark reports the outcome for the named inputs. Enter opens the evidence. Click **Verify** or press `v` in the pane to recheck the files on disk even if nothing changed. The button returns to live results and ignores repeated presses while the workspace check runs.
 
-To run a formal check on every launch, first review the harness and implementation. From this repository, with CBMC installed, try a disposable workspace.
+Nit chooses the first applicable check.
+
+1. An explicit `--require-proof` plan or the workspace's remembered plan. If a saved harness changed, Nit stops and reports it. Only these plans require a separate fresh check to finish a swarm.
+2. The reviewed swarm-size property in this checkout, if both files match their built-in digests and the installed Kani 0.69.0 bundle is available. **AUTO** identifies this run. Editing either file invalidates the result. Nit will only stage the reviewed bytes. Use `NIT_BUILTIN_KANI=0` to skip this check.
+3. A local source sample. Nit prioritizes the open file and recent saves, then samples up to 32 files total, 512 KiB each and 4 MiB combined. It checks up to 64 matching integer conditions, or shows **SYNTAX** and the sample counts if it found none. A clean parse says nothing about behavior. No code from the project is executed by this sampler.
+
+Saved changes invalidate the corresponding results. Nit also checks sampled input hashes every five seconds to catch edits with preserved timestamps. Unsaved changes are outside every result.
+
+### What an integer guard result means
+
+For example, `if x > 0 && x < 1` is always false over integers. Replacing 1 with 2 admits both outcomes. Nit can show `x = 1` for true and `x = 0` for false. **CONSTANT IF** identifies a condition with only one possible outcome. **BOTH OUTCOMES** means each listed expression admits both outcomes. A constant condition may be intentional.
+
+The model assumes one stable mathematical integer per condition. It accepts at least two comparisons to decimal signed 32-bit literals combined with logical AND or OR in supported Rust, C, C++, Go, Java, JavaScript, TypeScript, TSX and Python syntax. Each comparison has a constant truth value between adjacent literal boundaries. Testing each boundary and its two integer neighbors covers every nonempty interval and both unbounded tails. Only complete expressions matching this model get a result. Calls, unsupported operators, mixed variables, parse errors and work beyond the limits are skipped. Guard analysis is limited to 256 KiB per file, 128 syntax nodes per condition and a cooperative 40 ms budget per file.
+
+Types, conversions, overloaded operators, macros, input restrictions and prior branches can change what happens in the program. These checks cannot establish path reachability, security or correctness of a whole file. The model is independent of any agent's judgment.
+
+### Read or export a certificate
+
+Select a timeline mark or press Left/Right to inspect a past run. Press `l` or Home to return to live checks. The pane keeps up to 32 records during the session, preserving the current workspace result. A mission report is a separate snapshot. The outer ring pattern helps distinguish records. Compare the full ID in Evidence when identity matters.
+
+Press `e` to write a new JSON file under Nit's local state directory outside the workspace. The pane displays its path. Records larger than 1 MiB cannot be exported. The unsigned `nit.verification.v1` payload binds the checker, procedure, input digests, reported checks and witnesses, host, origin and time. Integer records use `integer_guard_partition_v1`, use the primary source filename in the harness field, and have no unwind or timeout setting. Model checker records use `local_bounded_model_checking`.
+
+```sh
+nit verify --inspect-certificate PATH --json
+```
+
+This checks the exact encoding and BLAKE3 digest offline. Compare the ID with one retained separately. Inspection neither authenticates the issuer nor checks current files or reruns the proof. [Review before sharing](SECURITY.md#automatic-proof-checks).
+
+### Remember a custom property
+
+Review the harness and implementation before enabling automatic compiler runs. From this repository, with CBMC installed, try a disposable workspace.
 
 ```sh
 demo=$(mktemp -d)

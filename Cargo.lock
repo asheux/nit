@@ -960,6 +960,7 @@ name = "nit-tui"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "blake3",
  "crossbeam-channel",
  "crossterm",
  "ctrlc",

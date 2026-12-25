@@ -29,16 +29,18 @@ pub(super) fn lines(
     let muted = body.fg(theme.muted);
     let heading = body.fg(theme.accent).add_modifier(Modifier::BOLD);
     let Some(run) = record else {
+        push("AUTOMATIC · SAVED FILES", heading);
+        push("Nit samples up to 32 files and checks supported integer conditions for both true and false outcomes.", body);
         push(
-            "1  Review the harness and sources in a trusted workspace.",
+            "For example, x > 0 && x < 1 is always false for an integer.",
             body,
         );
-        push("2  Install CBMC for C/C++ or Kani for Rust.", body);
-        push("3  Enable automatic reruns from the workspace root.", body);
         push(
-            "nit --remember-proof --require-proof HARNESS --proof-source FILE .",
-            heading,
+            "Without a match, only syntax counts are available. They cannot establish behavior.",
+            muted,
         );
+        push("", body);
+        push("v  Check saved files again", heading);
         return rows;
     };
 
@@ -107,19 +109,30 @@ pub(super) fn lines(
         );
     }
     push(&run.checker, body);
-    push(&format!("Harness  {}", run.harness), body);
-    push(
-        &format!(
-            "Unwind {} · Timeout {}s · Elapsed {}ms",
-            run.unwind, run.timeout_secs, run.elapsed_ms
-        ),
-        body,
-    );
-
+    let guards = run.checker == nit_verify::certificate::GUARD_CHECKER;
+    if guards {
+        push(
+            &format!("Saved inputs · Elapsed {}ms", run.elapsed_ms),
+            body,
+        );
+    } else {
+        push(&format!("Harness  {}", run.harness), body);
+        push(
+            &format!(
+                "Unwind {} · Timeout {}s · Elapsed {}ms",
+                run.unwind, run.timeout_secs, run.elapsed_ms
+            ),
+            body,
+        );
+    }
     push("CERTIFICATE ID · BLAKE3", heading);
     push(run.digest.as_deref().unwrap_or("Unavailable"), body);
     push(
-        "Unsigned local evidence for this harness, its assumptions and bound only.",
+        if guards {
+            "Unsigned local evidence for the listed integer conditions only."
+        } else {
+            "Unsigned local evidence for this harness, its assumptions and bound only."
+        },
         muted,
     );
 

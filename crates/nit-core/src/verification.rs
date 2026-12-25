@@ -43,6 +43,11 @@ pub struct VerificationRecord {
 
 #[derive(Clone, Debug, Default)]
 pub struct VerificationPanel {
+    /// Only a single-pane workspace with a live checker can accept a request.
+    pub enabled: bool,
+    pub requested: bool,
+    pub builtin: bool,
+    pub mission_since: Option<Instant>,
     pub harness: Option<String>,
     pub checker: String,
     pub unwind: u32,
