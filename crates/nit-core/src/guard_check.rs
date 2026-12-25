@@ -576,6 +576,22 @@ mod tests {
     }
 
     #[test]
+    fn rust_distinguishes_a_borrow_of_raw_from_raw_pointers() {
+        let path = Path::new("f.rs");
+        let source = "fn f(mut raw: i32) {
+            let _ = &raw const raw;
+            let _ = &raw mut raw;
+            if (0..2).contains(&raw) {}
+        }";
+        let guards = analyze(source, path, 1).unwrap();
+        assert_eq!(guards[0].variable, "raw");
+        assert_eq!(
+            analyze("fn f() { g(&raw const ); }", path, 1),
+            Err("syntax error")
+        );
+    }
+
+    #[test]
     fn rust_ranges_use_the_correct_endpoint_and_match_guard_location() {
         let source = "fn f(arg: Option<i32>) { match arg {\n    Some(x) if (1..=1).contains(&x) => {}, _ => {} } }";
         let found = analyze(source, Path::new("f.rs"), 1).unwrap();
