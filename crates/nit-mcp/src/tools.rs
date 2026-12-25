@@ -46,8 +46,15 @@ pub(crate) fn handle_tools_call<B: Backchannel>(
             code: INVALID_PARAMS,
             message: "missing tool name".into(),
         })?;
-    let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+    let empty = json!({});
+    let args = params.get("arguments").unwrap_or(&empty);
+    let Some(fields) = args.as_object() else {
+        return Err(invalid("arguments must be an object"));
+    };
     if tool == "nit_skill" {
+        if fields.keys().any(|key| key != "name") {
+            return Err(invalid("nit_skill accepts only name"));
+        }
         let name = args
             .get("name")
             .map(|value| {
@@ -63,12 +70,22 @@ pub(crate) fn handle_tools_call<B: Backchannel>(
         })?;
         return Ok(json!({ "content": [{ "type": "text", "text": text }] }));
     }
-    *counter = counter.saturating_add(1);
-    let req = build_backchannel_request(tool, *counter, agent_id, &args)?;
+    let request_id = counter.checked_add(1).ok_or_else(|| JsonRpcError {
+        code: INTERNAL_ERROR,
+        message: "request ID space exhausted".into(),
+    })?;
+    let req = build_backchannel_request(tool, request_id, agent_id, args)?;
+    *counter = request_id;
     let resp = bc.send(&req).map_err(|e| JsonRpcError {
         code: INTERNAL_ERROR,
         message: format!("back-channel error: {e}"),
     })?;
+    if resp.request_id != request_id {
+        return Err(JsonRpcError {
+            code: INTERNAL_ERROR,
+            message: "back-channel reply has a different request ID".into(),
+        });
+    }
     if resp.ok {
         Ok(json!({ "content": [{ "type": "text", "text": "ok" }] }))
     } else {
@@ -110,8 +127,13 @@ fn build_emit_signal(
         payload: args.get("payload").cloned().unwrap_or(Value::Null),
         strength: args
             .get("strength")
-            .and_then(|v| v.as_f64())
-            .map(|f| f as f32),
+            .map(|v| {
+                v.as_f64()
+                    .map(|n| n as f32)
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| invalid("strength must be a finite f32 number"))
+            })
+            .transpose()?,
     })
 }
 
@@ -125,12 +147,8 @@ fn build_assert_claim(
         agent_id,
         kind: parse_arg(args, "kind")?,
         target: parse_arg(args, "target")?,
-        ttl_gens: args.get("ttl_gens").and_then(|v| v.as_u64()).unwrap_or(3),
-        rationale: args
-            .get("rationale")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        ttl_gens: ttl(args)?,
+        rationale: parse_arg(args, "rationale")?,
     })
 }
 
@@ -144,13 +162,23 @@ fn build_assert_assumption(
         agent_id,
         target: parse_arg(args, "target")?,
         fact: args.get("fact").cloned().unwrap_or(Value::Null),
-        ttl_gens: args.get("ttl_gens").and_then(|v| v.as_u64()).unwrap_or(3),
-        rationale: args
-            .get("rationale")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        ttl_gens: ttl(args)?,
+        rationale: parse_arg(args, "rationale")?,
     })
+}
+
+fn invalid(message: &str) -> JsonRpcError {
+    JsonRpcError {
+        code: INVALID_PARAMS,
+        message: message.into(),
+    }
+}
+
+fn ttl(args: &Value) -> Result<u64, JsonRpcError> {
+    args.get("ttl_gens")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| invalid("ttl_gens must be a positive integer"))
 }
 
 fn parse_arg<T: DeserializeOwned>(args: &Value, field: &str) -> Result<T, JsonRpcError> {

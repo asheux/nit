@@ -1,8 +1,8 @@
 //! Best-first search loop over the world DAG.
 //!
-//! [`Engine::run`] seeds the search by expanding the root once, then drives a
+//! [`Engine::run`] expands the root when budget permits, then drives a
 //! frontier-ordered best-first loop. Check each expansion for a viable goal
-//! before scheduling more work. Fork each open node into `k` speculative turns, value and
+//! before scheduling more work. Fork each open node into up to `k` speculative turns, value and
 //! commit each viable child, and admit the strongest of them back onto the
 //! frontier. `mood` decides how many siblings survive ([`frontier_admission`]);
 //! the rest are recorded as `Held`. Backtracking is emergent — when a branch's
@@ -55,6 +55,8 @@ pub struct SearchOutcome {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    #[error("Multiway cannot enforce max_tokens without a token meter. Set a turn or node limit instead.")]
+    TokenMeterUnavailable,
     #[error("world store: {0}")]
     Store(Box<dyn std::error::Error + Send + Sync>),
     #[error("turn execution: {0}")]
@@ -74,7 +76,7 @@ pub fn is_expandable(node: &Node) -> bool {
 }
 
 /// A read-only view of a run's progress, handed to the [`Observer`] after each
-/// expansion. Deliberately the only window the hook gets onto [`RunStats`]: the
+/// expansion. Deliberately the only window the hook gets onto `RunStats`: the
 /// accumulator stays private so a UI closure can never reach the mutable `best`
 /// it updates. Not `Copy` — `best` is a `String`-backed [`NodeId`] — but cheap to
 /// clone and passed by `&`, so the hook never needs ownership.
@@ -86,7 +88,7 @@ pub struct RunSnapshot {
     pub best_score: f32,
 }
 
-/// Fired after every [`Engine::expand`] with the live graph, frontier, and a
+/// Fired after every `Engine::expand` with the live graph, frontier, and a
 /// [`RunSnapshot`]. The pure engine never depends on nit-tui: the streaming view
 /// is just a `FnMut` the caller supplies, and `run`/`run_merging` pass a no-op so
 /// their behavior is byte-identical to the pre-Phase-6 search.
@@ -182,7 +184,7 @@ where
     }
 
     /// Run the best-first search with merging OFF — the behavior every pre-Phase-4
-    /// caller relies on. A thin wrapper over [`Engine::run_inner`] so this path stays
+    /// caller relies on. A thin wrapper over `Engine::run_inner` so this path stays
     /// byte-identical while [`Engine::run_merging`] opts into the Phase 4 merge step.
     pub fn run(
         &mut self,
@@ -194,7 +196,7 @@ where
     }
 
     /// Run the best-first search with the Phase 4 merge step ON: each expansion may
-    /// also join its two best complementary siblings (see [`Engine::expand`]).
+    /// also join its two best complementary siblings (see `Engine::expand`).
     pub fn run_merging(
         &mut self,
         root: NodeId,
@@ -239,9 +241,15 @@ where
         merge: bool,
         observer: &mut Observer<'_>,
     ) -> Result<SearchOutcome, EngineError> {
+        if policy.budget.max_tokens.is_some() {
+            return Err(EngineError::TokenMeterUnavailable);
+        }
         let mut stats = RunStats::default();
         let mut parent = root;
         let stop_reason = loop {
+            if self.budget_exhausted(&policy.budget, &stats) {
+                break StopReason::BudgetExhausted;
+            }
             self.expand(&parent, policy, task, merge, &mut stats)?;
             let exhausted = self.budget_exhausted(&policy.budget, &stats);
             if stats.has_goal && !exhausted {
@@ -276,7 +284,7 @@ where
         stats.turns_spent >= budget.max_turns || self.graph.len() >= budget.max_nodes
     }
 
-    /// Expand `parent`: fork `k` worktrees, run+value+commit a child in each, then
+    /// Expand `parent`: fork up to `k` worktrees, run+value+commit a child in each, then
     /// admit the best [`frontier_admission`] viable children to the frontier and
     /// record the rest as `Held`. NoOp/Failed turns and gate-failed children never
     /// reach the frontier; `parent` becomes `Expanded`. When `merge` is set, the two
@@ -291,9 +299,16 @@ where
         stats: &mut RunStats,
     ) -> Result<(), EngineError> {
         stats.nodes_expanded += 1;
+        // Each fork can spend one turn and add one node, including a child
+        // whose gates fail. Limit the worktrees before allocating them.
+        let budget = &policy.budget;
+        let width = policy
+            .k
+            .min(budget.max_turns.saturating_sub(stats.turns_spent))
+            .min(budget.max_nodes.saturating_sub(self.graph.len()));
         let worktrees = self
             .store
-            .fork(parent, policy.k)
+            .fork(parent, width)
             .map_err(|e| EngineError::Store(Box::new(e)))?;
 
         let mut viable: Vec<(NodeId, f32)> = Vec::new();
@@ -306,9 +321,9 @@ where
         }
 
         viable.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        if merge && !stats.has_goal {
+        if merge && !stats.has_goal && self.graph.len() < budget.max_nodes {
             if let Some((a, b)) = crate::policy::merge_candidates(policy.mood, &viable) {
-                self.try_merge(parent, &a, &b, stats)?;
+                self.try_merge(parent, &a, &b, stats, budget)?;
             }
         }
 
@@ -403,6 +418,7 @@ where
         a: &NodeId,
         b: &NodeId,
         stats: &mut RunStats,
+        budget: &Budget,
     ) -> Result<(), EngineError> {
         if !self.store.merge_supported() {
             return Ok(());
@@ -427,6 +443,11 @@ where
                 (id, value)
             }
             MergeOutcome::Conflict(conflicts) => {
+                // A clean merge costs no turn. Only ask the oracle to resolve
+                // conflicts when another model turn is available.
+                if stats.turns_spent >= budget.max_turns {
+                    return Ok(());
+                }
                 let base_wt = self
                     .store
                     .restore(base)

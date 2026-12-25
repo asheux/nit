@@ -235,3 +235,73 @@ fn pruning_cannot_hide_a_lower_priority_goal() {
     assert_lower_priority_goal_wins(Mood::Exploit);
     assert_lower_priority_goal_wins(Mood::Balanced);
 }
+
+#[test]
+fn a_partial_batch_respects_the_remaining_turn_and_node_budgets() {
+    if !git_present() {
+        return;
+    }
+    for (max_nodes, max_turns, expected) in [(64, 3, 3), (4, 16, 3), (1, 8, 0), (64, 0, 0)] {
+        let op = ScratchDir::new("limit_op");
+        let wt = ScratchDir::new("limit_wt");
+        let children: &[(&str, &[&str])] =
+            &[("", &["a", "b"]), ("a", &["c", "d"]), ("b", &["e", "f"])];
+        let mut valuer = FakeValuer::new(viable(0.0, false));
+        for label in ["a", "b", "c", "d", "e", "f"] {
+            valuer = valuer.with_label(label, viable(0.5, false));
+        }
+        let mut engine = build_engine(&op, &wt, "limit", children, valuer);
+        let policy = SearchPolicy {
+            mood: Mood::Explore,
+            k: 2,
+            budget: budget(max_nodes, max_turns),
+        };
+        let root = engine.seed(op.path()).unwrap();
+        let outcome = engine.run(root, &policy, &task()).unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::BudgetExhausted);
+        assert_eq!(outcome.turns_spent, expected, "{:?}", policy.budget);
+        assert_eq!(engine.graph.len(), expected + 1);
+        assert_eq!(outcome.nodes_expanded, expected.div_ceil(2));
+    }
+}
+
+#[test]
+fn an_unmetered_token_limit_cannot_silently_start_or_resume_work() {
+    use nit_multiway::search::EngineError;
+    if !git_present() {
+        return;
+    }
+    let op = ScratchDir::new("tokens_op");
+    let wt = ScratchDir::new("tokens_wt");
+    let children: &[(&str, &[&str])] = &[("", &["a"])];
+    let mut engine = build_engine(
+        &op,
+        &wt,
+        "tokens",
+        children,
+        FakeValuer::new(viable(0.5, false)).with_label("a", viable(0.5, false)),
+    );
+    let root = engine.seed(op.path()).unwrap();
+    let mut policy = SearchPolicy {
+        k: 1,
+        budget: budget(8, 1),
+        ..SearchPolicy::default()
+    };
+    policy.budget.max_tokens = Some(0);
+    assert!(matches!(
+        engine.run(root.clone(), &policy, &task()),
+        Err(EngineError::TokenMeterUnavailable)
+    ));
+    assert_eq!(engine.graph.len(), 1);
+    policy.budget.max_tokens = None;
+    let outcome = engine.run(root.clone(), &policy, &task()).unwrap();
+    assert_eq!(outcome.turns_spent, 1);
+    policy.budget.max_tokens = Some(500);
+    assert!(matches!(
+        engine.run_merging_observed(root, &policy, &task(), &mut |_, _, _| panic!(
+            "unexpected work"
+        )),
+        Err(EngineError::TokenMeterUnavailable)
+    ));
+    assert_eq!(engine.graph.len(), 2);
+}

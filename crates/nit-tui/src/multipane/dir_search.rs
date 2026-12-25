@@ -2,7 +2,7 @@
 //!
 //! Resolves operator text against a `(base, needle)` pair per the
 //! table in `docs/MULTIPANE.md` ("Dir search modes"). Ranking
-//! delegates to [`crate::fuzzy_search_runner::fuzzy_score_bytes`] so
+//! delegates to `crate::fuzzy_search_runner::fuzzy_score_bytes` so
 //! the multipane dropdown shares the editor's subsequence-with-bonus
 //! algorithm. Async filesystem walk lives in `dir_search_runner`.
 

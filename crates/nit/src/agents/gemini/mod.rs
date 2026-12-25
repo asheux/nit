@@ -3,34 +3,12 @@ mod js_parser;
 
 use std::collections::HashMap;
 use std::fs;
-
-use crate::agents::discover::{
-    find_executable_in_path, probe_models_from_cli, DEFAULT_MODEL_LIST_ARG_SETS,
-};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use classify::{classify_gemini_model, record_if_better, ModelCandidate};
 
 pub(crate) use js_parser::parse_gemini_models_from_source;
-
-pub(in crate::agents) fn probe_gemini_models() -> (Vec<String>, Option<String>) {
-    // Gemini's CLI also recognizes `--models`, which neither codex nor claude
-    // accept — append it after the shared set rather than redefining the list.
-    let mut cli_attempts: Vec<&[&str]> = DEFAULT_MODEL_LIST_ARG_SETS.to_vec();
-    cli_attempts.push(&["--models"]);
-
-    let (raw_models, probe_error) = probe_models_from_cli("gemini", &cli_attempts);
-    let filtered = select_current_gemini_models(raw_models);
-    if !filtered.is_empty() {
-        return (filtered, None);
-    }
-
-    if let Some(installed_models) = discover_models_from_package() {
-        let filtered_installed = select_current_gemini_models(installed_models);
-        return (filtered_installed, None);
-    }
-
-    (filtered, probe_error)
-}
 
 pub(crate) fn select_current_gemini_models(raw_models: Vec<String>) -> Vec<String> {
     let mut deduplicated = raw_models;
@@ -46,10 +24,6 @@ pub(crate) fn select_current_gemini_models(raw_models: Vec<String>) -> Vec<Strin
         record_if_better(&mut best_per_family, classified, model_id);
     }
 
-    if best_per_family.is_empty() {
-        return deduplicated;
-    }
-
     let mut selected: Vec<String> = best_per_family
         .into_values()
         .map(|winner| winner.full_identifier)
@@ -58,15 +32,85 @@ pub(crate) fn select_current_gemini_models(raw_models: Vec<String>) -> Vec<Strin
     selected
 }
 
-fn discover_models_from_package() -> Option<Vec<String>> {
-    let gemini_bin = find_executable_in_path("gemini")?;
-    let canonical_path = fs::canonicalize(gemini_bin).ok()?;
-    let package_dir = canonical_path.parent()?.parent()?;
+// Positional Gemini CLI arguments are prompts. Discovery only reads the
+// declarative set of model IDs shipped with the installed Node package.
+const CATALOG: &str = "@google/gemini-cli-core/dist/src/config/models.js";
+const MAX_BYTES: u64 = 256 * 1024;
 
-    let models_js_path =
-        package_dir.join("node_modules/@google/gemini-cli-core/dist/src/config/models.js");
-    let js_content = fs::read_to_string(models_js_path).ok()?;
+pub(super) fn catalog_path(exe: &Path) -> Option<PathBuf> {
+    let entry = fs::canonicalize(exe).ok()?;
+    let dir = entry.parent()?;
+    // npm/Homebrew symlinks point to the package's dist/index.js. Only
+    // search a hoisted dependency inside the corresponding node_modules.
+    let package = dir.parent().filter(|p| p.ends_with("@google/gemini-cli"));
+    let hoisted = package
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .filter(|p| p.ends_with("node_modules"));
+    // Windows npm launcher shims live alongside node_modules.
+    let roots = [
+        package.map(|p| p.join("node_modules")),
+        hoisted.map(Path::to_path_buf),
+        Some(dir.join("node_modules/@google/gemini-cli/node_modules")),
+        Some(dir.join("node_modules")),
+    ];
+    roots
+        .into_iter()
+        .flatten()
+        .map(|root| root.join(CATALOG))
+        .find(|path| fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES))
+}
 
-    let parsed = parse_gemini_models_from_source(&js_content);
-    (!parsed.is_empty()).then_some(parsed)
+pub(super) fn read_catalog(path: &Path) -> Vec<String> {
+    let mut source = String::new();
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    if file
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut source)
+        .is_err()
+        || source.len() as u64 > MAX_BYTES
+    {
+        return Vec::new();
+    }
+    select_current_gemini_models(parse_gemini_models_from_source(&source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_only_local_catalog_and_rejects_noise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let package = tmp.path().join("node_modules/@google/gemini-cli");
+        let entry = package.join("dist/index.js");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, "throw new Error('do not execute');").unwrap();
+        assert!(catalog_path(&entry).is_none());
+        let hoisted = tmp.path().join("node_modules").join(CATALOG);
+        let nested = package.join("node_modules").join(CATALOG);
+        for file in [&hoisted, &nested] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(
+                file,
+                r#"export const MODEL = "gemini-2.5-pro";
+export const VALID_GEMINI_MODELS = new Set([
+    MODEL, 'gemini-3-flash', 'gemini-3-image', 'invalid', 'gemini-3-bad name',
+]);"#,
+            )
+            .unwrap();
+            let path = catalog_path(&entry).unwrap();
+            assert_eq!(path, fs::canonicalize(file).unwrap());
+            assert_eq!(read_catalog(&path), ["gemini-2.5-pro", "gemini-3-flash"]);
+        }
+        fs::write(&nested, vec![b'x'; MAX_BYTES as usize + 1]).unwrap();
+        assert!(read_catalog(&nested).is_empty());
+        assert_eq!(
+            catalog_path(&entry),
+            Some(fs::canonicalize(hoisted).unwrap())
+        );
+        assert!(select_current_gemini_models(vec!["gemini-2.5-image".into()]).is_empty());
+    }
 }

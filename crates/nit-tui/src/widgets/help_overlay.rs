@@ -99,6 +99,9 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
             "CHANGES",
             &[
                 ("j/k or ↑/↓", " select a changed file or a recent commit"),
+                ("[ / ]", " previous or next change hunk"),
+                (", / .", " previous or next file in this commit"),
+                ("< / > · g / G", " ten files back or ahead · first or last file"),
                 ("PgUp/PgDn", " scroll the selected patch"),
                 ("Enter", " open the file or expand the commit patch"),
                 ("Esc / ←", " return from the expanded patch to the commit list"),
@@ -108,6 +111,7 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
         (
             "NITTREE",
             &[
+                ("/", " find a path in collapsed folders · Enter open · Esc cancel"),
                 ("Esc / q", " return to center"),
                 ("j/k / Up/Down", " move selection"),
                 ("PageUp/PageDown", " jump by page"),

@@ -237,7 +237,10 @@ fn signal_decay_multiplier_affects_effective_strength() {
 fn file_write_auto_claim_ttl_respects_mood() {
     use crate::substrate::{Claim, ClaimKind, ClaimTarget};
 
-    fn first_claim_for(state: &AppState, path: &PathBuf) -> Option<Claim> {
+    fn first_claim_for(state: &AppState, relative_path: &std::path::Path) -> Option<Claim> {
+        // Legacy FileWrite events carry a relative name. Coordination targets
+        // use the same absolute workspace path as provider write events.
+        let expected = state.workspace_root.join(relative_path);
         state
             .substrate
             .claims
@@ -245,7 +248,7 @@ fn file_write_auto_claim_ttl_respects_mood() {
             .find(|c| {
                 matches!(
                     &c.target,
-                    ClaimTarget::File { path: p } if p == path
+                    ClaimTarget::File { path: p } if p == &expected
                 ) && c.kind == ClaimKind::ExclusiveWrite
             })
             .cloned()

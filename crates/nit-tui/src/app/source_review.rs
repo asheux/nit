@@ -408,6 +408,8 @@ pub(super) fn drain_file_watcher(
         if let Some(watch) = source_watch.as_deref_mut() {
             watch.changed(state, &changed_path);
         }
+        // Reindex lazily. A burst of saves must not start background searches.
+        state.fuzzy_search.invalidate_paths();
         // Reload any open editor buffer that matches.
         for buf_idx in 0..state.buffers.len() {
             let matches = state.buffers[buf_idx]
@@ -421,7 +423,7 @@ pub(super) fn drain_file_watcher(
                     }
                     nit_core::buffer::ReloadOutcome::Conflict => {
                         state.status = Some(format!(
-                            "{} changed on disk. Kept your unsaved edits.",
+                            "{} changed on disk. Check the file before saving this buffer.",
                             changed_path.display()
                         ));
                     }

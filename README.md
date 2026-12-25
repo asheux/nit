@@ -6,9 +6,9 @@ nit is a terminal editor for working on a codebase with coding agents. Read the 
 
 From a Git checkout, run `nit .`. Agent Chat opens in the center, with NITTree on the left and **Changes** on the right. Click a file in NITTree to open it and move the cursor into the editor. Press F6 to return to your conversation. With a clean working tree, select a recent commit to see its patch. You can try this workflow with an edit of your own or one an agent has just made.
 
-1. **Find the decision.** Press `Ctrl+F`, search for a function name or error message, select a match and press Enter. Use `Ctrl+P` when you know the filename.
+1. **Find the decision.** Press `Ctrl+F`, search for a function name or error message, select a match and press Enter. Use `Ctrl+T` then `/` to find a file inside NITTREE, or `Ctrl+P` for the full picker with a preview.
 2. **Edit the source.** Press `i` to type, Esc to return to Normal mode, then `:w` and Enter to save.
-3. **Read what changed.** Run `:changes`. Use ↑/↓ to pick a file and PageUp/PageDown to read the patch. A file can have both staged and unstaged edits. Enter opens the selected file.
+3. **Read what changed.** Run `:changes`. Use ↑/↓ to pick a file or commit, `[` and `]` to jump between hunks, and PageUp/PageDown to read the patch. A file can have both staged and unstaged edits. Enter opens the selected file.
 4. **Check the behavior.** Press F4 and run the repository’s relevant test in the embedded shell. F4 returns to the editor and keeps the shell session alive.
 
 ### Bring in an agent

@@ -7,7 +7,7 @@ pub(crate) fn parse_gemini_models_from_source(js_source: &str) -> Vec<String> {
             let after_export = line.trim().strip_prefix("export const ")?;
             let (binding_name, rhs) = after_export.split_once('=')?;
             let cleaned_rhs = rhs.trim().trim_end_matches(';').trim();
-            let unquoted = strip_single_quotes(cleaned_rhs)?;
+            let unquoted = unquote(cleaned_rhs)?;
             Some((binding_name.trim().to_string(), unquoted.to_string()))
         })
         .collect();
@@ -16,7 +16,7 @@ pub(crate) fn parse_gemini_models_from_source(js_source: &str) -> Vec<String> {
     let mut resolved: Vec<String> = set_member_tokens
         .into_iter()
         .filter_map(|token| {
-            strip_single_quotes(token)
+            unquote(token)
                 .map(|v| v.to_string())
                 .or_else(|| const_bindings.get(token).cloned())
         })
@@ -46,7 +46,16 @@ fn extract_valid_models_set_members(js_source: &str) -> Vec<&str> {
         .collect()
 }
 
-fn strip_single_quotes(text: &str) -> Option<&str> {
-    let inner = text.trim().strip_prefix('\'')?.strip_suffix('\'')?;
-    (!inner.is_empty()).then_some(inner)
+fn unquote(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let inner = text
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| text.strip_prefix('"')?.strip_suffix('"'))?;
+    (!inner.is_empty()
+        && inner.len() <= 128
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')))
+    .then_some(inner)
 }

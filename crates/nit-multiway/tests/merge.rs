@@ -373,3 +373,46 @@ fn unsupported_merge_degrades_to_fork_only() {
     );
     assert_eq!(engine.graph.len(), 3, "root plus two fork children");
 }
+
+#[test]
+fn conflicting_merge_does_not_spend_an_extra_turn_after_the_last_fork() {
+    if !git_present() {
+        return;
+    }
+    let op = ScratchDir::new("limit_merge_op");
+    let wt = ScratchDir::new("limit_merge_wt");
+    let scripts = vec![
+        edit(CONFLICT_FILE, "alpha\n"),
+        edit(CONFLICT_FILE, "beta\n"),
+    ];
+    let mut engine = build_merge_engine(&op, &wt, "limit-merge", scripts);
+    let outcome = run_merge(&mut engine, op.path(), 2);
+    assert_eq!(outcome.turns_spent, 2);
+    assert_eq!(outcome.stop_reason, StopReason::BudgetExhausted);
+    assert_eq!(merge_edge_count(&engine.graph), 0);
+}
+
+#[test]
+fn clean_merge_still_needs_room_for_another_node() {
+    if !git_present() {
+        return;
+    }
+    let op = ScratchDir::new("limit_clean_op");
+    let wt = ScratchDir::new("limit_clean_wt");
+    let scripts = vec![edit("a.rs", "fn a() {}\n"), edit("b.rs", "fn b() {}\n")];
+    let mut engine = build_merge_engine(&op, &wt, "limit-clean", scripts);
+    let policy = SearchPolicy {
+        mood: Mood::Explore,
+        k: 2,
+        budget: Budget {
+            max_nodes: 3,
+            max_turns: 4,
+            max_tokens: None,
+        },
+    };
+    let root = engine.seed(op.path()).unwrap();
+    let outcome = engine.run_merging(root, &policy, &task()).unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::BudgetExhausted);
+    assert_eq!(engine.graph.len(), 3);
+    assert_eq!(merge_edge_count(&engine.graph), 0);
+}

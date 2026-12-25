@@ -141,6 +141,7 @@ pub(super) fn handle_fuzzy_file_event(
             if generation != runtime.file_gen {
                 return;
             }
+            state.fuzzy_search.searching = false;
             state.fuzzy_search.file_results = results;
             let len = state.fuzzy_search.file_results.len();
             state.fuzzy_search.selected = state.fuzzy_search.selected.min(len.saturating_sub(1));
@@ -310,12 +311,22 @@ pub(super) fn handle_file_tree_key(
     }
 
     match key.code {
+        KeyCode::Char('/') if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
+            let picker = &mut state.fuzzy_search;
+            picker.open(SearchMode::Files, state.file_tree.root.clone());
+            picker.in_tree = true;
+            picker.popup_filters = Some((picker.show_hidden, picker.show_ignored));
+            picker.show_hidden = state.file_tree.show_hidden;
+            picker.show_ignored = state.file_tree.show_ignored;
+            true
+        }
         KeyCode::Esc | KeyCode::Char('q') => {
             state.toggle_file_tree();
             true
         }
         KeyCode::Char('R') => {
             file_tree::clear_cache(state);
+            state.fuzzy_search.invalidate_paths();
             state.status = Some("NITTree refreshed".into());
             true
         }
@@ -391,7 +402,7 @@ pub(super) fn handle_file_tree_key(
         | KeyCode::PageDown
         | KeyCode::Home
         | KeyCode::End => {
-            let inner_height = editor_area.height.saturating_sub(2) as usize;
+            let inner_height = file_tree_view::rows_area(editor_area, state).height as usize;
             let page = inner_height.max(1);
             let len = state.file_tree.rows.len();
             if len == 0 {
@@ -570,11 +581,14 @@ pub(super) fn handle_fuzzy_search_key(
         return false;
     }
 
-    let popup = dynamic_popup_rect(screen, fuzzy_popup_size(screen, state));
-    let list_height = popup
-        .height
-        .saturating_sub(6) // outer(2) + header/footer(2) + results block(2)
-        .max(1) as usize;
+    let list_height = if state.fuzzy_search.in_tree {
+        file_tree_view::search_rows(crate::layout::split_for_state(screen, state).tree).height
+    } else {
+        dynamic_popup_rect(screen, fuzzy_popup_size(screen, state))
+            .height
+            .saturating_sub(6)
+    }
+    .max(1) as usize;
     let preview_page = ((list_height as i32) / 2).max(1);
 
     match key {
@@ -632,6 +646,8 @@ pub(super) fn handle_fuzzy_search_key(
         KeyEvent {
             code: KeyCode::Tab, ..
         } => {
+            // Tab expands the same query into the full content picker.
+            state.fuzzy_search.in_tree = false;
             state.fuzzy_search.mode = match state.fuzzy_search.mode {
                 SearchMode::Files => SearchMode::Content,
                 SearchMode::Content => SearchMode::Files,

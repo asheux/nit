@@ -12,6 +12,8 @@ mod indent_block;
 mod indent_style;
 #[path = "buffer/jumplist.rs"]
 mod jumplist;
+#[path = "buffer/save.rs"]
+mod save;
 #[path = "buffer/smart_newline.rs"]
 mod smart_newline;
 #[path = "buffer/undo_groups.rs"]

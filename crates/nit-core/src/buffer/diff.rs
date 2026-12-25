@@ -66,6 +66,10 @@ impl Buffer {
         self.ensure_diff_computed();
     }
 
+    pub(crate) fn saved_rope_ref(&self) -> &Rope {
+        &self.saved_rope
+    }
+
     pub fn mark_clean(&mut self) {
         self.dirty = false;
         self.saved_rope = self.rope.clone();
@@ -91,7 +95,9 @@ impl Buffer {
         let content = match crate::load_to_string(path) {
             Ok(content) => content,
             Err(crate::io::IoError::Io(err))
-                if err.kind() == std::io::ErrorKind::NotFound && self.rope != self.saved_rope =>
+                if err.kind() == std::io::ErrorKind::InvalidData
+                    || (err.kind() == std::io::ErrorKind::NotFound
+                        && self.rope != self.saved_rope) =>
             {
                 return ReloadOutcome::Conflict;
             }

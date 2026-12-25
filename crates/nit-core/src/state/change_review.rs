@@ -37,12 +37,25 @@ pub struct ChangeReview {
     pub commits: Vec<ReviewCommit>,
     pub preview_commit: Option<String>,
     pub history_patch_open: bool,
+    /// Large commit patches are fetched one file at a time. Zero means
+    /// the entire commit fits in the compact preview.
+    pub commit_file_count: usize,
+    pub commit_file: usize,
+    pub file_list_limited: bool,
+    pub patch_limited: bool,
     pub files: Vec<ChangedFile>,
     pub selected: usize,
     pub scroll: usize,
     pub horizontal_scroll: u16,
     pub preview_generation: u64,
     pub preview: Vec<String>,
+    /// Start row of each file in a commit patch. The first path is shown
+    /// in the sticky heading, later paths also mark file transitions.
+    pub preview_files: std::collections::BTreeMap<usize, String>,
+    /// Original Git hunk headers, indexed by the displayed row for Follow up.
+    pub hunks: std::collections::BTreeMap<usize, String>,
+    /// Old and new source coordinates per preview row. Zero means absent.
+    pub line_numbers: Vec<(usize, usize)>,
     pub preview_path: Option<PathBuf>,
     pub message: Option<String>,
     pub truncated: bool,

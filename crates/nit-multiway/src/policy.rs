@@ -20,8 +20,8 @@ pub enum Mood {
     Exploit,
 }
 
-/// Hard ceilings that stop a search. `max_tokens` is optional because not every
-/// backend exposes a usable token meter.
+/// Hard ceilings for a search. The engine rejects a specified `max_tokens`
+/// before expansion until executors can report token use.
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]
 pub struct Budget {
     pub max_nodes: usize,

@@ -13,7 +13,7 @@ use sysinfo::{Pid, PidExt, ProcessExt, ProcessRefreshKind, System, SystemExt};
 const REFRESH_INTERVAL: Duration = Duration::from_millis(400);
 
 /// Caches a `sysinfo::System` and only refreshes the watched pid at
-/// most once per [`REFRESH_INTERVAL`]. The cache key is the pid, so a
+/// most once per `REFRESH_INTERVAL`. The cache key is the pid, so a
 /// new shell session (e.g. operator ran `exit`, popup respawned) is
 /// detected when the pid changes.
 pub struct ShellCwdProbe {

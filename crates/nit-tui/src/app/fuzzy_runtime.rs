@@ -22,7 +22,7 @@ pub(super) struct FuzzySearchRuntime {
     pub(super) preview_gen: u64,
 
     pub(super) index_ready: bool,
-    pub(super) index_filters: Option<(bool, bool)>,
+    pub(super) index_filters: Option<(PathBuf, bool, bool, u64)>,
 
     pub(super) preview_model: Option<PreviewModel>,
     pub(super) last_preview_key: Option<PreviewKey>,
@@ -107,11 +107,14 @@ impl FuzzySearchRuntime {
 
     pub(super) fn ensure_index(&mut self, state: &mut AppState) {
         let filters = (
+            state.fuzzy_search.root.clone(),
             state.fuzzy_search.show_hidden,
             state.fuzzy_search.show_ignored,
+            state.fuzzy_search.index_revision,
         );
-        let needs = !self.index_ready || self.index_filters != Some(filters);
-        if !needs {
+        if self.index_ready && self.index_filters.as_ref() == Some(&filters) {
+            state.fuzzy_search.indexing = false;
+            state.fuzzy_search.status_msg.clear();
             return;
         }
         self.index_filters = Some(filters);
@@ -124,11 +127,11 @@ impl FuzzySearchRuntime {
 
         self.fuzzy.send(FuzzyCommand::ResetIndex {
             generation: self.index_gen,
-            root: state.workspace_root.clone(),
+            root: state.fuzzy_search.root.clone(),
         });
         self.indexer.build(
             self.index_gen,
-            state.workspace_root.clone(),
+            state.fuzzy_search.root.clone(),
             state.fuzzy_search.show_hidden,
             state.fuzzy_search.show_ignored,
         );
@@ -150,7 +153,7 @@ impl FuzzySearchRuntime {
     pub(super) fn run_file_query(&mut self, state: &mut AppState) {
         self.invalidate_preview();
         self.file_gen = self.file_gen.wrapping_add(1);
-        state.fuzzy_search.searching = false;
+        state.fuzzy_search.searching = state.fuzzy_search.in_tree;
         state.fuzzy_search.file_results.clear();
         state.fuzzy_search.selected = 0;
         state.fuzzy_search.scroll_offset = 0;
@@ -198,7 +201,7 @@ impl FuzzySearchRuntime {
     }
 
     pub(super) fn request_preview_for_selection(&mut self, state: &AppState) {
-        if !state.fuzzy_search.open {
+        if !state.fuzzy_search.open || state.fuzzy_search.in_tree {
             return;
         }
         let (path, line_hint, query) = match state.fuzzy_search.mode {

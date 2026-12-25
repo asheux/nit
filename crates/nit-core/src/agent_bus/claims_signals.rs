@@ -1,8 +1,22 @@
+use std::path::{Component, Path, PathBuf};
+
 use crate::state::AppState;
 use crate::substrate::{
     Assumption, AssumptionTarget, Claim, ClaimConflict, ClaimKind, ClaimTarget, Signal, SignalKind,
     SignalTarget, SubstrateState,
 };
+
+// Providers report absolute paths. MCP requests can instead name a file
+// relative to the station workspace, but carry no per-turn cwd. Never
+// strip a worktree prefix or collapse ".." across a possible symlink.
+pub(super) fn workspace_path(root: &Path, path: &Path) -> Option<PathBuf> {
+    (root.is_absolute()
+        && path.file_name().is_some()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)))
+    .then(|| root.join(path))
+}
 
 pub(super) fn handle_assert_claim(state: &mut AppState, claim: &Claim) {
     let Err(conflict) = state.substrate.assert_claim(claim.clone()) else {
@@ -61,9 +75,15 @@ pub(super) fn handle_assert_assumption_request(
     ttl_gens: u64,
     rationale: &str,
 ) {
+    let mut target = target.clone();
+    if let AssumptionTarget::File { path } | AssumptionTarget::Region { path, .. } = &mut target {
+        if let Some(absolute) = workspace_path(&state.workspace_root, path) {
+            *path = absolute;
+        }
+    }
     let assumption = Assumption {
         id: state.substrate.next_assumption_id(posted_by),
-        target: target.clone(),
+        target,
         fact: fact.clone(),
         posted_by: posted_by.to_string(),
         posted_at_gen: state.substrate.current_generation(),
@@ -82,12 +102,18 @@ fn build_request_claim(
     ttl_gens: u64,
     rationale: &str,
 ) -> Claim {
+    let mut target = target.clone();
+    if let ClaimTarget::File { path } | ClaimTarget::Region { path, .. } = &mut target {
+        if let Some(absolute) = workspace_path(&state.workspace_root, path) {
+            *path = absolute;
+        }
+    }
     let ttl_multiplier = state.substrate.mood.modulation().claim_ttl_multiplier;
     let adjusted_ttl = ((ttl_gens as f32) * ttl_multiplier).max(1.0) as u64;
     Claim {
         id,
         kind,
-        target: target.clone(),
+        target,
         claimed_by: claimed_by.to_string(),
         claimed_at_gen: state.substrate.current_generation(),
         ttl_gens: adjusted_ttl,

@@ -3,7 +3,7 @@
 //! response. The `Backchannel` trait exists so tests can inject a mock in
 //! place of the real socket transport.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::time::Duration;
 
 use crate::protocol::{BackchannelRequest, BackchannelResponse};
@@ -52,17 +52,20 @@ impl BackchannelClient {
 
 impl Backchannel for BackchannelClient {
     fn send(&self, req: &BackchannelRequest) -> anyhow::Result<BackchannelResponse> {
-        let stream = self.connect()?;
+        let mut stream = self.connect()?;
         let line = serde_json::to_string(req)?;
-        // Half-close the write side so the server's line read terminates:
-        // writeln! on a cloned handle, flush, then drop it before reading.
-        let mut write_half = stream.try_clone()?;
-        writeln!(write_half, "{line}")?;
-        write_half.flush()?;
-        drop(write_half);
-        let mut reader = BufReader::new(stream);
-        let mut response = String::new();
-        reader.read_line(&mut response)?;
-        Ok(serde_json::from_str(response.trim())?)
+        writeln!(stream, "{line}")?;
+        stream.flush()?;
+        // Only a small acknowledgement is expected for these three tools.
+        const MAX_REPLY: u64 = 64 * 1024;
+        let mut response = Vec::new();
+        BufReader::new(stream)
+            .take(MAX_REPLY + 1)
+            .read_until(b'\n', &mut response)?;
+        anyhow::ensure!(
+            response.len() as u64 <= MAX_REPLY,
+            "oversized back-channel reply"
+        );
+        Ok(serde_json::from_slice(&response)?)
     }
 }

@@ -1165,3 +1165,153 @@ fn model_discovery_replaces_unused_placeholder_only_when_models_available() {
         Some(&state.agents.roster_selected)
     );
 }
+
+#[test]
+fn mcp_targets_match_provider_writes_only_in_their_workspace() {
+    use crate::substrate::{AssumptionTarget, ClaimKind, ClaimTarget, SignalKind};
+
+    let root = std::env::temp_dir().join("nit-workspace");
+    let absolute = root.join("src/parser.rs");
+    let sibling = root.with_file_name("other-worktree").join("src/parser.rs");
+    for target in [PathBuf::from("./src/parser.rs"), absolute.clone()] {
+        let mut state = crate::test_helpers::test_state_in(root.clone());
+        AgentBusEvent::AssertClaimRequest {
+            claimed_by: "reader".into(),
+            kind: ClaimKind::SharedRead,
+            target: ClaimTarget::Region {
+                path: target.clone(),
+                start_line: 12,
+                end_line: 14,
+            },
+            ttl_gens: 5,
+            rationale: "Check parser".into(),
+        }
+        .apply(&mut state);
+        AgentBusEvent::AssertAssumptionRequest {
+            posted_by: "reader".into(),
+            target: AssumptionTarget::File { path: target },
+            fact: serde_json::json!({"parser": "v1"}),
+            ttl_gens: 5,
+            rationale: "Signature".into(),
+        }
+        .apply(&mut state);
+        let write = |path| AgentBusEvent::FileWrite {
+            agent_id: "writer".into(),
+            mission_id: None,
+            path,
+        };
+        write(sibling.clone()).apply(&mut state);
+        assert_eq!(state.substrate.assumptions.len(), 1);
+        assert!(state.pending_claim_retries.is_empty());
+
+        write(absolute.clone()).apply(&mut state);
+        assert_eq!(state.pending_claim_retries.len(), 1);
+        let retry = &state.pending_claim_retries[0];
+        assert_eq!(retry.path, absolute);
+        assert_eq!(retry.conflicting_holder, "reader");
+        assert!(state.substrate.assumptions.is_empty());
+        assert!(state.substrate.signals.values().any(|signal| {
+            signal.kind == SignalKind::Warning
+                && signal.payload["reason"] == "assumption_invalidated_by_write"
+        }));
+    }
+}
+
+#[test]
+fn mcp_file_claims_and_region_assumptions_match_subsequent_absolute_targets() {
+    use crate::substrate::{AssumptionTarget, ClaimKind, ClaimTarget, SignalKind};
+
+    let root = std::env::temp_dir().join("nit-workspace");
+    let mut state = crate::test_helpers::test_state_in(root.clone());
+    let claim = |agent: &str, path| AgentBusEvent::AssertClaimRequest {
+        claimed_by: agent.into(),
+        kind: ClaimKind::ExclusiveWrite,
+        target: ClaimTarget::File { path },
+        ttl_gens: 5,
+        rationale: "Update parser".into(),
+    };
+    claim("writer", "src/parser.rs".into()).apply(&mut state);
+    claim("other", root.join("src/parser.rs")).apply(&mut state);
+    assert!(state.substrate.signals.values().any(|signal| {
+        signal.kind == SignalKind::ClaimViolation && signal.posted_by == "other"
+    }));
+
+    AgentBusEvent::AssertAssumptionRequest {
+        posted_by: "reader".into(),
+        target: AssumptionTarget::Region {
+            path: "src/parser.rs".into(),
+            start_line: 1,
+            end_line: 5,
+        },
+        fact: serde_json::json!({}),
+        ttl_gens: 5,
+        rationale: "Header".into(),
+    }
+    .apply(&mut state);
+    AgentBusEvent::FileWrite {
+        agent_id: "writer".into(),
+        mission_id: None,
+        path: root.join("src/parser.rs"),
+    }
+    .apply(&mut state);
+    assert!(state.substrate.assumptions.is_empty());
+    assert!(state.pending_claim_retries.is_empty());
+}
+
+#[test]
+fn mcp_does_not_resolve_parent_traversal_or_rebase_other_worktrees() {
+    use crate::substrate::{ClaimKind, ClaimTarget};
+    let root = std::env::temp_dir().join("nit-workspace");
+    let mut state = crate::test_helpers::test_state_in(root.clone());
+    for path in [
+        PathBuf::from("link/../parser.rs"),
+        root.with_file_name("other-worktree").join("parser.rs"),
+    ] {
+        AgentBusEvent::AssertClaimRequest {
+            claimed_by: "reader".into(),
+            kind: ClaimKind::SharedRead,
+            target: ClaimTarget::File { path: path.clone() },
+            ttl_gens: 5,
+            rationale: "Check parser".into(),
+        }
+        .apply(&mut state);
+        assert_eq!(state.substrate.claims_for_path(&path).count(), 1);
+    }
+    assert_eq!(
+        state
+            .substrate
+            .claims_for_path(&root.join("parser.rs"))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn mcp_relative_targets_match_legacy_relative_writes_in_the_same_workspace() {
+    use crate::substrate::AssumptionTarget;
+    let root = std::env::temp_dir().join("nit-workspace");
+    let mut state = crate::test_helpers::test_state_in(root.clone());
+    state
+        .agents
+        .followup_workspaces
+        .insert("side".into(), root.join("worktree"));
+    let path = PathBuf::from("src/parser.rs");
+    AgentBusEvent::AssertAssumptionRequest {
+        posted_by: "reader".into(),
+        target: AssumptionTarget::File { path: path.clone() },
+        fact: serde_json::json!({}),
+        ttl_gens: 5,
+        rationale: "Signature".into(),
+    }
+    .apply(&mut state);
+    let write = |mission_id| AgentBusEvent::FileWrite {
+        agent_id: "writer".into(),
+        mission_id,
+        path: path.clone(),
+    };
+    write(Some("side".into())).apply(&mut state);
+    assert_eq!(state.substrate.assumptions.len(), 1);
+    write(None).apply(&mut state);
+    assert!(state.substrate.assumptions.is_empty());
+    assert!(state.genome_turn_modified["writer"].contains(&path));
+}

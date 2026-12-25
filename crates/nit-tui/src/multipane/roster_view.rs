@@ -489,14 +489,10 @@ fn group_visible_agents<'a>(
     let mut other: Vec<&AgentLane> = Vec::new();
 
     for lane in &agents.agents {
-        if lane.shadow || is_multipane_pane_id(&lane.id) {
+        if !selectable(lane, backend_filter) {
             continue;
         }
-        let kind = group_for_lane(lane);
-        if !filter_matches(backend_filter, kind, &lane.id) {
-            continue;
-        }
-        match kind {
+        match group_for_lane(lane) {
             AgentLaneKind::Codex => codex.push(lane),
             AgentLaneKind::Claude => claude.push(lane),
             AgentLaneKind::Gemini => gemini.push(lane),
@@ -518,6 +514,12 @@ fn group_visible_agents<'a>(
         }
     }
     out
+}
+
+pub(super) fn selectable(lane: &AgentLane, backend_filter: Option<&str>) -> bool {
+    !lane.shadow
+        && !is_multipane_pane_id(&lane.id)
+        && filter_matches(backend_filter, group_for_lane(lane), &lane.id)
 }
 
 fn filter_matches(backend_filter: Option<&str>, kind: AgentLaneKind, lane_id: &str) -> bool {

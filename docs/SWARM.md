@@ -49,6 +49,8 @@ The chat syntax is `@swarm [all|N] [template=...] [mission=...] [budget=ROLE:N] 
 
 In Roster, press **1**, **2** or **3** to select lab, parallel or bulk. Mark preferred models for parallel or bulk with Space. Nit can clone a marked model when more workers are requested. With no priority marks it can clone the selected model. Expanding a model exposes role preferences. A preferred role guides the planner. Bulk also lets you designate the integrator.
 
+`@swarm all` uses the selected planner and available marked agents. When no agent is marked, Nit stays on the planner’s model and limits the team to the available base roster, the default team size and the file descriptor budget. A disabled backend cannot receive a turn.
+
 A plain request containing a `Template: ...` line can start a swarm. Selecting parallel or bulk in Roster can also route ordinary prompts to a swarm when the roster includes at least two Codex lanes. These selections take precedence over task-based routing and use the configured command gates. For example, you can choose the template and team size directly in chat.
 
 ```text

@@ -270,7 +270,7 @@ impl MergeOracle for NoMergeOracle {
 
 /// The real Phase 4 merge oracle. It resolves a conflicted two-branch merge by
 /// driving one write-capable judge turn whose prompt carries the three trees and
-/// the conflicted paths (see [`crate::shadow::build_merge_judge_prompt`]) — the
+/// the conflicted paths (see `crate::shadow::build_merge_judge_prompt`) — the
 /// inverse of the read-only shadow judge, which only ranks text.
 ///
 /// Generic over the [`TurnExecutor`] it drives so the production oracle wraps the

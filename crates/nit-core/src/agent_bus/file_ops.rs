@@ -27,6 +27,17 @@ pub(super) fn handle_file_write(
             .find(|a| a.id == agent_id)
             .and_then(|a| a.current_mission.clone())
     });
+    // Legacy events can be relative. Anchor only the coordination target,
+    // leaving provenance untouched. Never guess a pane's working directory.
+    let anchored = if path.is_relative() && state.multipane.is_none() {
+        let root = mission
+            .as_ref()
+            .and_then(|id| state.agents.followup_workspaces.get(id))
+            .unwrap_or(&state.workspace_root);
+        super::claims_signals::workspace_path(root, path)
+    } else {
+        None
+    };
     if let Some(mission) = mission {
         state
             .genome_mission_modified
@@ -35,6 +46,7 @@ pub(super) fn handle_file_write(
             .insert(path.to_path_buf());
     }
 
+    let path = anchored.as_deref().unwrap_or(path);
     auto_claim_file(state, agent_id, path);
     invalidate_assumptions(state, agent_id, path);
 }

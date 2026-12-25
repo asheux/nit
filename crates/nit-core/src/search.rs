@@ -32,6 +32,15 @@ pub struct SearchResultMatch {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FuzzySearchState {
     pub open: bool,
+    /// Render the file picker inside NITTREE and preserve its selection on cancel.
+    #[serde(skip)]
+    pub in_tree: bool,
+    /// Preserve popup filters when using the tree's independent visibility settings.
+    #[serde(skip)]
+    pub popup_filters: Option<(bool, bool)>,
+    /// Rebuild the cached path index on the next open after directory changes.
+    #[serde(skip)]
+    pub index_revision: u64,
     pub mode: SearchMode,
     pub root: PathBuf,
     pub query: String,
@@ -69,7 +78,16 @@ impl FuzzySearchState {
         self.status_msg.clear();
     }
 
+    pub fn invalidate_paths(&mut self) {
+        self.index_revision = self.index_revision.wrapping_add(1);
+    }
+
     fn reset_transient(&mut self) {
+        if let Some((hidden, ignored)) = self.popup_filters.take() {
+            self.show_hidden = hidden;
+            self.show_ignored = ignored;
+        }
+        self.in_tree = false;
         self.selected = 0;
         self.scroll_offset = 0;
         self.indexing = false;

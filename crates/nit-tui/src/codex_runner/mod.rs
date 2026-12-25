@@ -111,8 +111,18 @@ pub struct CodexRunner {
 }
 
 impl CodexRunner {
+    /// No worker, provider discovery or live command receiver. Sends fail
+    /// immediately even if a stale pane attempts to use this provider.
+    pub(crate) fn disabled() -> Self {
+        Self::channel_pair().0
+    }
+
     #[cfg(test)]
     pub(crate) fn test_channel() -> (Self, Receiver<CodexCommand>) {
+        Self::channel_pair()
+    }
+
+    fn channel_pair() -> (Self, Receiver<CodexCommand>) {
         let (cmd_tx, commands) = mpsc::channel();
         let (_, events) = mpsc::channel();
         (
@@ -1585,7 +1595,7 @@ fn extract_file_write_paths(item: &serde_json::Value, cwd: &std::path::Path) -> 
     }
     let mut paths = std::collections::BTreeSet::new();
     let mut add = |raw: &str| {
-        if let Some(path) = app_server::workspace_change(cwd, raw) {
+        if let Some(path) = crate::runner_output::workspace_change(cwd, raw) {
             paths.insert(path);
         }
     };
@@ -1966,7 +1976,7 @@ impl ExecChanges {
             .into_iter()
             .flatten()
             {
-                let Some(path) = app_server::workspace_change(cwd, raw) else {
+                let Some(path) = crate::runner_output::workspace_change(cwd, raw) else {
                     continue;
                 };
                 if !crate::workspace_scan::is_code_file(&path) {
@@ -2012,7 +2022,7 @@ fn run_exec_command(
         let (stdout, out_writer) = crate::runner_output::private_output_stream()?;
         let (stderr, err_writer) = crate::runner_output::private_output_stream()?;
         let child = cmd
-            .stdin(Stdio::piped())
+            .stdin(crate::runner_output::prompt_input(&prompt)?)
             .stdout(out_writer)
             .stderr(err_writer)
             .spawn()?;
@@ -2039,11 +2049,6 @@ fn run_exec_command(
             return;
         }
     };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes());
-        let _ = stdin.write_all(b"\n");
-    }
 
     let (reply_tx, reply_rx) = mpsc::channel();
     let exited = Arc::new(AtomicBool::new(false));

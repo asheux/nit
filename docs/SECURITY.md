@@ -19,7 +19,9 @@ Nit can run the installed provider CLIs to populate the roster. Use trusted exec
 
 For Claude Code, Nit sends a single initialization request with no chat message. It runs the CLI with `--bare`, tools disabled, a temporary working directory and home, and a restricted environment. Nit reads the model catalog and effort levels from the response. On older versions, Nit can use aliases from `--help` or labeled entries in small legacy executables. These fallback results last for one session. A completely failed probe leaves the default Claude entry usable. The account, organization or provider used for a real turn can restrict model access further.
 
-Nit caches successful catalogs for up to 24 hours under its user cache directory, separately in `claude_models.json` and `gemini_models.json`. The cache records the CLI path, size and modification time, model IDs and model settings. It stores no raw initialization response. Updating the executable triggers discovery on the next launch. To force a refresh after changing providers, quit Nit and remove that provider's cache file.
+Gemini discovery only reads the installed package's model list. Nit never launches Gemini to guess model names. A missing or unsupported catalog leaves model discovery unavailable. The Gemini roster is informational and does not run turns.
+
+Nit caches successful catalogs for up to 24 hours under its user cache directory, separately in `claude_models.json` and `gemini_models.json`. The cache records the Claude CLI or Gemini catalog path, size and modification time, model IDs and model settings. It stores no raw initialization response. Updating that file triggers discovery on the next launch. To force a refresh after changing providers, quit Nit and remove that provider's cache file.
 
 ## Automatic proof checks
 

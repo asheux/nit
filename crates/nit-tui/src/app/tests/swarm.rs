@@ -826,3 +826,189 @@ fn swarm_review_role_receives_genome_landscape() {
         .contains("Trace relevant paths in the current source"));
     assert!(dispatch.prompt.contains("1 function"));
 }
+
+fn routing_lane(id: &str, kind: nit_core::AgentLaneKind) -> nit_core::AgentLane {
+    nit_core::AgentLane {
+        id: id.into(),
+        role: "worker".into(),
+        lane: id.into(),
+        kind,
+        status: nit_core::AgentStatus::Idle,
+        heartbeat_age_secs: 0,
+        queue_len: 0,
+        current_mission: None,
+        shadow: false,
+        last_message: String::new(),
+    }
+}
+
+#[test]
+fn swarm_all_without_marks_uses_only_the_selected_provider_and_excludes_helpers() {
+    use nit_core::AgentLaneKind::{Claude, Codex};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_for_test();
+    state.workspace_root = dir.path().to_owned();
+    let mut helper = routing_lane("planner#shadow-run", Codex);
+    helper.shadow = true;
+    state.agents.agents = vec![
+        routing_lane("planner", Codex),
+        routing_lane("unmarked", Codex),
+        routing_lane("missing-runner", Claude),
+        routing_lane("planner#chat-clone-01", Codex),
+        helper,
+    ];
+    state.agents.rebuild_agents_index();
+    state.agents.codex_cli_available = true;
+    state.agents.claude_cli_available = true;
+    state.agents.selected_agent = Some("planner".into());
+    state.agents.chat_input = "@swarm all check the parser".into();
+    let (runner, _commands) = crate::codex_runner::CodexRunner::test_channel();
+    submit_chat_input_and_dispatch(
+        &mut state,
+        &mut VitalsState::default(),
+        Some(&runner),
+        None,
+        &mut SwarmRuntime::default(),
+        &mut crate::shadow::ShadowRuntime::default(),
+    );
+    let mission = state.agents.missions.first().expect("all starts a team");
+    assert_eq!(mission.assigned_agents.len(), 2);
+    assert_eq!(mission.assigned_agents[0], "planner");
+    assert!(mission.assigned_agents[1].starts_with("planner#swarm-"));
+}
+
+#[test]
+fn swarm_all_honors_marks_and_bounds_unmarked_fanout_on_a_large_roster() {
+    use crate::swarm::{effective_max_swarm_size, BULK_PRACTICAL_MAX, DEFAULT_SWARM_SIZE};
+    use nit_core::AgentLaneKind::{Claude, Codex};
+    for marked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for_test();
+        state.workspace_root = dir.path().to_owned();
+        state.agents.agents = vec![
+            routing_lane("planner", Codex),
+            routing_lane("missing-runner", Claude),
+            routing_lane("preferred", Codex),
+        ];
+        for index in 0..=BULK_PRACTICAL_MAX {
+            state
+                .agents
+                .agents
+                .push(routing_lane(&format!("other-{index}"), Codex));
+        }
+        state.agents.rebuild_agents_index();
+        state.agents.codex_cli_available = true;
+        state.agents.claude_cli_available = true;
+        if marked {
+            state
+                .agents
+                .swarm_priority_agent_ids
+                .insert("preferred".into());
+            state
+                .agents
+                .swarm_priority_agent_ids
+                .insert("missing-runner".into());
+        }
+        state.agents.selected_agent = Some("planner".into());
+        state.agents.chat_input = "@swarm all template=bulk review the parser".into();
+        let (runner, _commands) = crate::codex_runner::CodexRunner::test_channel();
+        submit_chat_input_and_dispatch(
+            &mut state,
+            &mut VitalsState::default(),
+            Some(&runner),
+            None,
+            &mut SwarmRuntime::default(),
+            &mut crate::shadow::ShadowRuntime::default(),
+        );
+        let agents = &state.agents.missions.first().unwrap().assigned_agents;
+        if marked {
+            assert_eq!(agents, &["planner", "preferred"]);
+        } else {
+            assert_eq!(
+                agents.len(),
+                DEFAULT_SWARM_SIZE.min(effective_max_swarm_size())
+            );
+            assert_eq!(agents[0], "planner");
+            assert!(agents[1..]
+                .iter()
+                .all(|id| id.starts_with("planner#swarm-")));
+        }
+    }
+}
+
+#[test]
+fn swarm_chat_clone_reuse_does_not_inherit_a_claude_session() {
+    use crate::swarm::{cleanup_idle_chat_clone, create_chat_clone};
+    let mut state = state_for_test();
+    state.agents.agents = vec![routing_lane("main", nit_core::AgentLaneKind::Claude)];
+    state.agents.rebuild_agents_index();
+    let clone = create_chat_clone(&mut state, "main").unwrap();
+    state
+        .agents
+        .claude_session_ids
+        .insert(clone.clone(), "previous".into());
+    state.agents.claude_used_tokens.insert(clone.clone(), 800);
+    state
+        .agents
+        .claude_mission_session_ids
+        .entry("mp-pane-00-chat".into())
+        .or_default()
+        .insert(clone.clone(), "previous".into());
+    state
+        .agents
+        .claude_session_ids
+        .insert("main".into(), "keep".into());
+    cleanup_idle_chat_clone(&mut state, &clone);
+    let next = create_chat_clone(&mut state, "main").unwrap();
+    assert_eq!(next, clone);
+    assert!(!state.agents.claude_session_ids.contains_key(&next));
+    assert!(!state.agents.claude_used_tokens.contains_key(&next));
+    assert!(!state
+        .agents
+        .claude_mission_session_ids
+        .values()
+        .any(|entries| entries.contains_key(&next)));
+    assert_eq!(state.agents.claude_session_ids["main"], "keep");
+}
+
+#[test]
+fn swarm_unsupported_recipients_never_fall_back_to_a_different_provider() {
+    use nit_core::AgentLaneKind::{Codex, Gemini, Mock};
+    for (recipient, input) in [
+        ("planner", "@agent gemini review this"),
+        ("planner", "@agent local review this"),
+        ("gemini", "@swarm 2 review this"),
+        ("planner", "@gemini review this"),
+        ("planner", "@local review this"),
+        ("local", "@swarm 2 review this"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for_test();
+        state.workspace_root = dir.path().to_owned();
+        state.agents.agents = vec![
+            routing_lane("planner", Codex),
+            routing_lane("gemini", Gemini),
+            routing_lane("local", Mock),
+        ];
+        state.agents.rebuild_agents_index();
+        state.agents.codex_cli_available = true;
+        state.agents.selected_agent = Some(recipient.into());
+        state.agents.chat_input = input.into();
+        let (runner, commands) = crate::codex_runner::CodexRunner::test_channel();
+        let sent = submit_chat_input_and_dispatch(
+            &mut state,
+            &mut VitalsState::default(),
+            Some(&runner),
+            None,
+            &mut SwarmRuntime::default(),
+            &mut crate::shadow::ShadowRuntime::default(),
+        );
+        assert!(
+            commands.try_recv().is_err(),
+            "unexpected command for {recipient} {input}"
+        );
+        assert!(!sent);
+        assert!(state.agents.missions.is_empty());
+        assert_eq!(state.agents.chat_input, input);
+    }
+}

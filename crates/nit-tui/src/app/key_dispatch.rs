@@ -11,6 +11,26 @@ use crate::{syntax::SyntaxRuntime, vitals::VitalsState};
 
 use super::*;
 
+pub(super) enum ReviewJump {
+    Hunk(isize),
+    File(isize),
+}
+
+pub(super) fn jump_review(state: &mut AppState, area: ratatui::layout::Rect, jump: ReviewJump) {
+    use crate::widgets::change_review_view::{jump_file, jump_hunk};
+    let moved = match jump {
+        ReviewJump::Hunk(delta) => jump_hunk(&mut state.change_review, area, delta),
+        ReviewJump::File(delta) => jump_file(&mut state.change_review, area, delta),
+    };
+    if moved
+        && state
+            .ui_selection
+            .is_some_and(|s| s.pane == nit_core::UiSelectionPane::ChangesPatch)
+    {
+        state.ui_selection = None;
+    }
+}
+
 pub(super) fn handle_change_review_key(
     key: KeyEvent,
     state: &mut AppState,
@@ -26,11 +46,24 @@ pub(super) fn handle_change_review_key(
         );
         return true;
     }
+    let history = state.change_review.files.is_empty() && !state.change_review.commits.is_empty();
+    if history && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) {
+        let delta = match key.code {
+            KeyCode::Char('<') => Some(-10),
+            KeyCode::Char('>') => Some(10),
+            KeyCode::Char('g') => Some(isize::MIN),
+            KeyCode::Char('G') => Some(isize::MAX),
+            _ => None,
+        };
+        if let Some(delta) = delta {
+            jump_review(state, area, ReviewJump::File(delta));
+            return true;
+        }
+    }
     if !key.modifiers.is_empty() {
         return false;
     }
     let review = &mut state.change_review;
-    let history = review.files.is_empty() && !review.commits.is_empty();
     let expanded = history && review.history_patch_open;
     let movement = match key.code {
         KeyCode::Up | KeyCode::Char('k') => Some(-1),
@@ -56,6 +89,10 @@ pub(super) fn handle_change_review_key(
         return true;
     }
     match key.code {
+        KeyCode::Char('[') => jump_review(state, area, ReviewJump::Hunk(-1)),
+        KeyCode::Char(']') => jump_review(state, area, ReviewJump::Hunk(1)),
+        KeyCode::Char(',') if history => jump_review(state, area, ReviewJump::File(-1)),
+        KeyCode::Char('.') if history => jump_review(state, area, ReviewJump::File(1)),
         KeyCode::PageUp => scroll_patch(review, area, -1, true),
         KeyCode::PageDown => scroll_patch(review, area, 1, true),
         KeyCode::Char('r') => review.refresh = true,

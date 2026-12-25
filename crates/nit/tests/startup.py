@@ -82,17 +82,29 @@ def test_startup(binary, base):
         f'mv {output}.tmp {output}\nexec sleep 45\n'
     )
     stub.chmod(0o700)
+    # Roster discovery reads Gemini's package catalog without invoking a CLI
+    # that may interpret positional text as a paid prompt.
+    provider_marker = base / "gemini-invoked"
+    gemini = base / "gemini"
+    gemini.write_text(f'#!/bin/sh\ntouch {shlex.quote(str(provider_marker))}\nexit 1\n')
+    gemini.chmod(0o700)
+    catalog = base / "node_modules/@google/gemini-cli-core/dist/src/config/models.js"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text("export const VALID_GEMINI_MODELS = new Set(['gemini-2.5-pro']);")
     env = dict(
         os.environ, HOME=str(base), XDG_STATE_HOME=str(base / "state"),
         XDG_DATA_HOME=str(base / "data"), TMPDIR=str(base), TERM="xterm-256color",
-        PATH=str(base) + os.pathsep + os.environ["PATH"], NIT_NO_VERSION_CHECK="1",
+        PATH=str(base) + os.pathsep + "/usr/bin:/bin", XDG_CACHE_HOME=str(base / "cache"), NIT_NO_VERSION_CHECK="1",
     )
     interrupted_session(
         binary, workspace, env, marker, "--agents", "local", "--remember-proof",
         "--require-proof", "reserve.c", "--proof-source", "code.c", ".",
     )
+    assert not provider_marker.exists()
     source.write_text("int y;")
     interrupted_session(binary, workspace, env, marker)
+    assert not provider_marker.exists()
+    assert any(base.rglob("gemini_models.json")), "no local Gemini catalog"
     for message in ("Removed the remembered proof", "no remembered proof"):
         result = subprocess.run(
             [binary, "--forget-proof"], cwd=workspace, env=env, timeout=10,

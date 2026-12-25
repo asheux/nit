@@ -79,7 +79,7 @@ impl Location {
 // CBMC 6 creates these properties during unwinding. They have no
 // corresponding assertion site in --cover output. Match the suffix
 // exactly: earlier parts of an ID can include the user's function name.
-fn bound_check(id: &str) -> bool {
+pub(super) fn bound_check(id: &str) -> bool {
     id.ends_with(".recursion")
         || id
             .rsplit_once(".unwind.")
@@ -174,6 +174,16 @@ fn results(code: i32, data: &[u8], report: &mut Report) -> Result<Verdict> {
     report.checker = version;
     let status = evidence.status.context("missing CBMC status")?;
     let props = evidence.properties.context("missing CBMC result")?;
+    // CBMC can report an assertion failure before the missing callee that
+    // supplied its unconstrained return value. Do not present that trace as
+    // evidence against an implementation the checker never received.
+    for p in &props {
+        if p.status == "FAILURE" && p.source_location.property_class.is_none() {
+            if let Some((_, callee)) = p.property.split_once(".no-body.") {
+                bail!("missing function body: {callee}");
+            }
+        }
+    }
     let mut ids = HashSet::new();
     let mut assertions = 0;
     let mut failure = false;

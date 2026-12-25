@@ -811,7 +811,12 @@ sys.stdin.read()
             spawns: spawns.clone(),
         }),
     );
-    let mut runner = ClaudeRunner::spawn_with_pool(ClaudeRunnerConfig::default(), Some(pool));
+    // A failed checkout must never fall back to the operator's installed CLI.
+    let config = ClaudeRunnerConfig {
+        executable: Some("/bin/false".into()),
+        ..ClaudeRunnerConfig::default()
+    };
+    let mut runner = ClaudeRunner::spawn_with_pool(config, Some(pool));
     let cwd = tempfile::tempdir().unwrap();
     let send = |prompt: &str, session| ClaudeCommand::RunTurn {
         model: "sonnet".into(),
@@ -880,4 +885,246 @@ sys.stdin.read()
     );
     assert_eq!(spawns.load(Ordering::Relaxed), 1);
     runner.shutdown();
+}
+
+#[test]
+fn write_reporting_waits_for_successful_correlated_results() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut stream = TurnStream::new();
+    let mut observe = |role: &str, blocks: serde_json::Value| {
+        let event = json!({"type":role, "message":{"content":blocks}});
+        stream.observe(
+            &event.to_string(),
+            &tx,
+            "sonnet",
+            &Some("m1".into()),
+            dir.path(),
+        );
+        rx.try_iter()
+            .filter_map(|event| match event {
+                AgentBusEvent::FileWrite {
+                    agent_id,
+                    mission_id,
+                    path,
+                } => {
+                    assert_eq!(agent_id, "sonnet");
+                    assert_eq!(mission_id.as_deref(), Some("m1"));
+                    Some(path)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let requests = json!([
+        {"type":"tool_use","id":"a","name":"Edit","input":{"file_path":"denied.rs"}},
+        {"type":"tool_use","id":"b","name":"Write","input":{"file_path":"saved.rs"}},
+        {"type":"tool_use","id":"c","name":"NotebookEdit","input":{"notebook_path":"notes.ipynb"}},
+        {"type":"tool_use","id":"d","name":"MultiEdit","input":{"file_path":"aborted.rs"}},
+        {"type":"tool_use","id":"e","name":"Read","input":{"file_path":"read.rs"}},
+        {"type":"tool_use","id":"f","name":"mcp__repo__upload_file","input":{"path":"read.rs"}},
+        {"type":"tool_use","id":"g","name":"Edit","input":{"file_path":"../outside.rs"}}
+    ]);
+    assert!(observe("assistant", requests).is_empty());
+    let results = json!([
+        {"type":"tool_result","tool_use_id":"b","is_error":false,"content":"ok"},
+        {"type":"tool_result","tool_use_id":"a","is_error":true,"content":"denied"},
+        {"type":"tool_result","tool_use_id":"c","content":"ok"},
+        {"type":"tool_result","tool_use_id":"e","content":"read"},
+        {"type":"tool_result","tool_use_id":"f","content":"uploaded"},
+        {"type":"tool_result","tool_use_id":"g","content":"ok"}
+    ]);
+    let root = dir.path().canonicalize().unwrap();
+    assert_eq!(
+        observe("user", results.clone()),
+        [root.join("saved.rs"), root.join("notes.ipynb")]
+    );
+    assert!(observe("user", results).is_empty());
+    assert!(observe("user", json!([{"type":"tool_result","tool_use_id":"a"}])).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_does_not_wait_for_cold_prompt_reader() {
+    let root = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = stop.clone();
+    let cwd = root.path().to_owned();
+    let task = thread::spawn(move || {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(&cwd).args(["-c", "exec sleep 6"]);
+        run_cold_process(
+            cmd,
+            &tx,
+            1,
+            "sonnet".into(),
+            cwd,
+            None,
+            None,
+            "x".repeat(2 * 1024 * 1024),
+            cancel,
+        );
+    });
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(3)),
+        Ok(AgentBusEvent::McpStatus { .. })
+    ));
+    stop.store(true, Ordering::Release);
+    assert!(
+        matches!(rx.recv_timeout(Duration::from_secs(3)), Ok(AgentBusEvent::TurnFailed {message, ..}) if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE)
+    );
+    task.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn pooled_cancellation_interrupts_blocked_primary_and_followup_writes() {
+    struct BlockedReader;
+    impl WorkerSpawn for BlockedReader {
+        fn spawn(&self, key: &WorkerKey, _: &str) -> std::io::Result<SpawnedChild> {
+            let script = r#"
+import json, pathlib, sys, time
+if sys.argv[1] == "followup":
+    a = json.loads(sys.stdin.buffer.readline())
+    print(json.dumps(dict(type="system", subtype="init", session_id=a["session_id"],
+                          user_message_uuids=[a["uuid"]])), flush=True)
+    print(json.dumps(dict(type="user", session_id=a["session_id"],
+                          uuid=a["uuid"], isReplay=True)), flush=True)
+assert sys.stdin.buffer.read(1) == b"{"
+if sys.argv[1] == "followup":
+    # A descendant holds stdout and stderr open even after the worker dies.
+    import subprocess
+    subprocess.Popen(["sleep", "4"], stdin=subprocess.DEVNULL)
+pathlib.Path("started").touch()
+time.sleep(8)
+"#;
+            let mut child = Command::new("python3")
+                .args(["-u", "-c", script, &key.model_slug])
+                .current_dir(&key.cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            Ok(SpawnedChild {
+                stdin: child.stdin.take().unwrap(),
+                stdout: child.stdout.take().unwrap(),
+                stderr: child.stderr.take().unwrap(),
+                child,
+            })
+        }
+    }
+    let pool = ClaudePool::new(1, Box::new(BlockedReader));
+    for stage in ["primary", "followup"] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_owned();
+        let mut key = WorkerKey::new(stage, &cwd, true);
+        key.session = Some(crate::claude_pool::DirectSession {
+            id: live::uuid().unwrap(),
+            resume: false,
+            agent: stage.into(),
+            mission: None,
+            effort: None,
+            max_turns: None,
+        });
+        let worker = pool.checkout(&key, stage, Duration::from_secs(1)).unwrap();
+        let registry = live::Registry::default();
+        let sessions = registry.clone();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let large = || "x".repeat(2 * 1024 * 1024);
+        let prompt = if stage == "primary" {
+            large()
+        } else {
+            "hello".into()
+        };
+        let task = thread::spawn(move || {
+            run_turn_pooled(
+                &tx,
+                worker,
+                1,
+                stage.into(),
+                cwd,
+                None,
+                None,
+                prompt,
+                sessions,
+                stop,
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut receipt = None;
+        while !dir.path().join("started").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "fake never reached {stage} input"
+            );
+            if stage == "followup" && receipt.is_none() {
+                if let Some(target) = registry.lookup(stage, None, dir.path()) {
+                    receipt = Some(registry.steer(target, live::uuid().unwrap(), large()));
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        cancel.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !task.is_finished() {
+            assert!(Instant::now() < deadline, "cancel blocked on {stage} stdin");
+            thread::sleep(Duration::from_millis(10));
+        }
+        task.join().unwrap();
+        let terminal: Vec<_> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                AgentBusEvent::TurnFailed { message, .. } => Some(message),
+                AgentBusEvent::TurnCompleted { .. } => panic!("cancel reported success"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(terminal, [nit_core::OPERATOR_CANCEL_TURN_MESSAGE]);
+        if let Some(receipt) = receipt {
+            assert!(matches!(
+                receipt.try_recv(),
+                Ok(crate::steering::SteerOutcome::Unknown(_))
+            ));
+        }
+        assert_eq!(pool.snapshot_sizes(), (0, 0));
+    }
+    // A timed-out partial write must retire the slot even if checked in.
+    let dir = tempfile::tempdir().unwrap();
+    let key = WorkerKey::new("timeout", dir.path(), true);
+    let mut worker = pool
+        .checkout(&key, "timeout", Duration::from_secs(1))
+        .unwrap();
+    worker.set_write_limits(
+        Arc::new(AtomicBool::new(false)),
+        Some(Duration::from_millis(100)),
+    );
+    let envelope = build_stream_json_envelope(&"x".repeat(2 * 1024 * 1024));
+    assert_eq!(
+        worker
+            .write_envelope(envelope.as_bytes())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    worker.check_in();
+    assert_eq!(pool.snapshot_sizes(), (0, 0));
+    pool.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn one_shot_prompt_input_is_private_and_complete_at_first_read() {
+    use std::os::unix::fs::MetadataExt;
+    let prompt = "hello\n世界".repeat(64 * 1024);
+    let mut file = crate::runner_output::prompt_input(&prompt).unwrap();
+    let meta = file.metadata().unwrap();
+    assert_eq!(meta.mode() & 0o077, 0);
+    assert_eq!(meta.nlink(), 0);
+    let mut received = String::new();
+    file.read_to_string(&mut received).unwrap();
+    assert_eq!(received.strip_suffix('\n'), Some(prompt.as_str()));
 }

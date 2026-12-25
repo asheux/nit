@@ -1,6 +1,6 @@
 use crate::buffer::Buffer;
-use std::fs::File;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::path::Path;
 use thiserror::Error;
 
@@ -15,12 +15,8 @@ pub enum IoError {
 pub type Result<T> = std::result::Result<T, IoError>;
 
 pub fn load_to_string(path: &Path) -> Result<String> {
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "expected a regular file",
-        )
-        .into());
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file").into());
     }
     let mut file = File::open(path)?;
     let mut buf = String::new();
@@ -38,6 +34,109 @@ pub fn save_buffer(buffer: &Buffer) -> Result<()> {
     } else {
         path
     };
-    nit_utils::fs::write_atomic(path, |w| buffer.rope_ref().write_to(w))?;
+    let before = save_target(path)?;
+    if before.is_some() {
+        verify_contents(path, buffer)?;
+    }
+    nit_utils::fs::write_atomic(path, |w| {
+        buffer.rope_ref().write_to(w)?;
+        // Catch replacements during comparison or staging. This is still a
+        // best-effort check, not a filesystem compare-and-swap at rename.
+        if save_target(path)? != before {
+            return Err(io::Error::other(CHANGED_ON_DISK));
+        }
+        Ok(())
+    })?;
     Ok(())
+}
+
+const CHANGED_ON_DISK: &str = "file changed on disk. Review the changes before saving";
+
+#[derive(PartialEq)]
+struct SaveTarget {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    permissions: fs::Permissions,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn save_target(path: &Path) -> io::Result<Option<SaveTarget>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    if metadata.permissions().readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file is read-only",
+        ));
+    }
+    #[cfg(unix)]
+    if metadata.nlink() > 1 {
+        return Err(io::Error::other(
+            "saving would break a hard link. Save under a different name",
+        ));
+    }
+    Ok(Some(SaveTarget {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        permissions: metadata.permissions(),
+        #[cfg(unix)]
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
+    }))
+}
+
+fn verify_contents(path: &Path, buffer: &Buffer) -> io::Result<()> {
+    // Atomic rename only needs write access to the directory. Check effective
+    // access to the file itself without truncating it, including ACLs.
+    let mut file = File::options().read(true).write(true).open(path)?;
+    if matches_file(&mut file, buffer.saved_rope_ref())? {
+        return Ok(());
+    }
+    // Another writer may have independently saved the same edit.
+    if buffer.is_dirty() {
+        file.rewind()?;
+        if matches_file(&mut file, buffer.rope_ref())? {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other(CHANGED_ON_DISK))
+}
+
+// Compare exact bytes even when the watcher missed an edit or couldn't
+// decode it. Neither line hashes nor timestamps distinguish every edit.
+fn matches_file(file: &mut File, rope: &ropey::Rope) -> io::Result<bool> {
+    if file.metadata()?.len() != rope.len_bytes() as u64 {
+        return Ok(false);
+    }
+    let mut reader = BufReader::new(file);
+    for chunk in rope.chunks() {
+        let mut bytes = chunk.as_bytes();
+        while !bytes.is_empty() {
+            let data = reader.fill_buf()?;
+            let n = bytes.len().min(data.len());
+            if n == 0 || bytes[..n] != data[..n] {
+                return Ok(false);
+            }
+            reader.consume(n);
+            bytes = &bytes[n..];
+        }
+    }
+    Ok(reader.fill_buf()?.is_empty())
 }

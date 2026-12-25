@@ -46,8 +46,16 @@ pub fn run_loop(
     if state.gitignored_dirs.is_empty() {
         state.gitignored_dirs = crate::file_watcher::parse_gitignore_dirs(&state.workspace_root);
     }
-    let codex = CodexRunner::spawn(codex_runtime, codex_config, None);
-    let claude = ClaudeRunner::spawn(claude_config);
+    let codex = if state.agents.codex_cli_available {
+        CodexRunner::spawn(codex_runtime, codex_config, None)
+    } else {
+        CodexRunner::disabled()
+    };
+    let claude = if state.agents.claude_cli_available {
+        ClaudeRunner::spawn(claude_config)
+    } else {
+        ClaudeRunner::disabled()
+    };
     let dir_search_runner = DirSearchRunner::spawn();
     let mut swarm = SwarmRuntime::default();
     let mut shadow = ShadowRuntime::default();
@@ -70,13 +78,7 @@ pub fn run_loop(
         .map(|p| p.exists())
         .unwrap_or(false);
     if let Some(prior) = persistence::load_session(&workspace_root) {
-        if let Some(mp) = state.multipane.as_mut() {
-            // Best-effort merge: drop the prior layout if pane count
-            // changed (different --panes flag). Drift in the roster is
-            // handled later by validating selected_agent_id against the
-            // live agents list.
-            let _ = persistence::merge_prior(mp, prior);
-        }
+        crate::multipane::setup::restore_session(state, prior);
     }
     crate::app::restore_followup_drafts(state);
     let mut last_save = Instant::now();

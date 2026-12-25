@@ -31,13 +31,27 @@ pub(crate) fn build_runner_configs(
     (runtime_mode, codex, claude)
 }
 
+/// Discovery describes what is installed. Only enable turns for providers
+/// the operator selected, including when a previous session is restored.
+pub(crate) fn selected_agents(selection: AgentsArg) -> nit_core::AgentsState {
+    let mut roster = agents::init_agents(selection);
+    restrict_providers(&mut roster, selection);
+    roster
+}
+
+fn restrict_providers(roster: &mut nit_core::AgentsState, selection: AgentsArg) {
+    roster.codex_cli_available &= matches!(selection, AgentsArg::All | AgentsArg::Codex);
+    roster.claude_cli_available &= matches!(selection, AgentsArg::All | AgentsArg::Claude);
+    roster.gemini_cli_available &= matches!(selection, AgentsArg::All);
+}
+
 pub(crate) fn configure_app_state(
     state: &mut AppState,
     agent_selection: Option<AgentsArg>,
     target_path: Option<&Path>,
 ) {
     let selection = agent_selection.unwrap_or(AgentsArg::All);
-    state.agents = agents::init_agents(selection);
+    state.agents = selected_agents(selection);
     if matches!(selection, AgentsArg::All | AgentsArg::Codex) {
         state
             .agents
@@ -69,5 +83,36 @@ fn migrate_legacy_notes(state: &mut AppState) {
             "Legacy Notes were preserved in {} and are available in Agent Ops > Scratchpad.",
             snapshot_path.display()
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multipane_and_station_disable_installed_but_excluded_providers() {
+        for (selection, expected) in [
+            (AgentsArg::Local, (false, false, false)),
+            (AgentsArg::Codex, (true, false, false)),
+            (AgentsArg::Claude, (false, true, false)),
+            (AgentsArg::All, (true, true, true)),
+        ] {
+            let mut roster = nit_core::AgentsState {
+                codex_cli_available: true,
+                claude_cli_available: true,
+                gemini_cli_available: true,
+                ..Default::default()
+            };
+            restrict_providers(&mut roster, selection);
+            assert_eq!(
+                (
+                    roster.codex_cli_available,
+                    roster.claude_cli_available,
+                    roster.gemini_cli_available
+                ),
+                expected
+            );
+        }
     }
 }

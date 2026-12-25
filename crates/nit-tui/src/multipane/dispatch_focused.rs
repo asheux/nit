@@ -75,7 +75,9 @@ pub(crate) fn submit_focused_pane_input(
         if bound {
             pin_pane_chat_mission_on_lane(state, pane_idx);
         }
-        submit_chat_input_and_dispatch(state, vitals, Some(codex), Some(claude), swarm, shadow)
+        let codex = state.agents.codex_cli_available.then_some(codex);
+        let claude = state.agents.claude_cli_available.then_some(claude);
+        submit_chat_input_and_dispatch(state, vitals, codex, claude, swarm, shadow)
     });
     if !submitted {
         return;

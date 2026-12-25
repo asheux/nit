@@ -36,6 +36,7 @@ fn agent_lane(id: &str) -> nit_core::AgentLane {
 fn chat_state(multiway_enabled: bool, input: &str) -> AppState {
     let mut state = state_for_test();
     state.agents.codex_cli_available = true;
+    state.agents.claude_cli_available = true;
     state.agents.multiway_enabled = multiway_enabled;
     state.agents.agents.push(agent_lane("a1"));
     state.agents.agents.push(agent_lane("a2"));
@@ -424,5 +425,23 @@ fn launch_ids_are_distinct_without_agent_events() {
         assert!(id
             .bytes()
             .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'-'));
+    }
+}
+
+#[test]
+fn disabled_claude_keeps_the_multiway_draft_without_dispatching() {
+    for (prompt, roster_default) in [
+        ("@multiway check this", false),
+        ("@swarm 2 mode=multiway check this", false),
+        ("check this", true),
+    ] {
+        let mut state = chat_state(true, prompt);
+        state.agents.claude_cli_available = false;
+        state.agents.multiway_default_mode_on = roster_default;
+        assert!(!submit(&mut state));
+        assert!(state.agents.pending_multiway.is_none());
+        assert!(state.agents.active_turns.is_empty());
+        assert_eq!(state.agents.chat_input, prompt);
+        assert!(state.status.as_deref().unwrap().contains("Claude"));
     }
 }

@@ -13,6 +13,9 @@ use std::{
 
 use nit_core::state::{ChangeReview, ChangedFile, ReviewCommit};
 
+mod commit;
+pub(crate) mod patch;
+
 const MAX_FILES: usize = 500;
 const MAX_PATCH: usize = 32 * 1024;
 const MAX_STATUS: usize = 256 * 1024;
@@ -25,13 +28,13 @@ struct HistoryCache {
     root: PathBuf,
     head: String,
     commits: Vec<ReviewCommit>,
-    patches: VecDeque<(String, Vec<String>)>,
+    patches: VecDeque<(String, commit::Patch)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 enum Target {
     File(PathBuf),
-    Commit(String),
+    Commit(String, usize),
 }
 
 fn selected_target(review: &ChangeReview) -> Option<Target> {
@@ -41,7 +44,7 @@ fn selected_target(review: &ChangeReview) -> Option<Target> {
         review
             .commits
             .get(review.selected)
-            .map(|commit| Target::Commit(commit.id.clone()))
+            .map(|commit| Target::Commit(commit.id.clone(), review.commit_file))
     }
 }
 
@@ -81,6 +84,7 @@ impl ReviewRuntime {
                 }
                 if snapshot.preview_path == review.preview_path
                     && snapshot.preview_commit == review.preview_commit
+                    && snapshot.commit_file == review.commit_file
                 {
                     snapshot.horizontal_scroll = review.horizontal_scroll;
                     snapshot.scroll = review.scroll.min(snapshot.preview.len().saturating_sub(1));
@@ -88,7 +92,10 @@ impl ReviewRuntime {
                 snapshot.preview_generation = review.preview_generation.wrapping_add(u64::from(
                     snapshot.preview_path != review.preview_path
                         || snapshot.preview_commit != review.preview_commit
+                        || snapshot.commit_file != review.commit_file
                         || snapshot.root != review.root
+                        || snapshot.preview_files != review.preview_files
+                        || snapshot.hunks != review.hunks
                         || snapshot.preview != review.preview,
                 ));
                 snapshot.refresh = review.refresh;
@@ -311,6 +318,8 @@ fn read_review(
                     "--no-ext-diff",
                     "--no-textconv",
                     "--no-renames",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
                 ]
                 .into_iter()
                 .map(Into::into)
@@ -331,15 +340,9 @@ fn read_review(
                 match git(&review.root, args, MAX_PATCH) {
                     Ok(output) => {
                         let patch = String::from_utf8_lossy(&output.bytes);
-                        review.preview.extend(
-                            patch
-                                .lines()
-                                .skip_while(|line| {
-                                    line.starts_with("diff --git ") || line.starts_with("index ")
-                                })
-                                .map(str::to_owned),
-                        );
+                        review.preview.extend(patch.lines().map(str::to_owned));
                         if output.truncated {
+                            review.patch_limited = true;
                             review.preview.push("… patch preview truncated".into());
                         }
                     }
@@ -348,6 +351,7 @@ fn read_review(
             }
         }
     }
+    patch::prepare(&mut review);
     Ok(review)
 }
 
@@ -399,7 +403,7 @@ fn populate_history(
     }
     review.commits.clone_from(&cache.commits);
     if !follow_head {
-        if let Some(Target::Commit(id)) = preferred {
+        if let Some(Target::Commit(id, _)) = preferred {
             review.selected = review
                 .commits
                 .iter()
@@ -408,50 +412,14 @@ fn populate_history(
         }
     }
     if let Some(commit) = review.commits.get(review.selected) {
-        review.preview_commit = Some(commit.id.clone());
-        if let Some((_, rows)) = cache.patches.iter().find(|(id, _)| id == &commit.id) {
-            review.preview.clone_from(rows);
-        } else {
-            let result = git(
-                &review.root,
-                [
-                    "show",
-                    "--no-show-signature",
-                    "--no-color",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-renames",
-                    "--format=",
-                    "--first-parent",
-                    "--root",
-                    &commit.id,
-                    "--",
-                ],
-                MAX_PATCH,
-            );
-            match result {
-                Ok(output) => {
-                    review.preview = String::from_utf8_lossy(&output.bytes)
-                        .lines()
-                        .map(str::to_owned)
-                        .collect();
-                    if output.truncated {
-                        review.preview.push("… patch preview truncated".into());
-                    }
-                    if review.preview.is_empty() {
-                        review
-                            .preview
-                            .push("This commit has no file changes.".into());
-                    }
-                    if cache.patches.len() == PATCH_CACHE_LIMIT {
-                        cache.patches.pop_front();
-                    }
-                    cache
-                        .patches
-                        .push_back((commit.id.clone(), review.preview.clone()));
-                }
-                Err(err) => review.preview.push(err),
-            }
+        let id = commit.id.clone();
+        let file = match preferred {
+            Some(Target::Commit(previous, file)) if previous == &id => *file,
+            _ => 0,
+        };
+        review.preview_commit = Some(id.clone());
+        if let Err(err) = commit::load(review, &id, file, cache) {
+            review.preview.push(err);
         }
     }
     Ok(())
@@ -461,6 +429,49 @@ fn populate_history(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_file_directory_replacement_preserves_the_selected_path_in_both_directions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let run = |args: &[&str]| git(dir, args.iter().copied(), MAX_STATUS).unwrap();
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Review Tester"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        let item = dir.join("item");
+        std::fs::write(&item, "original parent\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "initial"]);
+        std::fs::remove_file(&item).unwrap();
+        std::fs::create_dir(&item).unwrap();
+        std::fs::write(item.join("new.rs"), "child file\n").unwrap();
+        run(&["add", "-A"]);
+        let check = |path: &str, expected: &str, unexpected: &str| {
+            let review = read_review(
+                dir,
+                Some(&Target::File(path.into())),
+                false,
+                &mut HistoryCache::default(),
+            )
+            .unwrap();
+            assert_eq!(review.preview_path.as_deref(), Some(Path::new(path)));
+            let text = review.preview.join("\n");
+            assert!(
+                text.contains(expected) && !text.contains(unexpected),
+                "{path}\n{text}"
+            );
+            assert_eq!(review.hunks.len(), 1);
+            assert_eq!(review.line_numbers.len(), review.preview.len());
+        };
+        check("item", "-original parent", "child file");
+        check("item/new.rs", "+child file", "original parent");
+        run(&["commit", "-qm", "dir"]);
+        std::fs::remove_dir_all(&item).unwrap();
+        std::fs::write(&item, "new parent\n").unwrap();
+        run(&["add", "-A"]);
+        check("item", "+new parent", "child file");
+        check("item/new.rs", "-child file", "new parent");
+    }
     #[test]
     fn reads_index_and_worktree_patches_for_a_literal_filename() {
         let dir = std::env::temp_dir().join(format!("nit-review-{}", std::process::id()));
@@ -519,7 +530,10 @@ mod tests {
         assert_eq!(first.commits[0].author, "Review Tester");
         assert_eq!(first.commits[0].date.len(), 10);
         assert!(first.preview.iter().any(|line| line == "+initial"));
-        let preferred = Target::Commit(first.commits[0].id.clone());
+        assert_eq!(first.preview_files[&0], "file");
+        assert_eq!(first.line_numbers.last(), Some(&(0, 1)));
+        assert!(!first.preview.iter().any(|s| s.starts_with("diff --git ")));
+        let preferred = Target::Commit(first.commits[0].id.clone(), 0);
         run(&["branch", "tracking"]);
         run(&["branch", "--set-upstream-to=tracking"]);
         let synced = read(&mut cache);
@@ -534,6 +548,8 @@ mod tests {
         assert_eq!(older.selected, 1);
         assert_eq!(older.preview_commit, first.preview_commit);
         assert_eq!(older.preview, first.preview);
+        assert_eq!(older.hunks, first.hunks);
+        assert_eq!(older.preview_files, first.preview_files);
         run(&["checkout", "-q", "tracking"]);
         run(&["commit", "--allow-empty", "-qm", "other"]);
         run(&["checkout", "-q", "main"]);
@@ -574,7 +590,7 @@ mod tests {
         assert_eq!(initial.commits.last().unwrap().subject, "1");
         assert_eq!(initial.preview.last().unwrap(), "… patch preview truncated");
         for commit in &initial.commits[1..=PATCH_CACHE_LIMIT] {
-            let target = Target::Commit(commit.id.clone());
+            let target = Target::Commit(commit.id.clone(), 0);
             let review = read_review(&dir, Some(&target), false, &mut cache).unwrap();
             assert_eq!(review.preview, ["This commit has no file changes."]);
         }
