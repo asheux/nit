@@ -232,41 +232,14 @@ pub fn render_pane(
                 })
                 .add_modifier(Modifier::BOLD),
         ));
-        // Match the single-pane chat-box badge colors so the operator
-        // gets the same visual cue regardless of which UI surface
-        // they're using. Single-pane uses `accent` for the
-        // template badge and `hl.operator` for the mission badge.
-        title_spans.push(Span::raw("  "));
-        title_spans.push(Span::styled(
-            format!(" t={} ", pane.swarm_template),
-            Style::default()
-                .fg(theme.background)
-                .bg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-        title_spans.push(Span::raw(" "));
-        title_spans.push(Span::styled(
-            format!(" m={} ", pane.swarm_mission),
-            Style::default()
-                .fg(theme.background)
-                .bg(theme.hl.operator)
-                .add_modifier(Modifier::BOLD),
-        ));
-        if queued_count > 0 {
-            title_spans.push(Span::raw("  "));
-            let label = if queued_count > 1 {
-                format!(" Queued {queued_count} ")
-            } else {
-                " Queued ".to_string()
-            };
-            title_spans.push(Span::styled(
-                label,
-                Style::default()
-                    .fg(theme.background)
-                    .bg(theme.accent_2)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
+        super::composer_badges(
+            &mut title_spans,
+            layout.input_chunk.width.saturating_sub(2),
+            &pane.swarm_template,
+            &pane.swarm_mission,
+            queued_count,
+            theme,
+        );
         let input_block = Block::default()
             .borders(Borders::ALL)
             .title(Line::from(title_spans))

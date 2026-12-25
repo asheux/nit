@@ -98,24 +98,45 @@ fn prompt(inner: Rect, composer: Rect, state: &AppState, theme: &Theme) -> Optio
                 .map(|line| Line::styled(format!(" {line}"), style)),
         );
     };
+    paragraph("Both backends · This session only", normal);
     paragraph(
         &root.to_string_lossy().replace(char::is_control, "�"),
-        emphasis,
+        Style::default().fg(theme.muted),
     );
     if full {
-        paragraph(
-            "This session gives Codex full access, including edits outside this workspace.",
-            normal,
-        );
-        paragraph("Claude uses automatic review.", normal);
-    } else {
-        paragraph("This workspace · This session only", normal);
-        if width >= 44 {
-            paragraph(
-                "Codex workspace-write · Claude accepts edits",
-                Style::default().fg(theme.muted),
-            );
+        // Order the explanations like the chat recipient. The grant itself
+        // covers both providers, including later turns after switching models.
+        let mut policies = [
+            (
+                "Codex",
+                "Full access · No prompts, even outside this workspace",
+            ),
+            ("Claude", "Auto mode · Can still deny actions"),
+        ];
+        if state.agents.swarm_draft_target.is_none()
+            && crate::app::chat_recipient(state)
+                .and_then(|id| state.agents.agents_get(id))
+                .is_some_and(|lane| lane.is_claude())
+        {
+            policies.reverse();
         }
+        for (provider, policy) in policies {
+            let label = Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD);
+            for (index, text) in wrap_visual_line(policy, width.saturating_sub(8))
+                .into_iter()
+                .enumerate()
+            {
+                let name = if index == 0 { provider } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {name:<8}"), label),
+                    Span::styled(text, normal),
+                ]));
+            }
+        }
+    } else {
+        paragraph("Allow edits in this workspace.", normal);
     }
 
     let mut buttons = Vec::new();

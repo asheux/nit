@@ -55,6 +55,63 @@ fn make_lane(
 }
 
 #[test]
+fn composer_fits_complete_mission_and_queue_badges_in_terminal_cells() {
+    use ratatui::text::{Line, Span};
+    let theme = Theme::default();
+    let prefix = "To 海";
+    let full = "To 海   Template lab    Mission auto    Queued 2 ";
+    for width in prefix.width()..=full.width() + 1 {
+        let mut spans = vec![Span::raw(prefix)];
+        super::composer_badges(&mut spans, width as u16, "lab", "auto", 2, &theme);
+        let line = Line::from(spans);
+        assert!(line.width() <= width);
+        let text = line.to_string();
+        assert_eq!(text.contains("Queued 2"), width >= prefix.width() + 12);
+        assert_eq!(text.contains("Mission auto"), width >= prefix.width() + 28);
+        assert_eq!(text.contains("Template lab"), width >= full.width());
+        if width >= full.width() {
+            assert_eq!(text, full);
+        }
+    }
+}
+
+#[test]
+fn multipane_uses_the_panes_own_template_and_mission_labels() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut state = test_state();
+    let pane = nit_core::PaneSession {
+        agent_id: "test".into(),
+        swarm_template: "parallel".into(),
+        swarm_mission: "research".into(),
+        ..Default::default()
+    };
+    let mut term = Terminal::new(TestBackend::new(80, 18)).unwrap();
+    term.draw(|frame| {
+        super::render_pane(
+            frame,
+            frame.size(),
+            &mut state,
+            None,
+            &Theme::default(),
+            &pane,
+            true,
+        );
+    })
+    .unwrap();
+    let text = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    assert!(
+        text.contains("Template parallel") && text.contains("Mission research"),
+        "{text}"
+    );
+}
+
+#[test]
 fn wrap_input_with_cursor_expands_tabs_and_keeps_markdown_lines() {
     let markdown = "# Plan\n- item\tone\n```rust\n\tlet x = 1;\n```";
     let (lines, _, _) = wrap_input_with_cursor("", markdown, markdown.chars().count(), 80);
