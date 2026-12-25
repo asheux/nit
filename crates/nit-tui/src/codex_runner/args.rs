@@ -100,8 +100,12 @@ pub(super) fn build_codex_mcp_tool_call(
 // Spawn-site cwd binding for the codex subprocess. `-C <cwd>` is dropped on
 // resume turns; `current_dir` is the only consistent cwd channel across fresh
 // and resumed dispatches.
-pub(super) fn prepare_codex_command(cwd: &Path, args: Vec<String>) -> Command {
-    let mut cmd = Command::new("codex");
+pub(super) fn prepare_codex_command(
+    config: &CodexRunnerConfig,
+    cwd: &Path,
+    args: Vec<String>,
+) -> Command {
+    let mut cmd = config.command();
     cmd.current_dir(cwd).args(args);
     cmd
 }

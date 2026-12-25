@@ -23,7 +23,7 @@ fn custom_config() -> CodexRunnerConfig {
         sandbox: Some("workspace-write".into()),
         approval_policy: Some("never".into()),
         max_parallel_turns: 2,
-        mcp_backchannel_socket: None,
+        ..Default::default()
     }
 }
 
@@ -33,7 +33,7 @@ fn custom_config() -> CodexRunnerConfig {
 #[test]
 fn prepare_codex_command_binds_current_dir_with_empty_args() {
     let cwd = Path::new("/tmp/pane0-cwd");
-    let cmd = super::prepare_codex_command(cwd, Vec::new());
+    let cmd = super::prepare_codex_command(&custom_config(), cwd, Vec::new());
     assert_eq!(cmd.get_current_dir(), Some(cwd));
 }
 
@@ -47,7 +47,11 @@ fn prepare_codex_command_binds_current_dir_when_args_present() {
         "--model".into(),
         "gpt-5".into(),
     ];
-    let cmd = super::prepare_codex_command(cwd, argv);
+    let launcher = Path::new("/opt/nit tools/bin/codex");
+    let mut config = custom_config();
+    config.executable = Some(launcher.to_owned());
+    let cmd = super::prepare_codex_command(&config, cwd, argv);
+    assert_eq!(cmd.get_program(), launcher.as_os_str());
     assert_eq!(cmd.get_current_dir(), Some(cwd));
 }
 
@@ -1148,4 +1152,160 @@ fn cancellation_does_not_wait_for_exec_prompt_reader() {
         matches!(terminal, AgentBusEvent::TurnFailed {message, ..} if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE)
     );
     task.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_startup_failure_finishes_waiters_and_reconnect_only_runs_fresh_turns() {
+    use super::{CodexCommand, CodexRunner, CodexRuntimeMode};
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("codex");
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    help) exit 0 ;;
+    mcp-server) ;;
+    *) exit 1 ;;
+esac
+read -r init
+if [ ! -f "$0.failed" ]; then
+    while [ ! -f "$0.release" ]; do sleep 0.01; done
+    : > "$0.failed"
+    echo '{"id":1,"error":{"message":"fixture unavailable"}}'
+    exit 1
+fi
+while [ ! -f "$0.ready" ]; do sleep 0.01; done
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r tools
+echo '{"id":2,"result":{"tools":[{"name":"codex"},{"name":"codex-reply"}]}}'
+read -r call
+echo '{"id":3,"result":{"threadId":"fresh","content":"reconnected"}}'
+read -r next
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = CodexRunnerConfig {
+        executable: Some(executable),
+        ..custom_config()
+    };
+    let runner = CodexRunner::spawn(CodexRuntimeMode::Auto, config, None);
+    let turn = |agent: &str| CodexCommand::RunTurn {
+        model: agent.into(),
+        cwd: dir.path().to_owned(),
+        mission_id: Some(format!("mission-{agent}")),
+        resume_thread_id: Some(format!("thread-{agent}")),
+        persist_session: true,
+        reasoning_effort: None,
+        prompt: "write".into(),
+        read_only: false,
+    };
+    assert!(runner.send(turn("writer")));
+    assert!(runner.send(turn("cancelled")));
+    assert!(runner.send(CodexCommand::CancelTurn {
+        agent_id: "cancelled".into(),
+    }));
+    assert!(runner.send(turn("waiting")));
+    fs::write(dir.path().join("codex.release"), "").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let next_event = || {
+        runner
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("MCP left a turn pending")
+    };
+    let mut failed = Vec::new();
+    while failed.len() < 3 {
+        match next_event() {
+            AgentBusEvent::TurnFailed {
+                agent_id,
+                mission_id,
+                thread_id,
+                message,
+                ..
+            } => {
+                assert_eq!(mission_id, Some(format!("mission-{agent_id}")));
+                if agent_id == "cancelled" {
+                    assert_eq!(message, nit_core::OPERATOR_CANCEL_TURN_MESSAGE);
+                } else {
+                    assert_eq!(thread_id, Some(format!("thread-{agent_id}")));
+                    assert!(message.contains("initialization failed"), "{message}");
+                    assert!(!message.contains("fixture unavailable"));
+                }
+                failed.push(agent_id);
+            }
+            AgentBusEvent::McpStatus { status } => {
+                assert!(!status
+                    .last_error
+                    .unwrap_or_default()
+                    .contains("fixture unavailable"));
+            }
+            AgentBusEvent::TurnStarted { .. } | AgentBusEvent::TurnCompleted { .. } => {
+                panic!("turn dispatched despite failed MCP startup")
+            }
+            _ => {}
+        }
+    }
+    failed.sort();
+    assert_eq!(failed, ["cancelled", "waiting", "writer"]);
+    // Stopping MCP clears thread context for both waiting and new turns.
+    assert!(runner.send(turn("queued")));
+    assert!(runner.send(CodexCommand::McpStop));
+    assert!(runner.send(turn("stopped")));
+    for expected in ["queued", "stopped"] {
+        loop {
+            match next_event() {
+                AgentBusEvent::TurnFailed {
+                    agent_id,
+                    thread_id,
+                    ..
+                } => {
+                    assert_eq!(agent_id, expected);
+                    assert_eq!(thread_id, None);
+                    break;
+                }
+                AgentBusEvent::McpStatus { .. } => {}
+                event => panic!("unexpected event after stop: {event:?}"),
+            }
+        }
+    }
+    assert!(runner.send(CodexCommand::McpReconnect));
+    assert!(runner.send(turn("cancel-before-start")));
+    assert!(runner.send(CodexCommand::CancelTurn {
+        agent_id: "cancel-before-start".into(),
+    }));
+    assert!(runner.send(turn("fresh")));
+    fs::write(dir.path().join("codex.ready"), "").unwrap();
+    let mut cancelled = false;
+    loop {
+        match next_event() {
+            AgentBusEvent::TurnFailed {
+                agent_id, message, ..
+            } => {
+                assert!(!cancelled);
+                assert_eq!(agent_id, "cancel-before-start");
+                assert_eq!(message, nit_core::OPERATOR_CANCEL_TURN_MESSAGE);
+                cancelled = true;
+            }
+            AgentBusEvent::TurnStarted { agent_id, .. } => {
+                assert!(cancelled);
+                assert_eq!(agent_id, "fresh");
+            }
+            AgentBusEvent::TurnCompleted {
+                agent_id, message, ..
+            } => {
+                assert_eq!(agent_id, "fresh");
+                assert!(cancelled);
+                assert_eq!(message, "reconnected");
+                break;
+            }
+            _ => {}
+        }
+    }
 }

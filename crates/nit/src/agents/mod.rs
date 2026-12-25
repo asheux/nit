@@ -21,19 +21,18 @@ use crate::cli::AgentsArg;
 
 const LOCAL_LANE_ID: &str = "local";
 
-pub(crate) fn claude_executable() -> Option<std::path::PathBuf> {
+pub(crate) fn provider_executable(name: &str) -> Option<std::path::PathBuf> {
     // A relative PATH entry must still resolve against the launch directory
-    // when a Claude turn runs in a different pane or worktree.
-    std::path::absolute(discover::find_executable_in_path("claude")?).ok()
+    // when a turn runs in a different pane or worktree.
+    std::path::absolute(discover::find_executable_in_path(name)?).ok()
 }
 
-pub(crate) fn init_agents(backend_selection: AgentsArg) -> AgentsState {
-    // CLI availability is cheap (a few `which`-style PATH walks). Keep it
-    // synchronous so the rest of init has accurate booleans to branch on.
-    let codex_path = discover::find_executable_in_path("codex");
-    let claude_path = claude_executable();
+pub(crate) fn init_agents(
+    backend_selection: AgentsArg,
+    codex_detected: bool,
+    claude_path: Option<std::path::PathBuf>,
+) -> AgentsState {
     let gemini_path = discover::find_executable_in_path("gemini");
-    let codex_detected = codex_path.is_some();
     let claude_detected = claude_path.is_some();
     let gemini_detected = gemini_path.is_some();
 

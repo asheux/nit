@@ -31,6 +31,8 @@ pub use evaluate_genome::handle_evaluate_genome_request;
 
 #[derive(Clone, Debug)]
 pub struct CodexRunnerConfig {
+    /// Absolute launcher selected at startup, before any pane changes directory.
+    pub executable: Option<PathBuf>,
     pub sandbox: Option<String>,
     pub approval_policy: Option<String>,
     /// Maximum number of Codex turns to run concurrently.
@@ -45,9 +47,21 @@ pub struct CodexRunnerConfig {
     pub mcp_backchannel_socket: Option<String>,
 }
 
+impl CodexRunnerConfig {
+    fn command(&self) -> std::process::Command {
+        // Use the selected launcher without extending PATH for the agent's own tools.
+        std::process::Command::new(
+            self.executable
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new("codex")),
+        )
+    }
+}
+
 impl Default for CodexRunnerConfig {
     fn default() -> Self {
         Self {
+            executable: None,
             sandbox: None,
             approval_policy: Some("never".into()),
             max_parallel_turns: usize::MAX,
@@ -262,7 +276,7 @@ fn runner_loop(
         runner_loop_exec(cmd_rx, event_tx, config);
         return;
     }
-    let Some(reason) = mcp_unavailable_reason() else {
+    let Some(reason) = mcp_unavailable_reason(&config) else {
         runner_loop_mcp(cmd_rx, event_tx, config, shutdown);
         return;
     };
@@ -320,8 +334,9 @@ fn runner_loop(
 
 // `codex mcp-server --help` can print root help and exit successfully
 // when mcp-server is absent. Clap's help subcommand validates its target.
-fn mcp_unavailable_reason() -> Option<String> {
-    let mut child = std::process::Command::new("codex")
+fn mcp_unavailable_reason(config: &CodexRunnerConfig) -> Option<String> {
+    let mut child = config
+        .command()
         .args(["help", "mcp-server"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -551,7 +566,7 @@ struct McpServer {
 
 impl McpServer {
     fn start(shutdown: Arc<AtomicBool>, config: &CodexRunnerConfig) -> Result<Self, String> {
-        let mut cmd = std::process::Command::new("codex");
+        let mut cmd = config.command();
         // nit-mcp override: if the back-channel is live, tell `codex mcp-server`
         // about the `nit` tool server so the model can discover our tools.
         // Re-uses the same helper as per-turn `codex exec` for consistency.
@@ -807,6 +822,35 @@ struct InFlightMcpTurn {
     last_token_count: Option<AgentTokenCount>,
 }
 
+fn fail_queued_mcp_turns(
+    queue: &mut VecDeque<CodexCommand>,
+    event_tx: &Sender<AgentBusEvent>,
+    error: &str,
+    preserve_thread: bool,
+) {
+    for command in queue.drain(..) {
+        if let CodexCommand::RunTurn {
+            model,
+            mission_id,
+            resume_thread_id,
+            ..
+        } = command
+        {
+            let _ = event_tx.send(AgentBusEvent::TurnFailed {
+                agent_id: model,
+                mission_id,
+                thread_id: if preserve_thread {
+                    resume_thread_id
+                } else {
+                    None
+                },
+                token_count: None,
+                message: error.into(),
+            });
+        }
+    }
+}
+
 fn runner_loop_mcp(
     cmd_rx: Receiver<CodexCommand>,
     event_tx: Sender<AgentBusEvent>,
@@ -814,6 +858,7 @@ fn runner_loop_mcp(
     shutdown: Arc<AtomicBool>,
 ) {
     let mut queue: VecDeque<CodexCommand> = VecDeque::new();
+    let mut deferred_control = None;
     let mut shutting_down = false;
     let mut mcp_enabled = true;
     let mut next_connect_attempt_at = Instant::now();
@@ -853,7 +898,10 @@ fn runner_loop_mcp(
             break;
         }
 
-        match cmd_rx.recv_timeout(Duration::from_millis(30)) {
+        let command = deferred_control
+            .take()
+            .map_or_else(|| cmd_rx.recv_timeout(Duration::from_millis(30)), Ok);
+        match command {
             Ok(cmd) => match cmd {
                 CodexCommand::RunTurn { .. } => queue.push_back(cmd),
                 CodexCommand::McpStart | CodexCommand::McpStop | CodexCommand::McpReconnect => {
@@ -969,20 +1017,7 @@ fn runner_loop_mcp(
                         });
                     }
                     in_flight_by_agent.clear();
-                    while let Some(cmd) = queue.pop_front() {
-                        if let CodexCommand::RunTurn {
-                            model, mission_id, ..
-                        } = cmd
-                        {
-                            let _ = event_tx.send(AgentBusEvent::TurnFailed {
-                                agent_id: model,
-                                mission_id,
-                                thread_id: None,
-                                token_count: None,
-                                message: "Cancelled (MCP stop)".into(),
-                            });
-                        }
-                    }
+                    fail_queued_mcp_turns(&mut queue, &event_tx, "Cancelled (MCP stop)", false);
                     let _ = event_tx.send(AgentBusEvent::McpStatus {
                         status: McpStatus {
                             state: McpConnectionState::Disconnected,
@@ -1030,7 +1065,19 @@ fn runner_loop_mcp(
             }
         }
 
-        if mcp_enabled && server.is_none() && Instant::now() >= next_connect_attempt_at {
+        if shutting_down || shutdown.load(Ordering::Relaxed) {
+            continue;
+        }
+        if !mcp_enabled {
+            fail_queued_mcp_turns(
+                &mut queue,
+                &event_tx,
+                "Codex MCP is stopped. Start it and resubmit the request.",
+                false,
+            );
+            continue;
+        }
+        if server.is_none() && Instant::now() >= next_connect_attempt_at {
             let connect_started_at = Instant::now();
             let _ = event_tx.send(AgentBusEvent::McpStatus {
                 status: McpStatus {
@@ -1040,10 +1087,43 @@ fn runner_loop_mcp(
                     last_error: None,
                 },
             });
-            match McpServer::start(Arc::clone(&shutdown), &config).and_then(|mut s| {
-                s.initialize()?;
-                Ok(s)
-            }) {
+            // A provider error can contain arbitrary response data and stderr.
+            // Only report which startup step failed to the UI and turn history.
+            let connection = McpServer::start(Arc::clone(&shutdown), &config)
+                .map_err(|_| "Could not start Codex MCP. Check the Codex installation and retry.")
+                .and_then(|mut server| {
+                    server.initialize().map_err(|_| {
+                        "Codex MCP initialization failed. Check the CLI configuration and retry."
+                    })?;
+                    Ok(server)
+                });
+            // The handshake blocks this loop. Process waiting cancellations
+            // before dispatch or failure. Preserve ordering at a control request.
+            for command in cmd_rx.try_iter() {
+                match command {
+                    CodexCommand::RunTurn { .. } => queue.push_back(command),
+                    CodexCommand::CancelTurn { agent_id } => {
+                        cancel_queued_turns(&mut queue, &event_tx, Some(&agent_id));
+                    }
+                    CodexCommand::CancelAll => {
+                        cancel_queued_turns(&mut queue, &event_tx, None);
+                    }
+                    control => {
+                        deferred_control = Some(control);
+                        break;
+                    }
+                }
+            }
+
+            if shutdown.load(Ordering::Relaxed)
+                || matches!(
+                    deferred_control,
+                    Some(CodexCommand::McpStop | CodexCommand::Shutdown)
+                )
+            {
+                continue;
+            }
+            match connection {
                 Ok(s) => {
                     let endpoint = s.endpoint.clone();
                     let latency_ms = connect_started_at
@@ -1061,16 +1141,20 @@ fn runner_loop_mcp(
                     });
                 }
                 Err(err) => {
+                    fail_queued_mcp_turns(&mut queue, &event_tx, err, true);
                     let _ = event_tx.send(AgentBusEvent::McpStatus {
                         status: McpStatus {
                             state: McpConnectionState::Error,
                             endpoint: "codex mcp-server".into(),
                             latency_ms: None,
-                            last_error: Some(err),
+                            last_error: Some(err.into()),
                         },
                     });
                     next_connect_attempt_at = Instant::now() + Duration::from_secs(2);
                 }
+            }
+            if deferred_control.is_some() {
+                continue;
             }
         }
 
@@ -1974,7 +2058,7 @@ fn run_turn(
         read_only,
         &config,
     );
-    let cmd = prepare_codex_command(cwd.as_path(), args);
+    let cmd = prepare_codex_command(&config, cwd.as_path(), args);
     run_exec_command(
         cmd,
         event_tx,
