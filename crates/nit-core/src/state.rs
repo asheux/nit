@@ -272,6 +272,14 @@ impl WorkspaceAccess {
     }
 }
 
+/// Short-lived feedback for the chat composer. This never grants access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoNotice {
+    Enabled,
+    Disabled,
+    DisabledDuringTurn,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AppState {
     /// Active center tab when using the station layout.
@@ -280,6 +288,8 @@ pub struct AppState {
     pub workspace_root: PathBuf,
     #[serde(skip)]
     pub workspace_access: WorkspaceAccess,
+    #[serde(skip)]
+    pub auto_notice: Option<(Instant, AutoNotice)>,
     /// `true` when nit was launched with a file path (`nit foo.rs`), `false`
     /// when launched with a directory or no argument (`nit`, `nit src/`).
     /// Controls `:wq` semantics: file-launch → quit the app on save, dir-launch
@@ -729,6 +739,7 @@ impl AppState {
             gitignored_dirs: Vec::new(),
             workspace_root,
             workspace_access: WorkspaceAccess::default(),
+            auto_notice: None,
             buffers: vec![editor, notes],
             active_editor_buffer_id: 0,
             notes_buffer_id: 1,

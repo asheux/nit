@@ -3,11 +3,71 @@ use super::{
     Modifier, Paragraph, Rect, Span, Style, Theme,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use nit_core::state::WorkspaceAccess;
+use nit_core::state::{AutoNotice, WorkspaceAccess};
+use ratatui::layout::Alignment;
 use ratatui::widgets::Clear;
+use std::time::Duration;
 
 const SWITCH: u16 = 11; // " Auto " + " OFF " or " ON  "
 const HINT: u16 = 7; // " /auto "
+
+/// Reuse the one-line hint above the composer. No prompt, queue or conversation
+/// rows move when the notice appears or expires.
+pub(super) fn render_notice(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> bool {
+    let Some((since, notice)) = state.auto_notice else {
+        return false;
+    };
+    if since.elapsed() >= Duration::from_secs(4) || pending(state) {
+        return false;
+    }
+    let (title, detail, short) = match notice {
+        AutoNotice::Enabled => (
+            " Auto on ",
+            "Claude and Codex · This session only",
+            "Claude and Codex",
+        ),
+        AutoNotice::Disabled => (
+            " Auto off ",
+            "New turns use default permissions",
+            "Default permissions",
+        ),
+        AutoNotice::DisabledDuringTurn => (
+            " Auto off ",
+            "Running turns keep their access",
+            "Active turns unchanged",
+        ),
+    };
+    let width = usize::from(area.width);
+    if title.len() > width {
+        return false;
+    }
+    let mut spans = vec![Span::styled(
+        title,
+        Style::default()
+            .fg(theme.accent)
+            .bg(theme.selection_bg)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if let Some(text) = [detail, short]
+        .into_iter()
+        .find(|text| title.len() + unicode_width::UnicodeWidthStr::width(*text) + 2 <= width)
+    {
+        spans.push(Span::styled(
+            format!(" {text} "),
+            Style::default().fg(theme.foreground),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).alignment(Alignment::Right),
+        area,
+    );
+    true
+}
 
 pub(super) fn switch_rect(composer: Rect, state: &AppState) -> Option<Rect> {
     if composer.width < SWITCH + 2
