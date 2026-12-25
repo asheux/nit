@@ -39,9 +39,23 @@ nit verify --model order.nit-model.json --observations observed.json --json
 
 The second check should exit 1. The model is safe and the observation diverges after `pay → ship → ship`. Inspect `model_verdict`, `observations_verdict`, `mismatch` and `witness` separately. A complete implementation table that agrees with the model only shows agreement on the supplied transitions. A single observation per input cannot establish determinism.
 
-A version 1 model is a JSON object with integer `version` equal to 1, lists of distinct string labels `states`, `events` and `forbidden`, one `initial` state and a `transitions` array. Every pair of state and event needs exactly one object with `from`, `event`, `to`, even unreachable states. Use self-loops to express ignored events. Initial, forbidden and transition references must be declared. Observation files contain only `version` and `transitions`. Empty sets, missing rows, duplicate keys, unknown fields and unsupported versions are inconclusive. Each label is at most 128 UTF-8 bytes. The standalone checker accepts at most 16,384 states, 1,024 events, 131,072 transitions and 8 MiB per file. File names ending in `.nit-model.json` opt into discovery for saved-source scans. Observation tables are compared explicitly, never silently reused.
+A version 1 model is a JSON object with integer `version` equal to 1, lists of distinct string labels `states`, `events` and `forbidden`, one `initial` state and a `transitions` array. Every pair of state and event needs exactly one object with `from`, `event`, `to`, even unreachable states. Use self-loops to express ignored events. Initial, forbidden and transition references must be declared. Version 1 observation files contain only `version` and `transitions`. Version 2 also requires `initial`. Empty sets, missing rows, duplicate keys, unknown fields and unsupported versions are inconclusive. Each label is at most 128 UTF-8 bytes. The standalone checker accepts at most 16,384 states, 1,024 events, 131,072 transitions and 8 MiB per file. File names ending in `.nit-model.json` opt into discovery for saved-source scans. Observation tables are compared explicitly, never silently reused.
 
 Breadth-first search starts at the initial state and visits each reachable state once. If a forbidden state is reachable, the first visit has a shortest event sequence. If the queue empties without a violation, the visited set contains the initial state, is closed under every event, and excludes the forbidden states. Induction on sequence length gives safety for this model. This says nothing about eventual progress, fairness, real time or hidden state. The traversal uses a dense transition table and predecessor links. Its work after indexing is linear in states plus transitions.
+
+### Check the actual starting state
+
+Two implementations can have identical transition tables and start in different states. Emit **version 2 observations** whenever the implementation exposes its starting state. Keep the model at version 1. For example, this is the complete observation document for a one-state, one-event system.
+
+```json
+{"version":2,"initial":"idle","transitions":[{"from":"idle","event":"wait","to":"idle"}]}
+```
+
+Read the start from a fresh implementation instance. Copying the expected state from the model would hide an initialization defect. A known but different start is a counterexample before the first event, including when every supplied row agrees. The JSON report keeps the model's `initial`, the actual `observed_initial` and any row mismatch separate. A mismatch prefix still describes a path from the **model** start. Missing, null, duplicate or unknown starts in version 2 make the observation check inconclusive. Nit validates the entire table before comparing either the start or the rows.
+
+Version 1 observations retain their row-only meaning. Consumers requiring startup evidence should require `observations_verdict == "verified"` and a string `observed_initial` equal to `initial`. Check the overall verdict as well. A previous snapshot pin also detects removal of startup information.
+
+A row mismatch shows a shortest prefix **from the model start** to the source of that row. If the observed start differs, the implementation may never reach that source. Diagnose the initial state first. An adapter should reject conflicting outcomes for the same state and event before deduplicating rows. Nit cannot detect an outcome that the adapter silently discarded.
 
 ### Detect stale observations on replay
 
