@@ -251,12 +251,13 @@ fn build_vitals_spans(
     } else {
         "idle".to_string()
     };
-    let ag_text = if vitals.agent_enabled && vitals.agent_connected {
+    let has_activity = vitals.agent_enabled && (vitals.agent_connected || vitals.job_running);
+    let ag_text = if has_activity {
         format_duration(vitals.ag_age)
     } else {
         "--".to_string()
     };
-    let level = vitals.criticality.label().to_string();
+    let level = vitals.criticality.label();
     let level_style = criticality_style(vitals.criticality, theme);
     let ecg_style = match vitals.criticality {
         LabCriticality::Crit => Style::default()
@@ -273,13 +274,19 @@ fn build_vitals_spans(
     } else {
         theme.status_idle_style()
     };
-    let ag_style = if vitals.agent_enabled && vitals.agent_connected {
+    let ag_style = if has_activity {
         number_style
     } else {
         theme.status_idle_style()
     };
 
-    let prefix_width = "LAB ".width() + level.width() + "  ECG ".width();
+    let reason = vitals.reason;
+    let reason_width = if reason.is_empty() {
+        0
+    } else {
+        2 + reason.width()
+    };
+    let prefix_width = "LAB ".width() + level.width() + reason_width + "  ECG ".width();
     let max_ecg_width = 28usize;
     let details = [
         VitalsDetails::Full,
@@ -306,23 +313,24 @@ fn build_vitals_spans(
             .saturating_sub(prefix_width + suffix_width)
             .min(max_ecg_width)
             .max(min_ecg);
-        let ecg = vitals.severity_scaled_waveform(ecg_width);
-        let mut spans = vec![
-            Span::styled("LAB ", label_style),
-            Span::styled(level.clone(), level_style),
-            Span::styled("  ECG ", label_style),
-            Span::styled(ecg, ecg_style),
-        ];
+        let mut spans = Vec::with_capacity(9);
+        spans.push(Span::styled("LAB ", label_style));
+        spans.push(Span::styled(level, level_style));
+        if !reason.is_empty() {
+            spans.push(Span::styled(format!("  {reason}"), label_style));
+        }
+        spans.push(Span::styled("  ECG ", label_style));
+        spans.push(Span::styled(vitals.waveform(ecg_width), ecg_style));
         match details {
             VitalsDetails::Full => {
                 spans.push(Span::styled("  HB ", label_style));
-                spans.push(Span::styled(hb_text.clone(), hb_style));
+                spans.push(Span::styled(hb_text, hb_style));
                 spans.push(Span::styled("  AG ", label_style));
-                spans.push(Span::styled(ag_text.clone(), ag_style));
+                spans.push(Span::styled(ag_text, ag_style));
             }
             VitalsDetails::HeartbeatOnly => {
                 spans.push(Span::styled("  HB ", label_style));
-                spans.push(Span::styled(hb_text.clone(), hb_style));
+                spans.push(Span::styled(hb_text, hb_style));
             }
             VitalsDetails::Compact => {}
         }
@@ -330,6 +338,16 @@ fn build_vitals_spans(
         return (spans, width);
     }
 
+    if !reason.is_empty() && 4 + level.width() + reason_width <= max_width {
+        return (
+            vec![
+                Span::styled("LAB ", label_style),
+                Span::styled(level, level_style),
+                Span::styled(format!("  {reason}"), label_style),
+            ],
+            4 + level.width() + reason_width,
+        );
+    }
     let fallback = truncate_start(&format!("LAB {level}"), max_width);
     let width = fallback.width();
     (vec![Span::styled(fallback, level_style)], width)

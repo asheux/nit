@@ -2081,3 +2081,56 @@ fn review_jump_keys_follow_the_same_commit_across_files_and_hunks() {
         assert!(state.ui_selection.is_none());
     }
 }
+
+#[test]
+fn vitals_only_latch_panic_hook_errors_and_ignore_soft_cancels() {
+    use crate::vitals::LabCriticality;
+    let state = state_for_test();
+    let mut vitals = VitalsState::default();
+    let now = Instant::now();
+    let dt = Duration::from_millis(250);
+    for line in [
+        "INFO nit: opened panic.rs",
+        "INFO nit: ERROR source: BACKTRACE: 42",
+        "WARN nit: RUST_BACKTRACE=1",
+    ] {
+        record_log_line_vitals(&mut vitals, now, line);
+    }
+    for message in [
+        nit_core::OPERATOR_CANCEL_TURN_MESSAGE,
+        "Cancelled (MCP stop)",
+        "Cancelled (MCP reconnect)",
+    ] {
+        record_agent_bus_vitals(
+            &mut vitals,
+            &AgentBusEvent::TurnFailed {
+                agent_id: "agent".into(),
+                mission_id: None,
+                thread_id: None,
+                token_count: None,
+                message: message.into(),
+            },
+        );
+    }
+    assert_eq!(
+        sample_agent_vitals(&state, &mut vitals, now, dt).criticality,
+        LabCriticality::Idle
+    );
+    record_log_line_vitals(&mut vitals, now, "ERROR nit: failed to open panic.rs");
+    assert_eq!(
+        sample_agent_vitals(&state, &mut vitals, now, dt).criticality,
+        LabCriticality::Warn
+    );
+    record_log_line_vitals(
+        &mut vitals,
+        now,
+        "2026-12-25T12:00:00Z ERROR nit::logging: PANIC: thread panicked",
+    );
+    let snap = sample_agent_vitals(&state, &mut vitals, now, dt);
+    assert_eq!(snap.criticality, LabCriticality::Crit);
+    assert_eq!(snap.reason, "Panic");
+    assert_eq!(
+        sample_agent_vitals(&state, &mut vitals, now + Duration::from_secs(61), dt).criticality,
+        LabCriticality::Idle
+    );
+}

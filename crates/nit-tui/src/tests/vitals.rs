@@ -148,3 +148,34 @@ fn heartbeat_tracker_throttles_to_avoid_zero_age_lock() {
         "throttled heartbeat should not refresh too quickly"
     );
 }
+
+#[test]
+fn idle_redraws_do_not_generate_activity_or_keep_a_spike_alive() {
+    let mut vitals = VitalsState::default();
+    let mut now = Instant::now();
+    let dt = Duration::from_millis(250);
+    let idle = AgentVitalsState::disabled();
+    assert_eq!(last_ecg_sample(&vitals.tick(now, dt, false, idle)), 0);
+    vitals.record_agent_events(now, u64::MAX);
+    assert!(last_ecg_sample(&vitals.tick(now, dt, false, idle)) > 0);
+    for _ in 0..64 {
+        now += dt;
+        vitals.tick(now, dt, false, idle);
+    }
+    let snap = vitals.tick(now, dt, false, idle);
+    assert_eq!(snap.waveform(28), "▁".repeat(28));
+    assert_eq!(snap.criticality, LabCriticality::Idle);
+}
+
+#[test]
+fn error_bursts_keep_only_the_timestamps_needed_for_severity() {
+    let mut errors = SlidingWindowCounter::new(ERROR_WINDOW);
+    let now = Instant::now();
+    for i in 0..10_000 {
+        errors.add(now + Duration::from_millis(i));
+    }
+    assert_eq!(errors.timestamps.len(), 3);
+    let last = now + Duration::from_millis(9999) + ERROR_WINDOW;
+    assert_eq!(errors.count(last), 1);
+    assert_eq!(errors.count(last + Duration::from_millis(1)), 0);
+}

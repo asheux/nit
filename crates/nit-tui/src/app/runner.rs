@@ -1083,7 +1083,7 @@ pub(super) fn run_loop(
         let now = Instant::now();
         if state.status != last_status_text {
             if let Some(status) = state.status.as_deref() {
-                record_log_line_vitals(&mut vitals, now, status);
+                // Banners can repeat a typed failure and contain arbitrary paths.
                 if status_looks_busy(status) {
                     vitals.record_job_event(now);
                 }
@@ -1107,15 +1107,11 @@ pub(super) fn run_loop(
             needs_redraw = true;
         }
         if state.agents.event_epoch != last_agent_event_epoch {
-            let now = Instant::now();
             let pulses = state
                 .agents
                 .event_epoch
-                .wrapping_sub(last_agent_event_epoch)
-                .min(8);
-            for _ in 0..pulses {
-                vitals.record_agent_event(now);
-            }
+                .wrapping_sub(last_agent_event_epoch);
+            vitals.record_agent_events(now, pulses);
             last_agent_event_epoch = state.agents.event_epoch;
         }
         // Drain file watcher notifications — reload any open buffers
@@ -1209,7 +1205,7 @@ pub(super) fn run_loop(
             let now = Instant::now();
             let dt = now.saturating_duration_since(last_vitals_sample);
             last_vitals_sample = now;
-            let vitals_snapshot = vitals.tick(now, dt, false, current_agent_state(state));
+            let vitals_snapshot = sample_agent_vitals(state, &mut vitals, now, dt);
             // Update file watcher when the active editor file changes.
             let current_path = state.editor_buffer().path().cloned();
             if current_path != last_watched_path {

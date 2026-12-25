@@ -5,7 +5,6 @@ use super::{
     build_status_label, build_vitals_spans, criticality_style, format_path_label,
     minify_status_text, status_style,
 };
-use crate::vitals::severity_scaled_samples;
 use crate::vitals::{LabCriticality, LabVitalsSnapshot};
 use crate::Theme;
 
@@ -113,18 +112,6 @@ fn file_error_preserves_the_reason_in_the_station_header() {
 }
 
 #[test]
-fn severity_scaling_increases_warn_hot_crit_bar_size() {
-    let base = vec![10, 20, 30, 40, 50];
-    let warn = severity_scaled_samples(&base, LabCriticality::Warn);
-    let hot = severity_scaled_samples(&base, LabCriticality::Hot);
-    let crit = severity_scaled_samples(&base, LabCriticality::Crit);
-
-    assert!(warn.iter().zip(base.iter()).all(|(w, b)| *w >= *b));
-    assert!(hot.iter().zip(warn.iter()).all(|(h, w)| *h >= *w));
-    assert!(crit.iter().zip(hot.iter()).all(|(c, h)| *c >= *h));
-}
-
-#[test]
 fn status_style_busy_avoids_warning_and_accent_yellow() {
     let theme = Theme::default();
     let style = status_style("STATUS: BUSY", &theme);
@@ -157,6 +144,7 @@ fn crit_ecg_waveform_avoids_reverse_background_style() {
     let theme = Theme::default();
     let vitals = LabVitalsSnapshot {
         criticality: LabCriticality::Crit,
+        reason: "No heartbeat",
         hb_age: Some(Duration::from_secs(12)),
         ag_age: Some(Duration::from_secs(2)),
         job_running: true,
@@ -166,14 +154,18 @@ fn crit_ecg_waveform_avoids_reverse_background_style() {
     };
     let (spans, _) = build_vitals_spans(&vitals, &theme, 80);
 
-    // spans = ["LAB ", level, "  ECG ", waveform, ...]
-    assert!(
-        spans.len() >= 4,
-        "expected ECG waveform span to be present, got {spans:?}"
-    );
-    assert_eq!(
-        spans[3].style.bg, None,
-        "ECG waveform should not be reverse-filled"
-    );
-    assert_eq!(spans[3].style.fg, Some(theme.error));
+    assert_eq!(spans[2].content, "  No heartbeat");
+    let ecg = &spans[4];
+    assert_eq!(ecg.style.bg, None);
+    assert_eq!(ecg.style.fg, Some(theme.error));
+    assert_eq!(ecg.content, vitals.waveform(28));
+    assert!(ecg.content.starts_with('▁'), "quiet samples stay quiet");
+    for width in 0..=90 {
+        let (spans, used) = build_vitals_spans(&vitals, &theme, width);
+        assert!(used <= width);
+        assert_eq!(used, spans.iter().map(|s| s.width()).sum::<usize>());
+        if width >= 22 {
+            assert!(spans.iter().any(|s| s.content.contains("No heartbeat")));
+        }
+    }
 }

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 const DEFAULT_ECG_CAPACITY: usize = 32;
 const ERROR_WINDOW: Duration = Duration::from_secs(60);
 const FATAL_LATCH: Duration = Duration::from_secs(60);
-const JITTER_THRESHOLD: Duration = Duration::from_millis(140);
+const HOT_ERROR_COUNT: u32 = 3;
 const TARGET_RATE_HZ: f64 = 12.0;
 const BASE_MAX: f64 = 0.18;
 const RATE_EVENT_CAP: u32 = 4;
@@ -36,42 +36,57 @@ impl LabCriticality {
     }
 
     pub fn classify(input: CriticalityInput) -> Self {
-        let hb_age = input.hb_age.unwrap_or(Duration::MAX);
-        let ag_age = input.ag_age.unwrap_or(Duration::MAX);
+        Self::assess(input).0
+    }
 
+    fn assess(input: CriticalityInput) -> (Self, &'static str) {
         if input.fatal_error {
-            return LabCriticality::Crit;
+            return (Self::Crit, "Panic");
         }
-        if input.agent_enabled && input.agent_active_tasks && !input.agent_connected {
-            return LabCriticality::Crit;
-        }
-        if input.job_running && hb_age >= Duration::from_secs(10) {
-            return LabCriticality::Crit;
-        }
-        if input.job_running && hb_age >= Duration::from_secs(5) {
-            return LabCriticality::Hot;
-        }
-        if input.recent_errors >= 3 {
-            return LabCriticality::Hot;
-        }
-        if (input.job_running && hb_age >= Duration::from_secs(2))
-            || input.recent_errors > 0
-            || (input.agent_enabled && input.agent_connection_error)
+        // A shared transport can be reconnecting for a different agent.
+        // Running turns have their own liveness signal.
+        if input.agent_enabled
+            && input.agent_active_tasks
+            && !input.agent_connected
+            && input.hb_age.is_none()
         {
-            return LabCriticality::Warn;
+            return (Self::Crit, "Offline");
         }
-        if (input.job_running && hb_age < Duration::from_secs(2) && input.recent_errors == 0)
-            || (!input.job_running
-                && input.agent_connected
-                && ag_age < Duration::from_secs(5)
-                && input.recent_errors == 0)
+        if input.job_running {
+            let age = input.hb_age.unwrap_or(Duration::MAX);
+            if age >= Duration::from_secs(10) {
+                return (Self::Crit, "No heartbeat");
+            }
+            if age >= Duration::from_secs(5) {
+                return (Self::Hot, "Late heartbeat");
+            }
+        }
+        if input.recent_errors >= HOT_ERROR_COUNT {
+            return (Self::Hot, "Recent errors");
+        }
+        // Agents send every two seconds. Allow a missed interval before
+        // warning so normal scheduling and redraw delays don't flash WARN.
+        let warn_secs = if input.agent_active_tasks { 4 } else { 2 };
+        if input.job_running
+            && input
+                .hb_age
+                .is_some_and(|age| age >= Duration::from_secs(warn_secs))
         {
-            return LabCriticality::Ok;
+            return (Self::Warn, "Late heartbeat");
         }
-        if !input.job_running && (!input.agent_enabled || !input.agent_active_tasks) {
-            return LabCriticality::Idle;
+        if input.agent_enabled && input.agent_connection_error {
+            return (Self::Warn, "Link error");
         }
-        LabCriticality::Warn
+        if input.recent_errors > 0 {
+            return (Self::Warn, "Recent error");
+        }
+        if input.job_running
+            || (input.agent_connected
+                && input.ag_age.is_some_and(|age| age < Duration::from_secs(5)))
+        {
+            return (Self::Ok, "");
+        }
+        (Self::Idle, "")
     }
 }
 
@@ -156,8 +171,11 @@ impl SlidingWindowCounter {
     }
 
     fn add(&mut self, now: Instant) {
+        // Only the newest three timestamps affect any classification.
+        if self.timestamps.len() == HOT_ERROR_COUNT as usize {
+            self.timestamps.pop_front();
+        }
         self.timestamps.push_back(now);
-        self.prune(now);
     }
 
     fn count(&mut self, now: Instant) -> u32 {
@@ -179,6 +197,7 @@ impl SlidingWindowCounter {
 #[derive(Clone, Debug)]
 pub struct LabVitalsSnapshot {
     pub criticality: LabCriticality,
+    pub reason: &'static str,
     pub hb_age: Option<Duration>,
     pub ag_age: Option<Duration>,
     pub job_running: bool,
@@ -192,9 +211,9 @@ impl LabVitalsSnapshot {
         sparkline_from_samples(&self.ecg_samples, width)
     }
 
+    #[deprecated(note = "Use waveform to display measured activity at every severity")]
     pub fn severity_scaled_waveform(&self, width: usize) -> String {
-        let scaled = severity_scaled_samples(&self.ecg_samples, self.criticality);
-        sparkline_from_samples(&scaled, width)
+        self.waveform(width)
     }
 }
 
@@ -208,7 +227,6 @@ pub struct VitalsState {
     counters: VitalsCounters,
     recent_error_window: SlidingWindowCounter,
     last_job_running: bool,
-    last_agent_state: AgentVitalsState,
     last_tick_had_events: bool,
     sustained_event_ticks: u32,
     fatal_until: Option<Instant>,
@@ -236,7 +254,6 @@ impl VitalsState {
             counters: VitalsCounters::default(),
             recent_error_window: SlidingWindowCounter::new(ERROR_WINDOW),
             last_job_running: false,
-            last_agent_state: AgentVitalsState::disabled(),
             last_tick_had_events: false,
             sustained_event_ticks: 0,
             fatal_until: None,
@@ -249,7 +266,14 @@ impl VitalsState {
     }
 
     pub fn record_agent_event(&mut self, now: Instant) {
-        self.counters.agent_events = self.counters.agent_events.saturating_add(1);
+        self.record_agent_events(now, 1);
+    }
+
+    pub(crate) fn record_agent_events(&mut self, now: Instant, count: u64) {
+        self.counters.agent_events = self
+            .counters
+            .agent_events
+            .saturating_add(count.min(u64::from(RATE_EVENT_CAP)) as u32);
         self.agent_hb.record(now);
     }
 
@@ -275,19 +299,27 @@ impl VitalsState {
             self.record_job_event(now);
             self.last_job_running = job_running;
         }
-        if self.last_agent_state != agent {
-            self.record_agent_event(now);
-            self.last_agent_state = agent;
-        }
-        if dt >= JITTER_THRESHOLD {
-            self.counters.diag_events = self.counters.diag_events.saturating_add(1);
-        }
+        self.sample(now, dt, job_running, self.job_hb.age(now), agent)
+    }
+
+    pub(crate) fn sample(
+        &mut self,
+        now: Instant,
+        dt: Duration,
+        job_running: bool,
+        hb_age: Option<Duration>,
+        agent: AgentVitalsState,
+    ) -> LabVitalsSnapshot {
+        // A slow or intentionally idle redraw isn't an activity event.
         if self.fatal_until.is_some_and(|deadline| now >= deadline) {
             self.fatal_until = None;
         }
 
-        let events_this_tick =
-            self.counters.job_events + self.counters.agent_events + self.counters.diag_events;
+        let events_this_tick = self
+            .counters
+            .job_events
+            .saturating_add(self.counters.agent_events)
+            .saturating_add(self.counters.diag_events);
         let dt_secs = dt.as_secs_f64().max(0.001);
         let rate_events = events_this_tick.min(RATE_EVENT_CAP);
         let inst_rate_hz = rate_events as f64 / dt_secs;
@@ -316,10 +348,9 @@ impl VitalsState {
         let sample = (amplitude * 100.0).round() as u64;
         self.push_sample(sample);
 
-        let hb_age = self.job_hb.age(now);
         let ag_age = self.agent_hb.age(now);
         let recent_errors = self.recent_error_window.count(now);
-        let criticality = LabCriticality::classify(CriticalityInput {
+        let (criticality, reason) = LabCriticality::assess(CriticalityInput {
             job_running,
             hb_age,
             agent_enabled: agent.enabled,
@@ -335,6 +366,7 @@ impl VitalsState {
 
         LabVitalsSnapshot {
             criticality,
+            reason,
             hb_age,
             ag_age,
             job_running,
@@ -350,19 +382,6 @@ impl VitalsState {
         }
         self.ecg_samples.push_back(sample.min(100));
     }
-}
-
-pub(crate) fn severity_scaled_samples(samples: &[u64], level: LabCriticality) -> Vec<u64> {
-    let (floor, gain) = match level {
-        LabCriticality::Idle | LabCriticality::Ok => (0_u64, 1.0_f64),
-        LabCriticality::Warn => (16, 1.15),
-        LabCriticality::Hot => (30, 1.35),
-        LabCriticality::Crit => (45, 1.60),
-    };
-    samples
-        .iter()
-        .map(|raw| (((*raw as f64) * gain).round() as u64).clamp(floor, 100))
-        .collect()
 }
 
 const SPARKLINE_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
