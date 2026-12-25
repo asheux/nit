@@ -76,7 +76,22 @@ fn long_model_diagnostics_keep_all_findings_and_row_counts_in_view() {
     assert!(summary.contains("--json"), "{summary}");
     let front: String = summary.chars().take(512).collect();
     assert!(front.contains("Rows differ 1/10"), "{summary}");
-    for property in ["safety", "recovery", "progress", "recurrence", "visibility"] {
-        assert!(front.contains(property), "missing {property} in {front}");
+    let findings = front
+        .lines()
+        .find_map(|line| line.strip_prefix("Findings · "))
+        .expect("missing findings");
+    for property in [
+        "safety",
+        "recovery",
+        "progress",
+        "recurrence",
+        "visibility",
+        "initial state",
+        "observed outputs",
+    ] {
+        assert!(
+            findings.split(" · ").any(|item| item == property),
+            "missing {property} in {front}"
+        );
     }
 }
