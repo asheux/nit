@@ -34,6 +34,10 @@ fn snapshot(
         let mut full = root.to_owned();
         let mut parts = Vec::new();
         for part in path.components() {
+            // components() already drops interior dots but preserves a leading one.
+            if part == Component::CurDir {
+                continue;
+            }
             let Component::Normal(part) = part else {
                 anyhow::bail!("expected a workspace-relative observation input");
             };

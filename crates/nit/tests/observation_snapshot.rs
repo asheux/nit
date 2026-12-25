@@ -64,6 +64,8 @@ fn replay_requires_exact_model_rows_names_and_source_bytes() {
     let fresh = run(root, &["export", "src/app.py"], Some(pin), 0);
     assert_eq!(fresh["compared_rows"], 8);
     assert_eq!(fresh["snapshot"]["pin_checked"], true);
+    let dotted = run(root, &["././src/./app.py", "./export"], Some(pin), 0);
+    assert_eq!(dotted, fresh);
     for file in ["src/app.py", "export", "m", "r"] {
         let path = root.join(file);
         let mut bytes = fs::read(&path).unwrap();
@@ -101,8 +103,12 @@ fn refuse_ambiguous_missing_oversized_or_indirect_inputs() {
     for files in [
         &["export", "export"][..],
         &["src/app.py", "src/./app.py"],
+        &["."],
+        &["././"],
         &["src"],
+        &["./src"],
         &["missing"],
+        &["./src/../export"],
         &["../export"],
         &["large", "export"],
         &[root.join("export").to_str().unwrap()],
@@ -114,8 +120,50 @@ fn refuse_ambiguous_missing_oversized_or_indirect_inputs() {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(root.join("src"), root.join("indirect")).unwrap();
-        assert_eq!(run(root, &["indirect/app.py"], None, 2)["compared_rows"], 0);
+        std::os::unix::fs::symlink("export", root.join("link")).unwrap();
+        for path in ["indirect/app.py", "./indirect/app.py", "./link"] {
+            let report = run(root, &[path], None, 2);
+            assert_eq!(report["compared_rows"], 0);
+            assert!(report["error"].as_str().unwrap().contains("symlink"));
+        }
     }
+}
+
+#[test]
+fn dotted_aliases_are_duplicates() {
+    let tmp = fixture();
+    let paths = ["./src/app.py", "src/./app.py"];
+    let report = run(tmp.path(), &paths, None, 2);
+    assert_eq!(report["compared_rows"], 0);
+    assert!(report["error"]
+        .as_str()
+        .unwrap()
+        .contains("duplicate observation input src/app.py"));
+}
+
+#[test]
+fn aggregate_limits_include_all_dotted_inputs() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let files: Vec<_> = (0..129).map(|i| format!("./file{i}")).collect();
+    for file in &files {
+        fs::write(root.join(file), []).unwrap();
+    }
+    let paths: Vec<_> = files.iter().map(String::as_str).collect();
+    let large = fs::File::create(root.join("file0")).unwrap();
+    large.set_len(8 * 1024 * 1024).unwrap();
+    let exact = run(root, &paths[..128], None, 0);
+    assert_eq!(exact["compared_rows"], 8);
+    assert_eq!(
+        exact["snapshot"]["inputs_blake3"]
+            .as_object()
+            .unwrap()
+            .len(),
+        128
+    );
+    assert_eq!(run(root, &paths, None, 2)["compared_rows"], 0);
+    fs::write(root.join("file127"), b"x").unwrap();
+    assert_eq!(run(root, &paths[..128], None, 2)["compared_rows"], 0);
 }
 
 #[test]
@@ -166,7 +214,8 @@ fn never_ignore_snapshot_flags_outside_comparison_mode() {
         }
     }
     for flags in [
-        &["--expect-snapshot-blake3", valid.as_str()][..],
+        &["--observation-input", ""][..],
+        &["--expect-snapshot-blake3", valid.as_str()],
         &[
             "--observation-input",
             "export",
