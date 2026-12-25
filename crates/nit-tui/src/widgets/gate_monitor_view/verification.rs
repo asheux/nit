@@ -453,15 +453,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
         // otherwise turn e.g. a witness of size=999 into size=99.
         if max_scroll > 0 && pad > 0 {
             let track = Rect::new(area.right() - 1, body.y, 1, body.height);
-            let thumb = scroll * track.height.saturating_sub(1) as usize / max_scroll;
-            for y in 0..track.height {
-                draw_line(
-                    frame,
-                    row(track, y),
-                    if y as usize == thumb { "█" } else { "│" },
-                    muted,
-                );
-            }
+            crate::widgets::scroll_indicator::draw(frame, track, scroll, max_scroll, theme);
         }
     } else {
         let short_proof =

@@ -313,6 +313,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         theme,
     );
     let first = first_row(review, r.commits.height);
+    let commits = scrollable_area(frame, r.commits, review.commits.len(), first, theme);
     for (i, commit) in review
         .commits
         .iter()
@@ -327,10 +328,12 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
             Style::default()
         };
         let hash: String = commit.id.chars().take(7).collect();
-        let subject_width = r
-            .commits
-            .width
-            .saturating_sub(if show_date { 22 } else { 10 });
+        // Date rows already leave a trailing cell aligned with the heading.
+        let subject_width = if show_date {
+            r.commits.width.saturating_sub(22)
+        } else {
+            commits.width.saturating_sub(10)
+        };
         let subject = clipped(&commit.subject, subject_width);
         let mut spans = vec![
             Span::styled(
@@ -366,12 +369,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         let line = Line::from(spans);
         frame.render_widget(
             Paragraph::new(line).style(style),
-            Rect::new(
-                r.commits.x,
-                r.commits.y + (i - first) as u16,
-                r.commits.width,
-                1,
-            ),
+            Rect::new(commits.x, commits.y + (i - first) as u16, commits.width, 1),
         );
     }
     if let Some(commit) = review.commits.get(review.selected) {

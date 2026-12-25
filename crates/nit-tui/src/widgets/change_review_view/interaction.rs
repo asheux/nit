@@ -14,11 +14,12 @@ pub(crate) fn ready(review: &ChangeReview) -> bool {
 }
 
 pub(crate) fn patch_area(review: &ChangeReview, area: Rect) -> Rect {
-    let mut patch = if review.files.is_empty() {
+    let patch = if review.files.is_empty() {
         history::layout(area, review).patch
     } else {
         regions(area, review.files.len()).patch
     };
+    let mut patch = content_area(patch, review.preview.len(), first_patch_row(review));
     let gutter = gutter_width(review, patch.width);
     patch.x += gutter;
     patch.width -= gutter;
