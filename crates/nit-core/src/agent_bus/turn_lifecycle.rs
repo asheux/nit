@@ -16,6 +16,7 @@ pub(super) fn handle_turn_started(
     state.agents.active_turns.insert(
         agent_id.to_string(),
         AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,
@@ -82,6 +83,39 @@ pub(super) fn handle_turn_stage(
     }
     if let Some(agent) = state.agents.agents_get_mut(agent_id) {
         agent.current_mission = mission_id.clone();
+    }
+}
+
+pub(super) fn handle_progress(
+    state: &mut AppState,
+    id: &str,
+    mission: Option<&str>,
+    message: &str,
+) {
+    let Some(agent) = state.agents.agents_get(id) else {
+        return;
+    };
+    if agent.current_mission.as_deref() != mission {
+        return;
+    }
+    let Some(turn) = state.agents.active_turns.get_mut(id) else {
+        return;
+    };
+    // One line of plain text. Keep direction overrides and terminal controls
+    // out of the display, and bound work even for a very large provider item.
+    let clean: String = message
+        .chars()
+        .take(512)
+        .map(|c| match c {
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let text = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !text.is_empty() && turn.progress.as_deref() != Some(&text) {
+        turn.progress = Some(text);
+        turn.last_output_at = Instant::now();
     }
 }
 

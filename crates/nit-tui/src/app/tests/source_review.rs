@@ -3,6 +3,41 @@
 use super::*;
 
 #[test]
+fn observed_source_change_never_attributes_edits_or_advances_turn_metrics() {
+    let mut state = state_for_test();
+    state.workspace_root = "work".into();
+    state.gitignored_dirs.push("private".into());
+    let source = Path::new("work/src/game.c");
+    note_source_activity(&mut state, source);
+    assert!(state.last_source_change_seen.is_none());
+    AgentBusEvent::TurnStarted {
+        agent_id: "writer".into(),
+        mission_id: None,
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
+    let turn = &state.agents.active_turns["writer"];
+    let times = (turn.last_output_at, turn.last_heartbeat_at);
+    for path in [
+        "other/game.c",
+        "work/../game.c",
+        "work/.nit/game.c",
+        "work/target/game.c",
+        "work/private/game.c",
+        "work/cover.png",
+    ] {
+        note_source_activity(&mut state, Path::new(path));
+        assert!(state.last_source_change_seen.is_none(), "{path}");
+    }
+    note_source_activity(&mut state, source);
+    let turn = &state.agents.active_turns["writer"];
+    assert!(state.last_source_change_seen.unwrap() >= turn.started_at);
+    assert_eq!(times, (turn.last_output_at, turn.last_heartbeat_at));
+    assert!(state.genome_turn_modified["writer"].is_empty());
+    assert!(state.genome_mission_modified.is_empty());
+}
+
+#[test]
 fn all_worker_paths_produce_only_source_reviews() {
     let state = state_for_test_in_workspace("source-review");
     let path = state.workspace_root.join("source.rs");

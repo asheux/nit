@@ -194,6 +194,18 @@ impl Followup {
                 && message.prompt_msg_idx == Some(self.prompt)
             {
                 message.text = format!("{detail} · {}", self.note.agent_id);
+                // Preserve the provider's dispatch index for subsequent steering and
+                // delivery. Only an explicit same-turn acknowledgment joins prompts.
+                if status == Status::Accepted {
+                    if let Some(prompt) = state.agents.messages.get_mut(self.prompt) {
+                        if prompt.agent_id.is_none()
+                            && prompt.mission_id == self.mission()
+                            && prompt.text == self.note.text
+                        {
+                            prompt.prompt_msg_idx = self.parent;
+                        }
+                    }
+                }
                 state.agents.console_rows_cache.key = None;
                 self.mark_provenance_dirty(state);
             }

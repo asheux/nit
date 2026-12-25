@@ -367,8 +367,8 @@ pub struct AgentMessage {
     pub agent_id: Option<String>,
     pub mission_id: Option<String>,
     pub text: String,
-    /// Index of the user prompt this reply is responding to. `None` for
-    /// user prompts themselves and for replies where the prompt is unknown.
+    /// Index of the original prompt for a reply or an acknowledged same-turn
+    /// instruction. New prompts and unconfirmed follow-ups have no parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_msg_idx: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -412,6 +412,7 @@ pub enum ReplyTone {
     Plain,
     Strong,
     InlineCode,
+    Link,
     Heading,
     Code,
     Accent,
@@ -465,8 +466,9 @@ pub struct AgentConsoleRowsCache {
     pub key: Option<AgentConsoleRowsCacheKey>,
     pub rows: Vec<AgentConsoleRow>,
     pub last_message_was_user: bool,
-    /// Positions `(row_index, prompt_msg_idx)` where a breather row should
-    /// be inserted before render.
+    /// Original prompt → lane → latest visible same-turn acknowledgment.
+    pub steer_anchors: std::collections::HashMap<usize, std::collections::HashMap<String, usize>>,
+    /// Positions `(row_index, message_index)` after prompts and follow-up receipts.
     pub breather_slots: Vec<(usize, usize)>,
     pub expanded_updates: Option<usize>,
     /// Only changing disclosure should hold the reader in place on reflow.
@@ -538,6 +540,8 @@ pub struct AgentTurnState {
     pub last_heartbeat_at: Instant,
     pub last_output_at: Instant,
     pub stage: Option<String>,
+    /// Latest public update, dropped with the turn. Never a transcript entry.
+    pub progress: Option<String>,
 }
 
 /// Per-agent worker counts and attribution for completed turns.

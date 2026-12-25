@@ -292,6 +292,7 @@ fn breather_rows_show_clone_source_model_name() {
     state.agents.active_turns.insert(
         clone_id.into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,
@@ -783,6 +784,7 @@ fn breather_row_renders_below_user_prompt_when_agent_running() {
     state.agents.active_turns.insert(
         "planner".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,
@@ -890,6 +892,7 @@ fn breather_rows_include_multiple_running_agents() {
     state.agents.active_turns.insert(
         "planner".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,
@@ -899,6 +902,7 @@ fn breather_rows_include_multiple_running_agents() {
     state.agents.active_turns.insert(
         "coder".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,
@@ -950,6 +954,7 @@ fn breather_rows_hide_stage_column_and_show_stage_subrow() {
     state.agents.active_turns.insert(
         "planner".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,
@@ -1047,6 +1052,7 @@ fn breather_rows_suppress_turn_metrics_when_queued_in_wide_layout() {
     state.agents.active_turns.insert(
         "planner".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,
@@ -1088,6 +1094,7 @@ fn breather_rows_suppress_turn_metrics_when_queued_in_narrow_layout() {
     state.agents.active_turns.insert(
         "a".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,
@@ -1112,6 +1119,133 @@ fn breather_rows_suppress_turn_metrics_when_queued_in_narrow_layout() {
         .find(|line| line.trim_end().starts_with("a "))
         .expect("missing queued roster row");
     assert_eq!(roster_line.trim_end(), "a -- -- --");
+}
+
+#[test]
+fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
+    let mut state = test_state();
+    state.agents.agents = vec![make_lane(
+        "a",
+        "",
+        "A",
+        AgentLaneKind::Codex,
+        AgentStatus::Idle,
+    )];
+    let start = AgentBusEvent::TurnStarted {
+        agent_id: "a".into(),
+        mission_id: None,
+        resume_thread_id: None,
+    };
+    let progress = |mission_id, message: &str| AgentBusEvent::TurnProgress {
+        agent_id: "a".into(),
+        mission_id,
+        message: message.into(),
+    };
+    let updates = |state: &AppState, width| {
+        super::breather::inline_breather_rows(state, &["a".into()], false, width, None)
+            .into_iter()
+            .filter(|r| matches!(r.kind, ThreadRowKind::Reply { .. }))
+            .map(|r| r.text)
+            .collect::<Vec<_>>()
+    };
+    start.apply(&mut state);
+    let messages = state.agents.messages.len();
+    progress(Some("other".into()), "other task").apply(&mut state);
+    assert!(updates(&state, 80).is_empty());
+    progress(None, "Checking\ncarriers\u{202e} now.").apply(&mut state);
+    assert_eq!(updates(&state, 80), ["  │ Checking carriers now."]);
+    progress(None, &"風 ".repeat(700)).apply(&mut state);
+    assert!(
+        state.agents.active_turns["a"]
+            .progress
+            .as_deref()
+            .unwrap()
+            .chars()
+            .count()
+            <= 512
+    );
+    for width in 15..95 {
+        let lines = updates(&state, width);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with('…'));
+        assert!(lines.iter().all(|line| line.width() <= width));
+    }
+    assert_eq!(messages, state.agents.messages.len());
+    state.agents.agents[0].current_mission = Some("mp-pane-01-chat".into());
+    progress(Some("mp-pane-01-chat".into()), "Checking this pane.").apply(&mut state);
+    assert!(updates(&state, 80).is_empty());
+    let scoped = super::breather::inline_breather_rows(
+        &state,
+        &["a".into()],
+        false,
+        80,
+        Some("mp-pane-01-chat"),
+    );
+    assert!(scoped
+        .iter()
+        .any(|r| r.text.contains("Checking this pane.")));
+    start.apply(&mut state);
+    assert!(updates(&state, 80).is_empty());
+}
+
+#[test]
+fn direct_activity_separates_watcher_and_turn_reports_without_moving_the_roster() {
+    let mut state = test_state();
+    state.agents.agents = vec![make_lane(
+        "a",
+        "",
+        "A",
+        AgentLaneKind::Codex,
+        AgentStatus::Idle,
+    )];
+    let render = |state: &AppState, width| {
+        super::breather::inline_breather_rows(state, &["a".into()], false, width, None)
+    };
+    let start = AgentBusEvent::TurnStarted {
+        agent_id: "a".into(),
+        mission_id: None,
+        resume_thread_id: None,
+    };
+    state.last_source_change_seen = Some(Instant::now() - std::time::Duration::from_secs(10));
+    assert!(!render(&state, 80)
+        .iter()
+        .any(|r| r.text.contains("reported")));
+    start.apply(&mut state);
+    let before = render(&state, 80);
+    assert!(before[1].text.contains("Watching workspace sources"));
+    assert!(before[1].text.contains("No edits reported"));
+
+    state.last_source_change_seen = Some(Instant::now());
+    let seen = render(&state, 80);
+    assert!(seen[1].text.contains("Workspace source change seen"));
+    assert!(seen[1].text.contains("Agent reported 0 files"));
+    let bottom = super::breather::breather_rows_for_user_prompt(&state, None, false, 80, false);
+    assert!(bottom[1].text.contains("Workspace source change seen"));
+    assert_eq!(seen.len(), before.len());
+    state
+        .genome_turn_modified
+        .get_mut("a")
+        .unwrap()
+        .insert("foo.rs".into());
+    let updated = render(&state, 80);
+    assert!(updated[1].text.contains("Agent edits reported in 1 file"));
+    assert_eq!(updated.len(), before.len());
+    assert_eq!(render(&state, 25)[1].text, "Disk change · 1 reported");
+    for width in 15..80 {
+        let rows = render(&state, width);
+        assert!(rows[1].text.width() <= width);
+        assert_eq!(rows.len(), before.len());
+    }
+    state.agents.agents[0].current_mission = Some("elsewhere".into());
+    state
+        .agents
+        .followup_workspaces
+        .insert("elsewhere".into(), "other".into());
+    assert!(!render(&state, 80)[1].text.contains("Workspace"));
+    state.agents.active_turns.clear();
+    assert!(!render(&state, 80)
+        .iter()
+        .any(|r| r.text.contains("reported")));
 }
 
 #[test]
@@ -1196,6 +1330,12 @@ fn writer_activity_counts_only_this_missions_reported_edits() {
     );
     assert_eq!(initial.lines().count(), updated.lines().count());
     assert!(render(&state, &swarm, 25).contains("Edit reports · 1 file"));
+    state.last_source_change_seen = Some(Instant::now());
+    let observed = render(&state, &swarm, 80);
+    assert!(observed.contains("Workspace source change seen"));
+    assert!(observed.contains("Mission edits reported in 1 file"));
+    assert_eq!(observed.lines().count(), initial.lines().count());
+    assert!(render(&state, &swarm, 25).contains("Disk change · 1 reported"));
 }
 
 #[test]
@@ -1247,6 +1387,7 @@ fn breather_rows_include_swarm_assigned_agents_even_when_idle() {
     state.agents.active_turns.insert(
         "planner".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,
@@ -1496,6 +1637,7 @@ fn pane_breather_does_not_leak_active_turn_from_other_pane() {
     state.agents.active_turns.insert(
         pane_a.into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,
@@ -1676,6 +1818,7 @@ fn state_with_active_clones_inner(clone_ids: &[&str], stage: Option<String>) -> 
         state.agents.active_turns.insert(
             (*id).into(),
             nit_core::state::AgentTurnState {
+                progress: None,
                 started_at: now,
                 last_heartbeat_at: now,
                 last_output_at: now,
@@ -2236,6 +2379,166 @@ fn chat_reply(text: &str) -> AgentMessage {
         }),
         kind: None,
     }
+}
+
+fn followup_thread(agent: &str) -> AppState {
+    let mut state = test_state();
+    state.agents.selected_agent = Some(agent.into());
+    state.agents.agents = vec![make_lane(
+        agent,
+        "",
+        "A",
+        AgentLaneKind::Codex,
+        AgentStatus::Idle,
+    )];
+    let user = |text, parent| AgentMessage {
+        agent_id: None,
+        turn: None,
+        prompt_msg_idx: parent,
+        ..chat_reply(text)
+    };
+    let notice = |text, prompt| AgentMessage {
+        agent_id: Some(agent.into()),
+        kind: Some("followup-history".into()),
+        turn: None,
+        prompt_msg_idx: Some(prompt),
+        ..chat_reply(text)
+    };
+    state.agents.messages = vec![
+        user("Original question", None),
+        user("First instruction", Some(0)),
+        notice("First accepted", 1),
+        user("Second instruction", Some(0)),
+        notice("Second accepted", 3),
+        user("Unconfirmed instruction", None),
+        notice("Sending to the active turn", 5),
+        user("Queued for later", None),
+    ];
+    state
+}
+
+fn start_followup_turn(state: &mut AppState, agent: &str) {
+    state.agents.codex_turn_prompt_idx.insert(agent.into(), 0);
+    AgentBusEvent::TurnStarted {
+        agent_id: agent.into(),
+        mission_id: None,
+        resume_thread_id: None,
+    }
+    .apply(state);
+    AgentBusEvent::TurnProgress {
+        agent_id: agent.into(),
+        mission_id: None,
+        message: "Checking the schedule".into(),
+    }
+    .apply(state);
+}
+
+#[test]
+fn live_panel_follows_each_acknowledged_instruction_in_cached_chat() {
+    let mut state = followup_thread("codex");
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    start_followup_turn(&mut state, "codex");
+    state.agents.queued_codex_turns.push_back(QueuedCodexTurn {
+        session: Default::default(),
+        operator_workspace: None,
+        agent_id: "codex".into(),
+        mission_id: None,
+        prompt: "Queued for later".into(),
+        prompt_msg_idx: Some(7),
+    });
+    let check = |state: &mut AppState, receipt, next| {
+        super::refresh_thread_rows_cache(state, None, 80);
+        let rows = thread_rows(state, None, 80, false);
+        let pos = |text: &str| rows.iter().position(|r| r.text.contains(text)).unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| matches!(r.kind, ThreadRowKind::Breather))
+                .count(),
+            1
+        );
+        assert_eq!(pos("Working ..."), pos(receipt) + 1);
+        assert!(pos("Working ...") < pos("Checking the schedule"));
+        assert!(pos("Checking the schedule") < pos(next));
+        assert!(pos(next) < pos("Queued for later"));
+        assert_eq!(state.agents.codex_turn_prompt_idx["codex"], 0);
+    };
+    state.agents.messages[3].prompt_msg_idx = None;
+    state.agents.messages[4].text = "Sending second instruction".into();
+    check(&mut state, "First accepted", "Second instruction");
+
+    // Acknowledgment changes the same history in place.
+    state.agents.messages[3].prompt_msg_idx = Some(0);
+    state.agents.messages[4].text = "Second accepted".into();
+    state.agents.console_rows_cache.key = None;
+    check(&mut state, "Second accepted", "Unconfirmed instruction");
+}
+
+#[test]
+fn final_answer_stays_with_last_accepted_instruction_and_keeps_artifact_identity() {
+    let mut state = followup_thread("codex");
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    let answer = state.agents.messages.len();
+    state.agents.messages.push(AgentMessage {
+        prompt_msg_idx: Some(0),
+        ..chat_reply("Schedule confirmed")
+    });
+    let rows = thread_rows(&state, None, 80, false);
+    let pos = |text: &str| rows.iter().position(|r| r.text.contains(text)).unwrap();
+    let header = pos("[Artifacts]");
+    assert!(pos("Second accepted") < header);
+    assert!(
+        matches!(rows[header].kind, ThreadRowKind::FinishedBand { artifact: Some(idx), .. } if idx == answer)
+    );
+    assert!(header < pos("Schedule confirmed"));
+    assert!(pos("Schedule confirmed") < pos("Unconfirmed instruction"));
+    assert_eq!(state.agents.messages[answer].prompt_msg_idx, Some(0));
+}
+
+#[test]
+fn pane_artifact_hits_straddle_the_moved_followup_panel() {
+    let agent = "codex#mp-pane-01";
+    let mut state = followup_thread(agent);
+    start_followup_turn(&mut state, agent);
+    // A peer's reply to the original prompt stays above the panel. A
+    // sibling pane's broadcast must contribute neither a link nor a row.
+    for (author, prompt) in [
+        ("peer#mp-pane-01", Some(0)),
+        ("peer#mp-pane-02", Some(0)),
+        ("peer#mp-pane-01", None),
+    ] {
+        state.agents.messages.push(AgentMessage {
+            agent_id: Some(author.into()),
+            channel: AgentChannel::Broadcast,
+            prompt_msg_idx: prompt,
+            ..chat_reply("Peer reply")
+        });
+    }
+    let rows = super::build_pane_thread_rows_with_breathers_for_pane(
+        &state,
+        None,
+        Some(1),
+        Some(agent),
+        None,
+        80,
+        false,
+    );
+    let panel = rows
+        .iter()
+        .position(|r| matches!(r.kind, ThreadRowKind::Breather))
+        .unwrap();
+    assert_eq!(rows[panel - 1].text, "Second accepted");
+    let mut hits = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let hit = super::artifact_message_index_for_line_with_pane(&state, None, Some(1), 80, i);
+        assert_eq!(
+            hit.is_some(),
+            matches!(row.kind, ThreadRowKind::ArtifactLink)
+        );
+        if let Some(idx) = hit {
+            hits.push((i < panel, idx));
+        }
+    }
+    assert_eq!(hits, [(true, 8), (false, 10)]);
 }
 
 #[test]

@@ -81,6 +81,13 @@ pub enum AgentBusEvent {
         mission_id: Option<String>,
         stage: String,
     },
+    /// Only explicit public updates. Never raw protocol items or private reasoning.
+    #[serde(skip)]
+    TurnProgress {
+        agent_id: String,
+        mission_id: Option<String>,
+        message: String,
+    },
     /// Free-form log line emitted during a turn (routed to diagnostics).
     TurnLog {
         agent_id: String,
@@ -261,6 +268,13 @@ impl AgentBusEvent {
                 mission_id,
             } => {
                 turn_lifecycle::handle_turn_heartbeat(state, agent_id, mission_id);
+            }
+            AgentBusEvent::TurnProgress {
+                agent_id,
+                mission_id,
+                message,
+            } => {
+                turn_lifecycle::handle_progress(state, agent_id, mission_id.as_deref(), message);
             }
             AgentBusEvent::TurnStage {
                 agent_id,

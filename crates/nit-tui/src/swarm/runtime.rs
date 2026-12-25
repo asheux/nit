@@ -568,6 +568,18 @@ impl SwarmRuntime {
             .is_some_and(|run| matches!(run.launch, SwarmLaunch::Inferred(_)))
     }
 
+    /// The active assignment, never the next task queued on the same lane.
+    pub(crate) fn running_task_title(&self, mid: &str, agent: &str) -> Option<&str> {
+        let task = self
+            .runs
+            .get(mid)?
+            .tasks
+            .iter()
+            .find(|task| task.agent_id == agent && task.state == SwarmTaskState::Running)?;
+        let title = task.title.trim();
+        Some(if title.is_empty() { &task.id } else { title })
+    }
+
     pub(crate) fn has_running_writer(&self, mid: &str) -> bool {
         self.runs.get(mid).is_some_and(|run| {
             run.tasks

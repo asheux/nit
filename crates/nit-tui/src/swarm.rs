@@ -17,6 +17,7 @@ mod dashboard;
 mod delivery;
 mod fallback;
 mod finished_followup;
+mod followup_route;
 mod gate_retry;
 mod graph_exec;
 pub mod intent;

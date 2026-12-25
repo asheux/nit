@@ -219,9 +219,10 @@ pub(super) fn body_line(text: &str, spans: &[(usize, ReplyTone)], theme: &Theme)
     let spans = spans.iter().map(|&(end, tone)| {
         let style = match tone {
             ReplyTone::Plain => normal,
-            ReplyTone::Strong => normal.add_modifier(Modifier::BOLD),
+            ReplyTone::Strong => normal.fg(theme.hl.heading).add_modifier(Modifier::BOLD),
             ReplyTone::Heading => accent.add_modifier(Modifier::BOLD),
-            ReplyTone::Code => normal.bg(user_prompt_bg(theme)),
+            ReplyTone::Code => normal.fg(theme.hl.string).bg(user_prompt_bg(theme)),
+            ReplyTone::Link => normal.fg(theme.hl.link).add_modifier(Modifier::UNDERLINED),
             ReplyTone::InlineCode => accent.bg(user_prompt_bg(theme)),
             ReplyTone::Accent => accent,
             ReplyTone::Muted => theme.status_idle_style(),

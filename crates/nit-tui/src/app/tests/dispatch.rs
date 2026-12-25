@@ -309,6 +309,7 @@ fn vitals_follow_the_oldest_running_turn_and_ignore_waiting_agents() {
     state.agents.active_turns.insert(
         "queued".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,

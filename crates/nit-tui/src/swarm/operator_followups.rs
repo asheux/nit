@@ -4,15 +4,16 @@ use super::{
     graph_exec::{
         build_task_prompt, collect_dependency_payload, collect_integrate_scope, collect_shard_files,
     },
-    push_system_message_to_mission, SwarmDispatch, SwarmRuntime, SwarmStage, SwarmTaskState,
+    push_system_alert_to_mission, timestamp_label, SwarmDispatch, SwarmRuntime, SwarmStage,
+    SwarmTaskState,
 };
 use nit_core::{
     followups::{Receipt, Source, Status},
     substrate::{ClaimKind, ClaimTarget},
-    AppState,
+    AgentChannel, AgentMessage, AppState,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -36,9 +37,47 @@ pub(super) struct Inbox {
     id: String,
     pub(super) root: PathBuf,
     pub(super) entries: Vec<Receipt>,
+    pub(super) notices: HashMap<String, Notice>,
     confirmed_input: BTreeSet<String>,
     pub(super) deferred_writers: Vec<String>,
     pub(super) read_only_followups: BTreeSet<String>,
+}
+
+// Indices belong to this live transcript only. The on-disk receipt keeps
+// the complete history and survives the mission and any chat reset.
+pub(super) struct Notice {
+    prompt: usize,
+    message: usize,
+    reason: Option<String>,
+}
+
+pub(super) fn notice_text(receipt: &Receipt, reason: Option<&str>) -> String {
+    let action = match receipt.status {
+        Status::Pending => "Queued for",
+        Status::Steering => "Steering",
+        Status::Submitted => "Submitted to",
+        Status::Accepted => "Accepted by",
+        Status::Received => "Received by",
+        Status::Delivered => "Delivered to",
+        Status::Failed => "Failed on",
+        Status::Unknown => "Unconfirmed on",
+    };
+    let mut text = format!("{action} {}", receipt.task_id);
+    if matches!(receipt.status, Status::Failed | Status::Unknown) {
+        text.push_str(" · /followups");
+    } else if let Some(why) = reason {
+        text.push_str(" · ");
+        text.push_str(why);
+    }
+    text
+}
+
+fn prompt_matches(state: &AppState, receipt: &Receipt, idx: usize) -> bool {
+    state.agents.messages.get(idx).is_some_and(|prompt| {
+        prompt.agent_id.is_none()
+            && prompt.mission_id.as_deref() == Some(&receipt.mission_id)
+            && prompt.text == receipt.text
+    })
 }
 
 pub(super) fn save(root: &Path, receipt: &Receipt) -> io::Result<()> {
@@ -53,6 +92,7 @@ pub(super) fn save(root: &Path, receipt: &Receipt) -> io::Result<()> {
 
 pub(super) fn transition(
     dir: &Path,
+    notices: &HashMap<String, Notice>,
     receipt: &mut Receipt,
     status: Status,
     detail: &str,
@@ -63,9 +103,27 @@ pub(super) fn transition(
         Some(previous) => format!("{previous}. {detail}"),
         None => detail.into(),
     });
-    if let Err(error) = save(dir, receipt) {
-        push_system_message_to_mission(state, &receipt.mission_id, format!(
-            "Follow-up {}: {detail}. Could not update disk receipt: {error}. Check the turn before resending.", receipt.id));
+    let error = save(dir, receipt).err();
+    let link = notices.get(&receipt.id);
+    let mut text = notice_text(receipt, link.and_then(|n| n.reason.as_deref()));
+    if let Some(error) = &error {
+        text.push_str(&format!(" · Receipt not saved ({})", error.kind()));
+    }
+    if let Some(link) = link.filter(|n| prompt_matches(state, receipt, n.prompt)) {
+        if let Some(message) = state.agents.messages.get_mut(link.message).filter(|m| {
+            m.kind.as_deref() == Some("followup-history")
+                && m.agent_id.as_deref() == Some("swarm")
+                && m.mission_id.as_deref() == Some(&receipt.mission_id)
+                && m.prompt_msg_idx == Some(link.prompt)
+        }) {
+            message.text = text;
+            state.agents.console_rows_cache.key = None;
+            crate::app::mark_mission_provenance_dirty(state, &receipt.mission_id);
+            return;
+        }
+    }
+    if error.is_some() || matches!(status, Status::Failed | Status::Unknown) {
+        push_system_alert_to_mission(state, &receipt.mission_id, text);
     }
 }
 
@@ -231,6 +289,46 @@ impl SwarmRuntime {
         }
     }
 
+    /// Called synchronously after the operator prompt is added to chat.
+    pub(crate) fn link_followup_notice(
+        &mut self,
+        state: &mut AppState,
+        mid: &str,
+        prompt: usize,
+        reason: Option<&str>,
+    ) {
+        let Some(inbox) = self.followups.get_mut(mid) else {
+            return;
+        };
+        let Some(receipt) = inbox.entries.last() else {
+            return;
+        };
+        if inbox.notices.contains_key(&receipt.id) || !prompt_matches(state, receipt, prompt) {
+            return;
+        }
+        let reason = reason.map(str::trim).filter(|s| !s.is_empty());
+        let message = state.agents.messages.len();
+        state.agents.messages.push(AgentMessage {
+            at: timestamp_label(state),
+            channel: AgentChannel::Agent,
+            agent_id: Some("swarm".into()),
+            mission_id: Some(mid.into()),
+            text: notice_text(receipt, reason),
+            prompt_msg_idx: Some(prompt),
+            turn: None,
+            kind: Some("followup-history".into()),
+        });
+        inbox.notices.insert(
+            receipt.id.clone(),
+            Notice {
+                prompt,
+                message,
+                reason: reason.map(str::to_owned),
+            },
+        );
+        crate::app::mark_mission_provenance_dirty(state, mid);
+    }
+
     pub(crate) fn queue_operator_followup(
         &mut self,
         state: &AppState,
@@ -286,6 +384,7 @@ impl SwarmRuntime {
             id: unique_id(),
             root: run.spawn_cwd.clone(),
             entries: vec![],
+            notices: HashMap::new(),
             confirmed_input: BTreeSet::new(),
             deferred_writers: Vec::new(),
             read_only_followups: BTreeSet::new(),
@@ -307,16 +406,13 @@ impl SwarmRuntime {
             }),
         };
         save(&inbox.root, &receipt).map_err(|e| format!("Could not save follow-up: {e}"))?;
-        let confirmation = match &successor {
-            Some([writer, review]) => format!(
-                "Queued {} for {} after existing work · {} reviews · {mid} · receipt {}",
-                writer.id, writer.agent_id, review.agent_id, receipt.id
-            ),
-            None => format!(
-                "Queued for {} ({}) · {mid} · receipt {}",
-                task.id, task.agent_id, receipt.id
-            ),
-        };
+        let mut confirmation = notice_text(&receipt, None);
+        if let Some([_, review]) = &successor {
+            confirmation.push_str(&format!(
+                " · {} reviews",
+                super::compact_agent_display_id(&review.agent_id)
+            ));
+        }
         inbox.entries.push(receipt);
         if let Some(tasks) = successor {
             inbox.deferred_writers.push(tasks[0].id.clone());
@@ -386,6 +482,7 @@ impl SwarmRuntime {
             }
             transition(
                 &inbox.root,
+                &inbox.notices,
                 receipt,
                 Status::Submitted,
                 "Included in the outbound task turn; awaiting provider completion",
@@ -451,6 +548,7 @@ impl SwarmRuntime {
                 if success {
                     transition(
                         &inbox.root,
+                        &inbox.notices,
                         r,
                         Status::Delivered,
                         "Provider completed the turn containing this follow-up",
@@ -459,6 +557,7 @@ impl SwarmRuntime {
                 } else {
                     transition(
                         &inbox.root,
+                        &inbox.notices,
                         r,
                         Status::Failed,
                         "Provider turn failed; inspect the run before resending",
@@ -532,14 +631,13 @@ impl SwarmRuntime {
                 } else {
                     Status::Failed
                 };
-                transition(&inbox.root,r,status,"Target task ended before delivery was confirmed; recover the receipt to resend",state);
-                push_system_message_to_mission(
+                transition(
+                    &inbox.root,
+                    &inbox.notices,
+                    r,
+                    status,
+                    "Target task ended before delivery was confirmed; recover the receipt to resend",
                     state,
-                    mid,
-                    format!(
-                        "Follow-up {} to {} was not confirmed. See /followups.",
-                        r.id, r.task_id
-                    ),
                 );
             }
         }

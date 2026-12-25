@@ -393,6 +393,29 @@ pub(super) fn dispatch_turn_genome_evals(
     }
 }
 
+// Open editor buffers may be outside the workspace or in excluded directories.
+// Keep this observation separate from FileWrite, claims and verification.
+pub(super) fn note_source_activity(state: &mut AppState, path: &Path) {
+    if state.agents.active_turns.is_empty() {
+        return;
+    }
+    let Ok(relative) = path.strip_prefix(&state.workspace_root) else {
+        return;
+    };
+    if crate::file_watcher::is_trackable_source(relative)
+        && relative.parent().is_some_and(|parent| {
+            parent.iter().all(|part| {
+                !crate::file_watcher::is_excluded_directory(
+                    &part.to_string_lossy(),
+                    &state.gitignored_dirs,
+                )
+            })
+        })
+    {
+        state.last_source_change_seen = Some(Instant::now());
+    }
+}
+
 /// Drain file-watcher events: reload buffers whose files changed on disk
 /// and feed every change into the workspace-scan runtime for genome cache
 /// invalidation. The scan driver handles scope checks (workspace root,
@@ -405,6 +428,7 @@ pub(super) fn drain_file_watcher(
     mut source_watch: Option<&mut super::startup_source::SourceWatch>,
 ) {
     while let Ok(changed_path) = watcher.events.try_recv() {
+        note_source_activity(state, &changed_path);
         if let Some(watch) = source_watch.as_deref_mut() {
             watch.changed(state, &changed_path);
         }

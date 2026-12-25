@@ -2037,6 +2037,9 @@ fn elapsed_ms(started_at: Instant) -> u64 {
 }
 
 struct TurnStream {
+    // Claude can emit text and the next tool in separate assistant records.
+    // Only surface that text once we know it preceded a tool.
+    before_tool: Option<String>,
     host: Option<approvals::Host>,
     protocol_failed: bool,
     result_seen: bool,
@@ -2051,6 +2054,7 @@ struct TurnStream {
 impl TurnStream {
     fn new() -> Self {
         Self {
+            before_tool: None,
             host: None,
             protocol_failed: false,
             result_seen: false,
@@ -2116,7 +2120,9 @@ impl TurnStream {
         }
 
         let kind = value.get("type").and_then(|v| v.as_str());
-        if let Some(kind) = kind {
+        if let Some(kind) =
+            kind.filter(|_| value["isReplay"] != true && value["parent_tool_use_id"].is_null())
+        {
             emit_stage_event_if_changed(
                 kind,
                 &value,
@@ -2161,6 +2167,28 @@ impl TurnStream {
         let Some(blocks) = value["message"]["content"].as_array() else {
             return;
         };
+        if kind == Some("assistant") && value["parent_tool_use_id"].is_null() {
+            for block in blocks {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        self.before_tool = block["text"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.chars().take(512).collect());
+                    }
+                    Some("tool_use") => {
+                        if let Some(message) = self.before_tool.take() {
+                            let _ = event_tx.send(AgentBusEvent::TurnProgress {
+                                agent_id: model.into(),
+                                mission_id: mission_id.clone(),
+                                message,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         for block in blocks {
             match (kind, block["type"].as_str()) {
                 (Some("assistant"), Some("tool_use")) => {
@@ -2245,42 +2273,38 @@ fn emit_stage_event_if_changed(
     });
 }
 
+// Provider metadata (including custom tool names) is not a display label.
 fn derive_stage_label(kind: &str, value: &serde_json::Value) -> String {
-    match kind {
-        "assistant" => {
-            let subtype = value
-                .get("subtype")
-                .and_then(|v| v.as_str())
-                .unwrap_or("text");
-            format!("assistant({subtype})")
+    let tool = match kind {
+        "assistant" => value["message"]["content"].as_array().and_then(|blocks| {
+            blocks
+                .iter()
+                .rev()
+                .find(|block| block["type"] == "tool_use")
+        }),
+        "content_block_start" if value["content_block"]["type"] == "tool_use" => {
+            Some(&value["content_block"])
         }
-        "content_block_start" => {
-            let block_type = value
-                .get("content_block")
-                .and_then(|b| b.get("type"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            match block_type {
-                "tool_use" => {
-                    let name = value
-                        .get("content_block")
-                        .and_then(|b| b.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tool");
-                    format!("tool_use({name})")
-                }
-                _ => format!("content({block_type})"),
-            }
+        "tool_use" => Some(value),
+        _ => None,
+    };
+    if let Some(tool) = tool {
+        return match tool["name"].as_str().or_else(|| tool["tool"].as_str()) {
+            Some("Read") => "Reading a file",
+            Some("Grep" | "Glob") => "Searching files",
+            Some("Edit" | "MultiEdit" | "Write" | "NotebookEdit") => "Editing a file",
+            Some("Bash") => "Running a command",
+            _ => "Using a tool",
         }
-        "tool_use" | "tool_result" => {
-            let tool_name = value
-                .get("tool")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            format!("{kind}({tool_name})")
-        }
-        other => other.to_string(),
+        .into();
     }
+    match kind {
+        "system" => "Starting",
+        "error" => "Error",
+        "result" => "Finishing",
+        _ => "Working",
+    }
+    .into()
 }
 
 #[cfg(test)]

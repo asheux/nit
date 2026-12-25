@@ -58,6 +58,7 @@ fn completed_event(agent_id: &str, message: &str) -> AgentBusEvent {
 fn active_turn_state() -> AgentTurnState {
     let now = Instant::now();
     AgentTurnState {
+        progress: None,
         started_at: now,
         last_heartbeat_at: now,
         last_output_at: now,

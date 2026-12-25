@@ -784,6 +784,13 @@ fn exec_publishes_before_exit_and_reaps_without_a_second_terminal_event() {
             r#"
 cat >/dev/null
 echo '{"type":"thread.started","thread_id":"session"}'
+echo '{"type":"item.started","item":{"id":"a","type":"command_execution","command":"private"}}'
+echo '{"type":"item.started","item":{"id":"b","type":"mcp_tool_call","tool":"private"}}'
+echo '{"type":"item.completed","item":{"id":"b","type":"mcp_tool_call","result":"private"}}'
+echo '{"type":"item.completed","item":{"id":"a","type":"command_execution","status":"failed"}}'
+echo '{"type":"item.delta","item":{"type":"agent_message","phase":"commentary","text":"partial"}}'
+echo '{"type":"item.completed","item":{"type":"reasoning","text":"private"}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Checking tests."}}'
 echo '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"code.rs","kind":"add"}]}}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"Provider answer"}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":3}}'
@@ -810,11 +817,14 @@ exit "$1"
             )
         });
         let mut hints = Vec::new();
+        let mut updates = Vec::new();
         loop {
             match rx
                 .recv_timeout(Duration::from_secs(3))
                 .expect("provider reply must be available before exit gate opens")
             {
+                AgentBusEvent::TurnStage { stage, .. } => updates.push(stage),
+                AgentBusEvent::TurnProgress { message, .. } => updates.push(message),
                 AgentBusEvent::VerificationHints { turn } => hints.extend(turn.paths),
                 AgentBusEvent::FileWrite { .. } => panic!("exec must not claim files"),
                 AgentBusEvent::TurnCompleted {
@@ -823,6 +833,16 @@ exit "$1"
                     token_count,
                     ..
                 } => {
+                    assert_eq!(
+                        updates,
+                        [
+                            "Running a command",
+                            "Using a tool",
+                            "Running a command",
+                            "Working",
+                            "Checking tests."
+                        ]
+                    );
                     assert_eq!(hints, [dir.canonicalize().unwrap().join("code.rs")]);
                     assert_eq!(message, "Provider answer");
                     assert_eq!(thread_id.as_deref(), Some("session"));
@@ -1441,4 +1461,57 @@ read -r next
             _ => {}
         }
     }
+}
+
+#[test]
+fn provider_progress_is_bounded_and_never_copies_tool_fields() {
+    let (tx, rx) = mpsc::channel();
+    for item in [
+        json!({"type":"agent_message","phase":"commentary","text":"   "}),
+        json!({"type":"agent_message","phase":null,"text":"unknown"}),
+        json!({"type":"agent_message","phase":"final_answer","text":"answer"}),
+        json!({"type":"reasoning","phase":"commentary","text":"private"}),
+        json!({"type":"mcp_tool_call","phase":"commentary","text":"private"}),
+        json!({"type":"agent_message","phase":"commentary","text":"é".repeat(600)}),
+    ] {
+        super::publish_commentary(&tx, "coder", None, &item, "agent_message");
+    }
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentBusEvent::TurnProgress { agent_id, mission_id: None, message }
+            if agent_id == "coder" && message == "é".repeat(512)
+    ));
+    assert!(rx.try_recv().is_err());
+    for (kind, stage) in [
+        ("fileChange", Some("Editing files")),
+        ("commandExecution", Some("Running a command")),
+        ("mcpToolCall", Some("Using a tool")),
+        ("reasoning", None),
+        ("private", None),
+    ] {
+        let item = json!({"type":kind,"tool":"private","command":"private","title":"private"});
+        assert_eq!(super::started_item_stage(&item), stage);
+    }
+}
+
+#[test]
+fn exec_tool_completions_do_not_clear_newer_work_or_update_a_closed_turn() {
+    let mut reply = super::jsonl::ExecReply::default();
+    let mut stages = super::ToolStages::default();
+    let mut displayed = Vec::new();
+    for value in [
+        json!({"type":"thread.started","thread_id":"expected"}),
+        json!({"type":"item.started","item":{"id":"a","type":"command_execution"}}),
+        json!({"type":"item.started","item":{"id":"b","type":"file_change"}}),
+        json!({"type":"item.completed","item":{"id":"a","type":"command_execution"}}),
+        json!({"type":"item.completed","item":{"id":"b","type":"file_change"}}),
+        json!({"type":"turn.failed"}),
+        json!({"type":"item.started","item":{"id":"late","type":"command_execution"}}),
+    ] {
+        assert!(reply.observe(&value, Some("expected")).is_none());
+        if let Some((kind, item)) = reply.live_item(&value) {
+            displayed.extend(stages.observe(kind, item));
+        }
+    }
+    assert_eq!(displayed, ["Running a command", "Editing files", "Working"]);
 }

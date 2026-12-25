@@ -158,9 +158,13 @@ pub(crate) fn cycle_followup_target(
     // An explicit picker choice takes precedence over an old typed address.
     let draft = &mut state.agents.chat_input;
     let mut words = draft.split_whitespace();
-    if matches!(words.next(), Some("@agent" | "@task")) {
+    let mut address = words.next();
+    if matches!(address, Some("@queue" | "@q")) {
+        address = words.next();
+    }
+    if let Some(command @ ("@agent" | "@task")) = address {
         if let Some(old) = words.next() {
-            let address_start = draft.find('@').expect("typed address");
+            let address_start = draft.find(command).expect("typed address");
             let old_start =
                 draft[address_start..].find(char::is_whitespace).unwrap() + address_start;
             let old_start =
@@ -270,7 +274,7 @@ pub(crate) fn submit_active_followup(
             }
         }
     }
-    let resolved_target = target.map(str::to_owned);
+    let mut resolved_target = target.map(str::to_owned);
     let source = pinned.as_ref().and_then(|p| p.source.as_ref());
     if target.is_none() {
         if let Some((source, expected)) =
@@ -289,6 +293,20 @@ pub(crate) fn submit_active_followup(
             }
         }
     }
+    let mut reason = None;
+    if resolved_target.is_none() && source.is_none() {
+        match swarm.infer_followup(state, &mission, body) {
+            Ok(Some((id, why))) => {
+                resolved_target = Some(id);
+                reason = Some(why);
+            }
+            Ok(None) => {}
+            Err(explanation) => {
+                reject_followup(state, swarm, &mission, explanation);
+                return Some(false);
+            }
+        }
+    }
     match swarm.submit_operator_followup(
         state,
         &mission,
@@ -301,6 +319,7 @@ pub(crate) fn submit_active_followup(
     ) {
         Ok(receipt) => {
             let at = timestamp_label(state);
+            let prompt_idx = state.agents.messages.len();
             state.agents.messages.push(AgentMessage {
                 at,
                 channel: nit_core::AgentChannel::Agent,
@@ -311,7 +330,7 @@ pub(crate) fn submit_active_followup(
                 kind: None,
                 prompt_msg_idx: None,
             });
-            push_system_alert_to_mission(state, &mission, receipt.clone());
+            swarm.link_followup_notice(state, &mission, prompt_idx, reason);
             let cleanup = pinned
                 .as_ref()
                 .and_then(|t| t.saved_draft.as_ref())

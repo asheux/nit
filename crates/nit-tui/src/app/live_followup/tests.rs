@@ -39,6 +39,7 @@ impl Desk {
         state.agents.active_turns.insert(
             "agent".into(),
             AgentTurnState {
+                progress: None,
                 started_at: now,
                 last_output_at: now,
                 last_heartbeat_at: now,

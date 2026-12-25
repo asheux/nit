@@ -2,7 +2,7 @@
 //! working directory, tool configuration and acknowledged provider turn ID.
 mod approvals;
 
-use super::{args, CodexRunnerConfig, ExecOutput, ExecStop};
+use super::{args, CodexRunnerConfig, ExecOutput, ExecStop, ToolStages};
 use crate::runner_output::workspace_change;
 use crate::steering::SteerOutcome;
 use nit_core::{AgentBusEvent, AgentTokenCount};
@@ -455,6 +455,7 @@ impl Pending {
         true
     }
 }
+
 struct Session<'a> {
     target: &'a CodexLiveTurn,
     events: &'a Sender<AgentBusEvent>,
@@ -511,6 +512,7 @@ impl Session<'_> {
     }
     fn drive(&mut self, rpc: &mut Rpc, config: &CodexRunnerConfig) -> Result<String, String> {
         let mut approvals = approvals::Approvals::new(self.target, config);
+        let mut stages = ToolStages::default();
         let mut pending = Pending::default();
         let mut sent = HashSet::new();
         let mut sequence = 10u64;
@@ -592,18 +594,27 @@ impl Session<'_> {
                 continue;
             }
             approvals.observe(rpc, &value)?;
-            match value["method"].as_str() {
-                Some("item/completed") => self.observe_item(&p["item"]),
-                Some("item/started") => {
-                    if let Some(stage) = p.pointer("/item/type").and_then(Value::as_str) {
-                        let _ = self.events.send(AgentBusEvent::TurnStage {
-                            agent_id: self.target.agent_id.clone(),
-                            mission_id: self.target.mission_id.clone(),
-                            stage: stage.into(),
-                        });
-                    }
+            let method = value["method"].as_str().unwrap_or_default();
+            if let Some(stage) = stages.observe(method, &p["item"]) {
+                let _ = self.events.send(AgentBusEvent::TurnStage {
+                    agent_id: self.target.agent_id.clone(),
+                    mission_id: self.target.mission_id.clone(),
+                    stage: stage.into(),
+                });
+            }
+            match method {
+                "item/completed" => {
+                    // turn/completed may replay this same item in its snapshot.
+                    super::publish_commentary(
+                        self.events,
+                        &self.target.agent_id,
+                        self.target.mission_id.as_deref(),
+                        &p["item"],
+                        "agentMessage",
+                    );
+                    self.observe_item(&p["item"]);
                 }
-                Some("thread/tokenUsage/updated") => {
+                "thread/tokenUsage/updated" => {
                     if let Some(usage) = p
                         .pointer("/tokenUsage/last/totalTokens")
                         .and_then(Value::as_u64)
@@ -625,7 +636,7 @@ impl Session<'_> {
                         self.tokens = Some(tokens);
                     }
                 }
-                Some("turn/completed") => {
+                "turn/completed" => {
                     let turn = &p["turn"];
                     if let Some(items) = turn["items"].as_array() {
                         for item in items {

@@ -683,6 +683,7 @@ fn turn_completed_stores_thread_id_for_codex() {
     state.agents.active_turns.insert(
         "gpt-test".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: Instant::now(),
             last_heartbeat_at: Instant::now(),
             last_output_at: Instant::now(),
@@ -728,6 +729,7 @@ fn turn_completed_stores_session_id_for_claude_via_apply_claude_event() {
     state.agents.active_turns.insert(
         "claude-opus".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: Instant::now(),
             last_heartbeat_at: Instant::now(),
             last_output_at: Instant::now(),
@@ -774,6 +776,7 @@ fn turn_completed_stores_mission_scoped_session_for_claude() {
     state.agents.active_turns.insert(
         "claude-opus".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: Instant::now(),
             last_heartbeat_at: Instant::now(),
             last_output_at: Instant::now(),

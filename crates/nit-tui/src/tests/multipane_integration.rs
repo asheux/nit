@@ -62,6 +62,7 @@ fn mission(id: &str, title: &str, agents: Vec<String>) -> MissionRecord {
 fn running_turn_state() -> AgentTurnState {
     let now = Instant::now();
     AgentTurnState {
+        progress: None,
         started_at: now,
         last_heartbeat_at: now,
         last_output_at: now,
@@ -72,6 +73,7 @@ fn running_turn_state() -> AgentTurnState {
 fn idle_turn_state() -> AgentTurnState {
     let now = Instant::now();
     AgentTurnState {
+        progress: None,
         started_at: now,
         last_heartbeat_at: now,
         last_output_at: now,
