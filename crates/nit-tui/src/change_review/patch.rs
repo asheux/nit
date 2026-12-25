@@ -108,12 +108,25 @@ pub(crate) fn prepare(review: &mut ChangeReview) {
     let rows = std::mem::take(&mut review.preview);
     let history = review.preview_commit.is_some();
     let both = rows.iter().any(|s| s == "Staged") && rows.iter().any(|s| s == "Unstaged");
+    let mut skipped_path = false;
     for block in rows.chunk_by(|_, row| !section(row)) {
         let mut numbers = None;
         let header_end = block
             .iter()
             .position(|r| r.starts_with("@@"))
             .unwrap_or(block.len());
+        // A literal Git pathspec can also select descendants when a file
+        // becomes a directory or vice versa. Check the real path before
+        // discarding headers or assigning a hunk to the selected file.
+        if !history && block[0].starts_with("diff --") {
+            if let Some(selected) = review.preview_path.as_deref() {
+                let path = filename(&block[..header_end]);
+                if path.as_deref().map(std::path::Path::new) != Some(selected) {
+                    skipped_path = true;
+                    continue;
+                }
+            }
+        }
         let mut known = !history;
         if history && block[0].starts_with("diff --") {
             let path = filename(&block[..header_end]).unwrap_or_default();
@@ -160,6 +173,17 @@ pub(crate) fn prepare(review: &mut ChangeReview) {
             review.preview.push(text);
             review.line_numbers.push(coords);
         }
+    }
+    if skipped_path
+        && review
+            .preview
+            .iter()
+            .all(|row| matches!(row.as_str(), "Staged" | "Unstaged" | "Merge conflict"))
+    {
+        review
+            .preview
+            .push("Cannot isolate the selected file’s patch".into());
+        review.line_numbers.push((0, 0));
     }
 }
 

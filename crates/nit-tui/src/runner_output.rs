@@ -6,6 +6,13 @@ use std::path::{Path, PathBuf};
 /// The unnamed file supplies the same newline and EOF as the old pipe.
 pub(crate) fn prompt_input(prompt: &str) -> std::io::Result<std::fs::File> {
     let mut file = tempfile::tempfile()?;
+    // Anonymous Linux files may inherit group/other read bits from the
+    // process umask. Set the mode on the descriptor before writing a prompt.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(prompt.as_bytes())?;
     file.write_all(b"\n")?;
     file.rewind()?;

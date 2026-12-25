@@ -430,6 +430,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_file_directory_replacement_preserves_the_selected_path_in_both_directions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let run = |args: &[&str]| git(dir, args.iter().copied(), MAX_STATUS).unwrap();
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Review Tester"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        let item = dir.join("item");
+        std::fs::write(&item, "original parent\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "initial"]);
+        std::fs::remove_file(&item).unwrap();
+        std::fs::create_dir(&item).unwrap();
+        std::fs::write(item.join("new.rs"), "child file\n").unwrap();
+        run(&["add", "-A"]);
+        let check = |path: &str, expected: &str, unexpected: &str| {
+            let review = read_review(
+                dir,
+                Some(&Target::File(path.into())),
+                false,
+                &mut HistoryCache::default(),
+            )
+            .unwrap();
+            assert_eq!(review.preview_path.as_deref(), Some(Path::new(path)));
+            let text = review.preview.join("\n");
+            assert!(
+                text.contains(expected) && !text.contains(unexpected),
+                "{path}\n{text}"
+            );
+            assert_eq!(review.hunks.len(), 1);
+            assert_eq!(review.line_numbers.len(), review.preview.len());
+        };
+        check("item", "-original parent", "child file");
+        check("item/new.rs", "+child file", "original parent");
+        run(&["commit", "-qm", "dir"]);
+        std::fs::remove_dir_all(&item).unwrap();
+        std::fs::write(&item, "new parent\n").unwrap();
+        run(&["add", "-A"]);
+        check("item", "+new parent", "child file");
+        check("item/new.rs", "-child file", "new parent");
+    }
+    #[test]
     fn reads_index_and_worktree_patches_for_a_literal_filename() {
         let dir = std::env::temp_dir().join(format!("nit-review-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
