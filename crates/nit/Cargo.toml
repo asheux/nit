@@ -20,3 +20,6 @@ nit-core = { path = "../nit-core" }
 nit-tui = { path = "../nit-tui" }
 nit-utils = { path = "../nit-utils" }
 nit-verify = { path = "../nit-verify" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

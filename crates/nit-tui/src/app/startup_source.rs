@@ -684,6 +684,22 @@ fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
                 ));
             }
         }
+        if let Some(v) = report.visibility {
+            if let Some(w) = v.witness {
+                failed_properties.push("visibility");
+                details.push(format!(
+                    "Public outputs differ · {} · {:?} vs {:?}",
+                    trace(&w.events),
+                    w.left_output,
+                    w.right_output
+                ));
+            } else {
+                passed.push(format!(
+                    "Public outputs agree with {:?} on all shared event sequences",
+                    v.alternate
+                ));
+            }
+        }
         details.extend(passed);
         if details.is_empty() {
             details.push(report.error.unwrap_or_else(|| {

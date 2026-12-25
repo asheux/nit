@@ -1,3 +1,5 @@
+mod directories;
+
 use anyhow::Context;
 use clap::Args;
 use nit_verify::{certificate, lean, model, Plan, Verdict};
@@ -8,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 #[derive(Debug, Args)]
 pub(crate) struct Verify {
     /// Trusted standalone C/C++ or Rust proof harness
-    #[arg(required_unless_present_any = ["inspect_certificate", "model", "trusted_lean", "claim_policy", "workspace", "branch_certificate", "observations", "theorem", "expect_source_blake3", "observation_input", "expect_snapshot_blake3"])]
+    #[arg(required_unless_present_any = ["model_dir", "inspect_certificate", "model", "trusted_lean", "claim_policy", "workspace", "branch_certificate", "observations", "theorem", "expect_source_blake3", "observation_input", "expect_snapshot_blake3"])]
     harness: Option<PathBuf>,
     /// Implementation files copied alongside the harness, with distinct filenames
     sources: Vec<PathBuf>,
@@ -31,6 +33,13 @@ pub(crate) struct Verify {
         conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "timeout"]
     )]
     inspect_certificate: Option<PathBuf>,
+    /// Check all direct *.nit-model.json entries. Repeat for more directories
+    #[arg(long, value_name="DIR", conflicts_with_all = [
+        "harness", "sources", "reject", "property", "unwind", "timeout", "inspect_certificate",
+        "model", "observations", "observation_input", "expect_snapshot_blake3", "trusted_lean",
+        "theorem", "expect_source_blake3", "claim_policy", "workspace", "branch_certificate"
+    ])]
+    model_dir: Vec<PathBuf>,
     /// Check a finite state model for reachable forbidden states without running any code
     #[arg(long, value_name="JSON", conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "timeout", "inspect_certificate"])]
     model: Option<PathBuf>,
@@ -96,7 +105,8 @@ impl Verify {
             Ok(verdict) => verdict,
             Err(error) => {
                 if self.json {
-                    println!(
+                    let _ = writeln!(
+                        std::io::stdout().lock(),
                         "{}",
                         serde_json::json!({"verdict":"inconclusive","reason":format!("{error:#}")})
                     );
@@ -144,6 +154,9 @@ impl Verify {
     }
 
     fn check(&self, root: &Path) -> anyhow::Result<Verdict> {
+        if !self.model_dir.is_empty() {
+            return directories::run(root, &self.model_dir, self.json);
+        }
         if self.workspace {
             let scan = nit_tui::app::scan_saved_sources(root)?;
             if self.branch_certificate {
