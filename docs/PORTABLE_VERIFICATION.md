@@ -14,7 +14,7 @@ Press `v` in Verification for saved sources, then `w` for per-language counts, m
 | Lean theorem | The named declaration passes the checks below | A theorem applies to its stated model and assumptions. |
 | CBMC / Kani | Properties of the supplied code and harness, under the recorded assumptions and bounds | No inference about unrelated files. |
 
-A workspace exit of 0 means the scanner finished with no findings in its scope. Exit 1 means review the findings. Exit 2 means incomplete or unavailable. If findings and gaps coexist, inspect the counts and partial flag even on exit 1. A clean text-only scan is possible. Read `coverage.languages`, `text_only`, `text_warnings`, `models`, `skipped` and `truncated`. `branch_certificate` covers only recorded conditions. Workspace coverage is bounded to [the scanner's limits](VERIFICATION.md), with at most 32 named models. Use the dedicated command for larger models.
+A workspace exit of 0 means the scanner finished with no findings in its scope. Exit 1 means review the findings. Exit 2 means incomplete or unavailable. A parser warning alone is incomplete coverage. Its location marks the first point where the parser needed to recover. Code that needs preprocessing can compile even when this happens. Nit never runs the project preprocessor during the scan. If findings and gaps coexist, inspect the counts and partial flag even on exit 1. A clean text-only scan is possible. Read `coverage.languages`, `text_only`, `text_warnings`, `models`, `skipped` and `truncated`. `branch_certificate` covers only recorded conditions. Workspace coverage is bounded to [the scanner's limits](VERIFICATION.md), with at most 32 named models. Use the dedicated command for larger models.
 
 ## One specification for multiple implementations
 
@@ -32,6 +32,14 @@ The second check should exit 1. The model is safe and the observation diverges a
 A version 1 model is a JSON object with integer `version` equal to 1, lists of distinct string labels `states`, `events` and `forbidden`, one `initial` state and a `transitions` array. Every pair of state and event needs exactly one object with `from`, `event`, `to`, even unreachable states. Use self-loops to express ignored events. Initial, forbidden and transition references must be declared. Observation files contain only `version` and `transitions`. Empty sets, missing rows, duplicate keys, unknown fields and unsupported versions are inconclusive. Each label is at most 128 UTF-8 bytes. The standalone checker accepts at most 16,384 states, 1,024 events, 131,072 transitions and 8 MiB per file. File names ending in `.nit-model.json` opt into discovery for saved-source scans. Observation tables are compared explicitly, never silently reused.
 
 Breadth-first search starts at the initial state and visits each reachable state once. If a forbidden state is reachable, the first visit has a shortest event sequence. If the queue empties without a violation, the visited set contains the initial state, is closed under every event, and excludes the forbidden states. Induction on sequence length gives safety for this model. This says nothing about eventual progress, fairness, real time or hidden state. The traversal uses a dense transition table and predecessor links. Its work after indexing is linear in states plus transitions.
+
+### Can every reachable state recover?
+
+Add `"recover_to": "free"` to a version 1 model to ask whether some finite sequence of events can return every reachable state to `free`. Use a declared state name. Omitting this field keeps the original safety check. A null or unknown goal makes the check inconclusive. For example, a train can hold a track forever if its release operation stops working. Such a system might never collide. Recovery finds the stuck reservation.
+
+Nit traverses the reversed transitions once and validates the resulting distances against the original edges. Only the goal has rank zero. Every positive rank needs an edge to a rank one smaller. States with no rank must be closed under every event. The [Lean proof](../crates/nit-verify/proofs/Recovery.lean) shows these conditions characterize exactly the states with a route to the goal. The forward search checks states reachable from the initial state. The entire check after indexing takes linear time and space in the graph size. It makes no fairness assumption. An environment that always chooses to wait might never finish.
+
+Inspect `recovery.recoverable_states` and `recovery.witness` for a shortest trace to a state that has no path back. `witness` at the top level concerns only forbidden states. The property applies to the submitted model. To check against a program, supply its complete transition table. `mismatched_rows` counts differing transitions, including unreachable ones. A missing `mismatch.model_prefix` (JSON null) indicates an unreachable source state. The comparison cannot see effects that the table omits.
 
 ## Check a theorem
 
@@ -71,3 +79,18 @@ On an Apple M4 Max with Rust 1.88.0, release optimizations, debug information an
 - [TLC](https://lamport.azurewebsites.net/tla/tools.html) and [Apalache](https://apalache-mc.org/docs/apalache/index.html) illustrate explicit and symbolic checking. Explicit exploration is sufficient for the limited state tables here.
 - [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) and [Boogie's work on caching verification results](https://www.microsoft.com/en-us/research/publication/fine-grained-caching-verification-results/) motivate reuse. Nit keeps separate bounded caches for full scans and agent turns, revalidating content digests. It makes no cross-file dependency inference.
 - [Unicode source handling](https://www.unicode.org/reports/tr55/) and [Semgrep's generic matching limitations](https://semgrep.dev/docs/writing-rules/generic-pattern-matching) inform text-only warnings. [SV-COMP](https://sv-comp.sosy-lab.org/2026/rules.php) motivates separate attention to correctness, witnesses and resource use. These results do not constitute competition participation.
+
+## Reproduce the checker tests
+
+From the repository root with Nit built and the optional Lean toolchain installed, run the following commands.
+
+```sh
+target/debug/nit verify --trusted-lean crates/nit-verify/proofs/GuardDomain.lean --theorem GuardDomain.representatives
+target/debug/nit verify --trusted-lean crates/nit-verify/proofs/Recovery.lean --theorem Recovery.safeRecovery
+python3 scripts/check_guard_domains.py target/debug/nit --native
+python3 crates/nit/tests/agent_verification.py target/debug/nit --cbmc "$(command -v cbmc)"
+```
+
+The [integer-domain theorem](../crates/nit-verify/proofs/GuardDomain.lean) covers one group of integer variables. For any assignment, finite representatives preserve strict order in both directions and fix every literal. Ties are therefore preserved too. The theorem does not check parsing, grouping, witness formatting, the Rust compiler or arithmetic in the original program. Nit abstains when the solver budget would be exceeded.
+
+The deterministic test generates Boolean and integer expressions for Python and C and checks witnesses against independent enumeration. `--native` requires a C11 compiler and also compiles the generated C formulas. Only formulas constructed by this script run. No scanned project code is executed. Check the reported counts and require zero discrepancies. The terminal test requires Python 3.9+, pyte 0.8.2 and a trusted CBMC. It uses a local protocol fixture for agent writes, including a boundary error, its repair and a shared header change. It checks that unrelated edits and reads do not rerun the proof.

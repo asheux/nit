@@ -89,12 +89,36 @@ fn no_sources_binary_files_and_parser_errors_are_distinguished() {
     assert_eq!(c["errors"], 0);
     assert!(c["issues"][0].as_str().unwrap().contains("binary file"));
     fs::write(root.join("order.rs"), "fn incomplete(").unwrap();
-    let broken = scan(root, 1, "findings");
+    let broken = scan(root, 2, "incomplete");
     let c = &broken["coverage"];
     assert_eq!(c["errors"], 1);
     assert_eq!(c["parsed"], 0);
     assert_eq!(c["skipped"], 0);
     assert!(c["issues"][0].as_str().unwrap().contains("order.rs"));
+}
+
+#[test]
+fn parser_gaps_report_location_without_claiming_a_counterexample() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = "#define API(name) __attribute__((export_name(name)))\nAPI(\"tick\") int tick(void) { return 1; }\n";
+    fs::write(root.join("bridge.c"), source).unwrap();
+    let incomplete = scan(root, 2, "incomplete");
+    let warning = incomplete["coverage"]["issues"][0].as_str().unwrap();
+    assert!(
+        warning.starts_with("Parser warning · bridge.c:2:"),
+        "{warning}"
+    );
+    assert!(incomplete["branch_certificate"].is_null());
+    fs::write(
+        root.join("render.c"),
+        "void draw(int w) { if (w < 60 && w >= 60) {} }",
+    )
+    .unwrap();
+    let report = scan(root, 1, "findings");
+    assert_eq!(report["coverage"]["errors"], 1);
+    assert_eq!(report["coverage"]["constant"], 1);
+    assert_eq!(report["coverage"]["issues"][0], warning);
 }
 
 #[test]
@@ -154,6 +178,41 @@ fn only_opted_in_model_files_affect_the_workspace_result() {
         assert_eq!(c["models"][0]["verdict"], verdict);
         if verdict == "counterexample" {
             assert!(c["models"][0]["detail"].as_str().unwrap().contains("ship"));
+        }
+    }
+}
+
+#[test]
+fn recoverability_is_distinct_from_collision_safety_in_the_editor_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("track.nit-model.json");
+    for (target, exit, status, message) in [
+        ("free", 0, "checked", "all can reach free"),
+        (
+            "held",
+            1,
+            "findings",
+            "No route to free from held · reserve",
+        ),
+    ] {
+        let model = json!({
+            "version":1, "initial":"free", "states":["free","held","collision"],
+            "events":["reserve","release"], "forbidden":["collision"], "recover_to":"free",
+            "transitions":[
+                {"from":"free","event":"reserve","to":"held"},
+                {"from":"free","event":"release","to":"free"},
+                {"from":"held","event":"reserve","to":"held"},
+                {"from":"held","event":"release","to":target},
+                {"from":"collision","event":"reserve","to":"collision"},
+                {"from":"collision","event":"release","to":"collision"}
+            ]
+        });
+        fs::write(&path, model.to_string()).unwrap();
+        let report = scan(dir.path(), exit, status);
+        let detail = report["coverage"]["models"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains(message), "{detail}");
+        if exit == 1 {
+            assert!(!detail.contains("forbidden state reached"));
         }
     }
 }

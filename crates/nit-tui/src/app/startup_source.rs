@@ -2,7 +2,7 @@
 //! input bytes recorded in the certificate are part of the branch model.
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use nit_core::genome_report::delta::is_generated;
-use nit_core::guard_check::{self, GuardCheck};
+use nit_core::guard_check::{self, AnalysisError, GuardCheck};
 use nit_core::verification::{
     ModelEvidence, ScanScope, VerificationTurn, VerificationVerdict, WorkspaceCoverage,
 };
@@ -325,7 +325,7 @@ type Cache = HashMap<PathBuf, Analysis>;
 
 struct Analysis {
     digest: blake3::Hash,
-    guards: Result<Vec<GuardCheck>, &'static str>,
+    guards: Result<Vec<GuardCheck>, AnalysisError>,
     more: bool,
     warning: Option<String>,
     model: Option<ModelEvidence>,
@@ -339,7 +339,7 @@ impl Analysis {
                 old.digest == digest
                     && match &old.guards {
                         Ok(found) => !old.more || found.len() >= limit,
-                        Err(reason) => *reason == "syntax error",
+                        Err(reason) => matches!(reason, AnalysisError::Syntax { .. }),
                     }
             })
             .unwrap_or_else(|| Self {
@@ -349,7 +349,7 @@ impl Analysis {
                 guards: if crate::file_watcher::is_model_file(path) {
                     Ok(Vec::new())
                 } else {
-                    guard_check::analyze(text, path, limit + 1)
+                    guard_check::analyze_detailed(text, path, limit + 1)
                 },
                 warning: crate::file_watcher::text_warning(text),
                 model: crate::file_watcher::is_model_file(path).then(|| check_model(text, digest)),
@@ -507,12 +507,12 @@ fn check_scope(
                 coverage.parsed += 1;
                 guards
             }
-            Err("unsupported language") => {
+            Err(AnalysisError::Other("unsupported language")) => {
                 coverage.text_only += 1;
                 continue;
             }
             Err(reason) => {
-                issue(&mut coverage, relative, reason);
+                issue(&mut coverage, relative, *reason);
                 continue;
             }
         };
@@ -637,19 +637,33 @@ fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
                 Verdict::Counterexample => VerificationVerdict::Counterexample,
                 Verdict::Inconclusive => VerificationVerdict::Inconclusive,
             };
+            let trace = |events: &[String]| {
+                if events.is_empty() {
+                    return "initial state".to_string();
+                }
+                let prefix = events[..events.len().min(5)].join(" → ");
+                if events.len() > 5 {
+                    format!("{prefix} …")
+                } else {
+                    prefix
+                }
+            };
             let detail = if let Some(w) = report.witness {
-                let partial = w.events.len() > 5;
-                let prefix = w.events.into_iter().take(5).collect::<Vec<_>>().join(" → ");
-                format!(
-                    "Forbidden {} · {}{}",
-                    w.forbidden,
-                    if prefix.is_empty() {
-                        "initial state"
-                    } else {
-                        &prefix
-                    },
-                    if partial { " …" } else { "" }
-                )
+                format!("Forbidden {} · {}", w.forbidden, trace(&w.events))
+            } else if let Some(recovery) = report.recovery {
+                if let Some(w) = recovery.witness {
+                    format!(
+                        "No route to {} from {} · {}",
+                        recovery.goal,
+                        w.state,
+                        trace(&w.events)
+                    )
+                } else {
+                    format!(
+                        "{} reachable · all can reach {} · no forbidden state reached",
+                        report.reachable_states, recovery.goal
+                    )
+                }
             } else {
                 report.error.unwrap_or_else(|| {
                     format!(
@@ -685,25 +699,41 @@ fn unsafe_char(c: char) -> bool {
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-fn issue(coverage: &mut WorkspaceCoverage, relative: &Path, reason: &str) {
-    let (index, label) = if reason == "syntax error" {
-        coverage.errors += 1;
-        (coverage.errors - 1, "Parser warning".to_owned())
-    } else {
-        coverage.skipped += 1;
-        coverage.truncated |= matches!(
-            reason,
-            "over 512 KiB" | "workspace byte limit" | "analysis timeout"
-        );
-        (coverage.issues.len(), format!("Skipped · {reason}"))
+fn issue(coverage: &mut WorkspaceCoverage, relative: &Path, reason: impl Into<AnalysisError>) {
+    let (index, label, suffix) = match reason.into() {
+        AnalysisError::Syntax { line, column } => {
+            coverage.errors += 1;
+            (
+                coverage.errors - 1,
+                "Parser warning".to_owned(),
+                format!(":{line}:{column}"),
+            )
+        }
+        AnalysisError::Other(reason) => {
+            coverage.skipped += 1;
+            coverage.truncated |= matches!(
+                reason,
+                "over 512 KiB" | "workspace byte limit" | "analysis timeout"
+            );
+            (
+                coverage.issues.len(),
+                format!("Skipped · {reason}"),
+                String::new(),
+            )
+        }
     };
     if index < MAX_ISSUES {
         // Keep parser warnings before skips, even when the list has filled.
-        let line = format!("{label} · {}", relative.display())
-            .chars()
-            .take(220)
-            .map(|c| if unsafe_char(c) { ' ' } else { c })
-            .collect();
+        let mut line = format!("{label} · ");
+        let budget = 220usize.saturating_sub(line.chars().count() + suffix.len());
+        let path = relative.to_string_lossy();
+        let mut chars = path.chars().map(|c| if unsafe_char(c) { ' ' } else { c });
+        line.extend(chars.by_ref().take(budget));
+        if chars.next().is_some() && budget > 0 {
+            line.pop();
+            line.push('…');
+        }
+        line.push_str(&suffix);
         coverage.issues.insert(index, line);
         coverage.issues.truncate(MAX_ISSUES);
     }
@@ -1057,7 +1087,7 @@ mod tests {
         assert_eq!(
             result.coverage.issues,
             [
-                "Parser warning · broken.rs",
+                "Parser warning · broken.rs:1:1",
                 "Skipped · generated or minified · skip.generated.rs",
             ]
         );
@@ -1080,13 +1110,14 @@ mod tests {
         issue(
             &mut coverage,
             Path::new(&format!("bad\n\u{202e}{}", "x".repeat(300))),
-            "syntax error",
+            AnalysisError::Syntax { line: 1, column: 1 },
         );
         assert_eq!(coverage.issues.len(), MAX_ISSUES);
         assert_eq!(coverage.skipped, 40);
         assert_eq!(coverage.errors, 1);
         assert!(coverage.issues[0].starts_with("Parser warning · bad  x"));
         assert_eq!(coverage.issues[0].chars().count(), 220);
+        assert!(coverage.issues[0].ends_with("…:1:1"));
     }
 
     #[test]

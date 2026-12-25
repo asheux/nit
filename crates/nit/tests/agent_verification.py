@@ -1,24 +1,24 @@
 """Run a real Nit terminal against a local Codex exec fixture on Unix.
 
 Requires Python 3.9+ and pyte 0.8.2. From the repository root run
-python3 crates/nit/tests/agent_verification.py target/debug/nit
+python3 crates/nit/tests/agent_verification.py target/debug/nit --cbmc "$(command -v cbmc)"
 """
 
 import argparse
 import fcntl
 import json
 import os
-from pathlib import Path
 import pty
 import select
+import shlex
 import struct
 import subprocess
 import tempfile
 import termios
 import time
+from pathlib import Path
 
 import pyte
-
 
 COLS, ROWS = 247, 72
 
@@ -40,6 +40,9 @@ case "$prompt" in
         echo '{"type":"error","error":{"code":"model_not_found","message":"sensitive response"}}'
         echo '{"type":"turn.failed","error":{"code":"model_not_found","message":"sensitive response"}}'
         exit 1 ;;
+    *BreakEdge*) turn=broken; path=edge.c; test="pos > 0" ;;
+    *RepairEdge*) turn=fixed; path=edge.c; test="pos % WIDTH > 0" ;;
+    *HeaderEdit*) turn=header; path=edge.h; echo '#define WIDTH 5' > edge.h ;;
     *RepairGuard*) turn=repair; upper=3; kind=update ;;
     *ReadOnly*) turn=read ;;
     *CreateGuard*) turn=create; upper=0; kind=add ;;
@@ -48,6 +51,13 @@ esac
 echo "$turn" >> "$HOME/turns"
 if [ "$turn" = read ]; then
     echo '{"type":"item.completed","item":{"type":"command_execution","status":"completed","path":"other.js"}}'
+elif [ -n "${path:-}" ]; then
+    if [ "$path" = edge.c ]; then
+        printf '#include "edge.h"\nint west(int pos) { return %s ? pos - 1 : -1; }\n' "$test" > edge.c
+    fi
+    for copy in 1 2; do
+        printf '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"%s","kind":"update"}]}}\n' "$path"
+    done
 else
     /bin/cat > change.py <<EOF
 open('executed', 'w').close()
@@ -148,7 +158,56 @@ def exercise(terminal, workspace, home):
     terminal.quit()
 
 
-def run(binary, base):
+def prepare_proof(workspace, checker, cbmc):
+    # A one-dimensional check misses a row wrap. Specify the required
+    # behavior on every row of this small grid, including the left edge.
+    (workspace / "edge.h").write_text("#define WIDTH 4\n")
+    (workspace / "edge.c").write_text(
+        '#include "edge.h"\nint west(int pos) { return pos % WIDTH ? pos - 1 : -1; }\n'
+    )
+    (workspace / "proof.c").write_text(
+        '#include "edge.h"\n#include <assert.h>\n'
+        'int west(int);\nunsigned char nondet_position(void);\n'
+        'int main(void) { int pos = nondet_position() % (WIDTH * 3);\n'
+        '  int dst = west(pos);\n'
+        '  assert(pos % WIDTH == 0 ? dst == -1 : dst == pos - 1);\n'
+        '  return 0; }\n'
+    )
+    # Count each proof independently of CBMC's extra reachability pass.
+    # Expose the system preprocessor only to CBMC.
+    checker.write_text(
+        '#!/bin/sh\nset -eu\ncase " $* " in *" --cover "*) ;; '
+        '*) echo proof >> "$HOME/proofs" ;; esac\n'
+        f'PATH=/usr/bin:/bin exec {shlex.quote(str(cbmc))} "$@"\n'
+    )
+    checker.chmod(0o700)
+    return ["--require-proof", "proof.c", "--proof-source", "edge.c", "--proof-source", "edge.h"]
+
+
+def exercise_proof(terminal, home):
+    log = home / "proofs"
+    terminal.wait("READY", steady=0.6)
+    assert not log.exists()
+    cases = [
+        ("BreakEdge", "PROOF FAILED", 1),
+        ("RepairEdge", "PROOF PASSED", 2),
+        ("ReadOnly", "PROOF PASSED", 2),
+        ("CreateGuard", "CONSTANT IF", 2),
+        ("HeaderEdit", "PROOF PASSED", 3),
+    ]
+    for turns, (prompt, result, checks) in enumerate(cases, 1):
+        terminal.send(prompt + "\r")
+        terminal.wait(result, "1 file scanned", turns=turns, steady=0.5)
+        assert log.read_text().splitlines() == ["proof"] * checks, prompt
+        print(f"{prompt} produced {result}. Total proof runs {checks}.")
+    terminal.send(":verification\rv")
+    terminal.wait("PROOF PASSED", "Workspace", "6 files scanned", steady=0.5)
+    assert log.read_text().splitlines() == ["proof"] * 4
+    assert not (home.parent / "workspace" / "executed").exists()
+    terminal.quit()
+
+
+def run(binary, base, cbmc=None):
     workspace, home = base / "workspace", base / "home"
     for directory in ("workspace", "home", "codex-home", "bin", "tmp", "cache", "config", "state", "data"):
         (base / directory).mkdir(parents=True)
@@ -174,12 +233,17 @@ def run(binary, base):
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-        cmd = [binary, "--agents", "codex", "--codex-runtime", "exec", str(workspace)]
+        proof = prepare_proof(workspace, base / "bin/cbmc", cbmc) if cbmc else []
+        cmd = [binary, "--agents", "codex", "--codex-runtime", "exec", *proof, str(workspace)]
         with subprocess.Popen(
             cmd, cwd=workspace, env=env, start_new_session=True, stdin=slave, stdout=slave, stderr=slave
         ) as editor:
             try:
-                exercise(Terminal(master, editor), workspace, home)
+                terminal = Terminal(master, editor)
+                if cbmc:
+                    exercise_proof(terminal, home)
+                else:
+                    exercise(terminal, workspace, home)
             finally:
                 if editor.poll() is None:
                     editor.kill()
@@ -191,5 +255,11 @@ def run(binary, base):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--cbmc", type=Path, help="also run the grid boundary proof with this trusted CBMC")
+    args = parser.parse_args()
+    nit = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory() as temp:
-        run(parser.parse_args().binary.resolve(strict=True), Path(temp).resolve())
+        run(nit, Path(temp).resolve())
+    if args.cbmc:
+        with tempfile.TemporaryDirectory() as temp:
+            run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True))

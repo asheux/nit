@@ -17,6 +17,7 @@ on:
       - "crates/nit/tests/agent_verification.py"
       - "crates/nit/tests/workspace_verification.rs"
       - "scripts/bench_verify_languages.py"
+      - "scripts/check_guard_domains.py"
       - "crates/nit-tui/src/app/startup_*.rs"
       - "crates/nit-tui/src/app/runner.rs"
       - "crates/nit-tui/src/swarm/**"
@@ -25,6 +26,7 @@ on:
       - "crates/nit/tests/startup.py"
       - "crates/nit/src/verify.rs"
       - "crates/nit/src/quality.rs"
+      - "crates/nit/src/quality/**"
       - "crates/nit/tests/quality.rs"
       - "crates/nit/tests/verification.rs"
       - "examples/verification/**"
@@ -82,7 +84,10 @@ jobs:
           result=0
           target/debug/nit verify --model "$model" --observations "$RUNNER_TEMP/buggy.json" || result=$?
           test "$result" = 1
+          target/debug/nit verify --trusted-lean crates/nit-verify/proofs/GuardDomain.lean --theorem GuardDomain.representatives
+          target/debug/nit verify --trusted-lean crates/nit-verify/proofs/Recovery.lean --theorem Recovery.safeRecovery
           python3 scripts/bench_verify_languages.py
+          python3 scripts/check_guard_domains.py target/debug/nit --native
           python3 -m venv "$RUNNER_TEMP/terminal"
           "$RUNNER_TEMP/terminal/bin/pip" install pyte==0.8.2 wcwidth==0.9.6
-          "$RUNNER_TEMP/terminal/bin/python" crates/nit/tests/agent_verification.py target/debug/nit
+          "$RUNNER_TEMP/terminal/bin/python" crates/nit/tests/agent_verification.py target/debug/nit --cbmc "$(command -v cbmc)"

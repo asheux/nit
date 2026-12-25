@@ -4,7 +4,19 @@ const EXTENSIONS: [&str; 7] = ["php", "rb", "kt", "swift", "lua", "zig", "cs"];
 
 fn analyze_source(ext: &str, code: &str) -> Vec<GuardCheck> {
     let path = format!("sample.{ext}");
-    analyze(code, Path::new(&path), 8).unwrap_or_else(|err| panic!("{path}: {err} in {code}"))
+    // These tests assert syntax semantics, independent of OS scheduling.
+    analyze_with_budget(code, Path::new(&path), 8, Duration::MAX)
+        .unwrap_or_else(|err| panic!("{path}: {err:?} in {code}"))
+}
+
+#[test]
+fn expired_budget_never_reports_a_partial_proof() {
+    let source = "<?php if (false) {} elseif (!$ok && $x === 1) {}";
+    assert_eq!(
+        analyze_with_budget(source, Path::new("sample.php"), 8, Duration::ZERO),
+        Err(AnalysisError::Other("analysis timeout"))
+    );
+    assert_eq!(analyze_source("php", source).len(), 1);
 }
 
 // Use the same mathematical inputs in each grammar. Unsupported cases

@@ -70,6 +70,31 @@ fn kani() {
 
 #[test]
 #[ignore = "requires Kani 0.69"]
+fn kani_keeps_a_conservation_failure_that_blocks_later_assertions() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("transfer.rs");
+    std::fs::write(
+        &file,
+        r#"#[kani::proof] fn transfer() {
+            let before: u8 = kani::any();
+            let amount: u8 = kani::any();
+            if amount > 0 && amount <= before {
+                let remaining = before - amount;
+                let delivered = amount - 1;
+                assert!(u16::from(remaining) + u16::from(delivered) == u16::from(before), "fuel conserved");
+                assert!(delivered == amount, "delivery");
+            }
+        }"#,
+    ).unwrap();
+    let report = run(&file, &[], Verdict::Counterexample);
+    assert!(report
+        .checks
+        .iter()
+        .any(|c| c.status == "FAILURE" && c.description.contains("fuel conserved")));
+}
+
+#[test]
+#[ignore = "requires Kani 0.69"]
 fn kani_distinguishes_assertion_messages_from_actual_unwinding_failures() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("bounds.rs");

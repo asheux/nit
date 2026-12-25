@@ -53,17 +53,86 @@ pub fn check(text: &str, path: &Path, limit: usize) -> Vec<GuardCheck> {
 /// An empty success means the parser accepted the file but no guards were
 /// reported. A timeout discards any partial results.
 pub fn analyze(text: &str, path: &Path, limit: usize) -> Result<Vec<GuardCheck>, &'static str> {
+    analyze_detailed(text, path, limit).map_err(|e| match e {
+        AnalysisError::Syntax { .. } => "syntax error",
+        AnalysisError::Other(reason) => reason,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnalysisError {
+    /// First parser recovery site, in one-based lines and character columns.
+    Syntax {
+        line: usize,
+        column: usize,
+    },
+    Other(&'static str),
+}
+
+impl From<&'static str> for AnalysisError {
+    fn from(reason: &'static str) -> Self {
+        Self::Other(reason)
+    }
+}
+
+fn parser_error(mut node: Node<'_>, text: &str, expired: &impl Fn() -> bool) -> AnalysisError {
+    // Follow the first erroneous subtree. Never retain text or accept guards
+    // from the surrounding partial tree, even if most of the file parsed.
+    let mut cursor = node.walk();
+    while !node.is_error() && !node.is_missing() {
+        if expired() {
+            return AnalysisError::Other("analysis timeout");
+        }
+        let child = node.children(&mut cursor).find(Node::has_error);
+        if expired() {
+            return AnalysisError::Other("analysis timeout");
+        }
+        let Some(child) = child else {
+            break;
+        };
+        node = child;
+    }
+    let line = node.start_position().row + 1;
+    let prefix = text.get(..node.start_byte()).unwrap_or_default();
+    let column = prefix
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
+    AnalysisError::Syntax { line, column }
+}
+
+/// Like [`analyze`], retaining parser locations for coverage diagnostics.
+pub fn analyze_detailed(
+    text: &str,
+    path: &Path,
+    limit: usize,
+) -> Result<Vec<GuardCheck>, AnalysisError> {
+    analyze_with_budget(text, path, limit, BUDGET)
+}
+
+fn analyze_with_budget(
+    text: &str,
+    path: &Path,
+    limit: usize,
+    budget: Duration,
+) -> Result<Vec<GuardCheck>, AnalysisError> {
     use SourceLanguage::*;
     if text.len() > MAX_BYTES {
-        return Err("file too large");
+        return Err("file too large".into());
     }
     let lang = SourceLanguage::detect(path)?;
-    let start = Instant::now();
     let mut parser = Parser::new();
     parser
         .set_language(&lang.ts_language())
         .map_err(|_| "parser unavailable")?;
-    let mut cancel = |_: &tree_sitter::ParseState| start.elapsed() >= BUDGET;
+    // Set up the fixed grammar before charging time to the input. A cold
+    // grammar page-in can exceed the entire budget on a busy CI runner.
+    let start = Instant::now();
+    let expired = || start.elapsed() >= budget;
+    let mut cancel = |_: &tree_sitter::ParseState| expired();
     let options = ParseOptions::new().progress_callback(&mut cancel);
     let tree = parser
         .parse_with_options(
@@ -73,7 +142,7 @@ pub fn analyze(text: &str, path: &Path, limit: usize) -> Result<Vec<GuardCheck>,
         )
         .ok_or("analysis timeout")?;
     if tree.root_node().has_error() {
-        return Err("syntax error");
+        return Err(parser_error(tree.root_node(), text, &expired));
     }
     let mut results = Vec::new();
     if limit == 0
@@ -102,7 +171,7 @@ pub fn analyze(text: &str, path: &Path, limit: usize) -> Result<Vec<GuardCheck>,
 
     // Iterative traversal even for arbitrarily deep surrounding syntax.
     let mut cursor = tree.walk();
-    while start.elapsed() < BUDGET {
+    while !expired() {
         let node = cursor.node();
         if matches!(
             node.kind(),
@@ -131,14 +200,40 @@ pub fn analyze(text: &str, path: &Path, limit: usize) -> Result<Vec<GuardCheck>,
             }
         }
     }
-    Err("analysis timeout")
+    Err("analysis timeout".into())
+}
+
+fn is_c_comment(node: Node<'_>, lang: SourceLanguage) -> bool {
+    matches!(lang, SourceLanguage::C | SourceLanguage::Cpp)
+        && node.is_extra()
+        && node.kind() == "comment"
+}
+
+// Keep every token except C/C++ comment extras, including anonymous operators
+// and delimiters. Accept only an exact match, never a prefix of a longer guard.
+fn exact_children<const N: usize>(node: Node<'_>, lang: SourceLanguage) -> Option<[Node<'_>; N]> {
+    let mut cursor = node.walk();
+    let mut tokens = node
+        .children(&mut cursor)
+        .filter(|n| !is_c_comment(*n, lang));
+    let mut children = [node; N];
+    for child in &mut children {
+        *child = tokens.next()?;
+    }
+    tokens.next().is_none().then_some(children)
 }
 
 fn check_guard(node: Node<'_>, text: &str, lang: SourceLanguage) -> Option<GuardCheck> {
     let condition = node.child_by_field_name("condition")?;
+    // Bound recursive depth and evaluation work before skipping comments.
+    let mut remaining = MAX_GUARD_NODES.checked_sub(condition.descendant_count())?;
+    let mut before = condition.prev_sibling()?;
+    while is_c_comment(before, lang) {
+        remaining = remaining.checked_sub(1)?;
+        before = before.prev_sibling()?;
+    }
     // Some grammars put the delimiters outside the condition field.
     // Require the entire condition, not the first item of a condition list.
-    let before = condition.prev_sibling()?;
     let keyword = match lang {
         SourceLanguage::CSharp | SourceLanguage::Kotlin | SourceLanguage::Zig => {
             if before.kind() != "(" || condition.next_sibling()?.kind() != ")" {
@@ -161,11 +256,8 @@ fn check_guard(node: Node<'_>, text: &str, lang: SourceLanguage) -> Option<Guard
         SourceLanguage::Swift if condition.next_sibling()?.kind() != "{" => return None,
         _ => before,
     };
-    // Skip initializers and modifiers such as C++ 'if constexpr'. The node
-    // cap bounds recursive depth and the work per evaluation.
-    if !matches!(keyword.kind(), "if" | "elif" | "elsif" | "elseif")
-        || condition.descendant_count() > MAX_GUARD_NODES
-    {
+    // Skip initializers and modifiers such as C++ 'if constexpr'.
+    if !matches!(keyword.kind(), "if" | "elif" | "elsif" | "elseif") {
         return None;
     }
     let mut model = Model {
@@ -373,7 +465,7 @@ impl<'a> Model<'a> {
     }
 
     fn parse(&mut self, node: Node<'_>, text: &'a str) -> Option<Guard> {
-        let node = unwrapped(node)?;
+        let node = unwrapped(node, self.lang)?;
         if self.lang == SourceLanguage::Swift && swift_infix(node) {
             let mut parts = Vec::new();
             swift_parts(node, &mut parts)?;
@@ -401,11 +493,12 @@ impl<'a> Model<'a> {
             | "unary"
             | "unary_op_expression"
             | "prefix_expression"
-            | "prefix_unary_expression"
-                if node.child_count() == 2
-                    && matches!(text.get(node.child(0)?.byte_range())?, "!" | "not") =>
-            {
-                return Some(Guard::Not(Box::new(self.parse(node.child(1)?, text)?)));
+            | "prefix_unary_expression" => {
+                let [op, inner] = exact_children(node, self.lang)?;
+                if !matches!(text.get(op.byte_range())?, "!" | "not") {
+                    return None;
+                }
+                return Some(Guard::Not(Box::new(self.parse(inner, text)?)));
             }
             "true" | "false" | "boolean_literal" | "boolean" => {
                 return match text.get(node.byte_range())? {
@@ -421,10 +514,10 @@ impl<'a> Model<'a> {
             && node.kind() == "comparison_operator"
             && node.child_count() == 5
         {
-            let middle = unwrapped(node.child(2)?)?;
+            let middle = unwrapped(node.child(2)?, self.lang)?;
             if middle.kind() != "identifier"
-                || decimal(unwrapped(node.child(0)?)?, text).is_none()
-                || decimal(unwrapped(node.child(4)?)?, text).is_none()
+                || decimal(unwrapped(node.child(0)?, self.lang)?, text).is_none()
+                || decimal(unwrapped(node.child(4)?, self.lang)?, text).is_none()
             {
                 return None;
             }
@@ -432,13 +525,8 @@ impl<'a> Model<'a> {
             let b = self.comparison(middle, node.child(3)?.kind(), node.child(4)?, text)?;
             return Some(Guard::And(Box::new(a), Box::new(b)));
         }
-        // Never interpret a prefix of a longer or unsupported expression.
-        if node.child_count() != 3 {
-            return None;
-        }
-        let left = node.child(0)?;
-        let op = node.child(1)?.kind();
-        let right = node.child(2)?;
+        let [left, operator, right] = exact_children(node, self.lang)?;
+        let op = operator.kind();
         if matches!(op, "&&" | "and" | "||" | "or") {
             let a = Box::new(self.parse(left, text)?);
             let b = Box::new(self.parse(right, text)?);
@@ -475,7 +563,7 @@ impl<'a> Model<'a> {
                 if minus.kind() == "-" && number.kind() == "integer_literal" =>
             {
                 let value = signed_decimal(text.get(minus.start_byte()..number.end_byte())?)?;
-                let name = self.bind(unwrapped(*right)?, text, false)?;
+                let name = self.bind(unwrapped(*right, self.lang)?, text, false)?;
                 self.compare_values(
                     Operand::Literal(value),
                     text.get(op.byte_range())?,
@@ -499,7 +587,7 @@ impl<'a> Model<'a> {
         {
             return None;
         }
-        let range = unwrapped(method.child_by_field_name("value")?)?;
+        let range = unwrapped(method.child_by_field_name("value")?, self.lang)?;
         let arg = args.child(1)?;
         if range.kind() != "range_expression"
             || range.child_count() != 3
@@ -515,8 +603,8 @@ impl<'a> Model<'a> {
         };
         let id = arg.child_by_field_name("value")?;
         if id.kind() != "identifier"
-            || decimal(unwrapped(range.child(0)?)?, text).is_none()
-            || decimal(unwrapped(range.child(2)?)?, text).is_none()
+            || decimal(unwrapped(range.child(0)?, self.lang)?, text).is_none()
+            || decimal(unwrapped(range.child(2)?, self.lang)?, text).is_none()
         {
             return None;
         }
@@ -533,7 +621,7 @@ impl<'a> Model<'a> {
         text: &'a str,
     ) -> Option<Guard> {
         let mut operand = |node| {
-            let node = unwrapped(node)?;
+            let node = unwrapped(node, self.lang)?;
             Some(match decimal(node, text) {
                 Some(value) => Operand::Literal(value),
                 None => Operand::Name(self.bind(node, text, false)?),
@@ -718,7 +806,7 @@ fn path_name<'a>(mut node: Node<'_>, text: &'a str, lang: SourceLanguage) -> Opt
         .then_some(name)
 }
 
-fn unwrapped(mut node: Node<'_>) -> Option<Node<'_>> {
+fn unwrapped(mut node: Node<'_>, lang: SourceLanguage) -> Option<Node<'_>> {
     while matches!(
         node.kind(),
         "parenthesized_expression"
@@ -726,10 +814,11 @@ fn unwrapped(mut node: Node<'_>) -> Option<Node<'_>> {
             | "parenthesized_statements"
             | "tuple_expression"
     ) {
-        if node.child_count() != 3 || node.child(0)?.kind() != "(" || node.child(2)?.kind() != ")" {
+        let [open, inner, close] = exact_children(node, lang)?;
+        if open.kind() != "(" || close.kind() != ")" {
             return None;
         }
-        node = node.child(1)?;
+        node = inner;
     }
     Some(node)
 }
@@ -869,6 +958,56 @@ mod tests {
         );
         for expr in ["x < 0 < x", "0 < f() < 1", "0 < x < y", "0 is x < 1"] {
             assert!(python(expr).is_empty(), "{expr}");
+        }
+    }
+
+    #[test]
+    fn c_and_cpp_comments_preserve_the_guard_and_keyword_location() {
+        for path in [Path::new("render.c"), Path::new("render.cpp")] {
+            let guards = |condition: &str| {
+                let source = format!("void render(int columns) {{\n    if {condition} {{}}\n}}");
+                analyze(&source, path, 1).unwrap()
+            };
+            let expected = guards("(columns < 60 && columns >= 60)");
+            assert_eq!(expected[0].when_true, None);
+            assert_eq!((expected[0].line, expected[0].column), (2, 5));
+            for condition in [
+                "(columns < 60 /* narrow */ && columns >= 60)",
+                "(columns < 60 && // wide\n columns >= 60)",
+                "/* size */ (/* start */ columns < 60 && columns >= 60 /* end */)",
+                "((/* width */ columns) < 60 && columns /* width */ >= /* limit */ 60)",
+                "(! /* narrow */ (columns >= 60) && columns >= 60)",
+            ] {
+                assert_eq!(guards(condition), expected, "{path:?}: {condition}");
+            }
+        }
+    }
+
+    #[test]
+    fn c_and_cpp_comments_cannot_hide_unsupported_syntax_or_bypass_limits() {
+        for path in [Path::new("f.c"), Path::new("f.cpp")] {
+            let guards = |condition: &str| {
+                let source = format!("void f(int x) {{ if {condition} {{}} }}");
+                analyze(&source, path, 1)
+            };
+            for condition in [
+                "(x < 0 && /* check */ x >= 0 || ready())",
+                "(x < 0 && x >= 0 /* comma */, ready())",
+                "(x < 0 && x + /* offset */ 1 >= 0)",
+                "(x < 0 && x >= 0 /* ok */ && x == x)",
+            ] {
+                assert_eq!(guards(condition), Ok(vec![]), "{path:?}: {condition}");
+            }
+            assert_eq!(guards("(x < 0 && /* missing */ )"), Err("syntax error"));
+            let comments = "/**/".repeat(MAX_GUARD_NODES);
+            assert_eq!(guards(&format!("({comments}x < 0 && x >= 0)")), Ok(vec![]));
+            assert_eq!(guards(&format!("{comments}(x < 0 && x >= 0)")), Ok(vec![]));
+        }
+        for code in [
+            "void f() { if constexpr /* compile time */ (x > 0 && x < 1) {} }",
+            "void f() { if (int x = f(); /* init */ x > 0 && x < 1) {} }",
+        ] {
+            assert_eq!(analyze(code, Path::new("f.cpp"), 1), Ok(vec![]));
         }
     }
 

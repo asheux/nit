@@ -60,13 +60,18 @@ pub fn scan_saved_sources(root: &Path) -> io::Result<SavedScan> {
         return Err(io::Error::other("saved sources changed during the scan"));
     }
     let c = sample.coverage;
-    let status = if c.constant + c.errors + c.text_warnings > 0
+    let status = if c.constant + c.text_warnings > 0
         || c.models
             .iter()
             .any(|m| m.verdict == VerificationVerdict::Counterexample)
     {
         "findings"
-    } else if c.truncated || c.skipped > 0 || c.visited == 0 || c.model_problems() > 0 {
+    } else if c.truncated
+        || c.errors > 0
+        || c.skipped > 0
+        || c.visited == 0
+        || c.model_problems() > 0
+    {
         "incomplete"
     } else {
         "checked"
