@@ -4,7 +4,7 @@
 //! through `encode_key`. cwd is caller-side policy so this module stays pure.
 
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -47,6 +47,7 @@ pub struct PtySize {
 }
 
 pub struct PtySession {
+    launch_dir: PathBuf,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     // PTY writes are handed to a dedicated thread (never written on the UI
@@ -89,6 +90,14 @@ impl PtySession {
         cwd: &Path,
         size: PtySize,
     ) -> io::Result<Self> {
+        // portable-pty otherwise silently substitutes home for a missing
+        // directory, including one removed after a saved session was loaded.
+        if !cwd.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("expected an existing directory: {}", cwd.display()),
+            ));
+        }
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(pty_dims(size)).map_err(to_io)?;
         let mut cmd = CommandBuilder::new(program);
@@ -124,6 +133,7 @@ impl PtySession {
         let writer_thread = spawn_writer(writer, writer_rx);
 
         Ok(Self {
+            launch_dir: cwd.to_owned(),
             master: pair.master,
             child,
             writer_tx: Some(writer_tx),
@@ -135,6 +145,11 @@ impl PtySession {
             output_changed,
             size: Mutex::new(size),
         })
+    }
+
+    /// Directory used at spawn, independent of subsequent changes to a pane.
+    pub(crate) fn launch_dir(&self) -> &Path {
+        &self.launch_dir
     }
 
     /// Forward already-encoded operator bytes to the shell stdin.
