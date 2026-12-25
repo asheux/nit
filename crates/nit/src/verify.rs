@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 #[derive(Debug, Args)]
 pub(crate) struct Verify {
     /// Trusted standalone C/C++ or Rust proof harness
-    #[arg(required_unless_present_any = ["inspect_certificate", "model", "trusted_lean", "claim_policy", "workspace"])]
+    #[arg(required_unless_present_any = ["inspect_certificate", "model", "trusted_lean", "claim_policy", "workspace", "branch_certificate", "observations", "theorem"])]
     harness: Option<PathBuf>,
     /// Implementation files copied alongside the harness, with distinct filenames
     sources: Vec<PathBuf>,
@@ -35,13 +35,21 @@ pub(crate) struct Verify {
     #[arg(long, value_name="JSON", conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "timeout", "inspect_certificate"])]
     model: Option<PathBuf>,
     /// Compare the model to a complete transition table emitted by any implementation
-    #[arg(long, requires = "model", value_name = "JSON")]
+    // Clap can waive a requires constraint if a conflicting mode was given.
+    // Each companion flag must also reject incompatible modes on its own.
+    #[arg(long, requires = "model", value_name = "JSON", conflicts_with_all = [
+        "harness", "sources", "reject", "property", "unwind", "timeout", "inspect_certificate",
+        "trusted_lean", "theorem", "claim_policy", "workspace", "branch_certificate"
+    ])]
     observations: Option<PathBuf>,
     /// Check a reviewed standalone Lean file. Lean can execute arbitrary code as you
     #[arg(long, value_name="FILE", requires="theorem", conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "inspect_certificate", "model"])]
     trusted_lean: Option<PathBuf>,
     /// Exact name of the theorem declared in the trusted file
-    #[arg(long, requires = "trusted_lean")]
+    #[arg(long, requires = "trusted_lean", conflicts_with_all = [
+        "harness", "sources", "reject", "property", "unwind", "inspect_certificate",
+        "model", "claim_policy", "workspace", "branch_certificate"
+    ])]
     theorem: Option<String>,
     /// Prove Nit's embedded claim model and compare all 128 linked conflict decisions
     #[arg(long, conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "inspect_certificate", "model", "trusted_lean"])]
@@ -50,7 +58,10 @@ pub(crate) struct Verify {
     #[arg(long, conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "timeout", "inspect_certificate", "model", "trusted_lean", "claim_policy"])]
     workspace: bool,
     /// Write only exact branch certificate bytes to stdout. The scan exit code still applies.
-    #[arg(long, requires = "workspace", conflicts_with = "json")]
+    #[arg(long, requires = "workspace", conflicts_with_all = [
+        "harness", "sources", "reject", "property", "unwind", "timeout", "inspect_certificate",
+        "model", "trusted_lean", "claim_policy", "json"
+    ])]
     branch_certificate: bool,
     /// Print a machine-readable report, including property results and input hashes
     #[arg(long)]
