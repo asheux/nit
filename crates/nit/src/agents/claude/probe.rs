@@ -67,14 +67,18 @@ impl Catalog {
 /// Claude Code accepts arbitrary positional words as prompts. Never guess
 /// subcommands such as "models". Initialize the SDK stream, then close stdin.
 pub(in crate::agents) fn probe_claude_models(exe: &Path) -> Catalog {
-    if let Ok(output) = isolated_probe(exe, ARGS, INIT) {
+    probe_with(exe, |args, input| isolated_probe(exe, args, input))
+}
+
+fn probe_with(exe: &Path, probe: impl Fn(&[&str], &[u8]) -> std::io::Result<Vec<u8>>) -> Catalog {
+    if let Ok(output) = probe(ARGS, INIT) {
         if let Some(catalog) = parse_catalog(&output) {
             return catalog;
         }
     }
     // Older releases may lack --bare or the SDK catalog. Use only the aliases
     // advertised in the --model option, then try small legacy distributions.
-    let help = isolated_probe(exe, &["--help"], &[]).unwrap_or_default();
+    let help = probe(&["--help"], &[]).unwrap_or_default();
     let help = String::from_utf8_lossy(&help);
     let efforts = parse_effort_choices_from_help(&help).unwrap_or_default();
     let mut catalog = Catalog::default();
@@ -329,10 +333,22 @@ mod tests {
         assert!(help_aliases("unrelated example: sonnet").is_empty());
     }
 
+    // Run the fixture as data using the installed shell. On a busy Mac,
+    // launching a freshly created executable can consume the entire probe
+    // budget before the first line of the script runs. Keep the real
+    // deadline, isolated environment, file-backed stdin and process count.
+    #[cfg(unix)]
+    fn probe_fixture(script: &Path) -> Catalog {
+        probe_with(script, |args, input| {
+            let mut argv = vec![script.to_str().unwrap()];
+            argv.extend_from_slice(args);
+            isolated_probe(Path::new("/bin/sh"), &argv, input)
+        })
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_single_isolated_initialize_does_not_send_a_prompt_or_run_help() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("claude");
         let reply = response(serde_json::json!([{"value":"opus","resolvedModel":"claude-opus-5"}]));
@@ -343,7 +359,9 @@ mod tests {
 set -eu
 echo "$1" >> "$0.calls"
 [ "$1" = --bare ]
-[ "$HOME" = "$PWD" ] && [ "$CLAUDE_CONFIG_DIR" = "$PWD" ]
+# The macOS temporary directory can have both /var and /private/var spellings.
+[ "$HOME" -ef "$PWD" ]
+[ "$CLAUDE_CONFIG_DIR" -ef "$PWD" ]
 [ "$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" = 1 ]
 IFS= read -r request
 [ "$request" = '{}' ]
@@ -355,8 +373,7 @@ echo '{}'
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(probe_claude_models(&path).models, ["claude-opus-5"]);
+        assert_eq!(probe_fixture(&path).models, ["claude-opus-5"]);
         assert_eq!(
             std::fs::read_to_string(path.with_extension("calls")).unwrap(),
             "--bare\n"
@@ -366,20 +383,24 @@ echo '{}'
     #[cfg(unix)]
     #[test]
     fn degraded_discovery_retries_next_launch_and_never_guesses_effort() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("claude");
         std::fs::write(
             &path,
             r#"#!/bin/sh
+echo "$1" >> "$0.calls"
 [ "$1" = --help ] || exit 1
+if read -r more; then exit 7; fi
 echo "--model <model> Use 'opus' or 'sonnet'"
 "#,
         )
         .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let catalog = probe_claude_models(&path);
+        let catalog = probe_fixture(&path);
         assert_eq!(catalog.models, ["opus", "sonnet"]);
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("calls")).unwrap(),
+            "--bare\n--help\n"
+        );
         assert!(!catalog.authoritative);
         assert!(catalog.metadata.selected_effort.is_empty());
     }
