@@ -44,6 +44,9 @@ impl SavedScan {
                 "{} · {:?} · {}",
                 model.path, model.verdict, model.detail
             ));
+            for detail in &model.additional_details {
+                lines.push(format!("  {detail}"));
+            }
         }
         lines.extend(c.issues.iter().cloned());
         lines.push(self.scope.into());

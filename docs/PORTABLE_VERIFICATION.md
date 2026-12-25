@@ -84,6 +84,20 @@ Nit traverses the reversed transitions once and validates the resulting distance
 
 Inspect `recovery.recoverable_states` and `recovery.witness` for a shortest trace to a state that has no path back. `witness` at the top level concerns only forbidden states. The property applies to the submitted model. To check against a program, supply its complete transition table. `mismatched_rows` counts differing transitions, including unreachable ones. A missing `mismatch.model_prefix` (JSON null) indicates an unreachable source state. The comparison cannot see effects that the table omits.
 
+### Does every possible schedule reach the goal?
+
+Add `"must_reach": "free"` to a version 1 model. From the initial state, **every infinite event stream** must visit the named state at least once. The initial state counts as a visit at step zero. Repeating an event that leaves the state unchanged can prevent progress forever. Nit assumes no fairness. Missing, unknown or null values in a supplied field are invalid. Omit the field to skip this check.
+
+For example, suppose a held track accepts either `release` or `wait`. A release always frees it. If waiting keeps the track held, recovery can pass while progress fails. If the third consecutive wait forces release, every stream reaches the free state in at most three events.
+
+Nit assigns the goal rank zero, then assigns a rank to a state once **all** its successors have ranks. Each new rank is one plus the largest successor rank. This gives a tight first-arrival bound and needs linear time and space after indexing. A remaining state always has an edge to another remaining state. Following such edges produces a loop.
+
+- On success, `progress.max_steps` is the tight bound and `progress.longest` is an event sequence attaining it.
+- On failure, follow `progress.witness.prefix` once to `progress.witness.state`, then repeat its nonempty `cycle` forever. This trace need not be shortest.
+- Safety and recovery still cover reachable states **after** a first visit. The three properties can fail independently. Workspace JSON lists all failing properties in `failed_properties`. Run `nit verify --model FILE --json` to see complete traces.
+
+The guarantee covers the submitted transitions. It says nothing about elapsed wall time or whether a program supplies events.
+
 ## Check a theorem
 
 Install the optional release once with `elan toolchain install leanprover/lean4:v4.36.0`. Nit invokes this installed toolchain directly. It does not install dependencies or consult a project toolchain. The default time budget is 60 seconds.
