@@ -1,4 +1,4 @@
-"""Exercise idle startup, manual proof requests and SIGINT in a disposable Unix terminal."""
+"""Exercise editor and Multipane startup in a disposable Unix terminal."""
 
 import fcntl
 import os
@@ -114,6 +114,68 @@ def test_startup(binary, base):
         assert not marker.exists()
 
 
+def test_multipane(binary, base):
+    caller, workspace = base / "caller", base / "project B"
+    caller.mkdir()
+    workspace.mkdir()
+    (caller / "afile").touch()
+    env = dict(
+        HOME=str(base), PATH="/usr/bin:/bin", SHELL="/bin/sh", PS1="MP-READY> ",
+        XDG_STATE_HOME=str(base / "state"), XDG_DATA_HOME=str(base / "data"),
+        TMPDIR=str(base), TERM="xterm-256color", NIT_NO_VERSION_CHECK="1",
+    )
+    marker = base / "runs"
+    args = [binary, "--agents", "local"]
+    command = ["--panes", "1", "--terminal-command", "pwd -P >> " + shlex.quote(str(marker))]
+    for paths, reason in [
+        (["multipane", "--cwd", "afile"], "existing directory"),
+        ([workspace, "multipane", "--cwd", "."], "either PATH"),
+    ]:
+        result = subprocess.run(
+            [*args, *paths, *command], cwd=caller, env=env, timeout=20,
+            text=True, capture_output=True,
+        )
+        assert result.returncode != 0 and reason in result.stderr, result.stderr
+        assert not marker.exists()
+
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 118, 0, 0))
+        with subprocess.Popen(
+            [*args, workspace, "multipane", *command], cwd=caller, env=env,
+            stdin=slave, stdout=slave, stderr=slave,
+        ) as editor:
+            def wait_for(token):
+                deadline = time.monotonic() + 20
+                frame = bytearray()
+                while token not in frame:
+                    assert editor.poll() is None, "Multipane exited unexpectedly"
+                    assert time.monotonic() < deadline, f"missing {token!r} in {frame[-500:]!r}"
+                    if select.select([master], [], [], 0.05)[0]:
+                        frame.extend(os.read(master, 65536))
+
+            try:
+                wait_for(b"Template")  # The picker returns after the command exits.
+                assert marker.read_text().splitlines() == [str(workspace)]
+                os.write(master, b"\x1b[<0;18;2M\x1b[<0;18;2m")  # Click TERM.
+                wait_for(b"MP-READY")
+                # Split the token so the PTY's input echo cannot satisfy the check.
+                os.write(master, b"pwd -P > reopened && echo shell-''ok\r")
+                wait_for(b"shell-ok")
+                assert (workspace / "reopened").read_text().strip() == str(workspace)
+                assert marker.read_text().splitlines() == [str(workspace)]
+                os.write(master, b"\x11")
+                assert editor.wait(timeout=10) == 0
+            finally:
+                if editor.poll() is None:
+                    editor.kill()
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         test_startup(Path(sys.argv[1]).resolve(), Path(tmp).resolve())
+    with tempfile.TemporaryDirectory() as tmp:
+        test_multipane(Path(sys.argv[1]).resolve(), Path(tmp).resolve())
