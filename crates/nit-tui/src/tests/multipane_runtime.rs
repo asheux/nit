@@ -1420,6 +1420,18 @@ fn size_warning_blocks_input_until_a_visible_frame_and_keeps_quit() {
         &mut warning,
         vec![key(KeyCode::Backspace), key(KeyCode::Enter)]
     ));
+    // A long hidden burst can still be queued after the first large
+    // redraw. Simulate a redraw between every bounded input batch.
+    let mut burst = vec![key(KeyCode::Char('x')); 260];
+    burst.extend([Event::Paste(" EXTRA".into()), key(KeyCode::Enter)]);
+    let mut batches = burst.chunks(32).peekable();
+    while let Some(batch) = batches.next() {
+        assert!(warning);
+        assert!(!send(&mut state, large, &mut warning, batch.to_vec()));
+        let backlog = warning && batches.peek().is_some();
+        warning = event_loop::suppress_after_frame(&state, large, backlog);
+    }
+    assert!(!warning);
     let mp = state.multipane.as_ref().unwrap();
     assert_eq!(mp.focused, 0);
     assert!(!mp.help_open);
@@ -1427,7 +1439,6 @@ fn size_warning_blocks_input_until_a_visible_frame_and_keeps_quit() {
     assert_eq!(mp.panes[0].chat_input_cursor, 5);
     assert!(commands.try_recv().is_err());
 
-    warning = render::grid_too_small(&state, large);
     assert!(!send(
         &mut state,
         large,
@@ -1464,10 +1475,18 @@ fn size_warning_suspends_live_terminal_overlay_and_selection() {
         crate::pty::PtySize { rows: 10, cols: 40 },
     )
     .unwrap();
-    let terminals = std::collections::HashMap::from([(0, session)]);
+    let output = "SCORE 25   NEXT MOVE   [undo] [quit]";
+    session.screen().process(output.as_bytes());
+    let mut terminals = std::collections::HashMap::from([(0, session)]);
     let theme = crate::theme::Theme::default();
     let swarm = SwarmRuntime::default();
     for (w, h) in [(49, 12), (136, 42), (49, 12), (136, 42)] {
+        let previous = terminals[&0].screen().screen().size();
+        event_loop::reconcile_pane_terminals(&mut state, &mut terminals, Rect::new(0, 0, w, h));
+        if w == 49 {
+            assert_eq!(terminals[&0].screen().screen().size(), previous);
+        }
+        assert!(terminals[&0].screen().screen().contents().contains(output));
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         terminal
@@ -1494,6 +1513,7 @@ fn size_warning_suspends_live_terminal_overlay_and_selection() {
             assert!(state.terminal_select_regions.is_empty());
         } else {
             assert!(row(1).contains("TERM"));
+            assert!(row(2).contains(output));
             assert!(!state.terminal_select_regions.is_empty());
         }
         assert!(state.multipane.as_ref().unwrap().panes[0].terminal_active);

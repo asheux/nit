@@ -241,7 +241,22 @@ pub fn run_loop(
         if (needs_redraw || animating) && last_render.elapsed() >= frame_interval {
             state.metrics.frame_count = state.metrics.frame_count.wrapping_add(1);
 
+            // Sample the queue before drawing. A key sent in response to the
+            // restored frame must not be mistaken for hidden input.
+            let backlog = size_warning && event::poll(Duration::ZERO)?;
             let rendered = terminal.draw(|frame| {
+                // Don't reveal a composer or a live shell while keys are
+                // still being discarded, even if the grid now fits.
+                if backlog && !grid_too_small(state, frame.size()) {
+                    state.terminal_select_regions.clear();
+                    super::render::paint_bar(
+                        frame,
+                        frame.size(),
+                        "Restoring panes…  ·  Ctrl+Q quit".to_owned(),
+                        super::render::top_strip_style(theme),
+                    );
+                    return;
+                }
                 draw_grid_frame(
                     frame,
                     state,
@@ -252,7 +267,7 @@ pub fn run_loop(
                     terminal_popup.as_ref(),
                 );
             })?;
-            size_warning = grid_too_small(state, rendered.area);
+            size_warning = suppress_after_frame(state, rendered.area, backlog);
             let cursor_style = if state.terminal_popup.visible
                 || (!state.agents.artifacts_popup_open && focused_terminal_active(state))
             {
@@ -388,6 +403,12 @@ fn scroll_terminal_mp(
     };
     scroll(session);
     true
+}
+
+// A redraw can land between 32-event batches. Keep dropping a hidden
+// burst, even across full-sized redraws, until the ready queue is empty.
+pub(super) fn suppress_after_frame(state: &AppState, area: Rect, hidden_backlog: bool) -> bool {
+    hidden_backlog || grid_too_small(state, area)
 }
 
 // The caller has already polled the first event.
@@ -909,6 +930,7 @@ pub(super) fn reconcile_pane_terminals(
     terminals: &mut HashMap<usize, crate::pty::PtySession>,
     area: Rect,
 ) {
+    let too_small = grid_too_small(state, area);
     let Some(mp) = state.multipane.as_mut() else {
         return;
     };
@@ -932,7 +954,14 @@ pub(super) fn reconcile_pane_terminals(
         if !pane.terminal_active {
             continue;
         }
-        let size = pane_terminal_inner(area, cols, rows, idx)
+        // Shrinking the PTY also truncates the parser's screen. Programs
+        // without a redraw handler cannot reconstruct that text on restore.
+        if too_small && terminals.contains_key(&idx) {
+            continue;
+        }
+        let size = (!too_small)
+            .then(|| pane_terminal_inner(area, cols, rows, idx))
+            .flatten()
             .map(|inner| crate::pty::PtySize {
                 rows: inner.height,
                 cols: inner.width,

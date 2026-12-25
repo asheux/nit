@@ -204,7 +204,7 @@ pub(super) fn paint_bar(frame: &mut ratatui::Frame, rect: Rect, text: String, st
     );
 }
 
-fn top_strip_style(theme: &Theme) -> Style {
+pub(super) fn top_strip_style(theme: &Theme) -> Style {
     Style::default()
         .fg(theme.title_focused)
         .bg(theme.background)
