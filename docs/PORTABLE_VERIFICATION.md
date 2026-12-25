@@ -39,7 +39,7 @@ nit verify --model order.nit-model.json --observations observed.json --json
 
 The second check should exit 1. The model is safe and the observation diverges after `pay → ship → ship`. Inspect `model_verdict`, `observations_verdict`, `mismatch` and `witness` separately. A complete implementation table that agrees with the model only shows agreement on the supplied transitions. A single observation per input cannot establish determinism.
 
-A version 1 model is a JSON object with integer `version` equal to 1, lists of distinct string labels `states`, `events` and `forbidden`, one `initial` state and a `transitions` array. Every pair of state and event needs exactly one object with `from`, `event`, `to`, even unreachable states. Use self-loops to express ignored events. Initial, forbidden and transition references must be declared. Version 1 observation files contain only `version` and `transitions`. Version 2 also requires `initial`. Empty sets, missing rows, duplicate keys, unknown fields and unsupported versions are inconclusive. Each label is at most 128 UTF-8 bytes. The standalone checker accepts at most 16,384 states, 1,024 events, 131,072 transitions and 8 MiB per file. File names ending in `.nit-model.json` opt into discovery for saved-source scans. Observation tables are compared explicitly, never silently reused.
+A version 1 model is a JSON object with integer `version` equal to 1, lists of distinct string labels `states`, `events` and `forbidden`, one `initial` state and a `transitions` array. Every pair of state and event needs exactly one object with `from`, `event`, `to`, even unreachable states. Use self-loops to express ignored events. Initial, forbidden and transition references must be declared. Version 1 observation files contain only `version` and `transitions`. Version 2 also requires `initial`. Version 3 additionally requires a public view, described below. Empty sets, missing rows, duplicate keys, unknown fields and unsupported versions are inconclusive. Each label is at most 128 UTF-8 bytes. The standalone checker accepts at most 16,384 states, 1,024 events, 131,072 transitions and 8 MiB per file. File names ending in `.nit-model.json` opt into discovery for saved-source scans. Observation tables are compared explicitly, never silently reused.
 
 Breadth-first search starts at the initial state and visits each reachable state once. If a forbidden state is reachable, the first visit has a shortest event sequence. If the queue empties without a violation, the visited set contains the initial state, is closed under every event, and excludes the forbidden states. Induction on sequence length gives safety for this model. This says nothing about eventual progress, fairness, real time or hidden state. The traversal uses a dense transition table and predecessor links. Its work after indexing is linear in states plus transitions.
 
@@ -97,6 +97,47 @@ Nit assigns the goal rank zero, then assigns a rank to a state once **all** its 
 - Safety and recovery still cover reachable states **after** a first visit. The three properties can fail independently. Workspace JSON lists all failing properties in `failed_properties`. Run `nit verify --model FILE --json` to see complete traces.
 
 The guarantee covers the submitted transitions. It says nothing about elapsed wall time or whether a program supplies events.
+
+### Can a public signal reveal a private choice?
+
+Use `visibility` to compare two distinct starting states in a deterministic version 1 model. Nit checks the output before any event, then after every prefix of every sequence of shared events. Choose starts that differ only in the fact intended to stay private. Describe everything an observer can see in the output labels.
+
+For example, both people see a waiting screen. Pressing `issue` should show the same receipt regardless of whether private assistance was requested.
+
+```json
+{
+  "version": 1,
+  "states": ["a", "b", "printedA", "printedB", "error"],
+  "initial": "a",
+  "events": ["issue"],
+  "forbidden": ["error"],
+  "visibility": {
+    "alternate": "b",
+    "outputs": [
+      {"state":"a", "value":"waiting"},
+      {"state":"b", "value":"waiting"},
+      {"state":"printedA", "value":"receipt"},
+      {"state":"printedB", "value":"receipt"},
+      {"state":"error", "value":"unavailable"}
+    ]
+  },
+  "transitions": [
+    {"from":"a", "event":"issue", "to":"printedA"},
+    {"from":"b", "event":"issue", "to":"printedB"},
+    {"from":"printedA", "event":"issue", "to":"printedA"},
+    {"from":"printedB", "event":"issue", "to":"printedB"},
+    {"from":"error", "event":"issue", "to":"error"}
+  ]
+}
+```
+
+Run `nit verify --model receipt.nit-model.json --json`. Change the second receipt value to `receipt-with-dot` and rerun. The shortest difference is now one event, `issue`. See `visibility.witness` for the events, both states and both outputs. An empty event list means the initial outputs differ. Safety, progress and recovery still use the original initial state. Repeat those checks with the other initial state if required.
+
+Every state needs exactly one named output, including states unreachable from either start. Output labels may repeat. They use the same length and control-character restrictions as the state names. Equality is exact. To compare implementation data, supply **version 3 observations** containing only `version`, `initial`, `transitions` and `visibility` with the same two nested fields. Nit compares both starts, every transition and every output, including unreachable entries. Check `output_comparison` separately from the transition counts. A missing output, duplicate row, null field or older observation format makes this comparison inconclusive. Version 3 requires a model with a public view.
+
+The search follows pairs of states in breadth-first order. It keeps a pair when it joins two previously separate classes. If a skipped pair could be distinguished by a suffix, that suffix would distinguish some earlier neighboring pair on the path connecting them. At most one fewer pairs than states need expansion. Before accepting equality, Nit checks that the starts are related and every class agrees on its output and successor classes.
+
+This checks a **single pair of starts** and the declared public labels. Unmodeled timing, logs and other channels remain outside the claim. The check is related to [secure information flow by self-composition](https://www-sop.inria.fr/everest/Tamara.Rezk/publication/Barthe-DArgenio-Rezk.pdf).
 
 ## Check a theorem
 
