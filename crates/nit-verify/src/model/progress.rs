@@ -1,7 +1,7 @@
-//! Universal first arrival. A self-loop is a real event, even when the state
+//! Universal first arrival and repeated visits. A self-loop is a real event, even when the state
 //! does not change. There is no fairness assumption about the event stream.
 use super::Model;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use std::collections::VecDeque;
 
@@ -23,7 +23,79 @@ pub struct Avoidance {
     pub cycle: Vec<String>,
 }
 
+/// Every event stream visits the goal infinitely often. A failure prefix
+/// always starts at the initial state, even if the first visit succeeded.
+#[derive(Debug, Serialize)]
+pub struct Recurrence {
+    pub goal: String,
+    pub first_max_steps: Option<usize>,
+    pub first_longest: Option<Vec<String>>,
+    /// Positive number of events between successive visits. Absent if
+    /// either the first visit or a subsequent visit can be postponed forever.
+    pub return_max_steps: Option<usize>,
+    pub return_longest: Option<Vec<String>>,
+    pub witness: Option<Avoidance>,
+}
+
 pub(super) fn check(model: &Model, next: &[usize], start: usize, goal: usize) -> Result<Progress> {
+    let ranks = ranks(model, next, goal)?;
+    trace(model, next, &ranks, start, goal)
+}
+
+pub(super) fn recurrence(
+    model: &Model,
+    next: &[usize],
+    start: usize,
+    goal: usize,
+) -> Result<Recurrence> {
+    let ranks = ranks(model, next, goal)?;
+    let first = trace(model, next, &ranks, start, goal)?;
+    let mut result = Recurrence {
+        goal: first.goal,
+        first_max_steps: first.max_steps,
+        first_longest: first.longest,
+        return_max_steps: None,
+        return_longest: None,
+        witness: first.witness,
+    };
+    let Some(arrival) = &result.first_longest else {
+        return Ok(result);
+    };
+
+    // From the goal we must consume one event before looking for it again.
+    // Every visit is to the same state, so a bound on this one return
+    // segment applies afresh after each visit. No fairness is required.
+    let width = model.events.len();
+    let row = &next[goal * width..(goal + 1) * width];
+    let cost = |s: usize| ranks[s].unwrap_or(usize::MAX);
+    let mut event = 0;
+    for i in 1..width {
+        if cost(row[i]) > cost(row[event]) {
+            event = i;
+        }
+    }
+    let segment = trace(model, next, &ranks, row[event], goal)?;
+    let step = model.events[event].clone();
+    if let Some(mut stall) = segment.witness {
+        let mut prefix = arrival.clone();
+        prefix.push(step);
+        prefix.append(&mut stall.prefix);
+        stall.prefix = prefix;
+        result.witness = Some(stall);
+    } else {
+        let mut path = vec![step];
+        path.append(&mut segment.longest.context("missing return segment")?);
+        ensure!(
+            row.iter().all(|&s| cost(s) < path.len()),
+            "invalid return bound"
+        );
+        result.return_max_steps = Some(path.len());
+        result.return_longest = Some(path);
+    }
+    Ok(result)
+}
+
+fn ranks(model: &Model, next: &[usize], goal: usize) -> Result<Vec<Option<usize>>> {
     let width = model.events.len();
     let n = model.states.len();
     let mut incoming = vec![Vec::new(); n];
@@ -51,6 +123,34 @@ pub(super) fn check(model: &Model, next: &[usize], start: usize, goal: usize) ->
         }
     }
     let successors = |s: usize| &next[s * width..(s + 1) * width];
+    // Verify all finite ranks, including states only reachable after the
+    // first visit. At least one event must attain each worst case.
+    for from in 0..n {
+        if from != goal && pending[from] == 0 {
+            let row = successors(from);
+            ensure!(
+                row.iter().all(|&t| pending[t] == 0 && rank[t] < rank[from])
+                    && row.iter().any(|&t| rank[t] + 1 == rank[from]),
+                "invalid progress rank"
+            );
+        }
+    }
+    Ok(pending
+        .into_iter()
+        .zip(rank)
+        .map(|(p, r)| (p == 0).then_some(r))
+        .collect())
+}
+
+fn trace(
+    model: &Model,
+    next: &[usize],
+    ranks: &[Option<usize>],
+    start: usize,
+    goal: usize,
+) -> Result<Progress> {
+    let width = model.events.len();
+    let successors = |s: usize| &next[s * width..(s + 1) * width];
     let mut result = Progress {
         goal: model.states[goal].clone(),
         max_steps: None,
@@ -59,30 +159,22 @@ pub(super) fn check(model: &Model, next: &[usize], start: usize, goal: usize) ->
     };
     let mut s = start;
     let mut path = Vec::new();
-    if pending[start] == 0 {
-        // Validate the certificate before reporting success. Every event
-        // decreases a positive rank, and at least one attains its maximum.
-        for from in 0..n {
-            if from != goal && pending[from] == 0 {
-                let row = successors(from);
-                ensure!(
-                    row.iter().all(|&t| pending[t] == 0 && rank[t] < rank[from])
-                        && row.iter().any(|&t| rank[t] + 1 == rank[from]),
-                    "invalid progress rank"
-                );
-            }
-        }
+    if let Some(bound) = ranks[start] {
         while s != goal {
-            let Some(e) = successors(s).iter().position(|&t| rank[t] + 1 == rank[s]) else {
+            let Some(e) = successors(s)
+                .iter()
+                .position(|&t| ranks[t].map(|r| r + 1) == ranks[s])
+            else {
                 anyhow::bail!("missing longest progress edge");
             };
             path.push(model.events[e].clone());
             s = successors(s)[e];
         }
-        result.max_steps = Some(rank[start]);
+        ensure!(path.len() == bound, "invalid progress trace");
+        result.max_steps = Some(bound);
         result.longest = Some(path);
     } else {
-        let mut seen = vec![None; n];
+        let mut seen = vec![None; ranks.len()];
         loop {
             if let Some(offset) = seen[s] {
                 let cycle = path.split_off(offset);
@@ -94,7 +186,7 @@ pub(super) fn check(model: &Model, next: &[usize], start: usize, goal: usize) ->
                 break;
             }
             seen[s] = Some(path.len());
-            let Some(e) = successors(s).iter().position(|&t| pending[t] != 0) else {
+            let Some(e) = successors(s).iter().position(|&t| ranks[t].is_none()) else {
                 anyhow::bail!("missing progress cycle edge");
             };
             path.push(model.events[e].clone());

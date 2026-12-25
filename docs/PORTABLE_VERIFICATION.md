@@ -39,7 +39,7 @@ nit verify --model order.nit-model.json --observations observed.json --json
 
 The second check should exit 1. The model is safe and the observation diverges after `pay → ship → ship`. Inspect `model_verdict`, `observations_verdict`, `mismatch` and `witness` separately. A complete implementation table that agrees with the model only shows agreement on the supplied transitions. A single observation per input cannot establish determinism.
 
-A version 1 model is a JSON object with integer `version` equal to 1, lists of distinct string labels `states`, `events` and `forbidden`, one `initial` state and a `transitions` array. Every pair of state and event needs exactly one object with `from`, `event`, `to`, even unreachable states. Use self-loops to express ignored events. Initial, forbidden and transition references must be declared. Version 1 observation files contain only `version` and `transitions`. Version 2 also requires `initial`. Empty sets, missing rows, duplicate keys, unknown fields and unsupported versions are inconclusive. Each label is at most 128 UTF-8 bytes. The standalone checker accepts at most 16,384 states, 1,024 events, 131,072 transitions and 8 MiB per file. File names ending in `.nit-model.json` opt into discovery for saved-source scans. Observation tables are compared explicitly, never silently reused.
+A version 1 model is a JSON object with integer `version` equal to 1, lists of distinct string labels `states`, `events` and `forbidden`, one `initial` state and a `transitions` array. Every pair of state and event needs exactly one object with `from`, `event`, `to`, even unreachable states. Use self-loops to express ignored events. Initial, forbidden and transition references must be declared. Version 1 observation files contain only `version` and `transitions`. Version 2 also requires `initial`. Version 3 additionally requires a public view, described below. Empty sets, missing rows, duplicate keys, unknown fields and unsupported versions are inconclusive. Each label is at most 128 UTF-8 bytes. The standalone checker accepts at most 16,384 states, 1,024 events, 131,072 transitions and 8 MiB per file. File names ending in `.nit-model.json` opt into discovery for saved-source scans. Observation tables are compared explicitly, never silently reused.
 
 Breadth-first search starts at the initial state and visits each reachable state once. If a forbidden state is reachable, the first visit has a shortest event sequence. If the queue empties without a violation, the visited set contains the initial state, is closed under every event, and excludes the forbidden states. Induction on sequence length gives safety for this model. This says nothing about eventual progress, fairness, real time or hidden state. The traversal uses a dense transition table and predecessor links. Its work after indexing is linear in states plus transitions.
 
@@ -97,6 +97,60 @@ Nit assigns the goal rank zero, then assigns a rank to a state once **all** its 
 - Safety and recovery still cover reachable states **after** a first visit. The three properties can fail independently. Workspace JSON lists all failing properties in `failed_properties`. Run `nit verify --model FILE --json` to see complete traces.
 
 The guarantee covers the submitted transitions. It says nothing about elapsed wall time or whether a program supplies events.
+
+### Will the service complete another cycle?
+
+Add `"must_recur": "free"` to a version 1 model to require infinitely many visits to `free` on **every** event stream. The first visit can happen at step zero. Each return needs at least one event. A self-loop on `free` counts as a return. Specify a short-lived completion state if a permanently idle system should fail this check.
+
+For example, a track can start free and then stay occupied forever if a release never comes. In that case `must_reach` passes at step zero. Even `recover_to` can pass if a release is always possible. The recurrence check finds the occupation event and a loop that never frees the track.
+
+Nit checks the initial arrival, then considers every outgoing event at the target and uses the same ranks to bound the next visit. Because each visit begins the next segment at the same state, this covers all later visits. No scheduler fairness or wall-clock deadline is assumed.
+
+- `recurrence.first_max_steps` and `first_longest` give the tight first bound and a trace from the initial state.
+- `recurrence.return_max_steps` and `return_longest` give the tight positive return bound and a trace starting at the target. They are null if either guarantee fails.
+- On failure, follow `recurrence.witness.prefix` from the initial state and repeat the nonempty `cycle` forever. The prefix includes a visit to the target if only the return failed.
+- The optional properties are independent. A workspace scan lists `recurrence` in `failed_properties` even if a separate first-arrival check passed.
+
+### Can a public signal reveal a private choice?
+
+Use `visibility` to compare two distinct starting states in a deterministic version 1 model. Nit checks the output before any event, then after every prefix of every sequence of shared events. Choose starts that differ only in the fact intended to stay private. Describe everything an observer can see in the output labels.
+
+For example, both people see a waiting screen. Pressing `issue` should show the same receipt regardless of whether private assistance was requested.
+
+```json
+{
+  "version": 1,
+  "states": ["a", "b", "printedA", "printedB", "error"],
+  "initial": "a",
+  "events": ["issue"],
+  "forbidden": ["error"],
+  "visibility": {
+    "alternate": "b",
+    "outputs": [
+      {"state":"a", "value":"waiting"},
+      {"state":"b", "value":"waiting"},
+      {"state":"printedA", "value":"receipt"},
+      {"state":"printedB", "value":"receipt"},
+      {"state":"error", "value":"unavailable"}
+    ]
+  },
+  "transitions": [
+    {"from":"a", "event":"issue", "to":"printedA"},
+    {"from":"b", "event":"issue", "to":"printedB"},
+    {"from":"printedA", "event":"issue", "to":"printedA"},
+    {"from":"printedB", "event":"issue", "to":"printedB"},
+    {"from":"error", "event":"issue", "to":"error"}
+  ]
+}
+```
+
+Run `nit verify --model receipt.nit-model.json --json`. Change the second receipt value to `receipt-with-dot` and rerun. The shortest difference is now one event, `issue`. See `visibility.witness` for the events, both states and both outputs. An empty event list means the initial outputs differ. Safety, progress and recovery still use the original initial state. Repeat those checks with the other initial state if required.
+
+Every state needs exactly one named output, including states unreachable from either start. Output labels may repeat. They use the same length and control-character restrictions as the state names. Equality is exact. To compare implementation data, supply **version 3 observations** containing only `version`, `initial`, `transitions` and `visibility` with the same two nested fields. Nit compares both starts, every transition and every output, including unreachable entries. Check `output_comparison` separately from the transition counts. A missing output, duplicate row, null field or older observation format makes this comparison inconclusive. Version 3 requires a model with a public view.
+
+The search follows pairs of states in breadth-first order. It keeps a pair when it joins two previously separate classes. If a skipped pair could be distinguished by a suffix, that suffix would distinguish some earlier neighboring pair on the path connecting them. At most one fewer pairs than states need expansion. Before accepting equality, Nit checks that the starts are related and every class agrees on its output and successor classes.
+
+This checks a **single pair of starts** and the declared public labels. Unmodeled timing, logs and other channels remain outside the claim. The check is related to [secure information flow by self-composition](https://www-sop.inria.fr/everest/Tamara.Rezk/publication/Barthe-DArgenio-Rezk.pdf).
 
 ## Check a theorem
 
@@ -166,3 +220,17 @@ python3 crates/nit/tests/agent_verification.py target/debug/nit --cbmc "$(comman
 The [integer-domain theorem](../crates/nit-verify/proofs/GuardDomain.lean) covers one group of integer variables. For any assignment, finite representatives preserve strict order in both directions and fix every literal. Ties are therefore preserved too. The theorem does not check parsing, grouping, witness formatting, the Rust compiler or arithmetic in the original program. Nit abstains when the solver budget would be exceeded.
 
 The deterministic test generates Boolean and integer expressions for Python and C and checks witnesses against independent enumeration. `--native` requires a C11 compiler and also compiles the generated C formulas. Only formulas constructed by this script run. No scanned project code is executed. Check the reported counts and require zero discrepancies. The terminal test requires Python 3.9+, pyte 0.8.2 and a trusted CBMC. It uses a local protocol fixture for agent writes, including a boundary error, its repair and a shared header change. It checks that unrelated edits and reads do not rerun the proof.
+
+## Run a regression suite of models
+
+Use a directory of finite-state models for an explicit batch. This command leaves the editor’s automatic and workspace limits unchanged.
+
+```sh
+nit verify --model-dir models --model-dir regression/cases --json > suite.json
+```
+
+Nit lists direct entries ending in `.nit-model.json` in each named directory. It preserves directory argument order and sorts paths within each directory. Nested directories are outside the selection. Supply each directory explicitly. Choose stable, trusted directories. Nit rejects a link as the final directory or model entry. A batch reads files over time and is not an atomic snapshot.
+
+The command retains the file list and checks each model independently, one at a time. The 8 MiB per-file limit still applies. There is no shared source-scan byte budget. The command never runs project code. For comparisons with observations, use the individual `--model` command.
+
+Each entry of `models` in a completed JSON report contains `path` and either the full `report`, including the input digest and any witnesses, or a read `error`. The summary counts verified, counterexample and inconclusive results. Exit 0 means every selected model verified. Exit 1 means at least one counterexample and no inconclusive inputs. Exit 2 means the batch was incomplete, including any empty or repeated directory, unreadable model or invalid document. A selection failure returns an inconclusive verdict and reason before checking any models. Read the exit status and the complete document before accepting a batch.

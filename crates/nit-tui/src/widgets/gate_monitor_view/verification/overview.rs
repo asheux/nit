@@ -73,7 +73,7 @@ fn coverage(c: &WorkspaceCoverage, theme: &Theme) -> Vec<(String, Style)> {
     }
     if !c.models.is_empty() {
         let problems = c.model_problems();
-        lines.push((
+        let summary = (
             format!(
                 "{} · {} passed",
                 count(c.models.len(), "model", "models"),
@@ -84,13 +84,17 @@ fn coverage(c: &WorkspaceCoverage, theme: &Theme) -> Vec<(String, Style)> {
             } else {
                 body.fg(theme.accent)
             },
-        ));
+        );
         if let Some(model) = c
             .models
             .iter()
             .find(|m| m.verdict != VerificationVerdict::Verified)
         {
+            // Keep the reporter and model count visible in a two-line body.
+            lines.insert(1, summary);
             lines.push((model.path.clone(), warn));
+        } else {
+            lines.push(summary);
         }
     }
     if c.guards > 0 {

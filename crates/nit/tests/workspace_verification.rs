@@ -368,4 +368,66 @@ fn independent_safety_recovery_and_progress_failures_stay_visible() {
     model["transitions"][1]["to"] = json!("closed");
     fs::write(&file, model.to_string()).unwrap();
     assert_eq!(check(0, "checked")["progress_bound"], 2);
+    // After reaching closed the first time, dispatch can now get stuck
+    // indefinitely on a later request. Release still permits recovery.
+    model["must_recur"] = json!("closed");
+    model["transitions"][6]["to"] = json!("stuck");
+    model["transitions"][9]["to"] = json!("closed");
+    fs::write(&file, model.to_string()).unwrap();
+    let stalled = check(1, "findings");
+    assert_eq!(stalled["failed_properties"], json!(["recurrence"]));
+    assert_eq!(stalled["progress_bound"], 2);
+    assert!(stalled["detail"]
+        .as_str()
+        .unwrap()
+        .contains("stop visiting closed"));
+    model["transitions"][8]["to"] = json!("idle");
+    fs::write(&file, model.to_string()).unwrap();
+    let fixed = check(0, "checked");
+    assert!(fixed.to_string().contains("returns within 4"));
+    assert!(fixed.get("failed_properties").is_none());
+}
+
+#[test]
+fn hidden_choice_is_visible_only_after_a_shared_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("receipt.nit-model.json");
+    let states = ["a", "b", "waitA", "waitB", "left", "right", "bad"];
+    let rows: Vec<_> = states
+        .iter()
+        .zip(["waitA", "waitB", "left", "right", "left", "right", "bad"])
+        .map(|(s, t)| json!({"from":s,"event":"tick","to":t}))
+        .collect();
+    let labels: Vec<_> = states
+        .iter()
+        .zip(["idle", "idle", "ready", "ready", "ring", "dot", "error"])
+        .map(|(s, v)| json!({"state":s,"value":v}))
+        .collect();
+    let mut model = json!({"version":1,"initial":"a","states":states,"events":["tick"],
+        "transitions":rows,"forbidden":["bad"],"visibility":{"alternate":"b","outputs":labels}});
+    fs::write(&file, model.to_string()).unwrap();
+    let found = scan(dir.path(), 1, "findings");
+    let result = &found["coverage"]["models"][0];
+    assert_eq!(result["failed_properties"], json!(["visibility"]));
+    assert!(result["detail"].as_str().unwrap().contains("tick → tick"));
+    let out = Command::new(env!("CARGO_BIN_EXE_nit"))
+        .args(["verify", "--model"])
+        .arg(&file)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        r["visibility"]["witness"]["events"],
+        json!(["tick", "tick"])
+    );
+    assert_eq!(r["visibility"]["witness"]["right_output"], "dot");
+    model["visibility"]["outputs"][5]["value"] = json!("ring");
+    fs::write(&file, model.to_string()).unwrap();
+    let ok = scan(dir.path(), 0, "checked");
+    assert!(ok["coverage"]["models"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Public outputs agree"));
 }

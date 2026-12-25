@@ -817,6 +817,7 @@ version = "0.2.23"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "nit-core",
  "nit-tui",
  "nit-utils",

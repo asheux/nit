@@ -25,7 +25,7 @@ In a fresh chat, try “Fix the parser offset, add regression tests and update t
 
 The **Verification** pane starts ready. After an agent turn, Nit checks the saved code files the agent reported. For a workspace scan, click **Verify workspace** or focus the pane and press `v`. Press `w` for the scope, warnings and branch conditions. Enter opens evidence. Local CBMC and Kani proofs run on request or after matching agent edits. Only an explicit or remembered proof gates a swarm. [See what Nit checks and try a failing example](docs/VERIFICATION.md)
 
-Use `nit verify --workspace --json` for a saved-source report. [Check a state model against observations from any language, or verify a Lean theorem](docs/PORTABLE_VERIFICATION.md).
+Use `nit verify --workspace --json` for a saved-source report. Run `nit verify --model-dir models --json` to check a directory of finite-state models. [Check a state model against observations from any language, or verify a Lean theorem](docs/PORTABLE_VERIFICATION.md).
 
 ### Review a change
 
