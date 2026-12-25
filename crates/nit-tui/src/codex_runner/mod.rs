@@ -1979,7 +1979,7 @@ impl ExecChanges {
                 let Some(path) = crate::runner_output::workspace_change(cwd, raw) else {
                     continue;
                 };
-                if !crate::workspace_scan::is_code_file(&path) {
+                if !crate::file_watcher::is_verification_file(&path) {
                     continue;
                 }
                 self.paths.insert(path);

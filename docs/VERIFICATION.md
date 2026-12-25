@@ -1,5 +1,7 @@
 # Verify a property with Nit
 
+For saved-source scans, language-independent state models, implementation observations and Lean proofs, see [verification across languages](PORTABLE_VERIFICATION.md).
+
 A proof harness is a small program that calls the real implementation and states what must hold. The Rust library `nit-verify` runs [CBMC](https://www.cprover.org/cbmc/) for C and C++ or [Kani](https://model-checking.github.io/kani/getting-started.html) for standalone Rust. The checker explores modeled inputs, including ones you didn't put in a test. The result applies to the supplied program, properties, assumptions and bound.
 
 ## Try a failing implementation first
@@ -96,7 +98,7 @@ Open the workspace with `nit .`. The single-pane editor starts at **Ready**. Ope
 
 Press **Scan report** (`w`) to see counts, up to 32 reported paths for agent work, up to 32 parser warnings or reasons for skipping, and the conditions Nit could model. A parser warning means Tree-sitter could not parse a file. The compiler may still accept it. **Evidence** (Enter) explains the selected result. With a separate proof, press `w` then `e` to export the condition checks, or `e` from the proof to export that result.
 
-The manual workspace scan walks recognized code files. It excludes hidden directories, links, `vendor`, `node_modules`, `target`, `__pycache__` and bare directory names from the root `.gitignore`. Globs, negations and nested ignore files do not affect this walk. Nit reads up to 4,096 files, 512 KiB each and 64 MiB combined. A partial scan label identifies a file, byte, timeout or 512-condition limit. Individual expressions outside the supported model or its per-condition budgets receive no result. Files with no matching property receive syntax checks only. Neither a clean parse nor a passing proof for one property establishes the correctness of an entire workspace. The scanner executes no project code.
+The manual workspace scan walks recognized code, eligible unrecognized text files and named `*.nit-model.json` models. Common data formats, binaries and output directories are excluded. It excludes hidden directories, links, `vendor`, `node_modules`, `target`, `__pycache__` and bare directory names from the root `.gitignore`. Globs, negations and nested ignore files do not affect this walk. Nit reads up to 4,096 files, 512 KiB each and 64 MiB combined. A partial scan label identifies a file, byte, timeout or 512-condition limit. Individual expressions outside the supported model or its per-condition budgets receive no result. With no matching property, supported source still receives syntax checks. Unrecognized text gets conflict-marker and direction-control warnings only. Neither a clean parse nor a passing proof for one property establishes the correctness of an entire workspace. The scanner executes no project code.
 
 Nit chooses one local proof when available.
 
@@ -109,7 +111,7 @@ Nit reuses parsed results only for identical bytes and revalidates the inputs be
 
 For example, `if x > 0 && x < 1` is always false over integers. Replacing 1 with 2 admits both outcomes. Nit can show `x = 1` for true and `x = 0` for false. **CONSTANT IF** identifies a condition with only one possible outcome. **BOTH OUTCOMES** means each listed expression admits both outcomes. A constant condition may be intentional.
 
-Nit models supported conditions in Rust, C, C++, Go, Java, JavaScript, TypeScript, TSX and Python. For each condition, names and simple field paths represent independent, stable mathematical integers or booleans. Repeated references to the same name have the same value. Rust integer range membership assumes standard library semantics. A Python chain such as `0 <= x < 10` is the conjunction of its comparisons. A Rust match-arm guard is checked independently of the pattern and other arms.
+Nit models supported conditions in Rust, C, C++, C#, Go, Java, JavaScript, TypeScript, TSX, Python, Ruby, PHP, Swift, Kotlin, Lua and Zig. For each condition, names and simple field paths represent independent, stable mathematical integers or booleans. Repeated references to the same name have the same value. Rust integer range membership assumes standard library semantics. A Python chain such as `0 <= x < 10` is the conjunction of its comparisons. A Rust match-arm guard is checked independently of the pattern and other arms.
 
 For a single integer compared to decimal signed 32-bit literals, testing each boundary and its two integer neighbors covers each nonempty interval and both tails. When ordering comparisons link a group of *n* names, up to *n* distinct values in each interval suffice to represent every order and tie. Nit tries the literal boundaries and their first *n* neighbors on both sides. With no boundaries, it uses ranks from 0 through *n* − 1. Boolean inputs take both values. A pair of witnesses suffices to show both outcomes. A constant result requires exhausting the representative assignments.
 

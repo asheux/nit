@@ -76,30 +76,34 @@ pub fn targets_overlap(a: &ClaimTarget, b: &ClaimTarget) -> bool {
     }
 }
 
-/// True if two claims contend. Same-owner re-assertion is a no-op (the
-/// coordination model only tracks contention between different agents).
-/// Expiry is the caller's responsibility — this is pure kind-pair plus
-/// target-overlap logic. The `matches!` body enumerates the *compatible*
-/// kind pairs; the outer negation flips that to "conflict". Conflicting
-/// pairs are any pair involving `ExclusiveWrite` (with anything except
-/// `Soft`), so listing the small compatible set is shorter than listing
-/// every conflicting pair.
+/// Decide whether a held claim blocks a request for access. Only a live
+/// claim by another owner can block access to an overlapping target. Soft
+/// claims are advisory. Claim ID ownership is checked separately on insertion.
+pub fn claim_blocks(
+    held: ClaimKind,
+    requested: ClaimKind,
+    same_owner: bool,
+    overlaps: bool,
+    expired: bool,
+) -> bool {
+    use ClaimKind::{ExclusiveWrite, Soft};
+    !expired
+        && !same_owner
+        && overlaps
+        && held != Soft
+        && requested != Soft
+        && (held == ExclusiveWrite || requested == ExclusiveWrite)
+}
+
+/// Compare access rights without considering expiry or claim IDs.
 pub fn claims_conflict(a: &Claim, b: &Claim) -> bool {
-    if !targets_overlap(&a.target, &b.target) {
-        return false;
-    }
-    if a.claimed_by == b.claimed_by {
-        return false;
-    }
-    use ClaimKind::*;
-    !matches!(
-        (a.kind, b.kind),
-        (Soft, _)
-            | (_, Soft)
-            | (SharedRead, SharedRead)
-            | (AppendOnly, AppendOnly)
-            | (AppendOnly, SharedRead)
-            | (SharedRead, AppendOnly)
+    let same_owner = a.claimed_by == b.claimed_by;
+    claim_blocks(
+        a.kind,
+        b.kind,
+        same_owner,
+        !same_owner && targets_overlap(&a.target, &b.target),
+        false,
     )
 }
 
@@ -113,7 +117,7 @@ impl std::fmt::Display for ClaimConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "claim conflict: {} existing claim(s) overlap",
+            "claim conflict: {} existing claim(s) block admission",
             self.conflicts.len()
         )
     }
@@ -128,20 +132,32 @@ impl SubstrateState {
         id
     }
 
-    /// Insert iff no live cross-owner claim conflicts; refresh-on-reassert
-    /// drops stale same-owner claims on the same target+kind so repeated
-    /// `FileWrite` events don't fan out into a growing pile of
-    /// near-duplicate claims (the new claim carries a fresh TTL).
+    /// Reject access conflicts and attempts to replace another owner's live
+    /// claim by ID. Only refresh overlapping same-owner claims of the same
+    /// kind once all checks pass, preserving the old TTL on rejection.
     #[allow(clippy::result_large_err)]
     pub fn assert_claim(&mut self, claim: Claim) -> Result<(), ClaimConflict> {
         let current_gen = self.generation;
         let conflicts: Vec<Claim> = self
             .claims
-            .values()
-            .filter(|existing| !existing.is_expired(current_gen))
-            .filter(|existing| existing.id != claim.id)
-            .filter(|existing| claims_conflict(&claim, existing))
-            .cloned()
+            .iter()
+            .filter(|(id, existing)| {
+                let expired = existing.is_expired(current_gen);
+                let same_owner = existing.claimed_by == claim.claimed_by;
+                let live_other = !expired && !same_owner;
+                // Check the actual key that insert would overwrite, even for
+                // compatible kinds or unrelated paths.
+                let id_taken = live_other && id.as_str() == claim.id;
+                id_taken
+                    || claim_blocks(
+                        existing.kind,
+                        claim.kind,
+                        same_owner,
+                        live_other && targets_overlap(&existing.target, &claim.target),
+                        expired,
+                    )
+            })
+            .map(|(_, existing)| existing.clone())
             .collect();
         if !conflicts.is_empty() {
             return Err(ClaimConflict {

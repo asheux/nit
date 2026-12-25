@@ -8,9 +8,11 @@ use std::thread::{self, JoinHandle};
 
 mod gitignore;
 mod poll_loop;
+mod verification;
 mod walker;
 
 pub use gitignore::parse_gitignore_dirs;
+pub(crate) use verification::{is_model_file, is_verification_file, text_warning};
 
 use poll_loop::PollLoop;
 use walker::SourceTreeWalker;
@@ -109,8 +111,7 @@ pub fn walk_source_files(root: &Path, gitignored: &[String]) -> Vec<PathBuf> {
     SourceTreeWalker::rooted_at(root, gitignored.to_vec()).collect()
 }
 
-/// Lazily visit regular code files without following directory links.
+/// Visit source candidates and explicit safety models for on-demand verification.
 pub(crate) fn startup_files(root: &Path, ignored: Vec<String>) -> impl Iterator<Item = PathBuf> {
-    SourceTreeWalker::rooted_at(root, ignored)
-        .filter(|path| crate::workspace_scan::is_code_file(path))
+    SourceTreeWalker::for_verification(root, ignored)
 }

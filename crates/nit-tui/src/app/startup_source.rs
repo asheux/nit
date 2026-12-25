@@ -3,7 +3,9 @@
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use nit_core::genome_report::delta::is_generated;
 use nit_core::guard_check::{self, GuardCheck};
-use nit_core::verification::{ScanScope, VerificationTurn, WorkspaceCoverage};
+use nit_core::verification::{
+    ModelEvidence, ScanScope, VerificationTurn, VerificationVerdict, WorkspaceCoverage,
+};
 use nit_core::{AppState, VerificationRecord};
 use nit_verify::{certificate::GUARD_CHECKER, Check, Report, Verdict};
 use std::collections::HashMap;
@@ -27,7 +29,7 @@ struct Sample {
 }
 
 enum Update {
-    Progress(WorkspaceCoverage),
+    Progress(Box<WorkspaceCoverage>),
     Done(Box<Sample>),
     Invalidated,
 }
@@ -61,7 +63,9 @@ impl Request {
             }
             if coverage.visited > 0 && Instant::now() >= next {
                 next = Instant::now() + Duration::from_millis(80);
-                return updates.send(Update::Progress(coverage.clone())).is_ok();
+                return updates
+                    .send(Update::Progress(Box::new(coverage.clone())))
+                    .is_ok();
             }
             true
         };
@@ -141,9 +145,18 @@ impl SourceWatch {
         let _ = std::thread::Builder::new()
             .name("nit-source-check".into())
             .spawn(move || {
-                let mut cache = Cache::new();
+                // A one-file turn must not evict the last workspace scan or
+                // revalidate unrelated files. Both caches retain digests and
+                // bounded results only. Each pass rereads its actual inputs.
+                let mut workspace = Cache::new();
+                let mut agent = Cache::new();
                 for request in rx {
-                    request.scan(&mut cache);
+                    let cache = if request.turn.is_some() {
+                        &mut agent
+                    } else {
+                        &mut workspace
+                    };
+                    request.scan(cache);
                 }
             });
         Self {
@@ -217,7 +230,9 @@ impl SourceWatch {
 
     pub(super) fn changed(&mut self, state: &mut AppState, path: &Path) {
         let Some(active) = &self.active else { return };
-        if !crate::workspace_scan::is_code_file(path) || !path.starts_with(&state.workspace_root) {
+        if !crate::file_watcher::is_verification_file(path)
+            || !path.starts_with(&state.workspace_root)
+        {
             return;
         }
         // Turn paths arrive sorted and deduplicated. Unrelated edits never
@@ -267,7 +282,7 @@ impl SourceWatch {
             Ok(Update::Progress(mut coverage)) => {
                 coverage.running_since = panel.coverage.running_since;
                 let label = format!("Checking saved source · {} files", coverage.visited);
-                panel.coverage = coverage;
+                panel.coverage = *coverage;
                 Some(label)
             }
             Ok(Update::Done(result)) => {
@@ -311,6 +326,8 @@ struct Analysis {
     digest: blake3::Hash,
     guards: Result<Vec<GuardCheck>, &'static str>,
     more: bool,
+    warning: Option<String>,
+    model: Option<ModelEvidence>,
 }
 
 impl Analysis {
@@ -328,7 +345,13 @@ impl Analysis {
                 digest,
                 // One extra match distinguishes a full report from a truncated
                 // one. Continue checking syntax after the evidence cap.
-                guards: guard_check::analyze(text, path, limit + 1),
+                guards: if crate::file_watcher::is_model_file(path) {
+                    Ok(Vec::new())
+                } else {
+                    guard_check::analyze(text, path, limit + 1)
+                },
+                warning: crate::file_watcher::text_warning(text),
+                model: crate::file_watcher::is_model_file(path).then(|| check_model(text, digest)),
                 more: false,
             });
         if let Ok(guards) = &mut analysis.guards {
@@ -348,6 +371,7 @@ fn unchanged(root: &Path, cache: &Cache, group: Option<usize>) -> bool {
     let mut remaining = MAX_BYTES;
     cache.iter().enumerate().all(|(i, (path, analysis))| {
         if group.is_some_and(|g| i % AUDIT_GROUPS != g)
+            && analysis.model.is_none()
             && !analysis
                 .guards
                 .as_ref()
@@ -438,6 +462,11 @@ fn check_scope(
                 continue;
             }
         };
+        if crate::file_watcher::is_model_file(&path) && coverage.models.len() >= MAX_ISSUES {
+            coverage.truncated = true;
+            issue(&mut coverage, relative, "model limit");
+            continue;
+        }
         let analysis = Analysis::read(
             previous.remove(&path),
             &text,
@@ -446,16 +475,37 @@ fn check_scope(
         );
         coverage.truncated |= analysis.more;
         let entry = cache.entry(path.clone()).or_insert(analysis);
+        if let Some(warning) = &entry.warning {
+            coverage.text_warnings += 1;
+            if coverage.issues.len() < MAX_ISSUES {
+                coverage.issues.push(format!("{warning} · {name}"));
+            }
+        }
+        if let Some(model) = &entry.model {
+            coverage.models.push(ModelEvidence {
+                path: name.to_owned(),
+                ..model.clone()
+            });
+            continue;
+        }
         let guards = match &entry.guards {
             Ok(guards) => {
                 coverage.parsed += 1;
                 guards
+            }
+            Err("unsupported language") => {
+                coverage.text_only += 1;
+                continue;
             }
             Err(reason) => {
                 issue(&mut coverage, relative, reason);
                 continue;
             }
         };
+        let label = nit_core::languages::detect_by_path(&path).map_or("unknown", |info| info.label);
+        let language = coverage.languages.entry(label).or_default();
+        language.parsed += 1;
+        language.conditions += guards.len();
         if guards.is_empty() {
             continue;
         }
@@ -486,6 +536,7 @@ fn check_scope(
             if !passes {
                 report.verdict = Verdict::Counterexample;
                 coverage.constant += 1;
+                language.constant += 1;
             }
             report.checks.push(Check {
                 property: format!("if #{} · both outcomes possible", report.checks.len() + 1),
@@ -511,7 +562,7 @@ fn check_scope(
         ScanScope::Agent(agent) => format!("Files reported by {agent}"),
         _ => "Workspace".to_owned(),
     };
-    let counts = format!(
+    let mut counts = format!(
         "{scope} · {} scanned · {} parsed · {} · {} skipped{}",
         coverage.visited,
         coverage.parsed,
@@ -527,10 +578,23 @@ fn check_scope(
             ""
         }
     );
+    if coverage.text_only + coverage.text_warnings > 0 {
+        counts.push_str(&format!(
+            " · {} text only · {} text warnings",
+            coverage.text_only, coverage.text_warnings
+        ));
+    }
+    if !coverage.models.is_empty() {
+        counts.push_str(&format!(
+            " · {} models · {} model issues",
+            coverage.models.len(),
+            coverage.model_problems()
+        ));
+    }
     if report.checks.is_empty() {
         return Some(Sample {
             coverage,
-            label: format!("Syntax · {counts}"),
+            label: counts,
             record: None,
         });
     }
@@ -550,6 +614,57 @@ fn check_scope(
         )),
     })
 }
+
+fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
+    let (verdict, detail) = match nit_verify::model::check(text.as_bytes(), None) {
+        Ok(report) => {
+            let verdict = match report.model_verdict {
+                Verdict::Verified => VerificationVerdict::Verified,
+                Verdict::Counterexample => VerificationVerdict::Counterexample,
+                Verdict::Inconclusive => VerificationVerdict::Inconclusive,
+            };
+            let detail = if let Some(w) = report.witness {
+                let partial = w.events.len() > 5;
+                let prefix = w.events.into_iter().take(5).collect::<Vec<_>>().join(" → ");
+                format!(
+                    "Forbidden {} · {}{}",
+                    w.forbidden,
+                    if prefix.is_empty() {
+                        "initial state"
+                    } else {
+                        &prefix
+                    },
+                    if partial { " …" } else { "" }
+                )
+            } else {
+                report.error.unwrap_or_else(|| {
+                    format!(
+                        "{} of {} states reachable · no forbidden state reached",
+                        report.reachable_states, report.states
+                    )
+                })
+            };
+            (verdict, detail)
+        }
+        Err(_) => (
+            VerificationVerdict::Inconclusive,
+            "Invalid model".to_owned(),
+        ),
+    };
+    ModelEvidence {
+        path: String::new(),
+        digest: digest.to_string(),
+        verdict,
+        detail: detail
+            .chars()
+            .take(512)
+            .map(|c| if unsafe_char(c) { ' ' } else { c })
+            .collect(),
+    }
+}
+
+mod saved;
+pub use saved::{scan_saved_sources, SavedScan};
 
 fn unsafe_char(c: char) -> bool {
     c.is_control()
@@ -1065,3 +1180,6 @@ mod tests {
         assert!(state.verification.history.is_empty());
     }
 }
+
+#[cfg(test)]
+mod benchmark;

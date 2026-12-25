@@ -226,3 +226,119 @@ fn assert_claim_returns_err_on_conflict() {
     // Original claim must still be in the map; second must NOT have been inserted.
     assert_eq!(state.claims.len(), 1);
 }
+
+#[test]
+fn reused_id_cannot_bypass_an_exclusive_claim() {
+    let mut state = SubstrateState::new();
+    state
+        .assert_claim(claim_on("owner", ClaimKind::ExclusiveWrite, "a.rs", 0, 5))
+        .unwrap();
+    let before = serde_json::to_value(&state).unwrap();
+    let mut attempt = claim_on("other", ClaimKind::SharedRead, "a.rs", 0, 5);
+    attempt.id = "owner".into();
+
+    let err = state.assert_claim(attempt).unwrap_err();
+    assert_eq!(err.attempted.claimed_by, "other");
+    assert_eq!(err.conflicts.len(), 1);
+    assert_eq!(err.conflicts[0].claimed_by, "owner");
+    assert_eq!(serde_json::to_value(&state).unwrap(), before);
+}
+
+#[test]
+fn reused_id_cannot_evict_an_unrelated_claim_or_refresh_on_failure() {
+    let mut state = SubstrateState::new();
+    let held = claim_on("owner", ClaimKind::ExclusiveWrite, "a.rs", 0, 5);
+    let mut attempt = claim_on("other", ClaimKind::Soft, "b.rs", 0, 2);
+    state.assert_claim(held.clone()).unwrap();
+    state.assert_claim(attempt.clone()).unwrap();
+    let before = serde_json::to_value(&state).unwrap();
+
+    attempt.id = held.id.clone();
+    attempt.ttl_gens = 10;
+    assert!(!claims_conflict(&held, &attempt));
+    let err = state.assert_claim(attempt).unwrap_err();
+    assert_eq!(err.conflicts.len(), 1);
+    assert_eq!(err.conflicts[0].id, held.id);
+    assert_eq!(serde_json::to_value(&state).unwrap(), before);
+}
+
+#[test]
+fn same_owner_refresh_extends_the_deadline_and_releases_the_id_at_expiry() {
+    let mut state = SubstrateState::new();
+    let mut writer = claim_on("owner", ClaimKind::ExclusiveWrite, "a.rs", 0, 2);
+    state.assert_claim(writer.clone()).unwrap();
+
+    // Renew in place, then with a freshly minted ID as FileWrite does.
+    writer.claimed_at_gen = state.advance_generation();
+    writer.ttl_gens = 4;
+    state.assert_claim(writer.clone()).unwrap();
+    assert_eq!(state.claims["owner"].ttl_gens, 4);
+    writer.claimed_at_gen = state.advance_generation();
+    writer.id = state.next_claim_id(&writer.claimed_by);
+    writer.ttl_gens = 2;
+    state.assert_claim(writer.clone()).unwrap();
+    assert_eq!(state.claims.len(), 1);
+    assert!(!state.claims.contains_key("owner"));
+
+    let mut next = claim_on("other", ClaimKind::ExclusiveWrite, "a.rs", 3, 5);
+    next.id = writer.id.clone();
+    assert_eq!(state.advance_generation(), 3);
+    assert!(state.assert_claim(next.clone()).is_err());
+    assert_eq!(state.claims_sorted_by_remaining_ttl()[0].1, 1);
+    // No explicit pruning pass runs before the handoff.
+    next.claimed_at_gen = state.advance_generation();
+    assert_eq!(state.generation, 4);
+    assert_eq!(state.claims_iter().count(), 0);
+    state.assert_claim(next).unwrap();
+    assert_eq!(state.claims.len(), 1);
+    assert_eq!(state.claims[&writer.id].claimed_by, "other");
+}
+
+#[test]
+fn admission_with_distinct_ids_matches_the_access_matrix() {
+    use ClaimKind::*;
+    let kinds = [ExclusiveWrite, SharedRead, AppendOnly, Soft];
+    // Rows are held access, columns are requested access.
+    let blocks = [
+        [true, true, true, false],
+        [true, false, false, false],
+        [true, false, false, false],
+        [false, false, false, false],
+    ];
+    for (i, held) in kinds.into_iter().enumerate() {
+        for (j, requested) in kinds.into_iter().enumerate() {
+            for flags in 0..8 {
+                let same_owner = flags & 1 != 0;
+                let overlaps = flags & 2 != 0;
+                let expired = flags & 4 != 0;
+                let expected = blocks[i][j] && !same_owner && overlaps && !expired;
+                assert_eq!(
+                    claim_blocks(held, requested, same_owner, overlaps, expired),
+                    expected
+                );
+                let mut state = SubstrateState::new();
+                let first = claim_on("held", held, "a.rs", 0, 1);
+                state.assert_claim(first.clone()).unwrap();
+                if expired {
+                    state.advance_generation();
+                }
+                let path = if overlaps { "a.rs" } else { "b.rs" };
+                let mut next = claim_on("requested", requested, path, state.generation, 2);
+                if same_owner {
+                    next.claimed_by.clone_from(&first.claimed_by);
+                }
+                assert_eq!(
+                    claims_conflict(&first, &next),
+                    blocks[i][j] && !same_owner && overlaps
+                );
+                let result = state.assert_claim(next);
+                assert_eq!(
+                    result.is_err(),
+                    expected,
+                    "{held:?} → {requested:?}, flags={flags}"
+                );
+                assert_eq!(state.claims.contains_key("requested"), !expected);
+            }
+        }
+    }
+}

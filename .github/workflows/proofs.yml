@@ -6,6 +6,17 @@ on:
     paths:
       - ".github/workflows/proofs.yml"
       - "crates/nit-verify/**"
+      - "crates/nit-core/src/guard_check*"
+      - "crates/nit-core/src/guard_check/**"
+      - "crates/nit-core/src/substrate/claims.rs"
+      - "crates/nit-core/src/verification.rs"
+      - "crates/nit-tui/src/app/startup_source/**"
+      - "crates/nit-tui/src/file_watcher/**"
+      - "crates/nit-tui/src/file_watcher.rs"
+      - "crates/nit/src/agents/codex/**"
+      - "crates/nit/tests/agent_verification.py"
+      - "crates/nit/tests/workspace_verification.rs"
+      - "scripts/bench_verify_languages.py"
       - "crates/nit-tui/src/app/startup_*.rs"
       - "crates/nit-tui/src/app/runner.rs"
       - "crates/nit-tui/src/swarm/**"
@@ -39,7 +50,16 @@ jobs:
         run: |
           cargo +stable install --locked kani-verifier --version 0.69.0
           cargo kani setup
-      - name: Check both backends, deliberate failures and the swarm repair loop
+      - name: Install the pinned Lean release for trusted theorem tests
+        run: |
+          archive="$RUNNER_TEMP/lean.tar.zst"
+          prefix="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0"
+          curl -fsSL --retry 3 -o "$archive" https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst
+          echo "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  $archive" | sha256sum --check
+          mkdir -p "$prefix"
+          tar --zstd -xf "$archive" --strip-components=1 -C "$prefix"
+          rm "$archive"
+      - name: Check proof backends, deliberate failures and the swarm repair loop
         run: |
           cargo test --locked -p nit-verify -- --include-ignored
           cargo test --locked -p nit --test verification --test quality -- --include-ignored
@@ -48,3 +68,21 @@ jobs:
         run: |
           cargo build --locked -p nit --bin nit
           python3 crates/nit/tests/startup.py target/debug/nit
+      - name: Check portable models and agent repairs in a real terminal
+        run: |
+          demo=examples/verification/portable
+          model="$demo/order.nit-model.json"
+          python3 "$demo/order.py" > "$RUNNER_TEMP/python.json"
+          node "$demo/order.js" > "$RUNNER_TEMP/javascript.json"
+          go run "$demo/order.go" > "$RUNNER_TEMP/go.json"
+          for lang in python javascript go; do
+            target/debug/nit verify --model "$model" --observations "$RUNNER_TEMP/$lang.json"
+          done
+          python3 "$demo/order.py" --buggy > "$RUNNER_TEMP/buggy.json"
+          result=0
+          target/debug/nit verify --model "$model" --observations "$RUNNER_TEMP/buggy.json" || result=$?
+          test "$result" = 1
+          python3 scripts/bench_verify_languages.py
+          python3 -m venv "$RUNNER_TEMP/terminal"
+          "$RUNNER_TEMP/terminal/bin/pip" install pyte==0.8.2 wcwidth==0.9.6
+          "$RUNNER_TEMP/terminal/bin/python" crates/nit/tests/agent_verification.py target/debug/nit

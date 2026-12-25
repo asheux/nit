@@ -1,0 +1,86 @@
+//! Synchronous entry point to the same saved-source pass used by the editor.
+//! Even a clean scan is not a proof of the workspace.
+use super::{check, unchanged, Cache};
+use nit_core::verification::{VerificationVerdict, WorkspaceCoverage};
+use nit_verify::Verdict;
+use serde::Serialize;
+use std::io;
+use std::path::Path;
+
+#[derive(Serialize)]
+pub struct SavedScan {
+    pub status: &'static str,
+    pub scope: &'static str,
+    pub coverage: WorkspaceCoverage,
+    pub branch_certificate: Option<serde_json::Value>,
+    #[serde(skip)]
+    label: String,
+}
+
+impl SavedScan {
+    pub fn outcome(&self) -> Verdict {
+        match self.status {
+            "checked" => Verdict::Verified,
+            "findings" => Verdict::Counterexample,
+            _ => Verdict::Inconclusive,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let c = &self.coverage;
+        let mut lines = vec![format!("{} · {}", self.status, self.label)];
+        for (lang, counts) in &c.languages {
+            lines.push(format!(
+                "{lang} · {} parsed · {} conditions · {} constant",
+                counts.parsed, counts.conditions, counts.constant
+            ));
+        }
+        for model in &c.models {
+            lines.push(format!(
+                "{} · {:?} · {}",
+                model.path, model.verdict, model.detail
+            ));
+        }
+        lines.extend(c.issues.iter().cloned());
+        lines.push(self.scope.into());
+        lines.join("\n")
+    }
+}
+
+pub fn scan_saved_sources(root: &Path) -> io::Result<SavedScan> {
+    let root = root.canonicalize()?;
+    // Do not turn an invalid root into a successful empty scan.
+    std::fs::read_dir(&root)?;
+    let ignored = crate::file_watcher::parse_gitignore_dirs(&root);
+    let files = crate::file_watcher::startup_files(&root, ignored);
+    let mut cache = Cache::new();
+    let sample = check(&root, files, &mut cache, |_| true)
+        .ok_or_else(|| io::Error::other("saved-source scan interrupted"))?;
+    if !unchanged(&root, &cache, None) {
+        return Err(io::Error::other("saved sources changed during the scan"));
+    }
+    let c = sample.coverage;
+    let status = if c.constant + c.errors + c.text_warnings > 0
+        || c.models
+            .iter()
+            .any(|m| m.verdict == VerificationVerdict::Counterexample)
+    {
+        "findings"
+    } else if c.truncated || c.skipped > 0 || c.visited == 0 || c.model_problems() > 0 {
+        "incomplete"
+    } else {
+        "checked"
+    };
+    let branch_certificate = sample
+        .record
+        .and_then(|r| r.certificate)
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()?;
+    Ok(SavedScan {
+        status,
+        scope: "Saved files only. Each condition and model stands alone. No whole-program proof.",
+        coverage: c,
+        label: sample.label,
+        branch_certificate,
+    })
+}

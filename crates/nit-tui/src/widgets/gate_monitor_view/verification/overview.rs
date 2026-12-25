@@ -62,6 +62,37 @@ fn coverage(c: &WorkspaceCoverage, theme: &Theme) -> Vec<(String, Style)> {
             if c.errors > 0 { warn } else { muted },
         ));
     }
+    if c.text_only > 0 || c.text_warnings > 0 {
+        lines.push((
+            format!(
+                "{} text only · {} text warnings",
+                c.text_only, c.text_warnings
+            ),
+            if c.text_warnings > 0 { warn } else { muted },
+        ));
+    }
+    if !c.models.is_empty() {
+        let problems = c.model_problems();
+        lines.push((
+            format!(
+                "{} · {} passed",
+                count(c.models.len(), "model", "models"),
+                c.models.len() - problems
+            ),
+            if problems > 0 {
+                warn
+            } else {
+                body.fg(theme.accent)
+            },
+        ));
+        if let Some(model) = c
+            .models
+            .iter()
+            .find(|m| m.verdict != VerificationVerdict::Verified)
+        {
+            lines.push((model.path.clone(), warn));
+        }
+    }
     if c.guards > 0 {
         let guards = count(c.guards, "condition", "conditions");
         let files = count(c.guard_files, "file", "files");
@@ -113,14 +144,19 @@ pub(super) fn compact(
     if c.constant > 0 {
         parts.push(format!("{} constant", c.constant));
     }
-    let warnings = c.errors + c.skipped;
+    let warnings = c.errors + c.skipped + c.text_warnings + c.model_problems();
+    if !c.models.is_empty() {
+        parts.push(count(c.models.len(), "model", "models"));
+    }
     if warnings > 0 {
         parts.push(count(warnings, "warning", "warnings"));
-    } else if c.constant == 0 {
+    } else if c.constant == 0 && (c.models.is_empty() || c.guards > 0) {
         parts.push(if c.guards > 0 {
             count(c.guards, "condition", "conditions")
         } else if c.parsed > 0 {
             "Syntax only".into()
+        } else if c.text_only > 0 {
+            "Text only".into()
         } else {
             "No files checked".into()
         });
@@ -227,6 +263,7 @@ pub(super) fn lines(
     } else if panel.coverage.running_since.is_none()
         && !panel.coverage.unavailable
         && panel.coverage.parsed > 0
+        && panel.coverage.models.is_empty()
     {
         lines.push(("No matching property".into(), muted));
     }
@@ -289,6 +326,48 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
             body.fg(theme.warning),
         );
     }
+    if !c.models.is_empty() {
+        add("State models · saved definitions only", title);
+        for m in &c.models {
+            let style = if m.verdict == VerificationVerdict::Verified {
+                body
+            } else {
+                body.fg(theme.warning)
+            };
+            add(&m.path, style);
+            add(&m.detail, style);
+        }
+    }
+    if !c.languages.is_empty() {
+        add("Language · files parsed · conditions · constant", title);
+        for (name, info) in &c.languages {
+            let tone = if info.constant > 0 {
+                body.fg(theme.warning)
+            } else {
+                body
+            };
+            add(
+                &format!(
+                    "{name} · {} · {} · {}",
+                    info.parsed, info.conditions, info.constant
+                ),
+                tone,
+            );
+        }
+    }
+    if c.text_only + c.text_warnings > 0 {
+        add(
+            &format!(
+                "{} text only · {} text warnings",
+                c.text_only, c.text_warnings
+            ),
+            title,
+        );
+        add(
+            "Text checks flag conflict markers and Unicode direction controls.",
+            body.fg(theme.muted),
+        );
+    }
     if matches!(c.scope, ScanScope::Agent(_)) && !c.paths.is_empty() {
         add("Reported paths", title);
         for path in &c.paths {
@@ -315,7 +394,7 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
         for issue in &c.issues {
             add(issue, body);
         }
-        let more = (c.errors + c.skipped).saturating_sub(c.issues.len());
+        let more = (c.errors + c.skipped + c.text_warnings).saturating_sub(c.issues.len());
         if more > 0 {
             add(&format!("{more} more files omitted"), body.fg(theme.muted));
         }

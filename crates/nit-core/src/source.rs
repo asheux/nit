@@ -26,6 +26,7 @@ pub(crate) enum SourceLanguage {
     Go,
     C,
     Cpp,
+    CSharp,
     Java,
     Ruby,
     Lua,
@@ -62,6 +63,7 @@ impl SourceLanguage {
             "go" => Self::Go,
             "c" => Self::C,
             "cpp" => Self::Cpp,
+            "csharp" => Self::CSharp,
             "java" => Self::Java,
             "ruby" => Self::Ruby,
             "lua" => Self::Lua,
@@ -107,6 +109,7 @@ impl SourceLanguage {
             Self::Go => tree_sitter_go::LANGUAGE.into(),
             Self::C => tree_sitter_c::LANGUAGE.into(),
             Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            Self::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
             Self::Java => tree_sitter_java::LANGUAGE.into(),
             Self::Ruby => tree_sitter_ruby::LANGUAGE.into(),
             Self::Lua => tree_sitter_lua::LANGUAGE.into(),
@@ -150,6 +153,21 @@ pub(crate) fn parse_complete(text: &str, path: &Path) -> Result<Tree, &'static s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csharp_parses_classes_and_scripts_and_rejects_incomplete_source() {
+        let path = Path::new("Reader.cs");
+        let tree = parse_complete("class Reader { int Read() => 42; }", path).unwrap();
+        assert_eq!(
+            tree.root_node().named_child(0).unwrap().kind(),
+            "class_declaration"
+        );
+        parse_complete("System.Console.WriteLine(42);", Path::new("example.csx")).unwrap();
+        assert_eq!(
+            parse_complete("class Reader {", path).unwrap_err(),
+            "syntax error"
+        );
+    }
 
     #[test]
     fn every_analysis_grammar_loads() {

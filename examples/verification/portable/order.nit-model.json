@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "initial": "unpaid",
+  "states": ["unpaid", "paid", "shipped", "breach"],
+  "events": ["pay", "ship"],
+  "forbidden": ["breach"],
+  "transitions": [
+    {"from": "unpaid",  "event": "pay",  "to": "paid"},
+    {"from": "unpaid",  "event": "ship", "to": "unpaid"},
+    {"from": "paid",    "event": "pay",  "to": "paid"},
+    {"from": "paid",    "event": "ship", "to": "shipped"},
+    {"from": "shipped", "event": "pay",  "to": "shipped"},
+    {"from": "shipped", "event": "ship", "to": "shipped"},
+    {"from": "breach",  "event": "pay",  "to": "breach"},
+    {"from": "breach",  "event": "ship", "to": "breach"}
+  ]
+}

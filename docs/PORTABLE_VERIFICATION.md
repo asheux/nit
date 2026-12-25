@@ -1,0 +1,73 @@
+# Verification across languages
+
+Press `v` in Verification for saved sources, then `w` for per-language counts, model results and warnings. In automation use `nit verify --workspace --json` from the project directory. The command shares the editor's source scanner. It never launches a project, invokes a compiler or runs a Lean file. The editor can independently run a configured proof. After agent work the automatic batch is limited to reported files. No scanner or prover runs just because you opened the editor.
+
+## Read the scope first
+
+| Evidence | What it establishes | Limits |
+| --- | --- | --- |
+| Text warnings | Detects likely conflict markers and Unicode direction overrides, embeddings and isolates in eligible UTF-8 text | Intentional examples may trigger. Unknown grammars get text checks only. |
+| Tree-sitter | A parser accepted the saved source or reported an error | Parser acceptance says nothing about type checking or behavior. |
+| Condition witnesses | Possible Boolean outcomes under an independent [integer and Boolean model](VERIFICATION.md#what-a-branch-condition-result-means) | A branch can be unreachable in the enclosing program even with a witness. |
+| State model | No forbidden state is reachable from the initial state by any finite event sequence, or a shortest counterexample | The implementation and choice of state abstraction remain separate obligations. |
+| Observation comparison | Supplied transitions match the model across the whole declared domain | The monitor, provenance, and all unobserved effects are outside the check. |
+| Lean theorem | The named declaration passes the checks below | A theorem applies to its stated model and assumptions. |
+| CBMC / Kani | Properties of the supplied code and harness, under the recorded assumptions and bounds | No inference about unrelated files. |
+
+A workspace exit of 0 means the scanner finished with no findings in its scope. Exit 1 means review the findings. Exit 2 means incomplete or unavailable. If findings and gaps coexist, inspect the counts and partial flag even on exit 1. A clean text-only scan is possible. Read `coverage.languages`, `text_only`, `text_warnings`, `models`, `skipped` and `truncated`. `branch_certificate` covers only recorded conditions. Workspace coverage is bounded to [the scanner's limits](VERIFICATION.md), with at most 32 named models. Use the dedicated command for larger models.
+
+## One specification for multiple implementations
+
+The [order example](../examples/verification/portable/README.md) models an order that may ship only once and only after payment. The Python, JavaScript and Go handlers independently report effects to a small monitor. Nit compares each supplied table against the same contract. Add an adapter for another language by emitting JSON from a trusted test environment.
+
+```sh
+cd examples/verification/portable
+nit verify --model order.nit-model.json
+python3 order.py --buggy > observed.json
+nit verify --model order.nit-model.json --observations observed.json --json
+```
+
+The second check should exit 1. The model is safe and the observation diverges after `pay → ship → ship`. Inspect `model_verdict`, `observations_verdict`, `mismatch` and `witness` separately. A complete implementation table that agrees with the model only shows agreement on the supplied transitions. A single observation per input cannot establish determinism.
+
+A version 1 model is a JSON object with integer `version` equal to 1, lists of distinct string labels `states`, `events` and `forbidden`, one `initial` state and a `transitions` array. Every pair of state and event needs exactly one object with `from`, `event`, `to`, even unreachable states. Use self-loops to express ignored events. Initial, forbidden and transition references must be declared. Observation files contain only `version` and `transitions`. Empty sets, missing rows, duplicate keys, unknown fields and unsupported versions are inconclusive. Each label is at most 128 UTF-8 bytes. The standalone checker accepts at most 16,384 states, 1,024 events, 131,072 transitions and 8 MiB per file. File names ending in `.nit-model.json` opt into discovery for saved-source scans. Observation tables are compared explicitly, never silently reused.
+
+Breadth-first search starts at the initial state and visits each reachable state once. If a forbidden state is reachable, the first visit has a shortest event sequence. If the queue empties without a violation, the visited set contains the initial state, is closed under every event, and excludes the forbidden states. Induction on sequence length gives safety for this model. This says nothing about eventual progress, fairness, real time or hidden state. The traversal uses a dense transition table and predecessor links. Its work after indexing is linear in states plus transitions.
+
+## Check a theorem
+
+Install the optional release once with `elan toolchain install leanprover/lean4:v4.36.0`. Nit invokes this installed toolchain directly. It does not install dependencies or consult a project toolchain. The default time budget is 60 seconds.
+
+```sh
+nit verify --claim-policy --json
+nit verify --trusted-lean crates/nit-verify/proofs/Claims.lean --theorem Claims.singleWriter --json
+```
+
+**Only pass Lean files and toolchains you trust.** Lean elaboration can execute code with your permissions. A temporary working directory and a cleared environment provide no sandbox. Nit stages one source file with the installed standard library. It compiles with warnings treated as errors and uses a separate process to inspect the requested theorem in the compiled module. It rejects missing declarations, definitions, imported theorems and axioms outside `propext`, `Quot.sound`, `Classical.choice`, including dependencies on `sorryAx`. Review the statement and any assumptions explicitly. Read [Lean's guidance on proof validation](https://lean-lang.org/doc/reference/latest/ValidatingProofs/) for the trust boundary.
+
+The built-in claim check uses [the model compiled into Nit](../crates/nit-verify/proofs/Claims.lean). It proves that in a single serialized store starting empty, overlapping live exclusive claims always have the same owner. It also proves exclusion of another owner's region by a live exclusive file claim. Generations advance monotonically. Owner/path equality and deadlines are inputs. The check compares all 128 combinations of two claim kinds, owner equality, target overlap and expiry with the conflict predicate in the **running binary**. It does not prove path normalization, expiry arithmetic, caller behavior, reconciliation of separate stores, filesystem enforcement or the Rust compiler. Rebuild Nit before checking a change to that code.
+
+## Evidence and reproducibility
+
+Build with `cargo build --locked -p nit -p nit-mcp` and use the binaries under `target/debug`. Run the following commands from the repository root.
+
+```sh
+cargo test --locked -p nit-verify --lib model::tests
+cargo test --locked -p nit --test workspace_verification
+python3 scripts/bench_verify_languages.py
+python3 scripts/bench_verify_languages.py --quixbugs /path/to/QuixBugs
+cargo test --locked --release -p nit-tui --lib saved_scan_benchmark -- --ignored --nocapture
+python3 crates/nit/tests/agent_verification.py target/debug/nit
+```
+
+The last test uses pyte 0.8.2 on Unix with a local Codex protocol fixture. It exercises the actual terminal, not a hosted model. The full [proof workflow](../.github/workflows/proofs.yml) also runs real CBMC, Kani and Lean plus the order adapters and a deliberate regression.
+
+In one local run the 16-grammar corpus classified all 192 supported conditions and abstained on the 48 unsupported ones. The independent finite oracle checks the chosen expressions, not all legal syntax. The checker also agreed with direct enumeration on all 729 total three-state, two-event transition tables in the test family. These are focused checks. On [QuixBugs at 4257f44](https://github.com/jkoppel/QuixBugs/tree/4257f44b0ff1181dedaedee6a447e133219fcebf) it parsed all 160 Java and Python files across defective and corrected versions. Only two of the 80 defective files had a modeled condition, and no constant-branch findings distinguished the defects. This test did not run the benchmark's programs.
+
+On an Apple M4 Max with Rust 1.88.0, release optimizations, debug information and LTO disabled, median times over seven runs were 40.10 ms with an empty analysis cache, 33.26 ms warm, 60 µs for a one-file agent edit and 33.55 ms for a full scan after agent work. The synthetic project had 1,000 small files, 37,250 bytes and 500 guards across five languages. This includes discovery for full scans, reading, hashing, reporting and revalidation. It excludes editor startup, model latency and UI delivery. The OS file cache was uncontrolled. These numbers are a local reference, not a speed guarantee.
+
+## Design references
+
+- [Why3](https://www.why3.org/) and [Viper](https://viper.ethz.ch/) separate language front ends from proof infrastructure. Nit currently shares a small condition model and a separate state-table format. A translation must preserve source semantics before a theorem can be attributed to the implementation.
+- [TLC](https://lamport.azurewebsites.net/tla/tools.html) and [Apalache](https://apalache-mc.org/docs/apalache/index.html) illustrate explicit and symbolic checking. Explicit exploration is sufficient for the limited state tables here.
+- [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) and [Boogie's work on caching verification results](https://www.microsoft.com/en-us/research/publication/fine-grained-caching-verification-results/) motivate reuse. Nit keeps separate bounded caches for full scans and agent turns, revalidating content digests. It makes no cross-file dependency inference.
+- [Unicode source handling](https://www.unicode.org/reports/tr55/) and [Semgrep's generic matching limitations](https://semgrep.dev/docs/writing-rules/generic-pattern-matching) inform text-only warnings. [SV-COMP](https://sv-comp.sosy-lab.org/2026/rules.php) motivates separate attention to correctness, witnesses and resource use. These results do not constitute competition participation.

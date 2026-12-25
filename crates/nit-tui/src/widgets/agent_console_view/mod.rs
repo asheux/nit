@@ -2674,7 +2674,11 @@ pub(super) fn format_message_rows(
         _ => "done",
     };
     if state.station_chat_center() {
-        let status = msg.turn.map_or("Reply", |turn| turn.outcome.label());
+        let status = match msg.turn.map(|t| t.outcome) {
+            Some(nit_core::state::TurnOutcome::Failed) => finished::provider_failure(&msg.text),
+            Some(outcome) => outcome.label(),
+            None => "Reply",
+        };
         let elapsed = msg.turn.and_then(|turn| turn.elapsed_ms).map(|ms| {
             if ms < 1000 {
                 "<1s".into()

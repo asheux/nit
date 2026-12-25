@@ -28,6 +28,7 @@ fn highlights_keywords_per_language() {
             LanguageId::Java,
             "public class Foo { void bar() {} }\n",
         ),
+        (120, LanguageId::CSharp, "public class Example { }\n"),
         (104, LanguageId::Ruby, "def foo\n  42\nend\n"),
         (105, LanguageId::Lua, "local x = 1\nfunction f() end\n"),
         (106, LanguageId::Php, "<?php function foo() { return 1; }\n"),

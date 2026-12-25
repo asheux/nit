@@ -271,6 +271,16 @@ pub const LANGUAGES: &[LanguageInfo] = &[
         default_indent: Some(IndentStyle::Spaces(4)),
     },
     LanguageInfo {
+        label: "csharp",
+        display: "C#",
+        extensions: &["cs", "csx"],
+        filenames: &[],
+        shebangs: &[],
+        injection_aliases: &["csharp", "c#", "c-sharp", "cs", "csx"],
+        is_code: true,
+        default_indent: Some(IndentStyle::Spaces(4)),
+    },
+    LanguageInfo {
         label: "java",
         display: "Java",
         extensions: &["java"],
@@ -631,6 +641,16 @@ mod tests {
             let info = detect_by_path(Path::new(name))
                 .unwrap_or_else(|| panic!("expected match for {name}"));
             assert_eq!(info.label, "dotenv", "{name}");
+        }
+    }
+
+    #[test]
+    fn csharp_fence_tags_match_source_files() {
+        let info = detect_by_path(Path::new("Reader.cs")).unwrap();
+        assert!(info.is_code);
+        assert_eq!(info.label, "csharp");
+        for tag in ["C#", "csharp", "c-sharp", "cs", "csx"] {
+            assert_eq!(detect_by_injection_alias(tag).unwrap().label, info.label);
         }
     }
 

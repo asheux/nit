@@ -47,6 +47,7 @@ tree-sitter-yaml = "0.7"
 # newer-API forks because the foundation has been bumped.
 tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"
+tree-sitter-c-sharp = "0.25.1"
 tree-sitter-go = "0.25"
 tree-sitter-java = "0.23"
 tree-sitter-ruby = "0.23"

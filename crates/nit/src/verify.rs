@@ -1,6 +1,6 @@
 use anyhow::Context;
 use clap::Args;
-use nit_verify::{certificate, Plan, Verdict};
+use nit_verify::{certificate, lean, model, Plan, Verdict};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 #[derive(Debug, Args)]
 pub(crate) struct Verify {
     /// Trusted standalone C/C++ or Rust proof harness
-    #[arg(required_unless_present = "inspect_certificate")]
+    #[arg(required_unless_present_any = ["inspect_certificate", "model", "trusted_lean", "claim_policy", "workspace"])]
     harness: Option<PathBuf>,
     /// Implementation files copied alongside the harness, with distinct filenames
     sources: Vec<PathBuf>,
@@ -31,6 +31,24 @@ pub(crate) struct Verify {
         conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "timeout"]
     )]
     inspect_certificate: Option<PathBuf>,
+    /// Check a finite state model for reachable forbidden states without running any code
+    #[arg(long, value_name="JSON", conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "timeout", "inspect_certificate"])]
+    model: Option<PathBuf>,
+    /// Compare the model to a complete transition table emitted by any implementation
+    #[arg(long, requires = "model", value_name = "JSON")]
+    observations: Option<PathBuf>,
+    /// Check a reviewed standalone Lean file. Lean can execute arbitrary code as you
+    #[arg(long, value_name="FILE", requires="theorem", conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "inspect_certificate", "model"])]
+    trusted_lean: Option<PathBuf>,
+    /// Exact name of the theorem declared in the trusted file
+    #[arg(long, requires = "trusted_lean")]
+    theorem: Option<String>,
+    /// Prove Nit's embedded claim model and compare all 128 linked conflict decisions
+    #[arg(long, conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "inspect_certificate", "model", "trusted_lean"])]
+    claim_policy: bool,
+    /// Scan saved sources and *.nit-model.json files without executing project code
+    #[arg(long, conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "timeout", "inspect_certificate", "model", "trusted_lean", "claim_policy"])]
+    workspace: bool,
     /// Print a machine-readable report, including property results and input hashes
     #[arg(long)]
     json: bool,
@@ -94,6 +112,67 @@ impl Verify {
     }
 
     fn check(&self, root: &Path) -> anyhow::Result<Verdict> {
+        if self.workspace {
+            let scan = nit_tui::app::scan_saved_sources(root)?;
+            if self.json {
+                println!("{}", serde_json::to_string_pretty(&scan)?);
+            } else {
+                println!("{}", scan.summary());
+            }
+            return Ok(scan.outcome());
+        }
+        if let Some(file) = &self.model {
+            let data = read_input(&root.join(file))?;
+            let observations = self
+                .observations
+                .as_ref()
+                .map(|f| read_input(&root.join(f)))
+                .transpose()?;
+            let report = model::check(&data, observations.as_deref())?;
+            if self.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.summary());
+            }
+            return Ok(report.verdict);
+        }
+        if let (Some(file), Some(name)) = (&self.trusted_lean, &self.theorem) {
+            let data = read_input(&root.join(file))?;
+            let report = lean::verify_trusted(&data, name, self.timeout)?;
+            if self.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Proved · {} · {}\n{}\n{}\nAxioms · {:?}",
+                    report.checker,
+                    report.scope,
+                    nit_verify::visible(name, 512),
+                    nit_verify::visible(&report.result.statement, 2048),
+                    report.result.axioms
+                );
+            }
+            return Ok(report.verdict);
+        }
+        if self.claim_policy {
+            let report = lean::verify_claim_policy(&claim_decisions(), self.timeout)?;
+            if self.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{:?} · {} · {}\n{}\n{} decisions compared · {} mismatches",
+                    report.verdict,
+                    report.checker,
+                    report.scope,
+                    report.theorems.join(" · "),
+                    report.compared_rows,
+                    report.mismatches
+                );
+                if let Some(row) = &report.first_mismatch {
+                    println!("{row}");
+                }
+            }
+            return Ok(report.verdict);
+        }
         let sources: Vec<_> = self.sources.iter().map(|file| root.join(file)).collect();
         let plan = Plan::new(
             &root.join(self.harness.as_deref().context("missing harness")?),
@@ -137,4 +216,30 @@ fn inspect_file(path: &Path) -> anyhow::Result<String> {
         .take(certificate::MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     certificate::inspect(&bytes)
+}
+
+fn read_input(path: &Path) -> anyhow::Result<Vec<u8>> {
+    const MAX: u64 = 8 * 1024 * 1024;
+    anyhow::ensure!(path.is_file(), "expected a regular file");
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= MAX as usize, "input exceeds 8 MiB");
+    Ok(bytes)
+}
+
+// Bit order is shared with the nested loops in Claims.lean.
+fn claim_decisions() -> [bool; 128] {
+    use nit_core::substrate::{claim_blocks, ClaimKind::*};
+    let kinds = [ExclusiveWrite, SharedRead, AppendOnly, Soft];
+    std::array::from_fn(|i| {
+        claim_blocks(
+            kinds[i / 32],
+            kinds[i / 8 % 4],
+            i & 4 != 0,
+            i & 2 != 0,
+            i & 1 != 0,
+        )
+    })
 }

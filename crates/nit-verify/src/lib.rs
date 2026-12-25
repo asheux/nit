@@ -9,6 +9,8 @@ pub mod certificate;
 mod control;
 pub use control::ControlReport;
 mod kani;
+pub mod lean;
+pub mod model;
 mod process;
 
 use anyhow::{bail, ensure, Context, Result};
