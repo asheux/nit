@@ -1,14 +1,15 @@
 //! Scan saved source without running project code. Only the guards and
 //! input bytes recorded in the certificate are part of the branch model.
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use nit_core::genome_report::delta::is_generated;
 use nit_core::guard_check::{self, GuardCheck};
-use nit_core::verification::WorkspaceCoverage;
+use nit_core::verification::{ScanScope, VerificationTurn, WorkspaceCoverage};
 use nit_core::{AppState, VerificationRecord};
 use nit_verify::{certificate::GUARD_CHECKER, Check, Report, Verdict};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_FILES: usize = 4096;
@@ -18,7 +19,6 @@ const MAX_GUARDS: usize = 512;
 const MAX_ISSUES: usize = 32;
 const AUDIT: Duration = Duration::from_secs(5);
 const AUDIT_GROUPS: usize = 12;
-const DEBOUNCE: Duration = Duration::from_millis(300);
 
 struct Sample {
     coverage: WorkspaceCoverage,
@@ -35,9 +35,10 @@ enum Update {
 struct Request {
     root: PathBuf,
     ignored: Vec<String>,
-    recent: VecDeque<PathBuf>,
+    turn: Option<Arc<VerificationTurn>>,
     updates: Sender<Update>,
     quit: Receiver<()>,
+    changes: Receiver<PathBuf>,
 }
 
 impl Request {
@@ -45,36 +46,16 @@ impl Request {
         let Self {
             root,
             ignored,
-            mut recent,
+            turn,
             updates,
             quit,
+            changes,
         } = self;
         if quit.try_recv() != Err(TryRecvError::Empty) {
             return;
         }
-        // Only prioritize files still in the workspace walk's scope. Deleting
-        // a recently saved file must remove it from the counts, too.
-        recent.retain(|path| {
-            crate::workspace_scan::is_code_file(path)
-                && path
-                    .strip_prefix(&root)
-                    .ok()
-                    .and_then(Path::parent)
-                    .is_some_and(|parent| {
-                        !parent.iter().any(|part| {
-                            crate::file_watcher::is_excluded_directory(
-                                &part.to_string_lossy(),
-                                &ignored,
-                            )
-                        })
-                    })
-                && path.symlink_metadata().is_ok_and(|meta| meta.is_file())
-        });
-        let paths = recent.iter().cloned().chain(
-            crate::file_watcher::startup_files(&root, ignored).filter(|p| !recent.contains(p)),
-        );
         let mut next = Instant::now();
-        let result = check(&root, paths, cache, |coverage| {
+        let progress = |coverage: &WorkspaceCoverage| {
             if quit.try_recv() != Err(TryRecvError::Empty) {
                 return false;
             }
@@ -83,7 +64,24 @@ impl Request {
                 return updates.send(Update::Progress(coverage.clone())).is_ok();
             }
             true
-        });
+        };
+        // No open buffer, Git diff, workspace iterator or unrelated files
+        // enter a runner's batch. Only an operator can request the walk.
+        let result = if let Some(turn) = turn {
+            let coverage = WorkspaceCoverage {
+                scope: ScanScope::Agent(turn.agent.clone()),
+                truncated: turn.truncated,
+                ..Default::default()
+            };
+            check_scope(&root, turn.paths.iter().cloned(), cache, coverage, progress)
+        } else {
+            check(
+                &root,
+                crate::file_watcher::startup_files(&root, ignored),
+                cache,
+                progress,
+            )
+        };
         let Some(result) = result else { return };
         if !unchanged(&root, cache, None) {
             let _ = updates.send(Update::Invalidated);
@@ -92,29 +90,50 @@ impl Request {
         if updates.send(Update::Done(Box::new(result))).is_err() {
             return;
         }
+        // A save can retire a result, never start a scan. Delayed mtime
+        // notifications for the bytes just checked are common after a turn.
         let mut group = 0;
-        while quit.recv_timeout(AUDIT) == Err(mpsc::RecvTimeoutError::Timeout) {
-            if !unchanged(&root, cache, Some(group)) {
+        let audit = crossbeam_channel::tick(AUDIT);
+        loop {
+            let current = crossbeam_channel::select! {
+                recv(quit) -> _ => return,
+                recv(changes) -> event => {
+                    let Ok(path) = event else { return };
+                    let mut left = MAX_FILE;
+                    cache.get(&path).is_some_and(|old| matches_input(&root, &path, old, &mut left))
+                }
+                recv(audit) -> _ => {
+                    let current = unchanged(&root, cache, Some(group));
+                    group = (group + 1) % AUDIT_GROUPS;
+                    current
+                }
+            };
+            if !current {
                 let _ = updates.send(Update::Invalidated);
-                break;
+                return;
             }
-            group = (group + 1) % AUDIT_GROUPS;
         }
     }
 }
 
+struct Active {
+    turn: Option<Arc<VerificationTurn>>,
+    updates: Receiver<Update>,
+    _cancel: Sender<()>,
+    changes: Sender<PathBuf>,
+}
+
 pub(super) struct SourceWatch {
     requests: Sender<Request>,
-    active: Option<(Receiver<Update>, Sender<()>)>,
-    pending: Option<Instant>,
-    recent: VecDeque<PathBuf>,
+    active: Option<Active>,
+    proof_inputs: std::collections::HashSet<PathBuf>,
 }
 
 impl SourceWatch {
-    pub(super) fn start(state: &mut AppState) -> Self {
-        let (requests, rx) = mpsc::channel::<Request>();
-        // One worker owns the cache and the audit. Dropping the active
-        // channels cancels superseded scans and wakes a sleeping audit.
+    pub(super) fn start(plan: Option<&nit_verify::Plan>) -> Self {
+        let (requests, rx) = crossbeam_channel::unbounded::<Request>();
+        // The worker starts idle. No startup verification or scheduling
+        // from file-watcher events, even for a remembered proof.
         let _ = std::thread::Builder::new()
             .name("nit-source-check".into())
             .spawn(move || {
@@ -123,76 +142,120 @@ impl SourceWatch {
                     request.scan(&mut cache);
                 }
             });
-        let mut watch = Self {
+        Self {
             requests,
             active: None,
-            pending: None,
-            recent: VecDeque::new(),
-        };
-        watch.run(state);
-        watch
+            proof_inputs: plan
+                .into_iter()
+                .flat_map(|p| p.input_paths().map(Path::to_owned))
+                .collect(),
+        }
     }
 
-    fn invalidate(state: &mut AppState, label: &str) {
+    fn reset(state: &mut AppState, coverage: WorkspaceCoverage) {
         let panel = &mut state.verification;
         panel.source_record = None;
-        panel.coverage = WorkspaceCoverage {
-            running_since: Some(Instant::now()),
-            ..Default::default()
-        };
+        panel.coverage = coverage;
         if panel.harness.is_none() {
             panel.checker = GUARD_CHECKER.into();
             panel.current = None;
             panel.running_since = panel.coverage.running_since;
-            state.verification_status = Some(label.into());
         }
     }
 
-    fn run(&mut self, state: &mut AppState) {
-        let mut recent = self.recent.clone();
-        if let Some(selected) = state.editor_buffer().path() {
-            if !recent.contains(selected) {
-                recent.push_back(selected.clone());
-            }
-        }
-        let (updates, rx) = mpsc::channel();
-        let (stop, quit) = mpsc::channel();
-        self.active = Some((rx, stop));
-        self.pending = None;
-        Self::invalidate(state, "Checking saved source");
+    fn run(&mut self, state: &mut AppState, turn: Option<VerificationTurn>) -> String {
+        let (updates, rx) = crossbeam_channel::unbounded();
+        let (stop, quit) = crossbeam_channel::bounded(0);
+        let (changes, events) = crossbeam_channel::bounded(128);
+        let turn = turn.map(Arc::new);
+        self.active = Some(Active {
+            turn: turn.clone(),
+            updates: rx,
+            _cancel: stop,
+            changes,
+        });
+        state.verification.agent_only = false;
+        let (scope, label) = if let Some(turn) = &turn {
+            let matches = !self.proof_inputs.is_empty()
+                && turn.paths.iter().any(|p| self.proof_inputs.contains(p));
+            state.verification.agent_proof_requested |= matches;
+            state.verification.agent_only = !matches;
+            (
+                ScanScope::Agent(turn.agent.clone()),
+                format!("Checking files reported by {}", turn.agent),
+            )
+        } else {
+            (ScanScope::Workspace, "Checking workspace".to_owned())
+        };
+        Self::reset(
+            state,
+            WorkspaceCoverage {
+                scope,
+                running_since: Some(Instant::now()),
+                ..Default::default()
+            },
+        );
         // A spawn failure or panic disconnects the receiver, handled in tick.
         let _ = self.requests.send(Request {
             root: state.workspace_root.clone(),
-            ignored: state.gitignored_dirs.clone(),
-            recent,
+            ignored: if turn.is_none() {
+                state.gitignored_dirs.clone()
+            } else {
+                Vec::new()
+            },
+            turn,
             updates,
             quit,
+            changes: events,
         });
+        label
     }
 
     pub(super) fn changed(&mut self, state: &mut AppState, path: &Path) {
+        let Some(active) = &self.active else { return };
         if !crate::workspace_scan::is_code_file(path) || !path.starts_with(&state.workspace_root) {
             return;
         }
-        self.recent.retain(|p| p != path);
-        self.recent.push_front(path.to_owned());
-        self.recent.truncate(64);
+        // Turn paths arrive sorted and deduplicated. Unrelated edits never
+        // wake the worker or consume its bounded notification queue.
+        if active.turn.as_ref().is_some_and(|turn| {
+            turn.paths
+                .binary_search_by(|p| p.as_path().cmp(path))
+                .is_err()
+        }) {
+            return;
+        }
+        if active.changes.try_send(path.to_owned()).is_err() {
+            // On overload prefer losing a live indicator to dropping an
+            // invalidation. History remains inspectable as a snapshot.
+            self.retire(state);
+        }
+    }
+
+    fn retire(&mut self, state: &mut AppState) -> String {
         self.active = None;
-        self.pending = Some(Instant::now() + DEBOUNCE);
-        Self::invalidate(state, "Saved source changed");
+        state.verification.agent_only = false;
+        Self::reset(state, WorkspaceCoverage::default());
+        state.verification.finish_pending_scan_view();
+        let label = "Saved source changed · verify on demand".to_owned();
+        if state.verification.harness.is_none() {
+            state.verification_status = Some(label.clone());
+        }
+        label
     }
 
     pub(super) fn tick(&mut self, state: &mut AppState) -> Option<String> {
-        if std::mem::take(&mut state.verification.scan_requested)
-            || self.pending.is_some_and(|at| Instant::now() >= at)
-        {
-            self.run(state);
-            return Some("Checking saved source".into());
+        if state.verification.coverage.running_since.is_none() {
+            if std::mem::take(&mut state.verification.scan_requested) {
+                return Some(self.run(state, None));
+            }
+            if let Some(turn) = state.verification.pending_turns.pop_front() {
+                return Some(self.run(state, Some(turn)));
+            }
         }
-        let (rx, _) = self.active.as_ref()?;
+        let rx = &self.active.as_ref()?.updates;
         let panel = &mut state.verification;
-        // Never display an obsolete pass if the editor stalls and an
-        // invalidation arrives in the same frame as a completed result.
+        // An invalidation queued behind Done must supersede it.
         match rx.try_iter().last().map_or_else(|| rx.try_recv(), Ok) {
             Ok(Update::Progress(mut coverage)) => {
                 coverage.running_since = panel.coverage.running_since;
@@ -204,27 +267,23 @@ impl SourceWatch {
                 panel.coverage = result.coverage;
                 if panel.harness.is_none() {
                     panel.running_since = None;
-                    if let Some(record) = result.record {
-                        panel.push(record);
-                        panel.source_record = panel.history.front().cloned();
+                }
+                if let Some(record) = result.record {
+                    if panel.harness.is_some() && panel.coverage.scope == ScanScope::Workspace {
+                        panel.source_record = Some(record.into());
+                    } else {
+                        panel.push_source(record);
                     }
-                } else {
-                    panel.source_record = result.record.map(Into::into);
                 }
                 panel.finish_pending_scan_view();
                 Some(result.label)
             }
-            Ok(Update::Invalidated) => {
-                self.run(state);
-                Some("Checking saved source".into())
-            }
+            Ok(Update::Invalidated) => Some(self.retire(state)),
             Err(TryRecvError::Disconnected) => {
                 self.active = None;
                 panel.source_record = None;
-                panel.coverage = WorkspaceCoverage {
-                    unavailable: true,
-                    ..Default::default()
-                };
+                panel.coverage.running_since = None;
+                panel.coverage.unavailable = true;
                 if panel.harness.is_none() {
                     panel.current = None;
                     panel.running_since = None;
@@ -289,21 +348,38 @@ fn unchanged(root: &Path, cache: &Cache, group: Option<usize>) -> bool {
         {
             return true;
         }
-        read_source(root, path, &mut remaining)
-            .is_ok_and(|text| blake3::hash(text.as_bytes()) == analysis.digest)
+        matches_input(root, path, analysis, &mut remaining)
     })
+}
+
+fn matches_input(root: &Path, path: &Path, analysis: &Analysis, remaining: &mut u64) -> bool {
+    read_source(root, path, remaining)
+        .is_ok_and(|text| blake3::hash(text.as_bytes()) == analysis.digest)
 }
 
 fn check(
     root: &Path,
     paths: impl Iterator<Item = PathBuf>,
     cache: &mut Cache,
+    progress: impl FnMut(&WorkspaceCoverage) -> bool,
+) -> Option<Sample> {
+    let coverage = WorkspaceCoverage {
+        scope: ScanScope::Workspace,
+        ..Default::default()
+    };
+    check_scope(root, paths, cache, coverage, progress)
+}
+
+fn check_scope(
+    root: &Path,
+    paths: impl Iterator<Item = PathBuf>,
+    cache: &mut Cache,
+    mut coverage: WorkspaceCoverage,
     mut progress: impl FnMut(&WorkspaceCoverage) -> bool,
 ) -> Option<Sample> {
     let started = Instant::now();
     let mut remaining = MAX_BYTES;
     let mut previous = std::mem::take(cache);
-    let mut coverage = WorkspaceCoverage::default();
     let mut report = Report {
         verdict: Verdict::Verified,
         checker: GUARD_CHECKER.into(),
@@ -345,6 +421,9 @@ fn check(
             issue(&mut coverage, relative, "unsupported path");
             continue;
         };
+        if matches!(coverage.scope, ScanScope::Agent(_)) && coverage.paths.len() < MAX_ISSUES {
+            coverage.paths.push(name.to_owned());
+        }
         let text = match read_source(root, &path, &mut remaining) {
             Ok(text) => text,
             Err(reason) => {
@@ -421,8 +500,12 @@ fn check(
             });
         }
     }
+    let scope = match &coverage.scope {
+        ScanScope::Agent(agent) => format!("Files reported by {agent}"),
+        _ => "Workspace".to_owned(),
+    };
     let counts = format!(
-        "{} scanned · {} parsed · {} · {} skipped{}",
+        "{scope} · {} scanned · {} parsed · {} · {} skipped{}",
         coverage.visited,
         coverage.parsed,
         if coverage.errors == 1 {
@@ -592,7 +675,7 @@ mod tests {
         std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
         let sample = scan(&root, std::iter::once(path));
         assert!(sample.record.is_some());
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         tx.send(Update::Done(Box::new(sample))).unwrap();
         tx.send(Update::Invalidated).unwrap();
         let mut state = AppState::new(
@@ -601,54 +684,123 @@ mod tests {
             Buffer::empty("notes", None),
         );
         let mut watch = SourceWatch {
-            requests: mpsc::channel().0,
-            active: Some((rx, mpsc::channel().0)),
-            recent: VecDeque::new(),
-            pending: None,
+            requests: crossbeam_channel::unbounded().0,
+            active: Some(Active {
+                turn: None,
+                updates: rx,
+                _cancel: crossbeam_channel::bounded(0).0,
+                changes: crossbeam_channel::bounded(1).0,
+            }),
+            proof_inputs: Default::default(),
         };
         watch.tick(&mut state);
         assert!(state.verification.history.is_empty());
         assert!(state.verification.current.is_none());
-        assert!(state.verification.running_since.is_some());
+        assert!(state.verification.running_since.is_none());
+    }
+
+    fn wait_for(watch: &mut SourceWatch, state: &mut AppState, ready: impl Fn(&AppState) -> bool) {
+        let start = Instant::now();
+        while !ready(state) {
+            watch.tick(state);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(4));
+        }
     }
 
     #[test]
-    fn watch_suppresses_superseded_results_and_reruns_identical_inputs_on_request() {
-        use nit_core::{Buffer, VerificationVerdict};
+    fn only_manual_runs_walk_the_workspace_and_saves_only_retire_results() {
+        use nit_core::Buffer;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("check.rs");
+        std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
         let mut state = AppState::new(
             root,
-            Buffer::empty("editor", None),
+            Buffer::empty("editor", Some(path.clone())),
             Buffer::empty("notes", None),
         );
-        std::fs::write(&path, "fn f(x:i32) { if x < 1 && x > 2 {} }").unwrap();
-        let mut watch = SourceWatch::start(&mut state);
-        std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
+        let mut watch = SourceWatch::start(None);
+        assert!(watch.tick(&mut state).is_none());
         watch.changed(&mut state, &path);
-        let wait = |watch: &mut SourceWatch, state: &mut AppState, count| {
-            let start = Instant::now();
-            while state.verification.history.len() < count {
-                watch.tick(state);
-                assert!(start.elapsed() < Duration::from_secs(5));
-                std::thread::sleep(Duration::from_millis(4));
-            }
-        };
-        wait(&mut watch, &mut state, 1);
-        assert_eq!(
-            state.verification.history[0].verdict,
-            VerificationVerdict::Verified
-        );
-        state.verification.scan_requested = true;
-        watch.tick(&mut state);
-        assert!(state.verification.current.is_none());
-        wait(&mut watch, &mut state, 2);
-        assert_eq!(state.verification.current, Some(2));
+        assert!(watch.tick(&mut state).is_none());
+        assert!(watch.active.is_none());
+        assert_eq!(state.verification.coverage.scope, ScanScope::Watching);
+        for count in 1..=2 {
+            state.verification.scan_requested = true;
+            watch.tick(&mut state);
+            assert!(state.verification.current.is_none());
+            wait_for(&mut watch, &mut state, |s| {
+                s.verification.history.len() == count
+            });
+            assert_eq!(state.verification.coverage.scope, ScanScope::Workspace);
+            assert_eq!(state.verification.current, Some(count as u64));
+        }
         assert_eq!(
             state.verification.history[0].inputs,
             state.verification.history[1].inputs
         );
+        std::fs::remove_file(&path).unwrap();
+        watch.changed(&mut state, &path);
+        wait_for(&mut watch, &mut state, |s| s.verification.current.is_none());
+        assert!(watch.active.is_none());
+        assert!(watch.tick(&mut state).is_none());
+        assert_eq!(state.verification.history.len(), 2);
+    }
+
+    #[test]
+    fn automatic_check_is_per_turn_and_requests_only_matching_proofs() {
+        use nit_core::Buffer;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let files = ["first.rs", "second.rs", "other.rs"].map(|n| root.join(n));
+        for file in &files {
+            std::fs::write(file, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
+        }
+        let mut state = AppState::new(
+            root,
+            Buffer::empty("editor", Some(files[2].clone())),
+            Buffer::empty("notes", None),
+        );
+        state.verification.harness = Some("proof.rs".into());
+        state.verification.proof_waiting = true;
+        let mut watch = SourceWatch::start(None);
+        watch.proof_inputs.insert(files[1].clone());
+        for (agent, path) in ["first", "second"].into_iter().zip(&files) {
+            state
+                .verification
+                .pending_turns
+                .push_back(VerificationTurn {
+                    agent: agent.into(),
+                    paths: vec![path.clone()],
+                    truncated: false,
+                });
+        }
+        for (i, agent) in ["first", "second"].iter().enumerate() {
+            wait_for(&mut watch, &mut state, |s| s.verification.history.len() > i);
+            let panel = &state.verification;
+            assert_eq!(panel.coverage.scope, ScanScope::Agent(agent.to_string()));
+            assert_eq!(panel.coverage.visited, 1);
+            assert_eq!(panel.coverage.paths, [format!("{agent}.rs")]);
+            assert_eq!(panel.agent_proof_requested, i == 1);
+            assert_eq!(panel.live_id(), (i == 0).then_some(1));
+            assert!(panel.current.is_none());
+            let record = panel.source_record.as_ref().unwrap();
+            assert_eq!(record.inputs.len(), 1);
+            assert_eq!(record.harness, format!("{agent}.rs"));
+            assert!(record.reason.contains(&format!("reported by {agent}")));
+            assert!(record.mission.is_none());
+        }
+        // The metadata watcher can deliver late events for these exact bytes.
+        watch.changed(&mut state, &files[1]);
+        watch.changed(&mut state, &files[2]);
+        std::fs::remove_file(&files[1]).unwrap();
+        watch.changed(&mut state, &files[1]);
+        wait_for(&mut watch, &mut state, |s| {
+            s.verification.source_record.is_none()
+        });
+        assert!(watch.active.is_none());
+        assert_eq!(state.verification.history.len(), 2);
     }
 
     #[test]
@@ -821,7 +973,9 @@ mod tests {
         state.verification.running_since = Some(started);
         state.verification.current = Some(17);
         state.verification_status = Some("Checking proof".into());
-        let mut watch = SourceWatch::start(&mut state);
+        let mut watch = SourceWatch::start(None);
+        state.verification.scan_requested = true;
+        watch.tick(&mut state);
         while state.verification.coverage.running_since.is_some() {
             watch.tick(&mut state);
             assert!(started.elapsed() < Duration::from_secs(5));
@@ -832,8 +986,12 @@ mod tests {
             state.verification.source_record.as_ref().unwrap().harness,
             "check.rs"
         );
+        std::fs::write(&path, "fn f() {}").unwrap();
         watch.changed(&mut state, &path);
-        assert!(state.verification.source_record.is_none());
+        wait_for(&mut watch, &mut state, |s| {
+            s.verification.source_record.is_none()
+        });
+        assert!(watch.active.is_none());
         assert_eq!(state.verification.checker, "Kani");
         assert_eq!(state.verification.current, Some(17));
         assert_eq!(state.verification.running_since, Some(started));

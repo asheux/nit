@@ -97,6 +97,12 @@ pub enum AgentBusEvent {
         mission_id: Option<String>,
         path: std::path::PathBuf,
     },
+    /// Local exec reports a single batch before its terminal event. These
+    /// paths never participate in claims, retries or compile gates.
+    #[serde(skip)]
+    VerificationHints {
+        turn: crate::verification::VerificationTurn,
+    },
     TokenCount {
         agent_id: String,
         mission_id: Option<String>,
@@ -246,6 +252,7 @@ impl AgentBusEvent {
                 mission_id,
                 resume_thread_id: _,
             } => {
+                state.verification.turn_hints.remove(agent_id);
                 turn_lifecycle::handle_turn_started(state, agent_id, mission_id);
             }
             AgentBusEvent::TurnHeartbeat {
@@ -267,6 +274,17 @@ impl AgentBusEvent {
                 path,
             } => {
                 file_ops::handle_file_write(state, agent_id, mission_id, path);
+            }
+            AgentBusEvent::VerificationHints { turn } => {
+                use crate::verification::{MAX_TURN_PATHS, MAX_VERIFICATION_TURNS};
+                let panel = &mut state.verification;
+                if panel.enabled
+                    && state.agents.active_turns.contains_key(&turn.agent)
+                    && panel.turn_hints.len() < MAX_VERIFICATION_TURNS
+                    && turn.paths.len() <= MAX_TURN_PATHS
+                {
+                    panel.turn_hints.insert(turn.agent.clone(), turn.clone());
+                }
             }
             AgentBusEvent::TurnLog { agent_id, message } => {
                 turn_lifecycle::handle_turn_log(state, agent_id, message);

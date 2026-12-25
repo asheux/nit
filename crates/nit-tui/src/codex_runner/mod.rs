@@ -1949,6 +1949,64 @@ fn run_turn(
     );
 }
 
+/// The exec protocol reports applied patches separately from shell commands.
+/// Keep one batch on the reader thread so large patches need only one event.
+#[derive(Default)]
+struct ExecChanges {
+    paths: std::collections::BTreeSet<PathBuf>,
+    truncated: bool,
+}
+
+impl ExecChanges {
+    fn observe(&mut self, cwd: &std::path::Path, value: &serde_json::Value) {
+        let item = &value["item"];
+        if self.truncated
+            || value["type"] != "item.completed"
+            || item["type"] != "file_change"
+            || item["status"] != "completed"
+        {
+            return;
+        }
+        let Some(changes) = item["changes"].as_array() else {
+            return;
+        };
+        for change in changes {
+            for raw in [
+                change["path"].as_str(),
+                change.pointer("/kind/move_path").and_then(|v| v.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let Some(path) = app_server::workspace_change(cwd, raw) else {
+                    continue;
+                };
+                if !crate::workspace_scan::is_code_file(&path) {
+                    continue;
+                }
+                self.paths.insert(path);
+                if self.paths.len() > nit_core::verification::MAX_TURN_PATHS {
+                    self.paths.pop_last();
+                    self.truncated = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn publish(&mut self, events: &Sender<AgentBusEvent>, agent: &str) {
+        if !self.paths.is_empty() {
+            let _ = events.send(AgentBusEvent::VerificationHints {
+                turn: nit_core::verification::VerificationTurn {
+                    agent: agent.into(),
+                    paths: std::mem::take(&mut self.paths).into_iter().collect(),
+                    truncated: self.truncated,
+                },
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_exec_command(
     mut cmd: std::process::Command,
@@ -2012,11 +2070,13 @@ fn run_exec_command(
         let model = model.clone();
         let mission_id = mission_id.clone();
         let resume = resume_thread_id.clone();
+        let cwd = cmd.get_current_dir().map(std::path::Path::to_owned);
         thread::Builder::new()
             .name(format!("nit-codex-stdout-{seq}"))
             .spawn(move || {
                 let mut terminal = false;
                 let mut reply = jsonl::ExecReply::default();
+                let mut changes = ExecChanges::default();
                 let mut buf = Vec::new();
                 let mut json_errors = Vec::new();
                 let mut failed = false;
@@ -2064,9 +2124,14 @@ fn run_exec_command(
                             };
 
                             if let Some(completed) = reply.observe(&value, resume.as_deref()) {
+                                // The worker may release this lane before CLI exit.
+                                changes.publish(&event_tx, &model);
                                 let _ = reply_tx.send(completed);
                                 terminal = true;
                                 continue;
+                            }
+                            if let Some(cwd) = cwd.as_deref() {
+                                changes.observe(cwd, &value);
                             }
                             if let Some(token_count) = token_count_from_value(&value) {
                                 let _ = event_tx.send(AgentBusEvent::TokenCount {
@@ -2140,6 +2205,8 @@ fn run_exec_command(
                         Err(_) => break,
                     }
                 }
+                // Legacy and failed turns publish after joining the reader.
+                changes.publish(&event_tx, &model);
                 StdoutCapture {
                     stdout: buf,
                     json_errors,

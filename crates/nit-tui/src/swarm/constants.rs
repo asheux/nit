@@ -87,9 +87,10 @@ pub(crate) const FINDINGS_RETRY_CLAUSE: &str =
 pub(crate) const TEST_DISCIPLINE_CLAUSE: &str =
     "TEST DISCIPLINE — Workspace-wide commands in any toolchain (including cargo test --all, \
      --workspace, format, build and lint sweeps) are ONLY allowed when the OPERATOR explicitly \
-     asked. Otherwise run targeted commands on touched modules only. MULTI-MODULE: combine \
+     asked. Otherwise target only the code changed for this task and its relevant tests. \
+     Ignore unrelated edits already present in the workspace. MULTI-MODULE: combine \
      targeted flags or run each module separately. Never widen after success or failure; report \
-     failures. The post-execution verifier handles full gates. NitSkill swarm-verification \
+     failures. Leave configured gates to the post-execution verifier. NitSkill swarm-verification \
      contains examples.";
 
 pub(crate) const NO_PADDING_CLAUSE: &str =

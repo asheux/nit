@@ -124,7 +124,7 @@ fn main() -> anyhow::Result<()> {
 
     let proof = if review_on_launch {
         let root = &app_state.workspace_root;
-        app_state.verification_status = Some("Checking saved source".into());
+        app_state.verification_status = Some("Verification ready".into());
         app_state.verification.enabled = true;
         if let Some(plan) = proof {
             anyhow::ensure!(plan.within(root), "proof inputs must be in this workspace");

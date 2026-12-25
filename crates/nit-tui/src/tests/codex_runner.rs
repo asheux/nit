@@ -686,6 +686,53 @@ fn only_a_matching_completed_final_item_can_publish_an_exec_reply() {
     }
 }
 
+#[test]
+fn exec_verification_accepts_only_completed_local_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), root.join("escape")).unwrap();
+    let mut seen = super::ExecChanges::default();
+    for (event, item, status) in [
+        ("item.started", "file_change", "completed"),
+        ("item.completed", "command_execution", "completed"),
+        ("item.completed", "file_change", "failed"),
+        ("item.completed", "file_change", "in_progress"),
+    ] {
+        seen.observe(&root, &json!({
+            "type": event, "item": {"type": item, "status": status, "changes": [{"path": "no.rs"}]}
+        }));
+    }
+    let patch = json!({
+        "type": "item.completed",
+        "item": {"type": "file_change", "status": "completed", "changes": [
+            {"path": "src/ok.rs", "kind": "update"},
+            {"path": "bad\n.rs"},
+            {"path": "../foreign.rs"},
+            {"path": outside.path().join("foreign.rs")},
+            {"path": "notes.md"}
+        ]}
+    });
+    seen.observe(&root, &patch);
+    seen.observe(&root, &patch);
+    #[cfg(unix)]
+    seen.observe(&root, &json!({
+        "type": "item.completed",
+        "item": {"type":"file_change", "status":"completed", "changes":[{"path":"escape/out.rs"}]}
+    }));
+    let (tx, rx) = mpsc::channel();
+    seen.publish(&tx, "writer");
+    seen.publish(&tx, "writer");
+    let AgentBusEvent::VerificationHints { turn } = rx.try_recv().unwrap() else {
+        panic!("expected a verification-only event");
+    };
+    assert_eq!(turn.agent, "writer");
+    assert_eq!(turn.paths, [root.join("src/ok.rs")]);
+    assert!(!turn.truncated);
+    assert!(rx.try_recv().is_err());
+}
+
 #[cfg(unix)]
 #[test]
 fn exec_publishes_before_exit_and_reaps_without_a_second_terminal_event() {
@@ -703,6 +750,7 @@ fn exec_publishes_before_exit_and_reaps_without_a_second_terminal_event() {
             r#"
 cat >/dev/null
 echo '{"type":"thread.started","thread_id":"session"}'
+echo '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"code.rs","kind":"add"}]}}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"Provider answer"}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":3}}'
 i=0
@@ -727,17 +775,21 @@ exit "$1"
                 Instant::now(),
             )
         });
+        let mut hints = Vec::new();
         loop {
             match rx
                 .recv_timeout(Duration::from_secs(3))
                 .expect("provider reply must be available before exit gate opens")
             {
+                AgentBusEvent::VerificationHints { turn } => hints.extend(turn.paths),
+                AgentBusEvent::FileWrite { .. } => panic!("exec must not claim files"),
                 AgentBusEvent::TurnCompleted {
                     message,
                     thread_id,
                     token_count,
                     ..
                 } => {
+                    assert_eq!(hints, [dir.canonicalize().unwrap().join("code.rs")]);
                     assert_eq!(message, "Provider answer");
                     assert_eq!(thread_id.as_deref(), Some("session"));
                     assert_eq!(token_count.unwrap().total_tokens, 8);

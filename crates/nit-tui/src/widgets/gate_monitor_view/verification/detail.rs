@@ -9,11 +9,7 @@ use time::OffsetDateTime;
 
 use crate::{theme::Theme, widgets::artifacts_popup::wrap_visual_line};
 
-pub(super) fn lines(
-    record: Option<&VerificationRecord>,
-    width: usize,
-    theme: &Theme,
-) -> Vec<Line<'static>> {
+pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let mut rows = Vec::new();
     if width == 0 {
         return rows;
@@ -28,27 +24,15 @@ pub(super) fn lines(
     let body = Style::default().fg(theme.foreground);
     let muted = body.fg(theme.muted);
     let heading = body.fg(theme.accent).add_modifier(Modifier::BOLD);
-    let Some(run) = record else {
-        push("What does the workspace scan check?", heading);
-        push(
-            "Nit scans up to 4,096 saved files and checks up to 512 supported if conditions.",
-            body,
-        );
-        push("Can an integer make the condition true and another make it false? For example, x > 0 && x < 1 is always false for integers.", body);
-        push("If no condition matches, Nit reports syntax only. Program behavior remains unverified.", muted);
-        return rows;
-    };
-
     let guards = run.checker == nit_verify::certificate::GUARD_CHECKER;
     let kani = run.checker.split_whitespace().next() == Some("Kani");
-    let passed = heading.fg(theme.success);
     match run.verdict {
         VerificationVerdict::Verified
             if kani
                 && run.harness == "swarm_size.rs"
                 && nit_verify::is_capacity_proof(&run.inputs) =>
         {
-            push("Nit sets the swarm limit to 1–256 agents.", passed);
+            push("Nit sets the swarm limit to 1–256 agents.", heading);
             push("Why two files?", heading);
             push("One file sets the cap. The other asks Kani to check every possible limit on open files.", body);
             push("With 36 or more file descriptors, Nit reserves 32 and budgets 4 per agent. It picks the largest swarm that fits up to 256.", body);
@@ -62,7 +46,7 @@ pub(super) fn lines(
             );
         }
         VerificationVerdict::Verified if guards => {
-            push("Each checked condition can be true or false.", passed);
+            push("Each checked condition can be true or false.", heading);
         }
         VerificationVerdict::Counterexample if guards => {
             push(
@@ -79,7 +63,7 @@ pub(super) fn lines(
                 } else {
                     "The modeled checks passed."
                 },
-                passed,
+                heading,
             );
             push(
                 "This covers the cases allowed by the test, within its stated bounds.",
@@ -124,7 +108,7 @@ pub(super) fn lines(
     for p in properties {
         let color = match p.status.as_str() {
             "FAILURE" => theme.error,
-            "SUCCESS" | "SATISFIED" => theme.success,
+            "SUCCESS" | "SATISFIED" => theme.accent,
             _ => theme.warning,
         };
         push(&format!("{}  {}", p.status, p.property), heading.fg(color));
@@ -151,7 +135,8 @@ pub(super) fn lines(
 
     match &run.mission {
         Some(id) => push(&format!("MISSION  {id}"), heading),
-        None => push("WORKSPACE WATCH", heading),
+        None if guards => push("CONDITION CHECKS", heading),
+        None => push("PROOF INPUTS", heading),
     }
     if let Ok(dt) =
         OffsetDateTime::from_unix_timestamp_nanos(i128::from(run.completed_unix_ms) * 1_000_000)
@@ -211,7 +196,7 @@ mod tests {
     use nit_verify::{Check, Report, Verdict};
     use std::time::Duration;
 
-    fn text(run: Option<&VerificationRecord>) -> String {
+    fn text(run: &VerificationRecord) -> String {
         lines(run, 32, &Theme::default())
             .iter()
             .map(ToString::to_string)
@@ -233,7 +218,7 @@ mod tests {
         };
         let mut run =
             crate::verification::summarize(&report, None, Duration::ZERO, plan.timeout_secs());
-        let details = text(Some(&run));
+        let details = text(&run);
         let (intro, raw) = details.split_once("Technical evidence").unwrap();
         for phrase in [
             "1–256 agents",
@@ -253,22 +238,13 @@ mod tests {
             VerificationVerdict::Counterexample,
         ] {
             run.verdict = verdict;
-            assert!(!text(Some(&run)).contains("1–256"));
+            assert!(!text(&run).contains("1–256"));
         }
         run.verdict = VerificationVerdict::Verified;
         run.inputs[0].1 = "0".repeat(64);
-        let other = text(Some(&run));
+        let other = text(&run);
         assert!(!other.contains("1–256"));
         assert!(other.contains("Rust checks"));
-    }
-
-    #[test]
-    fn no_result_explains_workspace_limits_without_claiming_verification() {
-        let details = text(None);
-        assert!(details.contains("up to 4,096 saved files"));
-        assert!(details.contains("up to 512"));
-        assert!(details.contains("syntax only"));
-        assert!(!details.contains("CERTIFICATE ID"));
     }
 
     #[test]
@@ -302,7 +278,7 @@ mod tests {
         run.properties.reverse();
         run.total_properties += 1;
         run.completed_unix_ms = 123;
-        let rows = lines(Some(&run), 13, &Theme::default());
+        let rows = lines(&run, 13, &Theme::default());
         assert!(rows.iter().all(|row| row.width() <= 13));
         let text = rows.iter().map(ToString::to_string).collect::<String>();
         assert!(text.find("size=99").unwrap() < text.find("SUCCESS").unwrap());

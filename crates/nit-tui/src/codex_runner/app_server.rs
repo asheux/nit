@@ -423,7 +423,7 @@ impl Pending {
 }
 /// A moved or deleted file may no longer exist. Resolve the nearest existing
 /// ancestor so a symlink cannot attribute another workspace's file to this one.
-fn workspace_change(cwd: &Path, raw: &str) -> Option<PathBuf> {
+pub(super) fn workspace_change(cwd: &Path, raw: &str) -> Option<PathBuf> {
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }

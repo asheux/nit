@@ -300,7 +300,7 @@ pub(super) fn run_loop(
     let mut startup_source = state
         .verification
         .enabled
-        .then(|| super::startup_source::SourceWatch::start(state));
+        .then(|| super::startup_source::SourceWatch::start(proof.as_ref()));
     // A discovered property is strictly observational. Only an explicitly
     // required or remembered proof is a mission completion condition.
     let mut swarm = SwarmRuntime::with_proof(proof.filter(|_| !state.verification.builtin));
@@ -1199,21 +1199,21 @@ pub(super) fn run_loop(
         );
         // Mission proof reports remain independent. A background result
         // never authorizes completion of a swarm or initiates a writer.
-        if state.verification.requested {
-            state.verification.scan_requested = true;
-            if startup_proof.is_none() {
-                state.verification.requested = false;
-            }
+        if startup_proof.is_none() {
+            state.verification.requested = false;
         }
-        let proof_update = startup_proof.as_mut().and_then(|worker| worker.tick(state));
         let source_update = startup_source
             .as_mut()
             .and_then(|worker| worker.tick(state));
+        let proof_update = startup_proof.as_mut().and_then(|worker| worker.tick(state));
         if proof_update.is_some() || source_update.is_some() {
             needs_redraw = true;
             if let Some(label) = proof_update {
                 state.verification_status = Some(label);
-            } else if startup_proof.is_none() {
+            } else if startup_proof.is_none()
+                || state.verification.proof_waiting
+                || state.verification.agent_only
+            {
                 state.verification_status = source_update;
             }
         }

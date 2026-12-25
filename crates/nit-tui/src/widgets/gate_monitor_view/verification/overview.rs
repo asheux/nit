@@ -1,6 +1,7 @@
-//! Separate the scope of the workspace scan from the outcome of a specific proof.
+//! Separate the scope of each scan from the outcome of a specific proof.
 use super::*;
 use nit_core::verification::WorkspaceCoverage;
+use std::borrow::Cow;
 
 pub(super) fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
@@ -14,19 +15,43 @@ pub(super) fn elapsed(ms: u64) -> String {
     }
 }
 
+fn scope_name(scope: &ScanScope) -> Cow<'_, str> {
+    match scope {
+        ScanScope::Watching => "Ready".into(),
+        ScanScope::Agent(name) => format!("Reported by {name}").into(),
+        ScanScope::Workspace => "Workspace".into(),
+    }
+}
+
 fn coverage(c: &WorkspaceCoverage, theme: &Theme) -> Vec<(String, Style)> {
     let body = Style::default().fg(theme.foreground);
     let muted = body.fg(theme.muted);
     let title = body.add_modifier(Modifier::BOLD);
     let warn = body.fg(theme.warning);
+    let scope = scope_name(&c.scope);
     if c.unavailable {
-        return vec![("Workspace scan unavailable".into(), warn)];
+        return vec![
+            (scope.into_owned(), title),
+            ("Scan unavailable".into(), warn),
+        ];
+    }
+    if c.scope == ScanScope::Watching {
+        return vec![
+            ("Agents · automatic".into(), title),
+            ("Workspace · on demand".into(), muted),
+        ];
     }
     let files = count(c.visited, "file", "files");
     if c.running_since.is_some() {
-        return vec![(format!("Scanning workspace · {files}"), title)];
+        return vec![
+            (scope.into_owned(), title),
+            (format!("Scanning · {files}"), muted),
+        ];
     }
-    let mut lines = vec![(format!("{files} scanned"), title)];
+    let mut lines = vec![
+        (scope.into_owned(), title),
+        (format!("{files} scanned"), body),
+    ];
     if c.truncated {
         lines.push(("Partial scan · limit reached".into(), warn));
     }
@@ -44,12 +69,69 @@ fn coverage(c: &WorkspaceCoverage, theme: &Theme) -> Vec<(String, Style)> {
         if c.constant > 0 {
             lines.push((format!("{} always true or false", c.constant), warn));
         } else {
-            lines.push(("Both outcomes possible".into(), muted));
+            lines.push(("Both outcomes possible".into(), body.fg(theme.accent)));
         }
     } else if c.parsed > 0 {
         lines.push((format!("{} parsed · syntax only", c.parsed), muted));
     }
     lines
+}
+
+// In a short pane a separate proof, its scan scope and the outcome must
+// fit above the timeline. The report retains paths and individual issues.
+pub(super) fn compact(
+    panel: &VerificationPanel,
+    theme: &Theme,
+    strong: Style,
+) -> Vec<(String, Style)> {
+    let c = &panel.coverage;
+    let muted = Style::default().fg(theme.muted);
+    let mut rows = Vec::new();
+    if let Some(harness) = &panel.harness {
+        let subject = if panel.builtin { "Swarm size" } else { harness };
+        rows.push((format!("Proof · {subject}"), strong));
+    }
+    if c.unavailable || c.running_since.is_some() || c.scope == ScanScope::Watching {
+        rows.extend(coverage(c, theme));
+        if panel.proof_waiting && c.scope == ScanScope::Watching {
+            rows.rotate_left(1);
+        }
+        return rows;
+    }
+    let scope = scope_name(&c.scope);
+    let files = count(c.visited, "file", "files");
+    let mut parts = Vec::new();
+    if matches!(c.scope, ScanScope::Agent(_)) {
+        rows.push((scope.into_owned(), muted));
+        parts.push(files);
+    } else {
+        rows.push((format!("{scope} · {files}"), muted));
+    }
+    if c.truncated {
+        parts.push("Partial".into());
+    }
+    if c.constant > 0 {
+        parts.push(format!("{} constant", c.constant));
+    }
+    let warnings = c.errors + c.skipped;
+    if warnings > 0 {
+        parts.push(count(warnings, "warning", "warnings"));
+    } else if c.constant == 0 {
+        parts.push(if c.guards > 0 {
+            count(c.guards, "condition", "conditions")
+        } else if c.parsed > 0 {
+            "Syntax only".into()
+        } else {
+            "No files checked".into()
+        });
+    }
+    let tone = if c.truncated || warnings > 0 || c.constant > 0 {
+        muted.fg(theme.warning)
+    } else {
+        muted
+    };
+    rows.push((parts.join(" · "), tone));
+    rows
 }
 
 pub(super) fn lines(
@@ -121,11 +203,13 @@ pub(super) fn lines(
                 lines.push((format!("Code · {name}{more}"), muted));
             }
         }
-    } else if let Some(harness) = &panel.harness {
+    } else if let Some(harness) = panel.harness.as_ref().filter(|_| !panel.agent_only) {
+        let subject = if panel.builtin { "swarm size" } else { harness };
         if panel.running_since.is_some() || panel.mission_since.is_some() {
-            let subject = if panel.builtin { "swarm size" } else { harness };
             lines.push((format!("Checking {subject}"), strong));
             lines.push((format!("{} · saved code", panel.checker), muted));
+        } else if panel.proof_waiting {
+            lines.push((format!("Proof ready · {subject}"), strong));
         } else {
             lines.push(("Proof unavailable".into(), strong));
             lines.push((
@@ -140,7 +224,10 @@ pub(super) fn lines(
         }
     } else if !panel.enabled {
         lines.push(("Single-pane editor only".into(), heading));
-    } else if panel.coverage.running_since.is_none() && !panel.coverage.unavailable {
+    } else if panel.coverage.running_since.is_none()
+        && !panel.coverage.unavailable
+        && panel.coverage.parsed > 0
+    {
         lines.push(("No matching property".into(), muted));
     }
     lines
@@ -159,15 +246,35 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
                 .map(|s| Line::styled(s, style)),
         );
     };
-    if c.running_since.is_some() {
-        add("Scanning saved workspace files…", title);
-        return rows;
-    }
-    add("Workspace scan · saved snapshot", title);
+    let scope = scope_name(&c.scope);
     if c.unavailable {
-        add("Nit could not scan the workspace.", body.fg(theme.warning));
+        add(&scope, title);
+        add("Scan unavailable.", body.fg(theme.warning));
         return rows;
     }
+    if matches!(c.scope, ScanScope::Watching) {
+        add(&scope, title);
+        add("Nit automatically checks saved files reported by agents. Press v to check the workspace.", body);
+        add(
+            "Saving a file yourself clears affected results without starting a check.",
+            body,
+        );
+        add(
+            "A workspace scan covers up to 4,096 saved files and up to 512 supported conditions.",
+            body,
+        );
+        add(
+            "If no condition matches, Nit reports syntax only.",
+            body.fg(theme.muted),
+        );
+        return rows;
+    }
+    if c.running_since.is_some() {
+        add(&scope, title);
+        add("Checking saved files…", body);
+        return rows;
+    }
+    add(&format!("{scope} · saved snapshot"), title);
     add(
         &format!(
             "{} scanned · {} parsed",
@@ -199,10 +306,20 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
             body.fg(theme.warning),
         );
     }
-    if c.issues.is_empty() && c.guards == 0 {
+    if matches!(c.scope, ScanScope::Agent(_)) && !c.paths.is_empty() {
+        add("Reported paths", title);
+        for path in &c.paths {
+            add(path, body);
+        }
+        let more = c.visited.saturating_sub(c.paths.len());
+        if more > 0 {
+            add(&format!("{more} more paths omitted"), body.fg(theme.muted));
+        }
+    }
+    if c.parsed > 0 && c.guards == 0 {
         add("No supported conditions found.", body);
     }
-    add("Parsing checks syntax. Nit checks each listed condition separately. A proof covers its named property.",body.fg(theme.muted));
+    add("Parsing checks syntax. Nit checks each listed condition separately. A proof covers its named property.", body.fg(theme.muted));
     if !c.issues.is_empty() {
         add("", body);
         add("Files to review", title);

@@ -77,7 +77,7 @@ Drag across a patch to select its text. Selection copies to the yank register an
 
 ## Verify saved code
 
-**Verification** opens in the lower-right pane. Use `:verification` to return. Click **Verify workspace** or press `v` with this pane focused to check saved files again. Press `w` to inspect the workspace scan, parser warnings, skipped files and modeled conditions. Select a run with Left/Right or click its timeline mark. Enter toggles its evidence. Scroll with the wheel, arrows or PageUp/PageDown, press `e` to export a record and `l` or Home to follow live results. [What the results cover](VERIFICATION.md#check-saved-inputs-on-launch)
+**Verification** opens in the lower-right pane. Use `:verification` to return. Click **Verify workspace** or press `v` with this pane focused to scan saved workspace files. Only agent work triggers automatic checks. Press `w` to inspect the latest agent or workspace scan, parser warnings, skipped files and modeled conditions. Select a run with Left/Right or click its timeline mark. Enter toggles its evidence. Scroll with the wheel, arrows or PageUp/PageDown, press `e` to export a record and `l` or Home to follow live results. [What the results cover](VERIFICATION.md#choose-what-to-verify)
 
 ## Read a built-in reference
 

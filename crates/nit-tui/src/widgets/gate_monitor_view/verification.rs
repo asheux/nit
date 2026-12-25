@@ -7,8 +7,8 @@ mod seal;
 use crate::{theme::Theme, widgets::text_utils::truncate_with_ellipsis};
 use crossterm::event::{KeyCode, KeyEvent};
 use nit_core::{
-    AppState, GateMonitorSubView, PaneId, VerificationPanel, VerificationRecord,
-    VerificationVerdict,
+    verification::ScanScope, AppState, GateMonitorSubView, PaneId, VerificationPanel,
+    VerificationRecord, VerificationVerdict,
 };
 use ratatui::{
     layout::{Position, Rect},
@@ -42,6 +42,9 @@ fn selected(panel: &VerificationPanel) -> Option<&VerificationRecord> {
     if panel.selected.is_none() && panel.mission_since.is_some() {
         return None;
     }
+    if panel.selected.is_none() && panel.agent_only {
+        return panel.source_record.as_deref();
+    }
     let id = panel.selected.or(panel.current)?;
     panel
         .history
@@ -52,7 +55,7 @@ fn selected(panel: &VerificationPanel) -> Option<&VerificationRecord> {
 
 fn verdict(v: VerificationVerdict, theme: &Theme) -> (char, &'static str, Color) {
     match v {
-        VerificationVerdict::Verified => ('✓', "PROOF PASSED", theme.success),
+        VerificationVerdict::Verified => ('✓', "PROOF PASSED", theme.accent),
         VerificationVerdict::Counterexample => ('×', "PROOF FAILED", theme.error),
         VerificationVerdict::Inconclusive => ('?', "INCONCLUSIVE", theme.warning),
     }
@@ -61,7 +64,7 @@ fn verdict(v: VerificationVerdict, theme: &Theme) -> (char, &'static str, Color)
 fn badge(r: &VerificationRecord, theme: &Theme) -> (char, &'static str, Color) {
     if r.checker == nit_verify::certificate::GUARD_CHECKER {
         match r.verdict {
-            VerificationVerdict::Verified => return ('✓', "BOTH OUTCOMES", theme.success),
+            VerificationVerdict::Verified => return ('✓', "BOTH OUTCOMES", theme.accent),
             VerificationVerdict::Counterexample => return ('×', "CONSTANT IF", theme.warning),
             _ => {}
         }
@@ -76,7 +79,7 @@ fn historical(panel: &VerificationPanel, record: &VerificationRecord) -> bool {
             .as_deref()
             .is_some_and(|row| std::ptr::eq(row, record));
     }
-    panel.current != Some(record.id)
+    panel.live_id() != Some(record.id)
 }
 
 fn busy(panel: &VerificationPanel) -> bool {
@@ -151,10 +154,10 @@ fn buttons(area: Rect, panel: &VerificationPanel) -> Vec<(Rect, &'static str, Ac
         actions.push((
             if area.width >= 68 {
                 " v Verify workspace "
-            } else if area.width < 24 {
-                " v ▶ "
+            } else if area.width < 19 {
+                " v All "
             } else {
-                " v Verify "
+                " v Workspace "
             },
             Action::Verify,
         ));
@@ -174,7 +177,7 @@ fn buttons(area: Rect, panel: &VerificationPanel) -> Vec<(Rect, &'static str, Ac
             } else if narrow {
                 " w "
             } else {
-                " w Checks "
+                " w Scan "
             },
             Action::Workspace,
         ));
@@ -232,31 +235,44 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
         .or(panel.coverage.running_since);
     let live = since.is_some();
     let sweeping = animating(state);
+    let scan = panel.workspace_snapshot.as_ref().unwrap_or(&panel.coverage);
+    let scope = match scan.scope {
+        ScanScope::Watching => "",
+        ScanScope::Agent(_) => "AGENT REPORT",
+        ScanScope::Workspace => "WORKSPACE",
+    };
     let (symbol, label, color) = if sweeping {
         ('◇', "CHECKING", theme.accent)
     } else if let Some(r) = record {
         badge(r, theme)
-    } else if let Some(scan) = &panel.workspace_snapshot {
-        if scan.running_since.is_some() {
-            ('◇', "CHECKING", theme.accent)
-        } else {
-            ('◇', "SCAN REPORT", theme.accent)
-        }
-    } else if live {
+    } else if scan.running_since.is_some() || (live && panel.workspace_snapshot.is_none()) {
         ('◇', "CHECKING", theme.accent)
-    } else if panel.harness.is_some() {
-        ('?', "INCONCLUSIVE", theme.warning)
-    } else if panel.enabled {
-        ('◇', "SYNTAX", theme.accent)
-    } else {
+    } else if !panel.enabled {
         ('◇', "INACTIVE", theme.muted)
+    } else if panel.workspace_snapshot.is_none() && panel.harness.is_some() && !panel.agent_only {
+        if panel.proof_waiting {
+            ('◇', "READY", theme.accent)
+        } else {
+            ('?', "INCONCLUSIVE", theme.warning)
+        }
+    } else if scan.unavailable {
+        ('?', "SCAN ERROR", theme.warning)
+    } else if scan.scope == ScanScope::Watching {
+        ('◇', "READY", theme.accent)
+    } else if panel.workspace_snapshot.is_some() {
+        ('◇', "SCAN REPORT", theme.accent)
+    } else if scan.parsed == 0 {
+        ('◇', "NO FILES PARSED", theme.warning)
+    } else {
+        ('◇', "SYNTAX", theme.accent)
     };
     let muted = Style::default().fg(theme.muted);
     let strong = Style::default().fg(color).add_modifier(Modifier::BOLD);
     let context = match record {
-        _ if sweeping && panel.coverage.running_since.is_some() => "WORKSPACE",
+        _ if sweeping && scan.running_since.is_some() => scope,
         Some(r) if r.mission.is_some() => "SWARM RUN",
         Some(r) if historical(panel, r) => "PAST RUN",
+        _ if panel.workspace_snapshot.is_some() => scope,
         Some(r) if r.checker == nit_verify::certificate::GUARD_CHECKER => {
             if area.width < 34 {
                 "MODEL"
@@ -265,19 +281,29 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             }
         }
         None if panel.mission_since.is_some() && panel.running_since.is_none() => "SWARM RUN",
-        _ if panel.workspace_snapshot.is_some() => "SNAPSHOT",
+        None if panel.agent_only => scope,
+        None if panel.proof_waiting && !live => {
+            if scan.scope == ScanScope::Watching {
+                ""
+            } else {
+                "PROOF"
+            }
+        }
         _ if panel.builtin => "Swarm size",
         _ if panel.harness.is_some() => "ON DISK",
         _ if !panel.enabled => "EDITOR ONLY",
-        _ => "WORKSPACE",
+        _ => scope,
     };
     let right = match record {
+        _ if sweeping && scan.running_since.is_some() => {
+            format!(" {} ", overview::count(scan.visited, "file", "files"))
+        }
         _ if sweeping => " Saved files ".into(),
         Some(r) if panel.workspace_snapshot.is_some() => {
             format!(" {} ", overview::elapsed(r.elapsed_ms))
         }
         Some(r) => format!(" Run {}  ·  {} ", r.id, overview::elapsed(r.elapsed_ms)),
-        None if live => format!(" {} ", panel.checker),
+        None if live && panel.workspace_snapshot.is_none() => format!(" {} ", panel.checker),
         _ => String::new(),
     };
     let historical = record.is_some_and(|r| historical(panel, r));
@@ -337,11 +363,13 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
         body.width = body.width.saturating_sub(2 * pad);
         let mut lines = if let Some(scope) = &panel.workspace_snapshot {
             let mut rows = overview::report(scope, body.width as usize, theme);
-            if record.is_some() {
+            if let Some(record) = record {
                 rows.extend(detail::lines(record, body.width as usize, theme));
             }
             rows
-        } else if record.is_none() && panel.harness.is_some() {
+        } else if let Some(record) = record {
+            detail::lines(record, body.width as usize, theme)
+        } else if panel.harness.is_some() && !panel.agent_only {
             let mut lines = vec![
                 Line::styled(
                     format!(
@@ -362,12 +390,12 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
                     .map(|s| Line::raw(format!("Source    {s}"))),
             );
             lines
-        } else if record.is_none() && !panel.enabled {
+        } else if !panel.enabled {
             vec![Line::raw(
                 "Open the single-pane editor to verify saved files.",
             )]
         } else {
-            detail::lines(record, body.width as usize, theme)
+            overview::report(&panel.coverage, body.width as usize, theme)
         };
         if let Some(note) = &panel.notice {
             let mut message = crate::widgets::picker_utils::wrap_text(note, body.width as usize)
@@ -397,43 +425,12 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             }
         }
     } else {
-        let mut info = overview::lines(panel, record, historical, theme, color);
-        if !historical && body.height < 7 && panel.harness.is_some() {
-            let subject = if panel.builtin {
-                "Swarm size"
-            } else {
-                panel.harness.as_deref().unwrap_or_default()
-            };
-            let c = &panel.coverage;
-            info.clear();
-            info.push((format!("Proof · {subject}"), strong));
-            info.push((
-                if c.unavailable {
-                    "Scan unavailable".into()
-                } else if c.running_since.is_some() {
-                    format!("Scanning · {} files", c.visited)
-                } else {
-                    format!("{} files · {} warnings", c.visited, c.errors + c.skipped)
-                },
-                muted,
-            ));
-            if c.truncated {
-                info.push((
-                    "Partial scan · limit reached".into(),
-                    muted.fg(theme.warning),
-                ));
-            }
-            if c.running_since.is_none() && !c.unavailable {
-                info.push((
-                    format!("{} checks · {} constant", c.guards, c.constant),
-                    if c.constant > 0 {
-                        muted.fg(theme.warning)
-                    } else {
-                        muted
-                    },
-                ));
-            }
-        }
+        let info = if !historical && body.height < 7 && panel.harness.is_some() && !panel.agent_only
+        {
+            overview::compact(panel, theme, strong)
+        } else {
+            overview::lines(panel, record, historical, theme, color)
+        };
         let size = body
             .height
             .saturating_sub(u16::from(body.height >= 9) * 2)
@@ -527,6 +524,7 @@ fn activate(state: &mut AppState, action: Action) {
                 p.select(None);
                 p.expanded = false;
                 p.requested = true;
+                p.scan_requested = true;
             }
         }
         Action::Workspace => {
@@ -713,6 +711,144 @@ mod tests {
     }
 
     #[test]
+    fn successful_proofs_and_conditions_use_the_active_accent() {
+        let mut s = state();
+        let mut theme = Theme::default();
+        std::mem::swap(&mut theme.accent, &mut theme.foreground);
+        assert_ne!(theme.accent, theme.success);
+        let mut terminal = Terminal::new(TestBackend::new(84, 24)).unwrap();
+        for checker in ["CBMC 6", nit_verify::certificate::GUARD_CHECKER] {
+            let mut run = result(None);
+            run.checker = checker.into();
+            s.verification.push(run);
+            terminal
+                .draw(|f| render(f, f.size(), &mut s, &theme))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer.get(1, 0).bg, theme.accent);
+            let mark = timeline(buffer.area, &s.verification).last().unwrap().0;
+            assert_eq!(buffer.get(mark.x + 1, mark.y).fg, theme.accent);
+            assert!(buffer.content.iter().any(|cell| {
+                cell.symbol()
+                    .starts_with(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch))
+                    && cell.fg == theme.accent
+            }));
+        }
+    }
+
+    #[test]
+    fn idle_explains_automatic_and_manual_scope_without_claiming_a_result() {
+        let mut s = state();
+        s.verification.proof_waiting = true;
+        for builtin in [true, false] {
+            s.verification.builtin = builtin;
+            let compact = draw(&mut s, 26, 7);
+            for part in [
+                "READY",
+                "Agents · automatic",
+                "Workspace · on demand",
+                "v Workspace",
+            ] {
+                assert!(compact.contains(part), "{compact}");
+            }
+            assert!(!compact.contains("INCONCLUSIVE") && !animating(&s));
+        }
+        s.verification.harness = None;
+        s.verification.proof_waiting = false;
+        let idle = draw(&mut s, 80, 18);
+        assert!(idle.contains("READY") && !idle.contains("SYNTAX"));
+        activate(&mut s, Action::Detail);
+        let details = draw(&mut s, 100, 24);
+        for part in [
+            "reported by agents",
+            "without starting a check",
+            "up to 4,096 saved files",
+            "up to 512",
+            "syntax only",
+        ] {
+            assert!(details.contains(part), "{details}");
+        }
+        assert!(!details.contains("CERTIFICATE ID"));
+    }
+
+    #[test]
+    fn agent_result_takes_priority_over_an_unrelated_saved_proof() {
+        let mut s = state();
+        s.verification.push(result(None));
+        s.verification.agent_only = true;
+        s.verification.coverage.scope = ScanScope::Agent("Codex".into());
+        s.verification.coverage.visited = 1;
+        s.verification.coverage.parsed = 1;
+        let syntax = draw(&mut s, 80, 16);
+        assert!(syntax.contains("SYNTAX") && !syntax.contains("PROOF PASSED"));
+        let mut guard = result(None);
+        guard.checker = nit_verify::certificate::GUARD_CHECKER.into();
+        guard.verdict = VerificationVerdict::Counterexample;
+        s.verification.push_source(guard);
+        let live = draw(&mut s, 80, 16);
+        assert!(live.contains("CONSTANT IF") && !live.contains("PROOF PASSED"));
+        assert_eq!(selected(&s.verification).unwrap().id, 2);
+        assert_eq!(s.verification.current, Some(1));
+        s.verification.step(1);
+        assert!(draw(&mut s, 80, 16).contains("PAST RUN"));
+    }
+
+    #[test]
+    fn agent_scan_names_the_reporter_and_pins_paths_independently_of_a_proof() {
+        let mut s = state();
+        s.verification.push(result(None));
+        let c = &mut s.verification.coverage;
+        c.scope = ScanScope::Agent("Codex".into());
+        c.paths = vec!["src/lib.rs".into(), "src/main.rs".into()];
+        c.visited = 2;
+        c.parsed = 1;
+        c.errors = 1;
+        let compact = draw(&mut s, 26, 7);
+        for part in [
+            "PROOF PASSED",
+            "Proof · proof.c",
+            "Reported by Codex",
+            "2 files · 1 warning",
+        ] {
+            assert!(compact.contains(part), "{compact}");
+        }
+        activate(&mut s, Action::Workspace);
+        assert!(selected(&s.verification).is_none());
+        s.verification.coverage = Default::default();
+        let report = draw(&mut s, 80, 24);
+        for part in [
+            "Reported by Codex",
+            "saved snapshot",
+            "2 files scanned",
+            "src/lib.rs",
+            "src/main.rs",
+        ] {
+            assert!(report.contains(part), "{report}");
+        }
+        assert!(!report.contains("PROOF PASSED") && !report.contains("Export JSON"));
+        activate(&mut s, Action::Live);
+        assert!(!draw(&mut s, 80, 24).contains("Reported by Codex"));
+    }
+
+    #[test]
+    fn agent_progress_and_failure_never_claim_workspace_coverage() {
+        let mut s = state();
+        s.verification.harness = None;
+        s.verification.coverage.scope = ScanScope::Agent("Claude".into());
+        s.verification.coverage.running_since = Some(std::time::Instant::now());
+        let progress = draw(&mut s, 74, 16);
+        assert!(progress.contains("CHECKING") && progress.contains("Reported by Claude"));
+        assert!(!progress.contains("WORKSPACE"));
+        s.verification.coverage.running_since = None;
+        s.verification.coverage.unavailable = true;
+        let error = draw(&mut s, 74, 16);
+        assert!(error.contains("SCAN ERROR") && !error.contains("SYNTAX"));
+        activate(&mut s, Action::Detail);
+        let report = draw(&mut s, 74, 16);
+        assert!(report.contains("Reported by Claude") && report.contains("Scan unavailable"));
+    }
+
+    #[test]
     fn verify_click_and_key_return_to_live_and_busy_clicks_do_not_queue() {
         let mut s = state();
         s.verification.enabled = true;
@@ -727,7 +863,7 @@ mod tests {
             .0;
         let point = Position::new(btn.x + 4, btn.y);
         assert!(click(&mut s, gate, point));
-        assert!(s.verification.requested);
+        assert!(s.verification.requested && s.verification.scan_requested);
         assert!(!s.verification.expanded && s.verification.selected.is_none());
         s.verification.requested = false;
         s.verification.current = None;
@@ -750,6 +886,7 @@ mod tests {
         use std::sync::Arc;
         let mut s = state();
         s.verification.push(result(None));
+        s.verification.coverage.scope = ScanScope::Workspace;
         s.verification.coverage.visited = 676;
         s.verification.coverage.parsed = 671;
         s.verification.coverage.errors = 5;
@@ -799,6 +936,7 @@ mod tests {
     fn pending_scan_never_exports_the_proof_instead() {
         let mut s = state();
         s.verification.push(result(None));
+        s.verification.coverage.scope = ScanScope::Workspace;
         s.verification.coverage.running_since = Some(std::time::Instant::now());
         activate(&mut s, Action::Workspace);
         assert!(selected(&s.verification).is_none());
@@ -843,6 +981,9 @@ mod tests {
     fn timeline_clicks_read_the_selected_run_and_never_imply_syntax_is_proof() {
         let mut s = state();
         s.verification.harness = None;
+        s.verification.coverage.scope = ScanScope::Workspace;
+        s.verification.coverage.visited = 1;
+        s.verification.coverage.parsed = 1;
         let text = draw(&mut s, 50, 20);
         assert!(text.contains("SYNTAX") && text.contains("No matching property"));
         assert!(!text.contains("NO PROOF") && !text.contains("PROOF PASSED"));

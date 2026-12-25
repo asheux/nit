@@ -54,7 +54,7 @@ pub(crate) struct Cli {
     )]
     pub codex_max_parallel_turns: u8,
 
-    /// Check a local C/C++ or Rust harness at startup, on saved changes and before swarm completion
+    /// Check a C/C++ or Rust harness on request, on matching agent writes and before swarm completion
     #[arg(long, requires = "proof_source", value_name = "HARNESS")]
     pub require_proof: Option<PathBuf>,
 
@@ -66,7 +66,7 @@ pub(crate) struct Cli {
     #[arg(long, requires = "require_proof")]
     pub proof_unwind: Option<u32>,
 
-    /// Trust this workspace to rerun the pinned harness on future launches and source edits
+    /// Remember the trusted harness for manual checks, matching agent writes and swarm gates
     #[arg(long, requires = "require_proof")]
     pub remember_proof: bool,
 
