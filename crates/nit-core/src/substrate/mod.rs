@@ -110,20 +110,15 @@ impl SubstrateState {
 
     /// Union two branch substrates for an adjudicated merge (multiway Phase 4).
     ///
-    /// A **provenance union, not lock arbitration**: when both branches hold
-    /// claims that [`claims_conflict`](claims::claims_conflict) would reject —
-    /// e.g. each `ExclusiveWrite`s the same file under a different owner —
-    /// reconcile keeps both. The substrate only records what each branch
-    /// asserted; the code-level conflict those claims stand for is resolved by
-    /// the git merge and the merge oracle, never by dropping a claim here.
+    /// When separate owners claim exclusive access to the same file,
+    /// [`claims_conflict`] detects the conflict. Reconciliation retains both
+    /// claims so the merge oracle can inspect each branch’s evidence.
     ///
-    /// `a`-biased and not commutative: `a` is the branch the merge resolves
-    /// into, so it seeds every map and wins the mood tiebreak, and a shared id
-    /// key resolves to `b` (`extend` overwrites). v1 never mints per-branch
-    /// substrate, so that key collision is unreachable and the per-counter
-    /// `max` is enough to keep post-merge id minting collision-free; a v2
-    /// executor that persists divergent substrate must re-key colliding ids
-    /// before the union so `a`'s entry is not silently lost.
+    /// Order matters. The destination `a` seeds the maps and wins mood ties.
+    /// A duplicate map key resolves to the value from `b`. The current executor
+    /// shares one substrate, so retaining the higher counter avoids ID reuse.
+    /// Executors that mint independent IDs on each branch must re-key collisions
+    /// before merging to avoid dropping entries from `a`.
     pub fn reconcile(a: &SubstrateState, b: &SubstrateState) -> SubstrateState {
         let mut signals = a.signals.clone();
         signals.extend(b.signals.clone());

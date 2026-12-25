@@ -9,7 +9,7 @@
 //!      otherwise, a printed PowerShell snippet on Windows).
 //!   2. Startup prompt — `check_and_prompt_for_update` does the same
 //!      comparison, then on a TTY launches an interactive picker
-//!      ([i]nstall now / [s]kip / [m]ute this version) before the
+//!      (`[i]nstall now` / `[s]kip` / `[m]ute this version`) before the
 //!      TUI takes over. Non-TTY launches (CI, swarm spawns, remote
 //!      tmux pipes) fall back to the passive one-line notice so they
 //!      don't wedge waiting on a keypress.
@@ -41,7 +41,7 @@ const FETCH_TIMEOUT_SECS: u32 = 1;
 struct CachedCheck {
     checked_at_unix: u64,
     latest_tag: String,
-    /// Operator chose [m]ute for a specific tag — banner is suppressed
+    /// Operator chose `[m]ute` for a specific tag — banner is suppressed
     /// while `latest_tag == muted_for_tag`. When a newer release lands
     /// the tags diverge and the banner shows again. Per-version mute
     /// is friendlier than a global "never ask me again" flag because

@@ -76,7 +76,7 @@ pub fn is_expandable(node: &Node) -> bool {
 }
 
 /// A read-only view of a run's progress, handed to the [`Observer`] after each
-/// expansion. Deliberately the only window the hook gets onto [`RunStats`]: the
+/// expansion. Deliberately the only window the hook gets onto `RunStats`: the
 /// accumulator stays private so a UI closure can never reach the mutable `best`
 /// it updates. Not `Copy` — `best` is a `String`-backed [`NodeId`] — but cheap to
 /// clone and passed by `&`, so the hook never needs ownership.
@@ -88,7 +88,7 @@ pub struct RunSnapshot {
     pub best_score: f32,
 }
 
-/// Fired after every [`Engine::expand`] with the live graph, frontier, and a
+/// Fired after every `Engine::expand` with the live graph, frontier, and a
 /// [`RunSnapshot`]. The pure engine never depends on nit-tui: the streaming view
 /// is just a `FnMut` the caller supplies, and `run`/`run_merging` pass a no-op so
 /// their behavior is byte-identical to the pre-Phase-6 search.
@@ -184,7 +184,7 @@ where
     }
 
     /// Run the best-first search with merging OFF — the behavior every pre-Phase-4
-    /// caller relies on. A thin wrapper over [`Engine::run_inner`] so this path stays
+    /// caller relies on. A thin wrapper over `Engine::run_inner` so this path stays
     /// byte-identical while [`Engine::run_merging`] opts into the Phase 4 merge step.
     pub fn run(
         &mut self,
@@ -196,7 +196,7 @@ where
     }
 
     /// Run the best-first search with the Phase 4 merge step ON: each expansion may
-    /// also join its two best complementary siblings (see [`Engine::expand`]).
+    /// also join its two best complementary siblings (see `Engine::expand`).
     pub fn run_merging(
         &mut self,
         root: NodeId,

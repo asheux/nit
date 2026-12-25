@@ -15,7 +15,7 @@ const FALLBACK_INDENT: &str = "    ";
 
 impl Buffer {
     /// Indent every line touched by the active selection (or the current
-    /// line when no selection is set) by one [`Buffer::indent_unit`] step.
+    /// line when no selection is set) by one indentation level.
     /// All inserts share one undo snapshot, so a five-line indent rewinds
     /// in a single `u`. Returns `true` when the buffer was modified.
     pub fn indent_selection(&mut self) -> bool {

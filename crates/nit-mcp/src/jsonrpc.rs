@@ -1,5 +1,5 @@
 //! JSON-RPC 2.0 framing: request parsing, dispatch, and response encoding.
-//! Tool semantics live in [`crate::tools`] — this module cares only about
+//! Tool semantics live in `crate::tools` — this module cares only about
 //! lifting a wire line into a typed request and lowering a typed outcome
 //! back onto the wire.
 

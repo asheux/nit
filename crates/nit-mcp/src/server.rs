@@ -1,6 +1,6 @@
 //! MCP stdio server loop. Consumes NDJSON JSON-RPC 2.0 requests on stdin,
 //! emits NDJSON replies on stdout until EOF or a closed pipe. Framing and
-//! tool semantics live in [`crate::jsonrpc`] and [`crate::tools`]; this
+//! tool semantics live in [`crate::jsonrpc`] and `crate::tools`; this
 //! module stays thin so the binary entry point in `main.rs` is trivial.
 
 use std::io::{BufRead, Read, Write};

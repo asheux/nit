@@ -1,6 +1,6 @@
 //! Workspace-wide genome scan driver. The runtime hydrates the on-disk
 //! cache at launch, defers the expensive walk to an explicit operator
-//! click, and pumps an adaptive in-flight queue of [`GenomeWorker`]
+//! click, and pumps an adaptive in-flight queue of `GenomeWorker`
 //! threads keyed off `available_parallelism()`.
 
 mod runtime;

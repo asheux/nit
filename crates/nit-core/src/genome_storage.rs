@@ -1,12 +1,9 @@
 //! On-disk genome report cache under `<workspace>/.nit/genome/v1/`.
 //!
-//! The strategy is "file-per-report-hardened": one JSON per source file under
-//! a 256-way sharded directory (`v1/<shard>/<encoded>-<8hex>.json`) written
-//! atomically (tmp + rename). The submodule split mirrors the three concerns:
-//! [`schema`] owns layout constants and the path encoder, [`cache`] is the
-//! read/write hot path, [`migrations`] handles legacy-layout cleanup and
-//! age/byte-ceiling enforcement. [`errors`] holds the internal `CacheError`
-//! the persist path uses; the public functions remain best-effort.
+//! Each source report is written atomically to one of 256 shards.
+//! The `schema` module encodes paths, `cache` handles reads and writes,
+//! and `migrations` removes obsolete entries and enforces age and size
+//! limits. Public calls tolerate cache failures.
 
 mod cache;
 mod errors;
