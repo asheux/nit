@@ -304,3 +304,68 @@ fn exported_bytes_round_trip_through_strict_offline_inspection() {
         assert_eq!(inspect().status.code(), Some(2));
     }
 }
+
+#[test]
+fn independent_safety_recovery_and_progress_failures_stay_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("dispatch.nit-model.json");
+    let mut rows = Vec::new();
+    for (state, dispatch, release) in [
+        ("idle", "reserved", "stuck"),
+        ("reserved", "lost", "closed"),
+        ("lost", "closed", "closed"),
+        ("closed", "closed", "closed"),
+        ("stuck", "stuck", "stuck"),
+    ] {
+        for (event, dest) in [("dispatch", dispatch), ("release", release)] {
+            rows.push(json!({"from":state,"event":event,"to":dest}));
+        }
+    }
+    let mut model = json!({
+        "version":1, "initial":"idle", "states":["idle","reserved","lost","closed","stuck"],
+        "events":["dispatch","release"], "forbidden":["lost"], "recover_to":"closed",
+        "transitions": rows
+    });
+    fs::write(&file, model.to_string()).unwrap();
+    let check = |code, status| scan(dir.path(), code, status)["coverage"]["models"][0].clone();
+    let both = check(1, "findings");
+    assert_eq!(both["failed_properties"], json!(["safety", "recovery"]));
+    assert_eq!(
+        both["additional_details"][0],
+        "No route to closed from stuck · release"
+    );
+    model["must_reach"] = json!("closed");
+    fs::write(&file, model.to_string()).unwrap();
+    let all = check(1, "findings");
+    assert_eq!(
+        all["failed_properties"],
+        json!(["safety", "recovery", "progress"])
+    );
+    assert_eq!(all["additional_details"].as_array().unwrap().len(), 2);
+    let summary = Command::new(env!("CARGO_BIN_EXE_nit"))
+        .current_dir(dir.path())
+        .args(["verify", "--workspace"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(summary.stdout).unwrap();
+    for term in [
+        "Forbidden lost",
+        "No route to closed from stuck",
+        "Can avoid closed forever",
+    ] {
+        assert!(text.contains(term), "{text}");
+    }
+    // Always possible to finish, but repeated releases can now starve the task.
+    model["transitions"][1]["to"] = json!("idle");
+    model["transitions"][2]["to"] = json!("closed");
+    fs::write(&file, model.to_string()).unwrap();
+    let starvation = check(1, "findings");
+    assert_eq!(starvation["failed_properties"], json!(["progress"]));
+    assert!(starvation["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Can avoid closed"));
+    model["transitions"][1]["to"] = json!("closed");
+    fs::write(&file, model.to_string()).unwrap();
+    assert_eq!(check(0, "checked")["progress_bound"], 2);
+}

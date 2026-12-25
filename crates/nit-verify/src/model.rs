@@ -1,6 +1,8 @@
-//! Exhaustive safety and optional recovery checks for a finite transition table.
+//! Exhaustive safety, recovery and universal progress checks for a finite transition table.
 //! Observations are supplied data. Their provenance, the choice of abstraction
 //! and its correspondence to any program are outside this check.
+mod progress;
+pub use progress::{Avoidance, Progress};
 mod snapshot;
 pub use snapshot::{check_with_snapshot, ObservationSnapshot, SnapshotPin};
 
@@ -40,6 +42,8 @@ pub struct Report {
     pub observed_initial: Option<String>,
     pub witness: Option<Witness>,
     pub recovery: Option<Recovery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
     pub mismatch: Option<Mismatch>,
     pub error: Option<String>,
 }
@@ -93,7 +97,9 @@ fn preview(events: &[String]) -> String {
 
 impl Report {
     pub fn summary(&self) -> String {
-        let title = if self.recovery.is_some() {
+        let title = if self.progress.is_some() {
+            "finite-state model with universal progress"
+        } else if self.recovery.is_some() {
             "finite-state safety and recovery"
         } else {
             "finite-state safety"
@@ -144,6 +150,22 @@ impl Report {
                     "\nCannot reach the goal from {:?} · shortest trace {}",
                     w.state,
                     preview(&w.events)
+                ));
+            }
+        }
+        if let Some(p) = &self.progress {
+            if let Some(w) = &p.witness {
+                out.push_str(&format!(
+                    "\nCan avoid {:?} forever · prefix {} to {:?}, repeat {}",
+                    p.goal,
+                    preview(&w.prefix),
+                    w.state,
+                    preview(&w.cycle)
+                ));
+            } else if let Some(n) = p.max_steps {
+                out.push_str(&format!(
+                    "\nEvery event stream reaches {:?} within {n} events (tight bound).",
+                    p.goal
                 ));
             }
         }
@@ -257,6 +279,8 @@ struct Model {
     forbidden: Vec<String>,
     #[serde(default, deserialize_with = "optional_label")]
     recover_to: Option<String>,
+    #[serde(default, deserialize_with = "optional_label")]
+    must_reach: Option<String>,
     #[serde(deserialize_with = "limited::<_, _, MAX_ROWS>")]
     transitions: Vec<Object<Row>>,
 }
@@ -394,6 +418,11 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
         .as_deref()
         .map(|key| states.get(key).copied().context("unknown recover_to state"))
         .transpose()?;
+    let progress_goal = model
+        .must_reach
+        .as_deref()
+        .map(|key| states.get(key).copied().context("unknown must_reach state"))
+        .transpose()?;
     let forbidden = index(&model.forbidden, "forbidden")?;
     ensure!(
         forbidden.keys().all(|key| states.contains_key(key)),
@@ -437,6 +466,9 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
     } else {
         None
     };
+    let progress = progress_goal
+        .map(|goal| progress::check(&model, &next, start, goal))
+        .transpose()?;
     report.states = states.len();
     report.events = width;
     report.transitions = next.len();
@@ -475,6 +507,13 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
             recoverable_states,
             witness,
         });
+    }
+
+    if let Some(progress) = progress {
+        if progress.witness.is_some() {
+            report.model_verdict = Verdict::Counterexample;
+        }
+        report.progress = Some(progress);
     }
 
     if let Some(data) = observations {
@@ -530,7 +569,7 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
     Ok(())
 }
 
-/// Check safety and optional recovery over all finite event sequences. If
+/// Check safety and optional recovery and first arrival on all streams. If
 /// observations are given, compare every possible input pair. Invalid documents
 /// yield an inconclusive report. Oversized inputs are refused before hashing.
 pub fn check(model: &[u8], observations: Option<&[u8]>) -> Result<Report> {
@@ -559,6 +598,7 @@ pub fn check(model: &[u8], observations: Option<&[u8]>) -> Result<Report> {
         observed_initial: None,
         witness: None,
         recovery: None,
+        progress: None,
         mismatch: None,
         error: None,
     };
@@ -604,6 +644,96 @@ mod tests {
     fn run(model: &Value, obs: Option<&Value>) -> Report {
         let bytes = obs.map(|o| serde_json::to_vec(o).unwrap());
         check(&serde_json::to_vec(model).unwrap(), bytes.as_deref()).unwrap()
+    }
+
+    #[test]
+    fn progress_matches_all_three_state_two_event_streams() {
+        // If a length-three word avoids the goal, it repeats a non-goal
+        // state. Its middle loop can be replayed forever.
+        let mut m = model();
+        let mut cases = 0;
+        for mut encoding in 0..729 {
+            let mut edges = [0usize; 6];
+            for (i, to) in edges.iter_mut().enumerate() {
+                *to = encoding % 3;
+                encoding /= 3;
+                m["transitions"][i]["to"] = m["states"][*to].clone();
+            }
+            for start in 0..3 {
+                m["initial"] = m["states"][start].clone();
+                for goal in 0..3 {
+                    m["must_reach"] = m["states"][goal].clone();
+                    let mut bound = Some(0);
+                    for word in 0..8 {
+                        let mut state = start;
+                        let hit = (0..=3).find(|&i| {
+                            if state == goal {
+                                return true;
+                            }
+                            state = edges[state * 2 + ((word >> i) & 1)];
+                            false
+                        });
+                        bound = bound.zip(hit).map(|(a, b)| a.max(b));
+                    }
+                    let report = run(&m, None);
+                    let result = report.progress.unwrap();
+                    assert_eq!(result.max_steps, bound);
+                    assert_eq!(
+                        report.verdict == Verified,
+                        bound.is_some() && report.witness.is_none()
+                    );
+                    let replay = |mut s: usize, events: &[String]| {
+                        for name in events {
+                            assert_ne!(s, goal);
+                            let e = match name.as_str() {
+                                "unlock" => 0,
+                                "try" => 1,
+                                _ => panic!("unknown event"),
+                            };
+                            s = edges[s * 2 + e];
+                        }
+                        s
+                    };
+                    if let Some(length) = bound {
+                        assert!(result.witness.is_none());
+                        let trace = result.longest.unwrap();
+                        assert_eq!(length, trace.len());
+                        assert_eq!(replay(start, &trace), goal);
+                    } else {
+                        assert!(result.longest.is_none());
+                        let w = result.witness.unwrap();
+                        assert!(!w.cycle.is_empty());
+                        let at = replay(start, &w.prefix);
+                        assert_eq!(w.state, m["states"][at]);
+                        assert_eq!(at, replay(at, &w.cycle));
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 6561);
+    }
+
+    #[test]
+    fn recovery_does_not_imply_inevitable_progress() {
+        let mut m = model();
+        m["recover_to"] = json!("open");
+        m["must_reach"] = json!("open");
+        let report = run(&m, None);
+        assert_eq!(report.verdict, Counterexample);
+        assert!(report.recovery.unwrap().witness.is_none());
+        assert_eq!(report.progress.unwrap().witness.unwrap().cycle, ["try"]);
+        for goal in [Value::Null, json!("unknown"), json!(2)] {
+            m["must_reach"] = goal;
+            let report = run(&m, None);
+            assert_eq!(report.verdict, Inconclusive);
+            assert!(report.progress.is_none());
+        }
+        let dup =
+            model()
+                .to_string()
+                .replacen('{', r#"{"must_reach":"open","must_reach":"locked","#, 1);
+        assert_eq!(check(dup.as_bytes(), None).unwrap().verdict, Inconclusive);
     }
 
     #[test]
@@ -1030,6 +1160,11 @@ mod tests {
         assert!(report.summary().len() < 500);
 
         let mut m = m;
+        m["must_reach"] = json!(states.last().unwrap());
+        let progress = run(&m, None).progress.unwrap();
+        assert_eq!(progress.max_steps, Some(MAX_STATES - 1));
+        assert_eq!(progress.longest.unwrap().len(), MAX_STATES - 1);
+        m.as_object_mut().unwrap().remove("must_reach");
         m["recover_to"] = json!("0");
         let mut obs = json!({"version": 1, "transitions": rows});
         obs["transitions"][MAX_STATES - 1]["to"] = json!("1");

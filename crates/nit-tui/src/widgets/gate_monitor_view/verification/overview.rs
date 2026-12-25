@@ -380,6 +380,9 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
             };
             add(&m.path, style);
             add(&m.detail, style);
+            for detail in &m.additional_details {
+                add(detail, style);
+            }
         }
     }
     if !c.languages.is_empty() {
@@ -463,6 +466,9 @@ mod tests {
                     digest: String::new(),
                     verdict: Verified,
                     detail: format!("detail-{i}"),
+                    additional_details: Vec::new(),
+                    failed_properties: Vec::new(),
+                    progress_bound: None,
                 })
                 .collect(),
             ..Default::default()

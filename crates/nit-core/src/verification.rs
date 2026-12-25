@@ -82,6 +82,13 @@ pub struct ModelEvidence {
     pub digest: String,
     pub verdict: VerificationVerdict,
     pub detail: String,
+    /// Further independent checks on this model. Each preview is bounded.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_details: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_properties: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress_bound: Option<usize>,
 }
 
 /// File counts describe this batch. Guard counts describe only the
