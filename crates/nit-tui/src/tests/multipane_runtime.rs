@@ -1327,3 +1327,195 @@ fn frame_places_caret_in_visible_artifact_reply() {
     let (x, y) = terminal.backend_mut().get_cursor().unwrap();
     assert_eq!((x, y), (input.x + 3, input.y));
 }
+
+#[test]
+fn size_warning_blocks_input_until_a_visible_frame_and_keeps_quit() {
+    use crossterm::event::Event;
+    let workspace = tempfile::tempdir().unwrap();
+    let mut state = fixture_state_no_backend();
+    state.workspace_root = workspace.path().to_owned();
+    state.agents.codex_cli_available = true;
+    crate::multipane::setup::install_filtered(
+        &mut state,
+        Some("gpt-5"),
+        9,
+        workspace.path().to_owned(),
+    )
+    .unwrap();
+    let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
+    let (claude, _other) = crate::claude_runner::ClaudeRunner::test_channel();
+    let mut vitals = VitalsState::default();
+    let mut swarm = SwarmRuntime::default();
+    let mut shadow = crate::shadow::ShadowRuntime::default();
+    let dirs = crate::multipane::dir_search_runner::DirSearchRunner::spawn();
+    let mut send = |state: &mut AppState, area, warning: &mut bool, events: Vec<Event>| {
+        event_loop::drain_input_burst(
+            state,
+            &mut vitals,
+            &codex,
+            &claude,
+            &mut swarm,
+            &mut shadow,
+            &dirs,
+            &mut Default::default(),
+            &None,
+            &mut None,
+            &crate::theme::Theme::default(),
+            area,
+            warning,
+            events.into_iter().map(Ok),
+        )
+        .unwrap()
+    };
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    let large = Rect::new(0, 0, 136, 42);
+    let small = Rect::new(0, 0, 49, 12);
+    // Three columns and rows require 20x10 apiece plus two status strips.
+    assert!(!render::grid_too_small(&state, Rect::new(0, 0, 60, 32)));
+    assert!(render::grid_too_small(&state, Rect::new(0, 0, 59, 32)));
+    assert!(render::grid_too_small(&state, Rect::new(0, 0, 60, 31)));
+
+    // Startup can deliver input before a Resize event or the first draw.
+    let mut warning = false;
+    assert!(!send(
+        &mut state,
+        small,
+        &mut warning,
+        vec![Event::Paste("startup".into()), key(KeyCode::Enter)]
+    ));
+    assert!(warning);
+    assert!(commands.try_recv().is_err());
+    warning = render::grid_too_small(&state, large);
+    assert!(!send(
+        &mut state,
+        large,
+        &mut warning,
+        vec![
+            Event::Paste("draft".into()),
+            Event::Resize(49, 12),
+            key(KeyCode::Char('x')),
+            Event::Paste(" hidden".into()),
+            key(KeyCode::Enter),
+            key(KeyCode::Tab),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 37,
+                row: 3,
+                modifiers: KeyModifiers::NONE
+            }),
+            key(KeyCode::F(1)),
+        ]
+    ));
+    assert!(warning);
+    assert!(!send(
+        &mut state,
+        small,
+        &mut warning,
+        vec![Event::Resize(136, 42), key(KeyCode::Enter)]
+    ));
+    // New dimensions alone don't mean the user has seen the draft again.
+    assert!(!send(
+        &mut state,
+        large,
+        &mut warning,
+        vec![key(KeyCode::Backspace), key(KeyCode::Enter)]
+    ));
+    // A long hidden burst can still be queued after the first large
+    // redraw. Simulate a redraw between every bounded input batch.
+    let mut burst = vec![key(KeyCode::Char('x')); 260];
+    burst.extend([Event::Paste(" EXTRA".into()), key(KeyCode::Enter)]);
+    let mut batches = burst.chunks(32).peekable();
+    while let Some(batch) = batches.next() {
+        assert!(warning);
+        assert!(!send(&mut state, large, &mut warning, batch.to_vec()));
+        let backlog = warning && batches.peek().is_some();
+        warning = event_loop::suppress_after_frame(&state, large, backlog);
+    }
+    assert!(!warning);
+    let mp = state.multipane.as_ref().unwrap();
+    assert_eq!(mp.focused, 0);
+    assert!(!mp.help_open);
+    assert_eq!(mp.panes[0].chat_input, "draft");
+    assert_eq!(mp.panes[0].chat_input_cursor, 5);
+    assert!(commands.try_recv().is_err());
+
+    assert!(!send(
+        &mut state,
+        large,
+        &mut warning,
+        vec![Event::Paste("-visible".into()), key(KeyCode::Enter)]
+    ));
+    assert!(
+        matches!(commands.try_recv(), Ok(crate::codex_runner::CodexCommand::RunTurn {prompt,..}) if prompt.contains("draft-visible"))
+    );
+    assert!(commands.try_recv().is_err());
+    assert!(send(
+        &mut state,
+        small,
+        &mut warning,
+        vec![Event::Key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL
+        ))]
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn size_warning_suspends_live_terminal_overlay_and_selection() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut state = fixture_state_no_backend();
+    crate::multipane::setup::install_filtered(&mut state, None, 3, workspace.path().to_owned())
+        .unwrap();
+    state.multipane.as_mut().unwrap().panes[0].terminal_active = true;
+    let session = crate::pty::PtySession::spawn_program(
+        "/bin/cat",
+        &[],
+        workspace.path(),
+        crate::pty::PtySize { rows: 10, cols: 40 },
+    )
+    .unwrap();
+    let output = "SCORE 25   NEXT MOVE   [undo] [quit]";
+    session.screen().process(output.as_bytes());
+    let mut terminals = std::collections::HashMap::from([(0, session)]);
+    let theme = crate::theme::Theme::default();
+    let swarm = SwarmRuntime::default();
+    for (w, h) in [(49, 12), (136, 42), (49, 12), (136, 42)] {
+        let previous = terminals[&0].screen().screen().size();
+        event_loop::reconcile_pane_terminals(&mut state, &mut terminals, Rect::new(0, 0, w, h));
+        if w == 49 {
+            assert_eq!(terminals[&0].screen().screen().size(), previous);
+        }
+        assert!(terminals[&0].screen().screen().contents().contains(output));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|frame| {
+                event_loop::draw_grid_frame(
+                    frame,
+                    &mut state,
+                    &swarm,
+                    &theme,
+                    &theme.for_popup(),
+                    &terminals,
+                    None,
+                )
+            })
+            .unwrap();
+        let row = |y| {
+            (0..w)
+                .map(|x| terminal.backend().buffer().get(x, y).symbol())
+                .collect::<String>()
+        };
+        if w == 49 {
+            assert_eq!(row(1).trim(), "Terminal too small for 3 panes");
+            assert!(row(h - 1).contains("Ctrl+Q quit"));
+            assert!(state.terminal_select_regions.is_empty());
+        } else {
+            assert!(row(1).contains("TERM"));
+            assert!(row(2).contains(output));
+            assert!(!state.terminal_select_regions.is_empty());
+        }
+        assert!(state.multipane.as_ref().unwrap().panes[0].terminal_active);
+    }
+}

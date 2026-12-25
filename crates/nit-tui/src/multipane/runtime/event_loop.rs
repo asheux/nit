@@ -16,7 +16,7 @@ use ratatui::{
 
 use super::keys::handle_key;
 use super::mouse::handle_mouse;
-use super::render::{render_grid, render_help_overlay};
+use super::render::{grid_area, grid_too_small, render_grid, render_help_overlay};
 use crate::app::{clear_chat_esc_state, is_global_quit_key};
 use crate::claude_runner::{ClaudeRunner, ClaudeRunnerConfig};
 use crate::codex_runner::{CodexRunner, CodexRunnerConfig, CodexRuntimeMode};
@@ -93,6 +93,9 @@ pub fn run_loop(
         .unwrap_or_else(Instant::now);
 
     let mut needs_redraw = true;
+    // A resize notification can arrive before the grid is visible again.
+    // Resume input only after a full-sized frame has actually been drawn.
+    let mut size_warning = false;
     loop {
         // Drain any already-buffered input BEFORE the agent-bus drain so
         // wheel / PgUp / Ctrl+Q events don't get queued behind a 100+
@@ -115,6 +118,8 @@ pub fn run_loop(
                 &mut clipboard,
                 theme,
                 area,
+                &mut size_warning,
+                ready_events(),
             )?;
             if should_quit {
                 finalize_session(
@@ -236,7 +241,22 @@ pub fn run_loop(
         if (needs_redraw || animating) && last_render.elapsed() >= frame_interval {
             state.metrics.frame_count = state.metrics.frame_count.wrapping_add(1);
 
-            terminal.draw(|frame| {
+            // Sample the queue before drawing. A key sent in response to the
+            // restored frame must not be mistaken for hidden input.
+            let backlog = size_warning && event::poll(Duration::ZERO)?;
+            let rendered = terminal.draw(|frame| {
+                // Don't reveal a composer or a live shell while keys are
+                // still being discarded, even if the grid now fits.
+                if backlog && !grid_too_small(state, frame.size()) {
+                    state.terminal_select_regions.clear();
+                    super::render::paint_bar(
+                        frame,
+                        frame.size(),
+                        "Restoring panes…  ·  Ctrl+Q quit".to_owned(),
+                        super::render::top_strip_style(theme),
+                    );
+                    return;
+                }
                 draw_grid_frame(
                     frame,
                     state,
@@ -247,6 +267,7 @@ pub fn run_loop(
                     terminal_popup.as_ref(),
                 );
             })?;
+            size_warning = suppress_after_frame(state, rendered.area, backlog);
             let cursor_style = if state.terminal_popup.visible
                 || (!state.agents.artifacts_popup_open && focused_terminal_active(state))
             {
@@ -291,6 +312,8 @@ pub fn run_loop(
             &mut clipboard,
             theme,
             area,
+            &mut size_warning,
+            ready_events(),
         )?;
         if should_quit {
             finalize_session(
@@ -362,11 +385,7 @@ fn scroll_terminal_mp(
     };
     // `handle_mouse` strips the top status strip + bottom hint row before
     // hit-testing panes; mirror that so the pointer maps to the right pane.
-    let grid_area = if area.height >= 4 {
-        Rect::new(area.x, area.y + 1, area.width, area.height - 2)
-    } else {
-        area
-    };
+    let grid_area = grid_area(area);
     let Some(pane_idx) = crate::multipane::grid::pane_at_point(
         grid_area,
         mp.grid_cols,
@@ -386,8 +405,25 @@ fn scroll_terminal_mp(
     true
 }
 
+// A redraw can land between 32-event batches. Keep dropping a hidden
+// burst, even across full-sized redraws, until the ready queue is empty.
+pub(super) fn suppress_after_frame(state: &AppState, area: Rect, hidden_backlog: bool) -> bool {
+    hidden_backlog || grid_too_small(state, area)
+}
+
+// The caller has already polled the first event.
+fn ready_events() -> impl Iterator<Item = io::Result<Event>> {
+    std::iter::once_with(event::read).chain(std::iter::from_fn(|| {
+        match event::poll(Duration::ZERO) {
+            Ok(true) => Some(event::read()),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn drain_input_burst(
+pub(super) fn drain_input_burst(
     state: &mut AppState,
     vitals: &mut VitalsState,
     codex: &CodexRunner,
@@ -399,8 +435,11 @@ fn drain_input_burst(
     terminal_popup: &Option<crate::pty::PtySession>,
     clipboard: &mut Option<arboard::Clipboard>,
     theme: &Theme,
-    area: Rect,
+    mut area: Rect,
+    size_warning: &mut bool,
+    events: impl Iterator<Item = io::Result<Event>>,
 ) -> io::Result<bool> {
+    *size_warning |= grid_too_small(state, area);
     // Drag events fire ~30/burst on fast mouse movement; each one
     // calls build_lines via the popup / chat-thread mappers (markdown
     // render + syntax highlighting). Coalesce by deferring drag events
@@ -411,8 +450,22 @@ fn drain_input_burst(
     // just stops the build_lines burst that was causing the visible
     // lag.
     let mut pending_drag: Option<MouseEvent> = None;
-    for _ in 0..32 {
-        match event::read()? {
+    for event in events.take(32) {
+        match event? {
+            Event::Resize(width, height) => {
+                pending_drag = None;
+                area = Rect::new(0, 0, width, height);
+                *size_warning |= grid_too_small(state, area);
+            }
+            Event::Key(key)
+                if *size_warning
+                    && key.kind != KeyEventKind::Release
+                    && is_global_quit_key(&key) =>
+            {
+                return Ok(true)
+            }
+            _ if *size_warning => {}
+
             // Accept both Press and Repeat so held keys (Backspace,
             // Delete, arrow nav, character repeats) auto-fire — single
             // pane already does this in `app/runner.rs` and the UX
@@ -523,9 +576,6 @@ fn drain_input_burst(
                 }
             }
             _ => {}
-        }
-        if !event::poll(Duration::from_millis(0))? {
-            break;
         }
     }
     if let Some(drag) = pending_drag.take() {
@@ -693,6 +743,9 @@ pub(super) fn draw_grid_frame(
     // + visible text so the mouse handler can hit-test + copy.
     state.terminal_select_regions.clear();
     let cursor = render_grid(frame, area, state, swarm, theme);
+    if grid_too_small(state, area) {
+        return;
+    }
     let term_cursor = overlay_pane_terminals(frame, area, state, terminals, theme);
     let reply_cursor = if state.agents.artifacts_popup_open {
         let popup_area = popup_rect_for(area, artifacts_popup::preferred_size(area));
@@ -877,6 +930,7 @@ pub(super) fn reconcile_pane_terminals(
     terminals: &mut HashMap<usize, crate::pty::PtySession>,
     area: Rect,
 ) {
+    let too_small = grid_too_small(state, area);
     let Some(mp) = state.multipane.as_mut() else {
         return;
     };
@@ -900,7 +954,14 @@ pub(super) fn reconcile_pane_terminals(
         if !pane.terminal_active {
             continue;
         }
-        let size = pane_terminal_inner(area, cols, rows, idx)
+        // Shrinking the PTY also truncates the parser's screen. Programs
+        // without a redraw handler cannot reconstruct that text on restore.
+        if too_small && terminals.contains_key(&idx) {
+            continue;
+        }
+        let size = (!too_small)
+            .then(|| pane_terminal_inner(area, cols, rows, idx))
+            .flatten()
             .map(|inner| crate::pty::PtySize {
                 rows: inner.height,
                 cols: inner.width,
@@ -932,12 +993,7 @@ pub(super) fn reconcile_pane_terminals(
 /// `render_grid`'s reserved top/bottom strips plus an all-borders block, so the
 /// PTY winsize matches what `overlay_pane_terminals` paints.
 fn pane_terminal_inner(area: Rect, cols: usize, rows: usize, idx: usize) -> Option<Rect> {
-    let chrome = area.height >= 4;
-    let grid_area = if chrome {
-        Rect::new(area.x, area.y + 1, area.width, area.height - 2)
-    } else {
-        area
-    };
+    let grid_area = grid_area(area);
     let rect = crate::multipane::grid::pane_rect(grid_area, cols, rows, idx);
     if rect.width < 2 || rect.height < 2 {
         return None;
@@ -966,12 +1022,7 @@ fn overlay_pane_terminals(
         .multipane
         .as_ref()
         .map(|mp| (mp.focused, mp.grid_cols, mp.grid_rows))?;
-    let chrome = area.height >= 4;
-    let grid_area = if chrome {
-        Rect::new(area.x, area.y + 1, area.width, area.height - 2)
-    } else {
-        area
-    };
+    let grid_area = grid_area(area);
     // Only paint sessions whose pane is currently showing the TERM
     // tab. `reconcile_pane_terminals` keeps parked sessions alive in
     // the HashMap across NIT ↔ TERM flips so history survives, but

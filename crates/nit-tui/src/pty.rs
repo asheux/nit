@@ -201,18 +201,13 @@ impl PtySession {
     /// Push winsize to the pty + parser on resize; no-op when unchanged so a
     /// per-tick caller can blindly resync without thrashing the slave.
     pub fn resize(&self, size: PtySize) -> io::Result<()> {
-        {
-            let mut current = lock(&self.size);
-            if *current == size {
-                return Ok(());
-            }
-            *current = size;
-        }
-        self.master.resize(pty_dims(size)).map_err(to_io)?;
-        lock(&self.parser)
-            .screen_mut()
-            .set_size(size.rows, size.cols);
-        Ok(())
+        resize_if_changed(&self.size, size, || {
+            self.master.resize(pty_dims(size)).map_err(to_io)?;
+            lock(&self.parser)
+                .screen_mut()
+                .set_size(size.rows, size.cols);
+            Ok(())
+        })
     }
 
     /// Lock the parsed screen grid for one render pass.
@@ -433,6 +428,21 @@ fn default_shell() -> String {
     {
         std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
     }
+}
+
+fn resize_if_changed(
+    current: &Mutex<PtySize>,
+    requested: PtySize,
+    apply: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut size = lock(current);
+    if *size != requested {
+        // Reconciliation retries the same size on the next tick if the PTY
+        // refuses it. Cache only dimensions the terminal and parser applied.
+        apply()?;
+        *size = requested;
+    }
+    Ok(())
 }
 
 fn pty_dims(size: PtySize) -> PtyDims {
