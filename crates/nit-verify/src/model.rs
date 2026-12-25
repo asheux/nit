@@ -120,16 +120,25 @@ fn preview(events: &[String]) -> String {
 
 impl Report {
     pub fn summary(&self) -> String {
-        let title = if self.visibility.is_some() {
-            "finite-state model with public output comparison"
-        } else if self.progress.is_some() {
-            "finite-state model with universal progress"
-        } else if self.recovery.is_some() {
-            "finite-state safety and recovery"
-        } else {
-            "finite-state safety"
-        };
-        let mut out = format!("{:?} · {title}\n{}", self.verdict, self.scope);
+        let mut properties = vec!["safety"];
+        if self.recovery.is_some() {
+            properties.push("recovery");
+        }
+        if self.progress.is_some() {
+            properties.push("universal progress");
+        }
+        if self.recurrence.is_some() {
+            properties.push("recurrence");
+        }
+        if self.visibility.is_some() {
+            properties.push("public output comparison");
+        }
+        let mut out = format!(
+            "{:?} · finite-state {}\n{}",
+            self.verdict,
+            properties.join(" · "),
+            self.scope
+        );
         if let Some(snapshot) = &self.snapshot {
             let status = if snapshot.pin_checked {
                 "matched"
@@ -748,8 +757,8 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
     Ok(())
 }
 
-/// Check safety and optional recovery, first arrival and public output equality. If
-/// observations are given, compare every possible input pair. Invalid documents
+/// Check safety and optional recovery, first arrival, recurrence and public
+/// output equality. Compare all supplied observation rows. Invalid documents
 /// yield an inconclusive report. Oversized inputs are refused before hashing.
 pub fn check(model: &[u8], observations: Option<&[u8]>) -> Result<Report> {
     ensure!(
@@ -1004,6 +1013,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn successful_first_visit_does_not_hide_a_missed_return() {
+        let mut m = model();
+        m["must_reach"] = json!("locked");
+        m["must_recur"] = json!("locked");
+        let r = run(&m, None);
+        assert_eq!(r.verdict, Counterexample);
+        assert!(r.witness.is_none());
+        let summary = r.summary();
+        let title = summary.lines().next().unwrap();
+        assert!(title.contains("recurrence") && title.contains("universal progress"));
+        assert!(summary.contains("Can stop visiting"));
     }
 
     #[test]
