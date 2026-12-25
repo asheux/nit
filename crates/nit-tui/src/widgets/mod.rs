@@ -18,6 +18,7 @@ pub mod help_overlay;
 pub mod multiway_popup;
 pub mod notes_view;
 mod picker_utils;
+mod scroll_indicator;
 pub mod signals_view;
 pub(crate) mod station_tabs;
 pub mod substrate_overlay;

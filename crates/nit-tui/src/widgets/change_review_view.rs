@@ -78,6 +78,31 @@ fn first_row(review: &ChangeReview, height: u16) -> usize {
         .saturating_sub(height as usize)
 }
 
+/// Keep the last column out of both text layout and mouse selection when
+/// scrolling. A jump can pin a short final hunk at the top of the preview.
+fn content_area(mut area: Rect, rows: usize, first: usize) -> Rect {
+    if area.width >= 18 && area.height > 0 && (first > 0 || rows > usize::from(area.height)) {
+        area.width -= 1;
+    }
+    area
+}
+
+fn scrollable_area(
+    frame: &mut Frame,
+    area: Rect,
+    rows: usize,
+    first: usize,
+    theme: &Theme,
+) -> Rect {
+    let content = content_area(area, rows, first);
+    if content.width < area.width {
+        let track = Rect::new(content.right(), area.y, 1, area.height);
+        let max = rows.saturating_sub(usize::from(area.height)).max(first);
+        super::scroll_indicator::draw(frame, track, first, max, theme);
+    }
+    content
+}
+
 // Show control characters in both patch text and paths, including embedded
 // terminal escapes. Tabs in patch lines retain a readable indentation.
 fn visible(text: &str) -> Cow<'_, str> {
@@ -221,6 +246,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         theme,
     );
     let first = first_row(review, r.files.height);
+    let files = scrollable_area(frame, r.files, review.files.len(), first, theme);
     for (row, file) in review
         .files
         .iter()
@@ -246,13 +272,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 style.fg(status_color(file.worktree, false, file.conflicted(), theme)),
             ),
             Span::styled(
-                path_tail(&path, r.files.width.saturating_sub(5)),
+                path_tail(&path, files.width.saturating_sub(5)),
                 style.fg(theme.foreground),
             ),
         ]);
         frame.render_widget(
             Paragraph::new(line).style(style),
-            Rect::new(r.files.x, r.files.y + row as u16, r.files.width, 1),
+            Rect::new(files.x, files.y + row as u16, files.width, 1),
         );
     }
     if let Some(file) = review.files.get(review.selected) {
@@ -409,20 +435,16 @@ pub(crate) fn mouse_select(review: &mut ChangeReview, area: Rect, point: Positio
             return;
         }
         let rows = history::layout(area, review).commits;
-        if rows.contains(point) {
-            select(
-                review,
-                first_row(review, rows.height) + usize::from(point.y - rows.y),
-            );
+        let first = first_row(review, rows.height);
+        if content_area(rows, review.commits.len(), first).contains(point) {
+            select(review, first + usize::from(point.y - rows.y));
         }
         return;
     }
     let r = regions(area, review.files.len());
-    if r.files.contains(point) {
-        select(
-            review,
-            first_row(review, r.files.height) + usize::from(point.y - r.files.y),
-        );
+    let first = first_row(review, r.files.height);
+    if content_area(r.files, review.files.len(), first).contains(point) {
+        select(review, first + usize::from(point.y - r.files.y));
     }
 }
 
@@ -557,6 +579,119 @@ mod tests {
         assert!(output.contains("Loading diff"));
         assert!(!output.contains("-old"));
         screen(&state, 3, 2);
+    }
+
+    #[test]
+    fn patch_thumb_tracks_the_viewport_and_never_masks_the_last_column() {
+        let mut state = state();
+        for width in [20, 26, 40, 73] {
+            let area = Rect::new(0, 0, width, 18);
+            let patch = regions(area, 2).patch;
+            let page = usize::from(patch.height);
+            let review = &mut state.change_review;
+            review.scroll = 0;
+            review.horizontal_scroll = 0;
+            review.preview = vec![format!("+{}Z", "x".repeat(80)); page * 2];
+            review.line_numbers = vec![(0, 23); page * 2];
+            let rail = Position::new(patch.right() - 1, patch.y);
+            assert_eq!(interaction::position(review, area, rail, false), None);
+            interaction::horizontal(review, area, 500);
+            let last = Position::new(rail.x - 1, rail.y);
+            assert_eq!(
+                interaction::position(review, area, last, false),
+                Some((0, 81))
+            );
+            let painted = screen(&state, width, area.height);
+            assert!(
+                painted
+                    .lines()
+                    .nth(patch.y as usize)
+                    .unwrap()
+                    .ends_with("Z█│"),
+                "{painted}"
+            );
+
+            mouse_scroll(&mut state.change_review, area, rail, page as i32);
+            let painted = screen(&state, width, area.height);
+            assert!(painted
+                .lines()
+                .nth(patch.y as usize)
+                .unwrap()
+                .ends_with("Z││"));
+            assert!(painted
+                .lines()
+                .nth(patch.bottom() as usize - 1)
+                .unwrap()
+                .ends_with("Z█│"));
+        }
+    }
+
+    #[test]
+    fn fitting_patches_hide_the_track_until_a_hunk_jump_hides_rows() {
+        let mut state = state();
+        let area = Rect::new(0, 0, 45, 20);
+        let patch = regions(area, 2).patch;
+        let page = usize::from(patch.height);
+        state.change_review.preview.resize(page, " context".into());
+        state.change_review.preview[page - 1] = "@@ -9 +9 @@".into();
+        assert!(!screen(&state, 45, 20).contains('█'));
+        assert!(jump_hunk(&mut state.change_review, area, 1));
+        assert_eq!(state.change_review.scroll, page - 1);
+        let painted = screen(&state, 45, 20);
+        assert!(painted
+            .lines()
+            .nth(patch.y as usize)
+            .unwrap()
+            .contains("@@ -9 +9 @@"));
+        assert!(painted
+            .lines()
+            .nth(patch.bottom() as usize - 1)
+            .unwrap()
+            .ends_with("█│"));
+        assert!(!screen(&state, 19, 20).contains('█'));
+        state.change_review.message = Some("Loading".into());
+        assert!(!screen(&state, 45, 20).contains('█'));
+    }
+
+    #[test]
+    fn lists_and_patches_scroll_independently_in_changes_and_history() {
+        use nit_core::state::ReviewCommit;
+        let mut state = state();
+        let area = Rect::new(0, 0, 60, 24);
+        let review = &mut state.change_review;
+        review.files.resize(12, review.files[0].clone());
+        review.preview = vec![" context".into(); 50];
+        let files = regions(area, 12).files;
+        let last = Position::new(files.right() - 1, files.bottom() - 1);
+        mouse_select(review, area, last);
+        assert_eq!(review.selected, 0);
+        assert_eq!(screen(&state, 60, 24).matches('█').count(), 2);
+        mouse_scroll(&mut state.change_review, area, last, 11);
+        assert!(screen(&state, 60, 24)
+            .lines()
+            .nth(last.y as usize)
+            .unwrap()
+            .ends_with("█│"));
+
+        let review = &mut state.change_review;
+        review.files.clear();
+        review.commits = (0..12)
+            .map(|i| ReviewCommit {
+                id: format!("{i:07}"),
+                subject: "A long subject ".repeat(6),
+                author: "Author".into(),
+                date: "2026-12-26".into(),
+            })
+            .collect();
+        review.preview_commit = Some(review.commits[11].id.clone());
+        let commits = history::layout(area, review).commits;
+        mouse_select(review, area, Position::new(commits.right() - 1, commits.y));
+        assert_eq!(review.selected, 11);
+        let painted = screen(&state, 60, 24);
+        assert!(painted.contains("2026-12-26█│"), "{painted}");
+        assert_eq!(painted.matches('█').count(), 2);
+        state.change_review.history_patch_open = true;
+        assert_eq!(screen(&state, 60, 24).matches('█').count(), 1);
     }
 
     #[test]

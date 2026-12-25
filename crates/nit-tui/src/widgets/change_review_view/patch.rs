@@ -242,6 +242,7 @@ pub(super) fn paint_patch(frame: &mut Frame, state: &AppState, patch: Rect, them
     }
     let review = &state.change_review;
     let start = first_patch_row(review);
+    let patch = scrollable_area(frame, patch, review.preview.len(), start, theme);
     let numbers = Gutter::new(review, patch.width);
     let width = numbers.width();
     let mut in_hunk = review.line_numbers.is_empty()
