@@ -107,12 +107,12 @@ pub(crate) struct MultipaneArgs {
     #[arg(long, default_value_t = 8u8, value_parser = clap::value_parser!(u8).range(1..=32))]
     pub panes: u8,
 
-    /// Starting directory for every pane. Defaults to the current
-    /// working directory.
+    /// Starting directory. Use this or the path before multipane.
+    /// Defaults to the current working directory.
     #[arg(long)]
     pub cwd: Option<PathBuf>,
 
-    /// Command to run directly in a pane terminal. Repeat once per pane.
+    /// Command to run once in a pane terminal. Repeat once per pane.
     /// When omitted, panes start in their normal chat/roster view.
     #[arg(long = "terminal-command", value_name = "COMMAND")]
     pub terminal_commands: Vec<String>,
