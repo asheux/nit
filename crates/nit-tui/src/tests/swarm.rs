@@ -2865,6 +2865,52 @@ fn strict_dag_abort_cleans_up_mission_clone_lanes_from_roster() {
 }
 
 #[test]
+fn raw_handoffs_respect_json_boundaries_and_task_ownership() {
+    let reply = r#"
+    Notes {not JSON} in the dispatch game.
+    {"summary":"Fixed } and \"{\" in the display","artifacts":{"files":["dispatch.py"]},"type"  : "swarm_artifacts"}
+    {"type":"swarm_artifacts","task_id":"other","artifacts":{"files":["other.py"]}}
+    {"type":"swarm_artifacts","version":2,"artifacts":{"files":["future.py"]}}
+    {"artifacts":{"files":["example.py"]}}
+    {"type":"swarm_artifacts","task_id":"writer","summary":"Left { open","artifacts":{"files":["tests.py"]}}
+    <SWARM_TASK_COMPLETE>
+    "#;
+    let artifacts = parse_task_artifacts("writer", reply).unwrap();
+    assert_eq!(artifacts.summary.as_deref(), Some("Left { open"));
+    assert_eq!(
+        artifacts
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>(),
+        ["dispatch.py", "tests.py"]
+    );
+}
+
+#[test]
+fn mixed_handoffs_preserve_distinct_workspace_paths_and_order() {
+    let reply = r#"
+    ```json title=handoff
+    {"artifacts":{"files":["Crew.py"]}}
+    ```
+    {"type":"swarm_artifacts","summary":"Second","artifacts":{"files":["crew.py"]}}
+    ```json
+    {"type":"swarm_artifacts","summary":"Final","artifacts":{"files":["Crew.py"]}}
+    ```
+    "#;
+    let artifacts = parse_task_artifacts("writer", reply).unwrap();
+    assert_eq!(artifacts.summary.as_deref(), Some("Final"));
+    assert_eq!(
+        artifacts
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>(),
+        ["Crew.py", "crew.py"]
+    );
+}
+
+#[test]
 fn parse_task_artifacts_merges_json_blocks() {
     let message = r#"
 notes

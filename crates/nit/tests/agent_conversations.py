@@ -23,6 +23,7 @@ DELIVERY_FAILURES = {
     "missing": "Could not confirm 2 of 2",
     "partial": "Could not confirm 1 of 2",
     "blocked": "workspace writes were blocked",
+    "raw": "Could not confirm 1 of 2",
 }
 PROPOSALS = ["propose-01", "propose-02"]
 
@@ -75,7 +76,7 @@ def writer_reply(home, emit):
     if delivery == "blocked":
         return "Workspace writes were denied.\n<SWARM_WRITE_BLOCKED>"
     for path, text in OUTPUTS.items():
-        if delivery == "complete" or (delivery == "partial" and path == "recipe.md"):
+        if delivery == "complete" or (delivery in ("partial", "raw") and path == "recipe.md"):
             Path(path).write_text(text)
     # Even completed provider events and a structured success claim cannot
     # substitute for the files themselves.
@@ -88,6 +89,10 @@ def writer_reply(home, emit):
         "summary": "Saved recipe.md. Added test_recipe.py.",
         "artifacts": {"files": [{"path": path} for path in OUTPUTS]},
     }
+    if delivery == "raw":
+        # A brace in a JSON string must not hide the missing test file.
+        handoff["summary"] = "Fixed a stray } in the example. Added test_recipe.py."
+        return json.dumps(handoff) + "\n<SWARM_TASK_COMPLETE>"
     return "```json\n" + json.dumps(handoff) + "\n```\n<SWARM_TASK_COMPLETE>"
 
 
@@ -375,7 +380,7 @@ def failed_delivery(terminal, workspace, home, *, mode):
     calls = (home / "calls").read_text().splitlines()
     assert calls.count("1-integrate") == 1 and "1-summary" not in calls, calls
     assert [path for path in OUTPUTS if (workspace / path).exists()] == (
-        ["recipe.md"] if mode == "partial" else []
+        ["recipe.md"] if mode in ("partial", "raw") else []
     )
     mission = next(workspace.glob(".nit/swarm/*/run.json")).parent
     run = json.loads((mission / "run.json").read_text())

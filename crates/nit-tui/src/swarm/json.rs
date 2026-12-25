@@ -15,13 +15,16 @@ pub(super) fn extract_json_code_block(text: &str) -> Option<String> {
     (!candidate.is_empty()).then_some(candidate)
 }
 
+pub(super) fn opens_json_fence(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("```json") || trimmed.starts_with("```JSON")
+}
+
 pub(super) fn extract_json_code_blocks(text: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
-        let trimmed = line.trim_start();
-        let is_json_fence = trimmed.starts_with("```json") || trimmed.starts_with("```JSON");
-        if !is_json_fence {
+        if !opens_json_fence(line) {
             continue;
         }
         let mut buf = String::new();
