@@ -38,6 +38,7 @@ pub(super) struct Inbox {
     pub(super) entries: Vec<Receipt>,
     confirmed_input: BTreeSet<String>,
     pub(super) deferred_writers: Vec<String>,
+    pub(super) read_only_followups: BTreeSet<String>,
 }
 
 pub(super) fn save(root: &Path, receipt: &Receipt) -> io::Result<()> {
@@ -287,6 +288,7 @@ impl SwarmRuntime {
             entries: vec![],
             confirmed_input: BTreeSet::new(),
             deferred_writers: Vec::new(),
+            read_only_followups: BTreeSet::new(),
         });
         let receipt = Receipt {
             id: unique_id(),
@@ -318,6 +320,12 @@ impl SwarmRuntime {
         inbox.entries.push(receipt);
         if let Some(tasks) = successor {
             inbox.deferred_writers.push(tasks[0].id.clone());
+            // Neither the answer nor its independent check authorizes a repair.
+            if !tasks[0].writes {
+                inbox
+                    .read_only_followups
+                    .extend(tasks.iter().map(|task| task.id.clone()));
+            }
             self.runs
                 .get_mut(mid)
                 .expect("validated active mission")

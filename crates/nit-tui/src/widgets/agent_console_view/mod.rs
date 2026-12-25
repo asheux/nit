@@ -2562,6 +2562,10 @@ fn message_matches_context(
                 .as_deref()
                 .is_some_and(|id| chat_clone_base_id(id) == Some(agent_id))
             || (msg.agent_id.is_none() && msg.mission_id.is_none())
+            // @all has one shared prompt. Show every addressed agent's
+            // answer in this chat, without crossing a mission or pane.
+            || (broadcast_bypasses && msg.mission_id.is_none()
+                && msg.kind.as_deref() == Some("broadcast-reply"))
             || (broadcast_bypasses && matches!(msg.channel, nit_core::AgentChannel::Broadcast));
     }
     true

@@ -1228,14 +1228,31 @@ fn resolve_current_abort(
     // Scope cancellation to its recipient even if a background team is busy.
     let mission_target = if selected.is_some() {
         selected
-    } else if multipane_focus.is_some() || state.station_chat_center() {
-        let agent = if multipane_focus.is_some() {
-            state.agents.selected_context_agent()
-        } else {
-            chat_recipient(state)
+    } else if state.station_chat_center() {
+        let agent = chat_recipient(state)?.to_owned();
+        let mission = state.agents.selected_context_mission().map(str::to_owned);
+        let running = state.agents.agents_get(&agent).is_some_and(|lane| {
+            lane.current_mission == mission
+                && (state.agents.active_turns.contains_key(&agent)
+                    || lane.status == AgentStatus::Running)
+        });
+        let removed =
+            crate::swarm::drain_matching_turns(state, &agent, |mid| mid == mission.as_deref());
+        if running {
+            return Some(vec![agent]);
         }
-        .filter(|id| lane_has_in_flight_turn(state, id))
-        .map(str::to_owned);
+        state.status = Some(if removed == 0 {
+            "/abort: no active turn in this conversation.".into()
+        } else {
+            format!("Cancelled {removed} queued turn(s) for {agent}.")
+        });
+        return None;
+    } else if multipane_focus.is_some() {
+        let agent = state
+            .agents
+            .selected_context_agent()
+            .filter(|id| lane_has_in_flight_turn(state, id))
+            .map(str::to_owned);
         let Some(agent) = agent else {
             state.status = Some("/abort: no active mission for this pane.".into());
             return None;

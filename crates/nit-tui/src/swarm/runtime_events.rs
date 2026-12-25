@@ -135,9 +135,7 @@ impl SwarmRuntime {
                 &mut run,
                 agent_id,
                 message,
-                self.followups
-                    .get(mid)
-                    .map_or(&[], |inbox| inbox.deferred_writers.as_slice()),
+                self.followups.get(mid),
             ),
             SwarmStage::Verifying => {
                 handle_completed_verifying(state, outcome, &mut run, agent_id, message)
@@ -749,7 +747,7 @@ fn handle_completed_executing(
     run: &mut SwarmRun,
     agent_id: &str,
     message: &str,
-    deferred_writers: &[String],
+    inbox: Option<&super::operator_followups::Inbox>,
 ) -> RunFate {
     let agent_has_writes = state
         .genome_turn_modified
@@ -799,7 +797,7 @@ fn handle_completed_executing(
             run,
             state,
             &completed.task_id,
-            deferred_writers,
+            inbox,
         ) {
             outcome.dispatches.push(dispatch);
             refresh_task_readiness(run);

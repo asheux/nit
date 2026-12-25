@@ -33,6 +33,7 @@ pub(super) fn work_kind(state: &AppState, msg: &AgentMessage) -> Option<&'static
         Some("compile-retry") => None,
         Some(
             "synth"
+            | "broadcast-reply"
             | "nit-skills"
             | "followup-history"
             | "multipane-system"

@@ -2167,8 +2167,7 @@ fn failed_and_aborted_work_stays_visible_without_provider_payloads() {
     assert!(!text.contains("team update"));
 }
 
-#[test]
-fn direct_chat_and_skills_in_a_swarm_are_not_worker_output() {
+fn active_chat_swarm() -> AppState {
     let mut state = test_state();
     state.center_tab = Some(nit_core::StationCenterTab::Chat);
     state.agents.missions.push(MissionRecord {
@@ -2180,6 +2179,12 @@ fn direct_chat_and_skills_in_a_swarm_are_not_worker_output() {
         status: "EXEC".into(),
         updated_at: "t+0".into(),
     });
+    state
+}
+
+#[test]
+fn direct_chat_and_skills_in_a_swarm_are_not_worker_output() {
+    let mut state = active_chat_swarm();
     for (id, kind, text) in [
         ("codex", None, "Internal worker response"),
         ("codex#chat-clone-01", None, "Separate conversation"),
@@ -2193,6 +2198,38 @@ fn direct_chat_and_skills_in_a_swarm_are_not_worker_output() {
     }
     let text = super::thread_lines_for_selection(&state, 60).join("\n");
     assert!(text.contains("Separate conversation") && text.contains("Skills list"));
+    assert!(text.contains("1 team update") && !text.contains("Internal worker response"));
+}
+
+#[test]
+fn swarm_chat_shows_broadcast_replies_and_folds_workers_sharing_the_prompt() {
+    let mut state = active_chat_swarm();
+    state.agents.messages.push(AgentMessage {
+        channel: AgentChannel::Broadcast,
+        mission_id: Some("mis-001".into()),
+        agent_id: None,
+        turn: None,
+        ..chat_reply("What did you find?")
+    });
+    // A worker may inherit the latest prompt index without being an @all recipient.
+    for (id, kind, text) in [
+        ("codex", Some("broadcast-reply"), "Direct answer"),
+        (
+            "codex#swarm-mis-001-clone-01",
+            Some("broadcast-reply"),
+            "Second answer",
+        ),
+        ("codex", None, "Internal worker response"),
+    ] {
+        let mut msg = chat_reply(text);
+        msg.agent_id = Some(id.into());
+        msg.mission_id = Some("mis-001".into());
+        msg.prompt_msg_idx = Some(0);
+        msg.kind = kind.map(str::to_owned);
+        state.agents.messages.push(msg);
+    }
+    let text = super::thread_lines_for_selection(&state, 60).join("\n");
+    assert!(text.contains("Direct answer") && text.contains("Second answer"));
     assert!(text.contains("1 team update") && !text.contains("Internal worker response"));
 }
 

@@ -31,11 +31,55 @@ pub(crate) fn write_verb(word: &str) -> bool {
     )
 }
 
+/// Only treat an exclusion as scoped when we can identify its target.
+/// Unknown or conditional prohibitions still win over a leading edit verb.
+fn named_exclusion(tail: &str) -> bool {
+    let object = tail.trim_start();
+    let object = object.strip_prefix("to ").unwrap_or(object);
+    let object = object.strip_prefix("the ").unwrap_or(object);
+    let name = object
+        .split(['!', '?', ',', ';', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    let path = name
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('`');
+    path.contains('/')
+        || path.contains('\\')
+        || path
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+        || matches!(
+            name,
+            "api"
+                | "public api"
+                | "tests"
+                | "test suite"
+                | "docs"
+                | "documentation"
+                | "schema"
+                | "database schema"
+                | "dependencies"
+                | "lockfile"
+        )
+}
+
 /// Conservative routing for the current operator turn. Never infer edit
 /// authority from a prior mission, a planner reply or an attached diff.
 pub(super) fn read_only_request(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase().replace('’', "'");
     let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty());
+    let first = words
+        .clone()
+        .find(|s| !matches!(*s, "please" | "just"))
+        .unwrap_or_default();
+    let explicit_edit = write_verb(first) || matches!(first, "write" | "save");
     if [
         "no edits",
         "no file edits",
@@ -63,17 +107,24 @@ pub(super) fn read_only_request(prompt: &str) -> bool {
         "only plan",
     ]
     .iter()
-    .any(|phrase| normalized.contains(phrase))
-    {
+    .any(|&phrase| {
+        normalized.match_indices(phrase).any(|(start, _)| {
+            // A named exclusion narrows a requested edit. An unqualified
+            // prohibition still takes precedence, even after a write verb.
+            let tail = &normalized[start + phrase.len()..];
+            if tail.starts_with(char::is_alphanumeric)
+                || normalized[..start].ends_with(char::is_alphanumeric)
+            {
+                return false;
+            }
+            if !explicit_edit || matches!(phrase, "plan only" | "only plan") {
+                return true;
+            }
+            !named_exclusion(tail)
+        })
+    }) {
         return true;
     }
-    let words = normalized
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty());
-    let first = words
-        .clone()
-        .find(|s| !matches!(*s, "please" | "just"))
-        .unwrap_or_default();
     if normalized.split(['.', '!', '?', ',', ';']).any(|clause| {
         matches!(
             clause.trim(),
@@ -82,7 +133,7 @@ pub(super) fn read_only_request(prompt: &str) -> bool {
     }) {
         return true;
     }
-    if write_verb(first) || matches!(first, "write" | "save") {
+    if explicit_edit {
         // “Implement a read-only mode” describes the feature being built.
         return false;
     }
@@ -249,12 +300,18 @@ mod tests {
             "Please explain this function",
             "Read-only. Fix suggestions only.",
             "Implement X. Read-only.",
+            "Fix the parser. Do not edit any files.",
+            "Update the plan. No edits.",
+            "Fix the parser. No edits unless approved.",
         ] {
             assert!(read_only_request(request), "{request}");
         }
         for request in [
             "Add a read-only mode",
             "Implement the fix",
+            "Fix the parser without changing the public API",
+            "Update docs. Do not edit src/lib.rs.",
+            "Fix the parser. Do not edit tests.",
             "Can you implement this?",
             "Compare two approaches and implement one.",
             "Compare alternatives and save the best to report.md",

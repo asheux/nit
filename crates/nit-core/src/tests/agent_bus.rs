@@ -446,6 +446,39 @@ fn mission_accumulator_survives_turn_started_clearing_per_turn_set() {
 }
 
 #[test]
+fn only_explicitly_addressed_turns_are_broadcast_replies() {
+    let mut state = test_state();
+    add_claude_agent(&mut state, "claude-opus");
+    state.agents.messages.push(AgentMessage {
+        at: "t+0".into(),
+        channel: AgentChannel::Broadcast,
+        agent_id: None,
+        mission_id: Some("team".into()),
+        text: "status?".into(),
+        prompt_msg_idx: None,
+        turn: None,
+        kind: None,
+    });
+    state
+        .agents
+        .claude_turn_prompt_idx
+        .insert("claude-opus".into(), 0);
+    for kind in [Some("broadcast-reply"), None] {
+        AgentBusEvent::TurnCompleted {
+            agent_id: "claude-opus".into(),
+            mission_id: Some("team".into()),
+            thread_id: None,
+            token_count: None,
+            message: "response".into(),
+        }
+        .apply(&mut state);
+        let response = state.agents.messages.last().unwrap();
+        assert_eq!(response.prompt_msg_idx, Some(0));
+        assert_eq!(response.kind.as_deref(), kind);
+    }
+}
+
+#[test]
 fn turn_completed_prompt_idx_checks_both_codex_and_claude_maps() {
     let mut state = test_state();
     add_claude_agent(&mut state, "claude-opus");

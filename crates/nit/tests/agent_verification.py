@@ -39,6 +39,8 @@ case "$prompt" in
     *"SWARM SYNTHESIZER"*"Private worker notes"*) turn=summary ;;
     *"SWARM PLANNER"*) turn=plan ;;
     *"SWARM TASK:"*) turn=worker ;;
+    *InspectBoth*) turn=inspect ;;
+    *CompareBoth*) turn=compare ;;
     *RejectedModel*)
         echo rejected >> "$HOME/turns"
         echo '{"type":"error","error":{"code":"model_not_found","message":"sensitive response"}}'
@@ -76,6 +78,12 @@ elif [ "$turn" = summary ]; then
     case "$prompt" in
         *"Which file should I inspect?"*) reply='Start with other.js.' ;;
         *) reply='The guard always fails.\n\n- No files changed.' ;;
+    esac
+elif [ "$turn" = inspect ] || [ "$turn" = compare ]; then
+    case " $* " in
+        *" -m gpt-echo "*) reply="Echo checked $turn." ;;
+        *" -m gpt-fixture "*) reply="Writer checked $turn." ;;
+        *) exit 2 ;;
     esac
 elif [ "$turn" = recovered ]; then
     reply="Ready for the next request."
@@ -250,6 +258,21 @@ def exercise(terminal, workspace, home):
     terminal.quit()
 
 
+def exercise_broadcast(terminal, workspace, home):
+    terminal.wait("READY")
+    for request, label in [("InspectBoth", "inspect"), ("CompareBoth", "compare")]:
+        terminal.send(f"@all {request}\r")
+        thread = terminal.wait(
+            chat=(request, f"Writer checked {label}.", f"Echo checked {label}."), steady=0.3,
+        )
+        assert thread.count(request) == 1, thread
+        assert "team update" not in thread, thread
+    assert thread.count("[Artifacts]") == 4, thread
+    assert (home / "turns").read_text().splitlines() == ["inspect", "inspect", "compare", "compare"]
+    print("Both addressed agents replied to each broadcast in the same conversation.")
+    terminal.quit()
+
+
 def exercise_swarm(terminal, home):
     terminal.wait("READY")
     hold = home / "hold-summary"
@@ -337,7 +360,7 @@ def exercise_proof(terminal, home):
 
 def run(
     binary, base, cbmc=None, *, fallback=False, swarm=False,
-    codex=None, scenario=None, auto_swarm=False,
+    codex=None, scenario=None, auto_swarm=False, second_agent=False,
 ):
     workspace, home = base / "workspace", base / "home"
     for directory in ("workspace", "home", "codex-home", "bin", "tmp", "cache", "config", "state", "data"):
@@ -348,7 +371,10 @@ def run(
     model = dict(
         slug="gpt-fixture", display_name="Fixture Writer", visibility="list", context_window=8192,
     )
-    (base / "codex-home/models_cache.json").write_text(json.dumps({"models": [model]}))
+    models = [model]
+    if second_agent:
+        models.append({**model, "slug": "gpt-echo", "display_name": "Echo"})
+    (base / "codex-home/models_cache.json").write_text(json.dumps({"models": models}))
     # Some graphical terminals omit ~/.local/bin. Auto must probe and run
     # the same executable that the roster discovered there.
     fixture = home / ".local/bin/codex" if fallback else base / "bin/codex"
@@ -414,6 +440,8 @@ if __name__ == "__main__":
         run(nit, Path(temp).resolve(), fallback=True)
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve(), swarm=True)
+    with tempfile.TemporaryDirectory() as temp:
+        run(nit, Path(temp).resolve(), second_agent=True, scenario=exercise_broadcast)
     if args.cbmc:
         with tempfile.TemporaryDirectory() as temp:
             run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True))

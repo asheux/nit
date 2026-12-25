@@ -871,6 +871,89 @@ fn offline_or_disconnected_runner_leaves_first_send_editable() {
 }
 
 #[test]
+fn direct_abort_preserves_other_mission_turns_on_the_same_agent() {
+    use crate::codex_runner::CodexCommand;
+    for already_started in [false, true] {
+        let mut state = state_for_test_in_workspace("shared-agent-abort");
+        let (runner, commands) = select_test_recipient(&mut state);
+        state.center_tab = Some(nit_core::StationCenterTab::Chat);
+        state.agents.mission_selected = usize::MAX;
+        let mut vitals = VitalsState::default();
+        let mut swarm = SwarmRuntime::default();
+        let mut shadow = crate::shadow::ShadowRuntime::default();
+        let agent = "codex-test";
+        let submit = |state: &mut AppState,
+                      vitals: &mut VitalsState,
+                      swarm: &mut SwarmRuntime,
+                      shadow: &mut crate::shadow::ShadowRuntime,
+                      text: &str| {
+            state.agents.chat_input = text.into();
+            submit_chat_input_and_dispatch(state, vitals, Some(&runner), None, swarm, shadow)
+        };
+        assert!(submit(
+            &mut state,
+            &mut vitals,
+            &mut swarm,
+            &mut shadow,
+            "Direct question"
+        ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(CodexCommand::RunTurn {
+                mission_id: None,
+                ..
+            })
+        ));
+        if already_started {
+            state.agents.agents_get_mut(agent).unwrap().status = AgentStatus::Running;
+        }
+        assert!(submit(
+            &mut state,
+            &mut vitals,
+            &mut swarm,
+            &mut shadow,
+            "@queue Another question"
+        ));
+        crate::app::dispatch_agent_prompt(
+            &mut state,
+            &mut vitals,
+            Some(&runner),
+            None,
+            agent.into(),
+            Some("background".into()),
+            "Plan a team task".into(),
+        );
+        assert_eq!(state.agents.queued_codex_turns.len(), 2);
+        assert!(submit(
+            &mut state,
+            &mut vitals,
+            &mut swarm,
+            &mut shadow,
+            "/abort"
+        ));
+        assert!(
+            matches!(commands.try_recv(), Ok(CodexCommand::CancelTurn { agent_id }) if agent_id == agent)
+        );
+        assert_eq!(state.agents.queued_codex_turns.len(), 1);
+        state.agents.active_turns.remove(agent);
+        state.agents.agents_get_mut(agent).unwrap().status = AgentStatus::Idle;
+        maybe_dispatch_next_queued_codex_turn(&mut state, &mut vitals, Some(&runner));
+        assert!(
+            matches!(commands.try_recv(), Ok(CodexCommand::RunTurn { mission_id: Some(mid), .. }) if mid == "background")
+        );
+        state.agents.selected_mission = Some("done".into());
+        assert!(!submit(
+            &mut state,
+            &mut vitals,
+            &mut swarm,
+            &mut shadow,
+            "/abort"
+        ));
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
 fn busy_chat_shows_the_accepted_followup_until_its_fifo_turn_starts() {
     use ratatui::{backend::TestBackend, Terminal};
     let mut state = state_for_test_in_workspace("busy-chat-fifo");
