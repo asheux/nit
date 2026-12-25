@@ -48,7 +48,11 @@ fn controls(review: &ChangeReview, area: Rect) -> Option<(String, u16)> {
     let current = starts(review)
         .take_while(|&i| i <= first_patch_row(review))
         .count();
-    let label = format!(" [ {current}/{total} ] ");
+    let label = if current == 0 {
+        format!(" [ {total} hunks ] ")
+    } else {
+        format!(" [ {current}/{total} ] ")
+    };
     let width = label.width() as u16;
     (area.width >= width + 10).then_some((label, width))
 }
@@ -124,7 +128,7 @@ pub(super) fn path_title(
         Span::styled(prefix, theme.status_idle_style()),
         Span::styled(name, bold.fg(theme.title)),
     ]);
-    if width > 0 && spare >= 5 {
+    if width > 0 && spare >= 5 && buttons.contains('/') {
         line.spans.push(Span::styled(
             format!("{:>size$}", "Hunk", size = spare + 1),
             theme.status_idle_style(),

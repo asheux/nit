@@ -404,3 +404,33 @@ fn bounded_file_controls_stay_clickable_while_next_patch_is_pending() {
     assert!(output.contains("Files  ‹ 2/500+ ›") && output.contains("Loading file…"));
     assert!(!output.contains("Partial patch") && !output.contains("src/lib.rs"));
 }
+
+#[test]
+fn stage_header_shows_the_hunk_count_before_the_first_jump() {
+    let mut state = fixture();
+    let r = &mut state.change_review;
+    r.commits.clear();
+    r.preview_commit = None;
+    r.files.push(nit_core::state::ChangedFile {
+        path: "a.rs".into(),
+        index: 'M',
+        worktree: 'M',
+    });
+    r.preview_path = Some("a.rs".into());
+    r.preview = [
+        "Staged",
+        "@@ -1 +1 @@",
+        "-old",
+        "+staged",
+        "Unstaged",
+        "@@ -1 +1 @@",
+        "-staged",
+        "+new",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let area = Rect::new(0, 0, 64, 20);
+    assert!(screen(&state, 64, 20).contains("[ 2 hunks ]"));
+    assert!(jump_hunk(&mut state.change_review, area, 1));
+    assert!(screen(&state, 64, 20).contains("[ 1/2 ]"));
+}
