@@ -1,6 +1,9 @@
 //! Exhaustive safety and optional recovery checks for a finite transition table.
 //! Observations are supplied data. Their provenance, the choice of abstraction
 //! and its correspondence to any program are outside this check.
+mod snapshot;
+pub use snapshot::{check_with_snapshot, ObservationSnapshot, SnapshotPin};
+
 use crate::Verdict;
 use anyhow::{ensure, Context, Result};
 use serde::de::{value::MapAccessDeserializer, Error, MapAccess, SeqAccess, Visitor};
@@ -22,6 +25,8 @@ pub struct Report {
     pub scope: &'static str,
     pub model_blake3: String,
     pub observations_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<ObservationSnapshot>,
     pub states: usize,
     pub events: usize,
     pub forbidden_states: usize,
@@ -91,6 +96,18 @@ impl Report {
             "finite-state safety"
         };
         let mut out = format!("{:?} · {title}\n{}", self.verdict, self.scope);
+        if let Some(snapshot) = &self.snapshot {
+            let status = if snapshot.pin_checked {
+                "matched"
+            } else {
+                "captured"
+            };
+            out.push_str(&format!(
+                "\nObservation snapshot {status} · {} inputs · BLAKE3 {}",
+                snapshot.inputs_blake3.len(),
+                snapshot.blake3
+            ));
+        }
         if let Some(error) = &self.error {
             out.push_str(&format!("\n{error}"));
         }
@@ -502,6 +519,7 @@ pub fn check(model: &[u8], observations: Option<&[u8]>) -> Result<Report> {
         scope: "Checks the model and any supplied rows only. No software implementation was run or proved.",
         model_blake3: digest(model),
         observations_blake3: observations.map(digest),
+        snapshot: None,
         states: 0,
         events: 0,
         forbidden_states: 0,
