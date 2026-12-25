@@ -43,7 +43,7 @@ A version 1 model is a JSON object with integer `version` equal to 1, lists of d
 
 Breadth-first search starts at the initial state and visits each reachable state once. If a forbidden state is reachable, the first visit has a shortest event sequence. If the queue empties without a violation, the visited set contains the initial state, is closed under every event, and excludes the forbidden states. Induction on sequence length gives safety for this model. This says nothing about eventual progress, fairness, real time or hidden state. The traversal uses a dense transition table and predecessor links. Its work after indexing is linear in states plus transitions.
 
-The workspace summary uses `initial state` for a trace with no events. An event named `"initial state"` appears in quotes. Labels containing spaces or separators are quoted so a single event such as `"read → post"` stays distinct from two events. Leading, trailing or repeated spaces cause spaces in that label to appear as `\x20` so they stay visible at line breaks. An ellipsis outside quotes marks omitted evidence. Use `nit verify --model FILE --json` to replay the full trace with the original labels.
+The workspace summary uses `initial state` for a trace with no events. An event named `"initial state"` appears in quotes. Labels containing spaces or separators are quoted so a single event such as `"read → post"` stays distinct from two events. Nit shows spaces in public output values and in labels with leading, trailing or repeated spaces as `\x20` so they stay visible at line breaks. An ellipsis outside quotes marks omitted evidence. Use `nit verify --model FILE --json` to replay the full trace with the original labels.
 
 ### Check the actual starting state
 

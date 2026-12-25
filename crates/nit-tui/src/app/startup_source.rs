@@ -627,11 +627,11 @@ fn check_scope(
 // Workspace evidence is a short preview. Quote labels that could be
 // mistaken for a separator, an empty trace or an omission marker. Keep
 // complete labels so an abbreviated witness never looks replayable.
-fn quoted_label(label: &str) -> String {
+fn quoted_label(label: &str, output: bool) -> String {
     let mut encoded = format!("{label:?}");
     // At a line break, padding can swallow even preserved trailing spaces.
     // A literal backslash is already doubled by Debug before this rewrite.
-    if label.starts_with(' ') || label.ends_with(' ') || label.contains("  ") {
+    if output || label.starts_with(' ') || label.ends_with(' ') || label.contains("  ") {
         encoded = encoded.replace(' ', r"\x20");
     }
     if encoded.chars().count() <= 132 {
@@ -648,7 +648,7 @@ fn model_label(label: &str) -> String {
     {
         label.to_owned()
     } else {
-        quoted_label(label)
+        quoted_label(label, false)
     }
 }
 
@@ -755,13 +755,13 @@ fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
                 details.push(format!(
                     "Public outputs differ · {} · {} vs {}",
                     model_trace(&w.events),
-                    quoted_label(&w.left_output),
-                    quoted_label(&w.right_output)
+                    quoted_label(&w.left_output, true),
+                    quoted_label(&w.right_output, true)
                 ));
             } else {
                 passed.push(format!(
                     "Public outputs agree with {} on all shared event sequences",
-                    quoted_label(&v.alternate)
+                    quoted_label(&v.alternate, false)
                 ));
             }
         }

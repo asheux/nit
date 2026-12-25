@@ -469,6 +469,11 @@ fn workspace_distinguishes_event_labels_from_trace_markers() {
     }
     let at_wrap = format!("{}  A", "x".repeat(29));
     assert!(preview("wait", true, &at_wrap).contains(r"\x20\x20A"));
+    // The terminal can add one invisible padding cell before wrapping 界.
+    let wide = format!("{} 界", "x".repeat(30));
+    let visible = preview("wait", true, &wide);
+    assert!(visible.contains(r"\x20界"));
+    assert_ne!(visible, preview("wait", true, &wide.replace(' ', "")));
     let lengthy = preview(&"\\".repeat(128), false, &"\"".repeat(128));
     assert!(lengthy.contains("see --model --json"));
     assert!(!lengthy.contains('\\'));
