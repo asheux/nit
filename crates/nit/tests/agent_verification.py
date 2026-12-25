@@ -43,6 +43,8 @@ case "$prompt" in
     *BreakEdge*) turn=broken; path=edge.c; test="pos > 0" ;;
     *RepairEdge*) turn=fixed; path=edge.c; test="pos % WIDTH > 0" ;;
     *HeaderEdit*) turn=header; path=edge.h; echo '#define WIDTH 5' > edge.h ;;
+    *RepairMixed*) turn=resume; upper=5; kind=update; next=done ;;
+    *StallMixed*) turn=stall; upper=4; kind=update; next=ready ;;
     *RepairGuard*) turn=repair; upper=3; kind=update ;;
     *ReadOnly*) turn=read ;;
     *CreateGuard*) turn=create; upper=0; kind=add ;;
@@ -59,6 +61,16 @@ elif [ -n "${path:-}" ]; then
         printf '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"%s","kind":"update"}]}}\n' "$path"
     done
 else
+    if [ -n "${next:-}" ]; then
+        /bin/cat > queue.nit-model.json <<EOF
+{"version":1,"initial":"ready","states":["ready","done","lost"],"events":["step"],
+ "forbidden":["lost"],"must_reach":"done","transitions":[
+ {"from":"ready","event":"step","to":"$next"},
+ {"from":"lost","event":"step","to":"lost"},
+ {"from":"done","event":"step","to":"done"}]}
+EOF
+        echo '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"queue.nit-model.json","kind":"update"}]}}'
+    fi
     /bin/cat > change.py <<EOF
 open('executed', 'w').close()
 def check(x):
@@ -140,8 +152,19 @@ def exercise(terminal, workspace, home):
     assert "x < 3" in (workspace / "change.py").read_text()
     print("Run 2 verified both outcomes for the repaired guard.")
 
+    # Both turns pass the Python guard. A separate progress failure must
+    # still take priority in the live overview until that model is fixed.
+    terminal.send("StallMixed\r")
+    terminal.wait(
+        "REVIEW MODELS", "Run 3 ", "2 files scanned", "1 model · 0 passed",
+        "queue.nit-model.json", "Both outcomes possible", turns=4, steady=0.3,
+    )
+    terminal.send("RepairMixed\r")
+    terminal.wait("BOTH OUTCOMES", "Run 4 ", "2 files scanned", "1 model · 1 passed", turns=5)
+    print("A failing model stayed visible alongside a passing guard until repair.")
+
     terminal.send("RejectedModel\r")
-    terminal.wait("↳ Failed · model unavailable for this account", "Run 2 ", steady=0.5)
+    terminal.wait("↳ Failed · model unavailable for this account", "Run 4 ", steady=0.5)
     frame = "\n".join(terminal.screen.display)
     assert frame.count("↳ Failed") == 1
     assert "sensitive response" not in frame
@@ -149,10 +172,12 @@ def exercise(terminal, workspace, home):
 
     terminal.send(":verification\rv")
     terminal.wait(
-        "CONSTANT IF", "Run 3 ", "Workspace", "3 files scanned",
+        "CONSTANT IF", "Run 5 ", "Workspace", "4 files scanned",
         "3 conditions in 3 files", "other.js:1",
     )
-    assert (home / "turns").read_text().splitlines() == ["create", "read", "repair", "rejected"]
+    assert (home / "turns").read_text().splitlines() == [
+        "create", "read", "repair", "stall", "resume", "rejected",
+    ]
     assert not (workspace / "executed").exists()
     print("Manual v scanned Python, JavaScript and Go and found the unrelated JavaScript guard.")
     terminal.quit()

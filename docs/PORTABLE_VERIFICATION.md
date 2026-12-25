@@ -220,3 +220,17 @@ python3 crates/nit/tests/agent_verification.py target/debug/nit --cbmc "$(comman
 The [integer-domain theorem](../crates/nit-verify/proofs/GuardDomain.lean) covers one group of integer variables. For any assignment, finite representatives preserve strict order in both directions and fix every literal. Ties are therefore preserved too. The theorem does not check parsing, grouping, witness formatting, the Rust compiler or arithmetic in the original program. Nit abstains when the solver budget would be exceeded.
 
 The deterministic test generates Boolean and integer expressions for Python and C and checks witnesses against independent enumeration. `--native` requires a C11 compiler and also compiles the generated C formulas. Only formulas constructed by this script run. No scanned project code is executed. Check the reported counts and require zero discrepancies. The terminal test requires Python 3.9+, pyte 0.8.2 and a trusted CBMC. It uses a local protocol fixture for agent writes, including a boundary error, its repair and a shared header change. It checks that unrelated edits and reads do not rerun the proof.
+
+## Run a regression suite of models
+
+Use a directory of finite-state models for an explicit batch. This command leaves the editor’s automatic and workspace limits unchanged.
+
+```sh
+nit verify --model-dir models --model-dir regression/cases --json > suite.json
+```
+
+Nit lists direct entries ending in `.nit-model.json` in each named directory. It preserves directory argument order and sorts paths within each directory. Nested directories are outside the selection. Supply each directory explicitly. Choose stable, trusted directories. Nit rejects a link as the final directory or model entry. A batch reads files over time and is not an atomic snapshot.
+
+The command retains the file list and checks each model independently, one at a time. The 8 MiB per-file limit still applies. There is no shared source-scan byte budget. The command never runs project code. For comparisons with observations, use the individual `--model` command.
+
+Each entry of `models` in a completed JSON report contains `path` and either the full `report`, including the input digest and any witnesses, or a read `error`. The summary counts verified, counterexample and inconclusive results. Exit 0 means every selected model verified. Exit 1 means at least one counterexample and no inconclusive inputs. Exit 2 means the batch was incomplete, including any empty or repeated directory, unreadable model or invalid document. A selection failure returns an inconclusive verdict and reason before checking any models. Read the exit status and the complete document before accepting a batch.
