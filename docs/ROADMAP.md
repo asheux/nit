@@ -26,4 +26,4 @@ A reviewer should be able to read one row per requirement showing its origin, af
 4. Report verified completion, false claims of completion, user interventions, regressions, time to first useful result, p50 and p95 end-to-end latency, and total cost per verified completion including failed attempts. Group uncertainty by repository and show paired differences. A faster workflow that loses requirements fails promotion.
 5. Treat unauthorized writes, work restarted after cancellation, missing required evidence and accepted stale results as release blockers. Publish the fixtures, scripts, pilot results, known misses and changes made after seeing the data. Re-evaluate on fresh tasks after tuning.
 
-[Source review experiments](QUALITY.md#reproduce) are an initial component-level comparison. An end-to-end advantage over other editors remains to be demonstrated.
+[Source review experiments](QUALITY.md#run-the-source-analysis-examples) are an initial component-level comparison. An end-to-end advantage over other editors remains to be demonstrated.

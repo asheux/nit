@@ -34,6 +34,18 @@ A swarm can finish with no verification commands configured. Check which command
 - **A swarm** suits a single deliverable that needs independent proposals, implementation and a final check. Use `@swarm` in chat and inspect the plan. More agents can increase both provider usage and coordination time. [Swarm guide](SWARM.md)
 - **Shadow review** lets hidden agents propose and critique an answer before the selected agent replies. [Shadow guide](SHADOWS.md)
 
+## Send a correction while Codex is working
+
+To send a correction during a read-only review, use a Codex CLI that supports `codex app-server`.
+
+```sh
+nit --agents codex --codex-runtime app-server --codex-sandbox read-only .
+```
+
+Send your correction in the same chat. Check the delivery confirmation before sending it again, especially if the connection drops. Use `@queue MESSAGE` to start a separate turn instead.
+
+If Codex reports `model_not_found`, choose a model your account can use or restart with `--codex-runtime auto` and resend the request. A model can appear in the list even when your account cannot use it. [Model discovery](SECURITY.md#model-discovery)
+
 ## Providers and saved records
 
 Codex uses its CLI. In the default `auto` mode nit selects MCP (Model Context Protocol) when the installed CLI provides the server command, and uses `codex exec` on versions that provide only the execution path. Claude uses its CLI and follows its account permissions. The local option is a mock for exploring the interface. Nit reads Gemini model names from a local package catalog. Gemini is visible in the roster for discovery only. Explicit requests for unsupported or disabled providers stop before dispatch.
