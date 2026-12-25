@@ -67,6 +67,20 @@ In the order example the first mismatched row says `ship` from `shipped` has a d
 
 Nit reuses the safety result when the starts and all transitions match. Otherwise it runs a separate breadth-first traversal of the supplied table and checks the visited states against the forbidden set. This check covers forbidden states only. It trusts the supplied monitor’s labels. To catch a clock that is consistently wrong, include an independent clock in the monitored state. A monitor that reads the same incorrect clock as the implementation can miss the violation.
 
+### Can the supplied rows serve once and then stall?
+
+For each goal in the model, Nit replays that requirement from the supplied start using the supplied rows. The same validation and snapshot rules as for `observed_safety` apply. Missing goals have no corresponding result.
+
+| Requirement | Reference | Supplied table | Evidence |
+|---|---|---|---|
+| `recover_to` | `recovery` | `observed_recovery` | Count of reachable states with a path back and a shortest trace to any loss of recovery |
+| `must_reach` | `progress` | `observed_progress` | Tight first-visit bound and attaining trace, or an infinite avoidance |
+| `must_recur` | `recurrence` | `observed_recurrence` | First visit and tight return bounds, or a prefix and a repeatable cycle that avoids the goal |
+
+For example, take a queue with one event, `tick`. The model goes from `queue` to `served`, then alternates between `waiting` and `served`. If the supplied table instead stays at `waiting`, both tables serve once within a tick. The model returns within two ticks. In the supplied table, two ticks lead to `waiting` and every subsequent tick keeps it there. The recurrence witness gives that two-event prefix and one-event cycle.
+
+These results describe the supplied data. Nit reuses the reference search when the start and transitions agree, even if a public output differs. The comparison verdict still measures agreement. Two identical tables can share the same service failure.
+
 ### Detect stale observations on replay
 
 An unchanged set of rows can still agree after a source edit. To guard a replay, generate the rows and capture a reference from the **same stable checkout**. Include the emitter, its implementation and any local dependencies that affect the rows. In the order example one file contains both the emitter and the implementation.

@@ -47,6 +47,15 @@ pub struct Report {
     /// Reachability using only validated v2/v3 rows and their own initial state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_safety: Option<ObservedSafety>,
+    /// The model's recovery requirement checked on validated rows from their own start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_recovery: Option<Recovery>,
+    /// The model's progress requirement checked on validated rows from their own start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_progress: Option<Progress>,
+    /// The model's recurrence requirement checked on validated rows from their own start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_recurrence: Option<Recurrence>,
     /// Public traces under the two distinct starts supplied in a valid v3 table.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_visibility: Option<Visibility>,
@@ -96,14 +105,14 @@ pub struct Witness {
 
 /// Recovery asks whether *some* finite sequence can reach the goal from
 /// each reachable state. It does not require every execution to reach it.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Recovery {
     pub goal: String,
     pub recoverable_states: usize,
     pub witness: Option<RecoveryWitness>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RecoveryWitness {
     /// A shortest trace from the initial state to a state with no path to the goal.
     pub events: Vec<String>,
@@ -132,6 +141,65 @@ fn preview(events: &[String]) -> String {
         text.push_str(" … (full trace in JSON)");
     }
     text
+}
+
+fn event_count(n: usize) -> String {
+    format!("{n} event{}", if n == 1 { "" } else { "s" })
+}
+
+fn summarize_service(
+    out: &mut String,
+    reachable: usize,
+    recovery: Option<&Recovery>,
+    progress: Option<&Progress>,
+    recurrence: Option<&Recurrence>,
+) {
+    if let Some(recovery) = recovery {
+        out.push_str(&format!(
+                "\nRecovery · {}/{} reachable states have a finite path to {:?}. This does not guarantee eventual arrival.",
+                recovery.recoverable_states, reachable, recovery.goal
+            ));
+        if let Some(w) = &recovery.witness {
+            out.push_str(&format!(
+                "\nCannot reach the goal from {:?} · shortest trace {}",
+                w.state,
+                preview(&w.events)
+            ));
+        }
+    }
+    if let Some(p) = progress {
+        if let Some(w) = &p.witness {
+            out.push_str(&format!(
+                "\nCan avoid {:?} forever · prefix {} to {:?}, repeat {}",
+                p.goal,
+                preview(&w.prefix),
+                w.state,
+                preview(&w.cycle)
+            ));
+        } else if let Some(n) = p.max_steps {
+            out.push_str(&format!(
+                "\nEvery event stream reaches {:?} within {} (tight bound).",
+                p.goal,
+                event_count(n)
+            ));
+        }
+    }
+    if let Some(r) = recurrence {
+        if let Some(w) = &r.witness {
+            out.push_str(&format!(
+                "\nCan stop visiting {:?} forever · prefix {} to {:?}, repeat {}",
+                r.goal,
+                preview(&w.prefix),
+                w.state,
+                preview(&w.cycle)
+            ));
+        } else if let (Some(a), Some(b)) = (r.first_max_steps, r.return_max_steps) {
+            out.push_str(&format!(
+                    "\nEvery stream visits {:?} within {} and returns within {} after each visit (tight bounds).",
+                r.goal, event_count(a), event_count(b)
+                ));
+        }
+    }
 }
 
 impl Report {
@@ -210,6 +278,27 @@ impl Report {
         {
             findings.push("observed visibility");
         }
+        if self
+            .observed_recovery
+            .as_ref()
+            .is_some_and(|p| p.witness.is_some())
+        {
+            findings.push("observed recovery");
+        }
+        if self
+            .observed_progress
+            .as_ref()
+            .is_some_and(|p| p.witness.is_some())
+        {
+            findings.push("observed progress");
+        }
+        if self
+            .observed_recurrence
+            .as_ref()
+            .is_some_and(|p| p.witness.is_some())
+        {
+            findings.push("observed recurrence");
+        }
         if !findings.is_empty() {
             out.push_str(&format!("\nFindings · {}", findings.join(" · ")));
         }
@@ -222,8 +311,8 @@ impl Report {
         if let Some(view) = &self.observed_visibility {
             if let Some(w) = &view.witness {
                 out.push_str(&format!(
-                    "\nObserved public outputs differ after {} events · {} · {:?} versus {:?}.",
-                    w.events.len(),
+                    "\nObserved public outputs differ after {} · {} · {:?} versus {:?}.",
+                    event_count(w.events.len()),
                     preview(&w.events),
                     w.left_output,
                     w.right_output
@@ -239,9 +328,9 @@ impl Report {
         if let Some(safety) = &self.observed_safety {
             if let Some(w) = &safety.witness {
                 out.push_str(&format!(
-                    "\nObserved forbidden state {:?} after {} events from the supplied start · {}",
+                    "\nObserved forbidden state {:?} after {} from the supplied start · {}",
                     w.forbidden,
-                    w.events.len(),
+                    event_count(w.events.len()),
                     preview(&w.events)
                 ));
             } else {
@@ -249,6 +338,23 @@ impl Report {
                     "\nObserved rows · {} states reachable from the supplied start · no forbidden state reached",
                     safety.reachable_states
                 ));
+            }
+            if self.observed_recovery.is_some()
+                || self.observed_progress.is_some()
+                || self.observed_recurrence.is_some()
+            {
+                if self.initial == self.observed_initial && self.mismatched_rows == 0 {
+                    out.push_str("\nObserved service results match the model below.");
+                } else {
+                    out.push_str("\nObserved service from the supplied start");
+                    summarize_service(
+                        &mut out,
+                        safety.reachable_states,
+                        self.observed_recovery.as_ref(),
+                        self.observed_progress.as_ref(),
+                        self.observed_recurrence.as_ref(),
+                    );
+                }
             }
         }
         if let Some(snapshot) = &self.snapshot {
@@ -268,73 +374,40 @@ impl Report {
         }
         if self.model_verdict != Verdict::Inconclusive {
             out.push_str(&format!(
-                "\nModel {:?} · {}/{} states reachable · {} events · {} transitions",
+                "\nModel {:?} · {}/{} states reachable · {} · {} transitions",
                 self.model_verdict,
                 self.reachable_states,
                 self.states,
-                self.events,
+                event_count(self.events),
                 self.transitions
             ));
         }
         if let Some(w) = &self.witness {
             let n = w.events.len();
             out.push_str(&format!(
-                "\nForbidden state {:?} after {n} events",
-                w.forbidden
+                "\nForbidden state {:?} after {}",
+                w.forbidden,
+                event_count(n)
             ));
             if n > 0 {
                 out.push_str(&format!(" · {}", preview(&w.events)));
             }
         }
-        if let Some(recovery) = &self.recovery {
-            out.push_str(&format!(
-                "\nRecovery · {}/{} reachable states have a finite path to {:?}. This does not guarantee eventual arrival.",
-                recovery.recoverable_states, self.reachable_states, recovery.goal
-            ));
-            if let Some(w) = &recovery.witness {
-                out.push_str(&format!(
-                    "\nCannot reach the goal from {:?} · shortest trace {}",
-                    w.state,
-                    preview(&w.events)
-                ));
-            }
-        }
-        if let Some(p) = &self.progress {
-            if let Some(w) = &p.witness {
-                out.push_str(&format!(
-                    "\nCan avoid {:?} forever · prefix {} to {:?}, repeat {}",
-                    p.goal,
-                    preview(&w.prefix),
-                    w.state,
-                    preview(&w.cycle)
-                ));
-            } else if let Some(n) = p.max_steps {
-                out.push_str(&format!(
-                    "\nEvery event stream reaches {:?} within {n} events (tight bound).",
-                    p.goal
-                ));
-            }
-        }
-        if let Some(r) = &self.recurrence {
-            if let Some(w) = &r.witness {
-                out.push_str(&format!(
-                    "\nCan stop visiting {:?} forever · prefix {} to {:?}, repeat {}",
-                    r.goal,
-                    preview(&w.prefix),
-                    w.state,
-                    preview(&w.cycle)
-                ));
-            } else if let (Some(a), Some(b)) = (r.first_max_steps, r.return_max_steps) {
-                out.push_str(&format!(
-                    "\nEvery stream visits {:?} within {a} events and returns within {b} events after each visit (tight bounds).", r.goal
-                ));
-            }
-        }
+        summarize_service(
+            &mut out,
+            self.reachable_states,
+            self.recovery.as_ref(),
+            self.progress.as_ref(),
+            self.recurrence.as_ref(),
+        );
         if let Some(v) = &self.visibility {
             if let Some(w) = &v.witness {
                 out.push_str(&format!(
-                    "\nDifferent public outputs after {} events · shortest trace {} · {:?} versus {:?}.",
-                    w.events.len(), preview(&w.events), w.left_output, w.right_output
+                    "\nDifferent public outputs after {} · shortest trace {} · {:?} versus {:?}.",
+                    event_count(w.events.len()),
+                    preview(&w.events),
+                    w.left_output,
+                    w.right_output
                 ));
             } else {
                 out.push_str(&format!(
@@ -686,6 +759,38 @@ impl Traversal {
         path
     }
 
+    fn recovery(
+        &self,
+        model: &Model,
+        next: &[usize],
+        goal: Option<usize>,
+    ) -> Result<Option<Recovery>> {
+        let Some(goal) = goal else {
+            return Ok(None);
+        };
+        let width = model.events.len();
+        let distances = recovery_distances(next, width, goal);
+        ensure!(
+            valid_recovery(next, width, goal, &distances, self.order[0], &self.order),
+            "recovery search failed validation"
+        );
+        // Forward BFS order gives a shortest trace to the loss of recovery.
+        let stuck = self
+            .order
+            .iter()
+            .copied()
+            .filter(|&s| distances[s] == usize::MAX);
+        let witness = stuck.clone().next().map(|state| RecoveryWitness {
+            state: model.states[state].clone(),
+            events: self.trace(model, state),
+        });
+        Ok(Some(Recovery {
+            goal: model.states[goal].clone(),
+            recoverable_states: self.order.len() - stuck.count(),
+            witness,
+        }))
+    }
+
     fn witness(&self, model: &Model, forbidden: &Index) -> Option<Witness> {
         self.order
             .iter()
@@ -732,16 +837,7 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
     let forward = Traversal::new(&model, &next, start);
     let order = &forward.order;
     let trace = |state| forward.trace(&model, state);
-    let recovery = if let Some(goal) = recovery_goal {
-        let distances = recovery_distances(&next, width, goal);
-        ensure!(
-            valid_recovery(&next, width, goal, &distances, start, order),
-            "recovery search failed validation"
-        );
-        Some((goal, distances))
-    } else {
-        None
-    };
+    let recovery = forward.recovery(&model, &next, recovery_goal)?;
     let (progress, recurrence) =
         progress::check(&model, &next, start, progress_goal, recurrent_goal)?;
     let view = model
@@ -765,28 +861,10 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
     } else {
         Verdict::Verified
     };
-    if let Some((goal, distances)) = recovery {
-        // Forward BFS order chooses a shortest way to lose recovery. Ignore
-        // states that cannot be reached from the initial state.
-        let stuck = order
-            .iter()
-            .copied()
-            .filter(|&s| distances[s] == usize::MAX);
-        let witness = stuck.clone().next().map(|state| RecoveryWitness {
-            state: model.states[state].clone(),
-            events: trace(state),
-        });
-        let recoverable_states = order.len() - stuck.count();
-        if witness.is_some() {
-            report.model_verdict = Verdict::Counterexample;
-        }
-        report.recovery = Some(Recovery {
-            goal: model.states[goal].clone(),
-            recoverable_states,
-            witness,
-        });
+    if recovery.as_ref().is_some_and(|r| r.witness.is_some()) {
+        report.model_verdict = Verdict::Counterexample;
     }
-
+    report.recovery = recovery;
     if let Some(recurrence) = recurrence {
         if recurrence.witness.is_some() {
             report.model_verdict = Verdict::Counterexample;
@@ -890,19 +968,31 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
         // can enter a forbidden state along an entirely different route.
         // Without an observed start (v1), do not infer one from the model.
         let start_differs = observed_start.is_some_and(|s| s != start);
-        report.observed_safety = observed_start.map(|s| {
+        if let Some(s) = observed_start {
+            // The targets come from the specification. Only the starting state
+            // and transitions affect these searches, never the public readings.
             if !start_differs && report.mismatched_rows == 0 {
-                return ObservedSafety {
+                report.observed_safety = Some(ObservedSafety {
                     reachable_states: report.reachable_states,
                     witness: report.witness.clone(),
-                };
+                });
+                report.observed_recovery = report.recovery.clone();
+                report.observed_progress = report.progress.clone();
+                report.observed_recurrence = report.recurrence.clone();
+            } else {
+                let graph = Traversal::new(&model, &actual, s);
+                let recovery = graph.recovery(&model, &actual, recovery_goal)?;
+                let (progress, recurrence) =
+                    progress::check(&model, &actual, s, progress_goal, recurrent_goal)?;
+                report.observed_safety = Some(ObservedSafety {
+                    reachable_states: graph.order.len(),
+                    witness: graph.witness(&model, &forbidden),
+                });
+                report.observed_recovery = recovery;
+                report.observed_progress = progress;
+                report.observed_recurrence = recurrence;
             }
-            let graph = Traversal::new(&model, &actual, s);
-            ObservedSafety {
-                reachable_states: graph.order.len(),
-                witness: graph.witness(&model, &forbidden),
-            }
-        });
+        }
         report.observations_verdict = Some(
             if start_differs || output_differs || report.mismatch.is_some() {
                 Verdict::Counterexample
@@ -947,6 +1037,9 @@ pub fn check(model: &[u8], observations: Option<&[u8]>) -> Result<Report> {
         initial: None,
         observed_initial: None,
         observed_safety: None,
+        observed_recovery: None,
+        observed_progress: None,
+        observed_recurrence: None,
         observed_visibility: None,
         witness: None,
         recovery: None,
@@ -1047,6 +1140,65 @@ mod tests {
                     assert_eq!(w.forbidden, "breach");
                     assert_eq!(r.verdict, Counterexample);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn supplied_service_results_match_short_words_on_every_three_state_table() {
+        let mut m = model();
+        m["recover_to"] = json!("locked");
+        m["must_reach"] = json!("open");
+        m["must_recur"] = json!("breach");
+        let mut rows = json!({"version":2, "transitions":m["transitions"]});
+        for mut code in 0..729 {
+            let mut dest = [0; 6];
+            for (i, to) in dest.iter_mut().enumerate() {
+                *to = code % 3;
+                code /= 3;
+                rows["transitions"][i]["to"] = m["states"][*to].clone();
+            }
+            // Three events suffice to witness avoidance by repetition, even
+            // for a return after leaving the goal. Try every binary word.
+            let paths = |start| {
+                (0..8).map(move |word| {
+                    let mut path = [start; 4];
+                    for i in 0..3 {
+                        path[i + 1] = dest[2 * path[i] + ((word >> i) & 1)];
+                    }
+                    path
+                })
+            };
+            let worst = |start, goal, skip: usize| {
+                paths(start)
+                    .map(|path| {
+                        path[skip..]
+                            .iter()
+                            .position(|&s| s == goal)
+                            .map(|n| n + skip)
+                    })
+                    .try_fold(0, |a, b| Some(a.max(b?)))
+            };
+            for start in 0..3 {
+                rows["initial"] = m["states"][start].clone();
+                let r = run(&m, Some(&rows));
+                let p = r.observed_progress.unwrap();
+                let renew = r.observed_recurrence.unwrap();
+                let rec = r.observed_recovery.unwrap();
+                let can_recover = |s| paths(s).any(|path| path.contains(&0));
+                let reached = |s| paths(start).any(|path| path.contains(&s));
+                let count = (0..3).filter(|&s| reached(s) && can_recover(s)).count();
+                assert_eq!(rec.recoverable_states, count);
+                assert_eq!(
+                    rec.witness.is_some(),
+                    (0..3).any(|s| reached(s) && !can_recover(s))
+                );
+                assert_eq!(p.max_steps, worst(start, 1, 0));
+                assert_eq!(p.witness.is_some(), p.max_steps.is_none());
+                let first = worst(start, 2, 0);
+                assert_eq!(renew.first_max_steps, first);
+                assert_eq!(renew.return_max_steps, first.and(worst(2, 2, 1)));
+                assert_eq!(renew.witness.is_some(), renew.return_max_steps.is_none());
             }
         }
     }
