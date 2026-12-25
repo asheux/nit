@@ -39,6 +39,33 @@ fn cbmc() {
 
 #[test]
 #[ignore = "requires CBMC 6.x"]
+fn cbmc_cpp_helper_with_argument_types_in_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = dir.path().join("board.cpp");
+    std::fs::write(
+        &harness,
+        r#"
+        unsigned nondet_uint();
+        static bool occupied(unsigned board, int x, int y) {
+            return (board >> (5 * y + x)) & 1u;
+        }
+        int main() {
+            unsigned board = nondet_uint();
+            int x = nondet_uint() % 5, y = nondet_uint() % 5;
+            __CPROVER_assert(occupied(board, x, y) == ((board & (1u << (x + 5*y))) != 0), "cell");
+        }
+    "#,
+    )
+    .unwrap();
+    let report = run(&harness, &[], Verdict::Verified);
+    assert!(report
+        .checks
+        .iter()
+        .any(|c| c.location.contains("occupied")));
+}
+
+#[test]
+#[ignore = "requires CBMC 6.x"]
 fn missing_implementation_cannot_supply_a_failure_trace() {
     let report = run(&example("reserve.c"), &[], Verdict::Inconclusive);
     assert_eq!(report.reason, "missing function body: fits");

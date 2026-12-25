@@ -64,6 +64,21 @@ nit verify --trusted-lean crates/nit-verify/proofs/Claims.lean --theorem Claims.
 
 The built-in claim check uses [the model compiled into Nit](../crates/nit-verify/proofs/Claims.lean). It proves that in a single serialized store starting empty, overlapping live exclusive claims always have the same owner. It also proves exclusion of another owner's region by a live exclusive file claim. Generations advance monotonically. Owner/path equality and deadlines are inputs. The check compares all 128 combinations of two claim kinds, owner equality, target overlap and expiry with the conflict predicate in the **running binary**. It does not prove path normalization, expiry arithmetic, caller behavior, reconciliation of separate stores, filesystem enforcement or the Rust compiler. Rebuild Nit before checking a change to that code.
 
+### Pin a reviewed Lean source file
+
+A theorem can keep its name and printed statement when a definition it uses changes. For repeatable checks, review the entire trusted file and its imports. Record the reviewed file's BLAKE3 digest separately in a trusted location. You can use the `source_blake3` field from a reviewed run. Supply that saved digest on subsequent runs. Computing the expected digest from the current file each time would silently approve edits.
+
+For example, the following command checks the LF-encoded `Claims.lean` revision reviewed here.
+
+```sh
+nit verify --trusted-lean crates/nit-verify/proofs/Claims.lean \
+  --theorem Claims.singleWriter \
+  --expect-source-blake3 ef95a4390a5d41309ee0d40138f437e1f82eff3e5786bfe4ffda7144ec24422b \
+  --json
+```
+
+The optional flag takes exactly 64 hexadecimal digits in either case. It requires both `--trusted-lean` and `--theorem`. Invalid arguments exit 2. A mismatch also exits 2 and reports `inconclusive` before Nit starts Lean. Nit hashes the same bytes it stages for compilation, including proof text, comments and line endings. Review any changed file before approving a new pin. The pin covers only this source file. You still trust the toolchain, imports, selected theorem and expected digest. Lean can still run arbitrary code.
+
 ## Evidence and reproducibility
 
 Build with `cargo build --locked -p nit -p nit-mcp` and use the binaries under `target/debug`. Run the following commands from the repository root.

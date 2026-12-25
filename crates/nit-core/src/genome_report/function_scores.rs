@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::source::{parse, parse_complete};
+use crate::source::{parse, parse_complete, SourceLanguage};
 
 use super::FunctionScore;
 
@@ -28,7 +28,23 @@ pub fn compute_function_scores(text: &str, file_path: &Path) -> Vec<FunctionScor
 
 // Preserve the source metric across grammars. Names such as
 // `for_declaration` are declarations even if they contain a control keyword.
-fn is_control_flow(kind: &str) -> bool {
+fn is_control_flow(node: tree_sitter::Node<'_>) -> bool {
+    let kind = node.kind();
+    // Ruby uses bare names for block forms. The caller visits named nodes
+    // only, so the anonymous keyword inside each block cannot count twice.
+    if matches!(
+        kind,
+        "if" | "elsif"
+            | "unless"
+            | "unless_modifier"
+            | "while"
+            | "until"
+            | "until_modifier"
+            | "for"
+    ) && *node.language() == SourceLanguage::Ruby.ts_language()
+    {
+        return true;
+    }
     if kind.contains("declaration") || kind.contains("definition") {
         return false;
     }
@@ -74,7 +90,7 @@ fn scores_from_tree(tree: &tree_sitter::Tree) -> Vec<FunctionScore> {
     let mut cursor = tree.walk();
     'walk: loop {
         let node = cursor.node();
-        let control = node.is_named() && is_control_flow(node.kind());
+        let control = node.is_named() && is_control_flow(node);
         if control {
             // Control depth saturates at u8::MAX. Starting at the 256th
             // enclosing branch, this node no longer gains nesting weight.
@@ -143,6 +159,7 @@ fn is_function_kind(kind: &str) -> bool {
             | "closure_expression"
             | "lambda"
             | "method"
+            | "singleton_method"
             | "method_declaration"
     )
 }
@@ -150,6 +167,17 @@ fn is_function_kind(kind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ruby_block_keywords_count_once_and_retain_nesting() {
+        let source = "class Yard\n  def self.grant(x)\n    if x > 0\n      while x > 1\n        x -= 1\n      end\n    end\n  end\n  def wait(x)\n    unless x == 0\n      x -= 1 until x == 0\n    end\n  end\nend\n";
+        let scores = analyze_function_scores(source, Path::new("yard.rb")).unwrap();
+        assert_eq!(scores.len(), 2);
+        for score in scores {
+            assert_eq!(score.cyclomatic, 2);
+            assert_eq!(score.cognitive, 3);
+        }
+    }
 
     // Deliberately simple oracle: walk each function from scratch with
     // depths relative to that function, as the original scorer did.
@@ -163,7 +191,7 @@ mod tests {
             if !node.is_named() {
                 continue;
             }
-            let control = is_control_flow(node.kind());
+            let control = is_control_flow(node);
             if control {
                 cyclomatic += 1;
                 cognitive += 1 + cf_depth as u32;

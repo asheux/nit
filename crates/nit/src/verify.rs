@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 #[derive(Debug, Args)]
 pub(crate) struct Verify {
     /// Trusted standalone C/C++ or Rust proof harness
-    #[arg(required_unless_present_any = ["inspect_certificate", "model", "trusted_lean", "claim_policy", "workspace", "branch_certificate", "observations", "theorem"])]
+    #[arg(required_unless_present_any = ["inspect_certificate", "model", "trusted_lean", "claim_policy", "workspace", "branch_certificate", "observations", "theorem", "expect_source_blake3"])]
     harness: Option<PathBuf>,
     /// Implementation files copied alongside the harness, with distinct filenames
     sources: Vec<PathBuf>,
@@ -51,6 +51,12 @@ pub(crate) struct Verify {
         "model", "claim_policy", "workspace", "branch_certificate"
     ])]
     theorem: Option<String>,
+    /// Require these 64 BLAKE3 hex digits for the trusted Lean source before starting Lean
+    #[arg(long, value_name = "HEX", requires_all = ["trusted_lean", "theorem"], conflicts_with_all = [
+        "harness", "sources", "reject", "property", "unwind", "inspect_certificate",
+        "model", "observations", "claim_policy", "workspace", "branch_certificate"
+    ])]
+    expect_source_blake3: Option<lean::SourcePin>,
     /// Prove Nit's embedded claim model and compare all 128 linked conflict decisions
     #[arg(long, conflicts_with_all = ["harness", "sources", "reject", "property", "unwind", "inspect_certificate", "model", "trusted_lean"])]
     claim_policy: bool,
@@ -160,7 +166,12 @@ impl Verify {
         }
         if let (Some(file), Some(name)) = (&self.trusted_lean, &self.theorem) {
             let data = read_input(&root.join(file))?;
-            let report = lean::verify_trusted(&data, name, self.timeout)?;
+            let report = lean::verify_trusted_with_pin(
+                &data,
+                name,
+                self.timeout,
+                self.expect_source_blake3,
+            )?;
             if self.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
