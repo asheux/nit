@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Exercise the workflow's actual Bash with a fake GitHub API, offline.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+ruby -ryaml -e 'puts YAML.safe_load(File.read(ARGV[0])).fetch("jobs").fetch("retry").fetch("steps").fetch(0).fetch("run")' \
+  .github/workflows/retry-macos.yml > "$work/retry.sh"
+
+export GITHUB_REPOSITORY=test/nit GITHUB_EVENT_PATH="$work/event.json"
+export PATH="$work:$PATH"
+cat > "$work/gh" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  'api repos/test/nit/actions/runs/42/attempts/1/jobs?per_page=100') echo "$jobs_fixture" ;;
+  'api repos/test/nit/actions/runs/42/attempts/2/jobs?per_page=100') echo "$second_fixture" ;;
+  'api repos/test/nit/check-runs/7/annotations'|'api repos/test/nit/check-runs/8/annotations')
+    echo "$annotations_fixture" ;;
+  'api repos/test/nit/pulls/3') echo "$pr_fixture" ;;
+  'api repos/test/nit/branches/main --jq .commit.sha') echo "$tip_fixture" ;;
+  "api repos/test/nit/actions/workflows/ci.yml/runs?event=$event_fixture&head_sha=abc&per_page=1")
+    echo "$runs_fixture" ;;
+  'api --method POST repos/test/nit/actions/jobs/7/rerun') echo 7 >> "$requests" ;;
+  'api --method POST repos/test/nit/actions/jobs/8/rerun') echo 8 >> "$requests" ;;
+  *) echo "Unexpected call to gh $*" >&2; exit 1 ;;
+esac
+MOCK
+chmod +x "$work/gh"
+export requests="$work/requests"
+
+check() (
+  export event_fixture=$1
+  attempt=${3:-1}
+  expected=""
+  export jobs_fixture='{"total_count":3,"jobs":[
+    {"id":7,"name":"Test (macos-26)","status":"completed","conclusion":"cancelled",
+     "labels":["macos-26"],"runner_id":0,"runner_name":"","steps":[]},
+    {"name":"Test (ubuntu-24.04)","status":"completed","conclusion":"success"},
+    {"name":"CI Pass","status":"completed","conclusion":"failure"}]}'
+  export annotations_fixture='[{"annotation_level":"failure","message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]'
+  export pr_fixture='{"state":"open","head":{"sha":"abc"},"base":{"sha":"def"}}'
+  export tip_fixture=abc
+  export runs_fixture second_fixture
+  runs_fixture=$(jq -n --argjson n "$attempt" \
+    '{workflow_runs:[{id:42,run_attempt:$n,status:"completed",conclusion:"failure"}]}')
+  second_fixture=$(jq '.jobs[0].id = 8' <<<"$jobs_fixture")
+  case "$2" in
+    retry) expected=7 ;;
+    retry-again) expected=8 ;;
+    exhausted) ;;
+    second-started) second_fixture=$(jq '.jobs[0].steps = [{}]' <<<"$second_fixture") ;;
+    started) jobs_fixture=$(jq '.jobs[0].runner_id = 123' <<<"$jobs_fixture") ;;
+    test-failed) jobs_fixture=$(jq '.jobs[0].conclusion = "failure"' <<<"$jobs_fixture") ;;
+    peer-failed) jobs_fixture=$(jq '.jobs[1].conclusion = "failure"' <<<"$jobs_fixture") ;;
+    incomplete) jobs_fixture=$(jq '.total_count = 101' <<<"$jobs_fixture") ;;
+    cancelled) annotations_fixture='[]' ;;
+    new-commit) pr_fixture=$(jq '.head.sha = "new"' <<<"$pr_fixture") ;;
+    closed) pr_fixture=$(jq '.state = "closed"' <<<"$pr_fixture") ;;
+    reopened) runs_fixture=$(jq '.workflow_runs[0].id = 43' <<<"$runs_fixture") ;;
+    retried) runs_fixture=$(jq '.workflow_runs[0].run_attempt = 2' <<<"$runs_fixture") ;;
+    moved) tip_fixture=new ;;
+    *) exit 1 ;;
+  esac
+  echo "Checking $1 $2 on attempt $attempt"
+  jq -n --arg event "$1" --argjson n "$attempt" '{workflow_run: {id:42, event:$event, run_attempt:$n, head_sha:"abc",
+    head_branch:"main", pull_requests:[{number:3,base:{sha:"def"}}]}}' > "$GITHUB_EVENT_PATH"
+  : > "$requests"
+  bash "$work/retry.sh"
+  [[ $(cat "$requests") == "$expected" ]]
+)
+
+for scenario in retry started test-failed peer-failed incomplete cancelled new-commit closed reopened retried; do
+  check pull_request "$scenario"
+done
+check pull_request retry-again 2
+check pull_request test-failed 2
+check pull_request second-started 2
+check pull_request exhausted 3
+check push retry
+check push moved
