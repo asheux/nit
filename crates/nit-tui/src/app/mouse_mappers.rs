@@ -451,8 +451,32 @@ pub(super) fn map_mouse_to_line_col(
     } else {
         (mouse.column - area.x) as usize
     };
-    let col = char_idx_for_display_col(line, display_col, tab_width);
+    let col = rendered_char_idx(line, display_col, tab_width);
     Some((line_idx, col))
+}
+
+// Ratatui lays out rendered lines by grapheme. Selection offsets refer
+// to scalar values, so advancing one glyph can skip several characters.
+fn rendered_char_idx(line: &str, target: usize, tab_width: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    let tab = tab_width.max(1);
+    let mut col = 0;
+    let mut idx = 0;
+    for glyph in line.graphemes(true) {
+        let cells = if glyph == "\t" {
+            tab - col % tab
+        } else {
+            glyph.width()
+        };
+        if col + cells > target {
+            break;
+        }
+        col += cells;
+        idx += glyph.chars().count();
+    }
+    idx
 }
 
 pub(super) fn set_buffer_cursor_from_mouse(

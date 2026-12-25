@@ -618,7 +618,9 @@ fn invariant_integrate_present_for_code_change(ctx: &ValidationContext<'_>) -> V
     if !matches!(ctx.mission_kind, SwarmMissionKind::General) {
         return Vec::new();
     }
-    if !root_prompt_requests_code_change(ctx.root_prompt) {
+    if super::intent::read_only_request(ctx.root_prompt)
+        || !root_prompt_requests_code_change(ctx.root_prompt)
+    {
         return Vec::new();
     }
     if integrate_tasks(ctx).is_empty() {

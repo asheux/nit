@@ -1156,6 +1156,144 @@ fn cancellation_does_not_wait_for_exec_prompt_reader() {
 
 #[cfg(unix)]
 #[test]
+fn mcp_cancellation_targets_live_requests_and_keeps_the_server_usable() {
+    use super::{CodexCommand, CodexRunner, CodexRuntimeMode};
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("codex");
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    help) exit 0 ;;
+    mcp-server) ;;
+    *) exit 1 ;;
+esac
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r tools
+echo '{"id":2,"result":{"tools":[{"name":"codex"},{"name":"codex-reply"}]}}'
+record() {
+    IFS= read -r line
+    printf '%s\n' "$line" >> "$0.wire"
+}
+# Hold both calls until the cancellation arrives, then race a late reply.
+record
+record
+record
+echo '{"id":3,"result":{"threadId":"old","content":"late"}}'
+echo '{"id":4,"result":{"threadId":"sibling","content":"done"}}'
+# Hold two more calls for CancelAll and wait for a fresh request.
+record
+record
+record
+record
+record
+echo '{"id":7,"result":{"threadId":"fresh","content":"ready"}}'
+read -r next
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = CodexRunnerConfig {
+        executable: Some(executable),
+        ..custom_config()
+    };
+    let runner = CodexRunner::spawn(CodexRuntimeMode::Auto, config, None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let next_turn_event = || loop {
+        let event = runner
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("MCP server waiting for a call or cancellation");
+        match event {
+            AgentBusEvent::TurnStarted { .. }
+            | AgentBusEvent::TurnCompleted { .. }
+            | AgentBusEvent::TurnFailed { .. } => return event,
+            _ => {}
+        }
+    };
+    let start = |agent: &str| {
+        assert!(runner.send(CodexCommand::RunTurn {
+            model: agent.into(),
+            cwd: dir.path().to_owned(),
+            mission_id: Some(format!("mission-{agent}")),
+            resume_thread_id: None,
+            persist_session: true,
+            reasoning_effort: None,
+            prompt: agent.into(),
+            read_only: false,
+        }));
+        assert!(
+            matches!(next_turn_event(), AgentBusEvent::TurnStarted { agent_id, .. } if agent_id == agent)
+        );
+    };
+    let cancelled = || match next_turn_event() {
+        AgentBusEvent::TurnFailed {
+            agent_id,
+            mission_id,
+            message,
+            ..
+        } => {
+            assert_eq!(mission_id, Some(format!("mission-{agent_id}")));
+            assert_eq!(message, nit_core::OPERATOR_CANCEL_TURN_MESSAGE);
+            agent_id
+        }
+        event => panic!("expected cancellation, got {event:?}"),
+    };
+
+    start("target");
+    start("sibling");
+    assert!(runner.send(CodexCommand::CancelTurn {
+        agent_id: "target".into(),
+    }));
+    assert_eq!(cancelled(), "target");
+    assert!(
+        matches!(next_turn_event(), AgentBusEvent::TurnCompleted { agent_id, message, .. }
+        if agent_id == "sibling" && message == "done")
+    );
+
+    start("target");
+    start("sibling");
+    assert!(runner.send(CodexCommand::CancelAll));
+    let mut cancelled_agents = [cancelled(), cancelled()];
+    cancelled_agents.sort();
+    assert_eq!(cancelled_agents, ["sibling", "target"]);
+    start("fresh");
+    assert!(
+        matches!(next_turn_event(), AgentBusEvent::TurnCompleted { agent_id, message, .. }
+        if agent_id == "fresh" && message == "ready")
+    );
+
+    let wire: Vec<serde_json::Value> = fs::read_to_string(dir.path().join("codex.wire"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let call_id = |i: usize, agent: &str| {
+        assert_eq!(wire[i]["method"], "tools/call");
+        assert_eq!(wire[i]["params"]["arguments"]["model"], agent);
+        wire[i]["id"].as_u64().unwrap()
+    };
+    let cancelled_id = |i: usize| {
+        assert_eq!(wire[i]["jsonrpc"], "2.0");
+        assert_eq!(wire[i]["method"], "notifications/cancelled");
+        assert!(wire[i].get("id").is_none());
+        wire[i]["params"]["requestId"].as_u64().unwrap()
+    };
+    assert_eq!(cancelled_id(2), call_id(0, "target"));
+    call_id(1, "sibling");
+    let mut ids = [cancelled_id(5), cancelled_id(6)];
+    ids.sort();
+    assert_eq!(ids, [call_id(3, "target"), call_id(4, "sibling")]);
+    call_id(7, "fresh");
+}
+
+#[cfg(unix)]
+#[test]
 fn mcp_startup_failure_finishes_waiters_and_reconnect_only_runs_fresh_turns() {
     use super::{CodexCommand, CodexRunner, CodexRuntimeMode};
     use std::{fs, os::unix::fs::PermissionsExt, time::Duration};

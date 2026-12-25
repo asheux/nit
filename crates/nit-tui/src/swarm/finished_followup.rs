@@ -114,12 +114,13 @@ pub(super) fn successor_tasks(
         );
     }
     deps.push(original.id.clone());
+    let read_only = super::intent::read_only_request(operator_text);
     let mut writer = SwarmTask::pending(
         id.clone(),
         original.agent_id.clone(),
         original.role.clone(),
         deps,
-        true,
+        !read_only,
     );
     writer.title = format!("Follow up on {}", original.id);
     writer.task_prompt = format!(
@@ -141,5 +142,11 @@ pub(super) fn successor_tasks(
         "Independently check the actual follow-up changes from {id} against the operator's request. Cite evidence, relevant checks and any outstanding failure. Keep the review read-only.\nOperator request:\n{operator_text}"
     );
     review.artifacts = vec!["findings".into(), "notes".into()];
+    if read_only {
+        writer.role = Some("review".into());
+        writer.task_prompt = "Answer the follow-up using the completed task as context. Keep the workspace unchanged.".into();
+        writer.artifacts.clear();
+        review.task_prompt = format!("Check the answer from {id} against the original evidence. Keep the workspace unchanged.\nOperator request:\n{operator_text}");
+    }
     Ok([writer, review])
 }

@@ -36,6 +36,11 @@ esac
 prompt=$(/bin/cat)
 echo '{"type":"thread.started","thread_id":"local-session"}'
 case "$prompt" in
+    *"SWARM SYNTHESIZER"*"Private worker notes"*) turn=summary ;;
+    *"SWARM PLANNER"*) turn=plan ;;
+    *"SWARM TASK:"*) turn=worker ;;
+    *InspectBoth*) turn=inspect ;;
+    *CompareBoth*) turn=compare ;;
     *RejectedModel*)
         echo rejected >> "$HOME/turns"
         echo '{"type":"error","error":{"code":"model_not_found","message":"sensitive response"}}'
@@ -47,13 +52,46 @@ case "$prompt" in
     *RepairMixed*) turn=resume; upper=5; kind=update; next=done ;;
     *StallMixed*) turn=stall; upper=4; kind=update; next=ready ;;
     *RepairGuard*) turn=repair; upper=3; kind=update ;;
+    *AfterStop*) turn=recovered ;;
     *ReadOnly*) turn=read ;;
     *CreateGuard*) turn=create; upper=0; kind=add ;;
     *) echo unexpected >> "$HOME/turns"; exit 1 ;;
 esac
 echo "$turn" >> "$HOME/turns"
-if [ "$turn" = read ]; then
+reply="Fixture $turn complete"
+if [ "$turn" = plan ]; then
+    case "$prompt" in
+        *"Which file should I inspect?"*)
+            case "$prompt" in *"The guard always fails."*) ;; *) exit 2 ;; esac ;;
+    esac
+    # Use the clone assigned by Nit, whose id can vary between missions.
+    worker=${prompt#*Only assign tasks to these agent ids:}
+    worker=${worker#*  - }
+    worker=${worker%%[[:space:]]*}
+    reply='Private planner notes\n```json\n{\"version\":2,\"template\":\"parallel\",\"tasks\":['
+    reply="$reply"'{\"id\":\"inspect\",\"agent_id\":\"'"$worker"'\",'
+    reply="$reply"'\"role\":\"propose\",\"title\":\"Inspect\",\"prompt\":\"Check the guard\",\"writes\":false}]}\n```'
+elif [ "$turn" = worker ]; then
+    reply='Private worker notes: y cannot be both above and below 2.\n<SWARM_TASK_COMPLETE>'
+elif [ "$turn" = summary ]; then
+    while [ -f "$HOME/hold-summary" ]; do /bin/sleep 0.05; done
+    case "$prompt" in
+        *"Which file should I inspect?"*) reply='Start with other.js.' ;;
+        *) reply='The guard always fails.\n\n- No files changed.' ;;
+    esac
+elif [ "$turn" = inspect ] || [ "$turn" = compare ]; then
+    case " $* " in
+        *" -m gpt-echo "*) reply="Echo checked $turn." ;;
+        *" -m gpt-fixture "*) reply="Writer checked $turn." ;;
+        *) exit 2 ;;
+    esac
+elif [ "$turn" = recovered ]; then
+    reply="Ready for the next request."
+elif [ "$turn" = read ]; then
+    echo '{"type":"turn.started"}'
+    while [ -f "$HOME/hold-read" ]; do /bin/sleep 0.05; done
     echo '{"type":"item.completed","item":{"type":"command_execution","status":"completed","path":"other.js"}}'
+    reply='Fixture read complete\n\n- Inspected `other.js` without edits.\n\n```js\nconst unchanged = true;\n```'
 elif [ -n "${path:-}" ]; then
     if [ "$path" = edge.c ]; then
         printf '#include "edge.h"\nint west(int pos) { return %s ? pos - 1 : -1; }\n' "$test" > edge.c
@@ -83,7 +121,7 @@ EOF
         printf '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"change.py","kind":"%s"}]}}\n' "$kind"
     done
 fi
-printf '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture %s complete"}}\n' "$turn"
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$reply"
 echo '{"type":"turn.completed","usage":{"input_tokens":4,"output_tokens":7}}'
 '''
 
@@ -102,24 +140,30 @@ class Terminal:
         if select.select([self.master], [], [], 0.05)[0]:
             self.stream.feed(os.read(self.master, 65536))
 
-    def wait(self, *expected, steady=0, turns=0):
+    def wait(self, *expected, steady=0, chat=()):
         """Wait for a complete displayed result, never stale bytes from past frames."""
         deadline = time.monotonic() + 20
         since = None
         while time.monotonic() < deadline and self.editor.poll() is None:
             self.pump()
-            frame = "\n".join(self.screen.display)
-            if frame.count("↳ Completed") >= turns and all(part in frame for part in expected):
+            rows = self.screen.display
+            frame = "\n".join(rows)
+            # Check replies in the center pane, not an Agent Ops or Changes preview.
+            heading = next((row for row in rows if "Agent Chat" in row), "")
+            left = heading.find("Agent Chat")
+            right = heading.find("┌", left)
+            thread = "\n".join(row[left:right] for row in rows) if 0 <= left < right else ""
+            if all(part in frame for part in expected) and all(part in thread for part in chat):
                 if since is None:
                     since = time.monotonic()
                 if time.monotonic() - since >= steady:
-                    return
+                    return thread
             else:
                 since = None
         screen = "\n".join(
             " ".join(line.split()) for line in self.screen.display if any(c.isalpha() for c in line)
         )
-        raise AssertionError(f"Missing stable frame after {turns} turns {expected!r}\n{screen}")
+        raise AssertionError(f"Missing stable frame {expected!r}, chat {chat!r}\n{screen}")
 
     def quit(self):
         self.send("\x11")  # Ctrl+Q
@@ -137,18 +181,32 @@ def exercise(terminal, workspace, home):
 
     terminal.send("CreateGuard\r")
     first = ("CONSTANT IF", "Run 1 ", "Reported by gpt-fixture", "1 file scanned", "change.py:3")
-    terminal.wait(*first, "Always false for integer x", turns=1)
+    terminal.wait(*first, "Always false for integer x", chat=("Fixture create complete",))
     assert "x < 0" in (workspace / "change.py").read_text()
     print("Run 1 found the impossible Python guard. Duplicate events selected one file.")
 
-    terminal.send("ReadOnly\r")
-    terminal.wait("ReadOnly", *first, turns=2, steady=1)
-    print("Read-only turn completed with run 1 unchanged.")
+    # Keep the second turn live until the terminal has drawn its working panel.
+    hold = home / "hold-read"
+    hold.touch()
+    try:
+        terminal.send("ReadOnly\r")
+        terminal.wait(chat=("Fixture create complete", "ReadOnly", "Working", "ELAP", "HB", "OUT"))
+    finally:
+        hold.unlink()
+    conversation = (
+        "CreateGuard", "Fixture create complete", "ReadOnly", "Fixture read complete",
+        "other.js", "without edits.", "const unchanged = true;",
+    )
+    thread = terminal.wait(*first, chat=conversation, steady=1)
+    assert "Working" not in thread
+    positions = [thread.index(part) for part in conversation]
+    assert positions == sorted(positions), thread
+    print("Both replies and the read-only code snippet appeared in order. Run 1 stayed unchanged.")
 
     terminal.send("RepairGuard\r")
     terminal.wait(
         "BOTH OUTCOMES", "Run 2 ", "Reported by gpt-fixture", "1 file scanned",
-        "change.py:3", "→ true", "→ false", turns=3,
+        "change.py:3", "→ true", "→ false", chat=("Fixture repair complete",),
     )
     assert "x < 3" in (workspace / "change.py").read_text()
     print("Run 2 verified both outcomes for the repaired guard.")
@@ -158,18 +216,34 @@ def exercise(terminal, workspace, home):
     terminal.send("StallMixed\r")
     terminal.wait(
         "REVIEW MODELS", "Run 3 ", "2 files scanned", "1 model · 0 passed",
-        "queue.nit-model.json", "Both outcomes possible", turns=4, steady=0.3,
+        "queue.nit-model.json", "Both outcomes possible", chat=("Fixture stall complete",), steady=0.3,
     )
     terminal.send("RepairMixed\r")
-    terminal.wait("BOTH OUTCOMES", "Run 4 ", "2 files scanned", "1 model · 1 passed", turns=5)
+    terminal.wait(
+        "BOTH OUTCOMES", "Run 4 ", "2 files scanned", "1 model · 1 passed",
+        chat=("Fixture resume complete",),
+    )
     print("A failing model stayed visible alongside a passing guard until repair.")
 
     terminal.send("RejectedModel\r")
-    terminal.wait("↳ Failed · model unavailable for this account", "Run 4 ", steady=0.5)
+    terminal.wait("Run 4 ", chat=("↳ Failed · model unavailable for this account",), steady=0.5)
     frame = "\n".join(terminal.screen.display)
     assert frame.count("↳ Failed") == 1
     assert "sensitive response" not in frame
     print("Structured provider rejection was explained without echoing the response.")
+
+    hold.touch()
+    try:
+        terminal.send("ReadOnly\r")
+        terminal.wait(chat=("Working", "Turn started"))
+        terminal.send("/abort\r")
+        stopped = terminal.wait(chat=("↳ Aborted",), steady=0.3)
+        assert stopped.count("↳ Aborted") == 1 and "Working" not in stopped
+    finally:
+        hold.unlink()
+    terminal.send("AfterStop\r")
+    terminal.wait("Run 4 ", chat=("↳ Aborted", "AfterStop", "Ready for the next request."))
+    print("Direct /abort stopped one held turn. The next prompt completed.")
 
     terminal.send(":verification\rv")
     terminal.wait(
@@ -177,10 +251,61 @@ def exercise(terminal, workspace, home):
         "3 conditions in 3 files", "other.js:1",
     )
     assert (home / "turns").read_text().splitlines() == [
-        "create", "read", "repair", "stall", "resume", "rejected",
+        "create", "read", "repair", "stall", "resume", "rejected", "read", "recovered",
     ]
     assert not (workspace / "executed").exists()
     print("Manual v scanned Python, JavaScript and Go and found the unrelated JavaScript guard.")
+    terminal.quit()
+
+
+def exercise_broadcast(terminal, workspace, home):
+    terminal.wait("READY")
+    for request, label in [("InspectBoth", "inspect"), ("CompareBoth", "compare")]:
+        terminal.send(f"@all {request}\r")
+        thread = terminal.wait(
+            chat=(request, f"Writer checked {label}.", f"Echo checked {label}."), steady=0.3,
+        )
+        assert thread.count(request) == 1, thread
+        assert "team update" not in thread, thread
+    assert thread.count("[Artifacts]") == 4, thread
+    assert (home / "turns").read_text().splitlines() == ["inspect", "inspect", "compare", "compare"]
+    print("Both addressed agents replied to each broadcast in the same conversation.")
+    terminal.quit()
+
+
+def exercise_swarm(terminal, home):
+    terminal.wait("READY")
+    hold = home / "hold-summary"
+    hold.touch()
+    try:
+        terminal.send("@swarm 2 t=parallel Inspect the JavaScript guard.\r")
+        terminal.wait(chat=("Synthesizing", "AGENT", "ELAP", "HB", "OUT"))
+    finally:
+        hold.unlink()
+    thread = terminal.wait(
+        chat=("2 team updates", "Team summary", "The guard always fails.", "No files changed."),
+        steady=0.5,
+    )
+    assert thread.count("team update") == thread.count("Team summary") == 1, thread
+    assert thread.index("Team summary") < thread.index("The guard always fails."), thread
+    for detail in ("Private planner notes", "Private worker notes", "SWARM_TASK_COMPLETE", '"agent_id"'):
+        assert detail not in thread, thread
+    assert (home / "turns").read_text().splitlines() == ["plan", "worker", "summary"]
+    terminal.send("\x0f")  # Ctrl+O
+    expanded = terminal.wait(chat=("▾ 2 team updates", "↳ Plan", "↳ Worker", "Team summary"))
+    assert expanded.count("[Artifacts]") == 3, expanded
+    terminal.send("\x0f")
+    collapsed = terminal.wait(chat=("▸ 2 team updates", "Team summary"))
+    assert collapsed.count("[Artifacts]") == 1, collapsed
+    terminal.wait(chat=("Mission · Done",))
+    terminal.send("Which file should I inspect?\r")
+    followup = terminal.wait(
+        chat=("The guard always fails.", "Which file should I inspect?", "Start with other.js."),
+        steady=0.3,
+    )
+    assert followup.count("Team summary") == followup.count("2 team updates") == 2, followup
+    assert (home / "turns").read_text().splitlines() == ["plan", "worker", "summary"] * 2
+    print("Two parallel turns kept their context and folded each team's internal updates.")
     terminal.quit()
 
 
@@ -215,15 +340,15 @@ def exercise_proof(terminal, home):
     terminal.wait("READY", steady=0.6)
     assert not log.exists()
     cases = [
-        ("BreakEdge", "PROOF FAILED", 1),
-        ("RepairEdge", "PROOF PASSED", 2),
-        ("ReadOnly", "PROOF PASSED", 2),
-        ("CreateGuard", "CONSTANT IF", 2),
-        ("HeaderEdit", "PROOF PASSED", 3),
+        ("BreakEdge", "broken", "PROOF FAILED", 1),
+        ("RepairEdge", "fixed", "PROOF PASSED", 2),
+        ("ReadOnly", "read", "PROOF PASSED", 2),
+        ("CreateGuard", "create", "CONSTANT IF", 2),
+        ("HeaderEdit", "header", "PROOF PASSED", 3),
     ]
-    for turns, (prompt, result, checks) in enumerate(cases, 1):
+    for prompt, turn, result, checks in cases:
         terminal.send(prompt + "\r")
-        terminal.wait(result, "1 file scanned", turns=turns, steady=0.5)
+        terminal.wait(result, "1 file scanned", chat=(f"Fixture {turn} complete",), steady=0.5)
         assert log.read_text().splitlines() == ["proof"] * checks, prompt
         print(f"{prompt} produced {result}. Total proof runs {checks}.")
     terminal.send(":verification\rv")
@@ -233,7 +358,10 @@ def exercise_proof(terminal, home):
     terminal.quit()
 
 
-def run(binary, base, cbmc=None, *, fallback=False):
+def run(
+    binary, base, cbmc=None, *, fallback=False, swarm=False,
+    codex=None, scenario=None, auto_swarm=False, second_agent=False,
+):
     workspace, home = base / "workspace", base / "home"
     for directory in ("workspace", "home", "codex-home", "bin", "tmp", "cache", "config", "state", "data"):
         (base / directory).mkdir(parents=True)
@@ -243,12 +371,15 @@ def run(binary, base, cbmc=None, *, fallback=False):
     model = dict(
         slug="gpt-fixture", display_name="Fixture Writer", visibility="list", context_window=8192,
     )
-    (base / "codex-home/models_cache.json").write_text(json.dumps({"models": [model]}))
+    models = [model]
+    if second_agent:
+        models.append({**model, "slug": "gpt-echo", "display_name": "Echo"})
+    (base / "codex-home/models_cache.json").write_text(json.dumps({"models": models}))
     # Some graphical terminals omit ~/.local/bin. Auto must probe and run
     # the same executable that the roster discovered there.
     fixture = home / ".local/bin/codex" if fallback else base / "bin/codex"
     fixture.parent.mkdir(parents=True, exist_ok=True)
-    fixture.write_text(CODEX)
+    fixture.write_text(codex if codex is not None else CODEX)
     fixture.chmod(0o700)
     # No inherited credentials, executable search path, Git settings or user profiles.
     env = dict(
@@ -257,8 +388,10 @@ def run(binary, base, cbmc=None, *, fallback=False):
         XDG_CONFIG_HOME=str(base / "config"), XDG_CACHE_HOME=str(base / "cache"),
         XDG_DATA_HOME=str(base / "data"), XDG_STATE_HOME=str(base / "state"),
         TERM="xterm-256color", LANG="en_US.UTF-8", COLORTERM="truecolor",
-        NIT_NO_VERSION_CHECK="1", NIT_AUTO_SWARM="0", NIT_BUILTIN_KANI="0",
+        NIT_NO_VERSION_CHECK="1", NIT_BUILTIN_KANI="0",
     )
+    if not auto_swarm:
+        env["NIT_AUTO_SWARM"] = "0"
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
@@ -273,15 +406,20 @@ def run(binary, base, cbmc=None, *, fallback=False):
                 if fallback:
                     terminal.wait("READY", steady=0.5)
                     terminal.send("CreateGuard\r")
-                    terminal.wait("CONSTANT IF", "Reported by gpt-fixture", "change.py:3", turns=1)
+                    terminal.wait(
+                        "CONSTANT IF", "Reported by gpt-fixture", "change.py:3",
+                        chat=("Fixture create complete",),
+                    )
                     assert (home / "probes").read_text().splitlines() == ["probed"]
                     assert (home / "turns").read_text().splitlines() == ["create"]
                     print("Auto probed and launched Codex from outside PATH.")
                     terminal.quit()
                 elif cbmc:
                     exercise_proof(terminal, home)
+                elif swarm:
+                    exercise_swarm(terminal, home)
                 else:
-                    exercise(terminal, workspace, home)
+                    (scenario or exercise)(terminal, workspace, home)
             finally:
                 if editor.poll() is None:
                     editor.kill()
@@ -300,6 +438,10 @@ if __name__ == "__main__":
         run(nit, Path(temp).resolve())
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve(), fallback=True)
+    with tempfile.TemporaryDirectory() as temp:
+        run(nit, Path(temp).resolve(), swarm=True)
+    with tempfile.TemporaryDirectory() as temp:
+        run(nit, Path(temp).resolve(), second_agent=True, scenario=exercise_broadcast)
     if args.cbmc:
         with tempfile.TemporaryDirectory() as temp:
             run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True))

@@ -1,133 +1,273 @@
-//! Static terminal-turn bands. The rendered line supplies both the button
-//! styling and its hit rectangle, including the short-width variant.
+//! A completed turn keeps its answer in the transcript. Only the action
+//! printed in its header opens the original, unformatted message.
 use super::*;
-use unicode_width::UnicodeWidthStr;
+use nit_core::state::{ConsoleAction, ReplyTone, TurnOutcome};
+use unicode_segmentation::UnicodeSegmentation;
+
+fn failed(msg: &AgentMessage) -> Option<&'static str> {
+    match msg.turn.map(|t| t.outcome) {
+        Some(TurnOutcome::Failed) => {
+            Some(nit_core::agent_bus::provider_failure(&msg.text).unwrap_or("Failed"))
+        }
+        Some(TurnOutcome::Aborted) => Some("Aborted locally · stop requested"),
+        _ => None,
+    }
+}
+
+/// Only fold successful internal work. A failure must remain visible even
+/// when the rest of the mission has produced a summary.
+pub(super) fn work_kind(state: &AppState, msg: &AgentMessage) -> Option<&'static str> {
+    let src = msg.agent_id.as_deref()?;
+    if !state.station_chat_center()
+        || src == "swarm"
+        || crate::swarm::is_chat_clone_agent_id(src)
+        || matches!(
+            msg.turn.map(|t| t.outcome),
+            Some(TurnOutcome::Failed | TurnOutcome::Aborted)
+        )
+    {
+        return None;
+    }
+    match msg.kind.as_deref() {
+        Some("plan") => Some("Plan"),
+        Some("compile-retry") => None,
+        Some(
+            "synth"
+            | "broadcast-reply"
+            | "nit-skills"
+            | "followup-history"
+            | "multipane-system"
+            | crate::swarm::SYSTEM_ALERT_KIND,
+        ) => None,
+        _ if crate::intake::parse_intake_lane_id(src).is_some() => Some("Intake"),
+        _ if src.contains(SWARM_CLONE_INFIX)
+            || msg.mission_id.as_deref().is_some_and(|mid| {
+                state.agents.missions.iter().any(|m| m.id == mid && m.swarm)
+            }) =>
+        {
+            Some("Worker")
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn updates(first: usize, count: usize, open: bool, width: usize) -> ThreadRow {
+    let arrow = if open { "▾" } else { "▸" };
+    let plural = if count == 1 { "" } else { "s" };
+    let label = format!("{arrow} {count} team update{plural}");
+    let text = if width >= label.width() + 10 {
+        format!("  {label}  Ctrl+O")
+    } else {
+        fit(&label, width)
+    };
+    ThreadRow {
+        text,
+        kind: ThreadRowKind::TeamUpdates { first },
+    }
+}
 
 pub(super) fn rows(
-    status: &str,
-    agent: &str,
-    elapsed: Option<&str>,
+    state: &AppState,
+    msg: &AgentMessage,
     width: usize,
     artifact: Option<usize>,
 ) -> Vec<ThreadRow> {
-    let width = width.max(1);
-    let label = if width >= 11 {
-        "[Artifacts]"
-    } else if width >= 5 {
-        "[Art]"
-    } else {
-        "…"
-    };
-    let header = if artifact.is_some() { label } else { "Reply" };
-    vec![
-        ThreadRow {
-            text: pad_to_width(header, width),
-            kind: ThreadRowKind::FinishedBand { artifact },
-        },
-        breather::panel_row(
+    let src = msg.agent_id.as_deref().unwrap_or("Agent");
+    let agent = state
+        .agents
+        .agents_get(src)
+        .map(|a| a.role.trim())
+        .filter(|role| !role.is_empty())
+        .unwrap_or(src);
+    let elapsed = msg.turn.and_then(|turn| turn.elapsed_ms).map(|ms| {
+        if ms < 1000 {
+            "<1s".into()
+        } else {
+            format_duration_compact(Duration::from_millis(ms))
+        }
+    });
+    if msg.kind.as_deref() == Some("compile-retry") && msg.turn.is_none() {
+        return vec![header(
+            &format!("  ↳ Compile retry · {agent}"),
+            None,
             width,
-            "AGENT",
-            "ELAP",
-            "HB",
-            "OUT",
-            ThreadRowKind::StatusHeader,
-        ),
-        breather::panel_row(
-            width,
-            agent,
-            elapsed.unwrap_or("—"),
-            "—",
-            "—",
-            ThreadRowKind::StatusRow,
-        ),
-        ThreadRow {
-            text: pad_to_width(&format!("↳ {status}"), width),
-            kind: ThreadRowKind::StatusSubRow,
-        },
-    ]
-}
-
-fn button_cols(text: &str) -> Option<std::ops::Range<usize>> {
-    let label = text.trim_end();
-    matches!(label, "[Artifacts]" | "[Art]" | "…").then(|| 0..label.width())
-}
-
-pub(super) fn line(text: &str, action: bool, theme: &Theme) -> Line<'static> {
-    let mut style = Style::default()
-        .fg(theme.accent)
-        .add_modifier(Modifier::BOLD);
-    if action {
-        style = style.add_modifier(Modifier::UNDERLINED);
+            artifact,
+        )];
     }
-    Line::styled(text.trim_end().to_owned(), style)
+    if let Some(kind) = work_kind(state, msg) {
+        let name = compact_swarm_clone_label(src).unwrap_or_else(|| agent.to_owned());
+        return vec![header(
+            &format!("    ↳ {kind} · {name}"),
+            elapsed.as_deref(),
+            width,
+            artifact,
+        )];
+    }
+    let label = if msg.kind.as_deref() == Some("synth") {
+        format!("  ◆ Team summary · {agent}")
+    } else {
+        format!("  ◆ {agent}")
+    };
+    let mut rows = vec![header(&label, elapsed.as_deref(), width, artifact)];
+    if let Some(reason) = failed(msg) {
+        rows.push(notice(&format!("  ↳ {reason}"), width));
+    } else {
+        let (body, truncated) = reply::body(&msg.text, width);
+        if body.is_empty() && !truncated {
+            rows.push(notice("  No reply text", width));
+        }
+        rows.extend(body);
+        if truncated {
+            rows.push(header("  … Full reply", None, width, artifact));
+        }
+    }
+    rows
+}
+
+fn notice(text: &str, width: usize) -> ThreadRow {
+    ThreadRow {
+        text: fit(text, width),
+        kind: ThreadRowKind::StatusSubRow,
+    }
+}
+
+fn fit(text: &str, width: usize) -> String {
+    let mut left = width;
+    text.graphemes(true)
+        .filter(|s| !s.chars().any(char::is_control))
+        .take_while(|g| {
+            if let Some(rest) = left.checked_sub(g.width()) {
+                left = rest;
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+fn header(name: &str, elapsed: Option<&str>, width: usize, artifact: Option<usize>) -> ThreadRow {
+    let width = width.max(1);
+    let action = match (artifact, width) {
+        (None, _) => "",
+        (_, 25..) => "[Artifacts]",
+        (_, 11..) => "[Art]",
+        _ => "…",
+    };
+    let room = width.saturating_sub(action.width() + usize::from(!action.is_empty()));
+    let mut text = fit(if room < 8 { name.trim_start() } else { name }, room);
+    let label_end = text.len();
+    let used = text.width();
+    let time = elapsed
+        .filter(|s| used + s.width() + 3 <= room)
+        .unwrap_or("");
+    if !action.is_empty() || !time.is_empty() {
+        let gap = if time.is_empty() || action.is_empty() {
+            ""
+        } else {
+            "  "
+        };
+        text.push_str(&" ".repeat(width - used - time.width() - gap.len() - action.width()));
+        text.push_str(time);
+        text.push_str(gap);
+        text.push_str(action);
+    }
+    ThreadRow {
+        text,
+        kind: ThreadRowKind::FinishedBand {
+            artifact,
+            label_end,
+        },
+    }
+}
+
+fn action_start(text: &str) -> usize {
+    ["[Artifacts]", "[Art]", "…"]
+        .iter()
+        .find_map(|label| text.strip_suffix(label))
+        .map_or(text.len(), str::len)
+}
+
+pub(super) fn line(text: &str, label_end: usize, action: bool, theme: &Theme) -> Line<'static> {
+    let start = if action {
+        action_start(text)
+    } else {
+        text.len()
+    };
+    let name = &text[..label_end];
+    let style = if name.trim_start().starts_with('◆') {
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        theme.status_idle_style()
+    };
+    Line::from(vec![
+        Span::styled(name.to_owned(), style),
+        Span::styled(text[label_end..start].to_owned(), theme.status_idle_style()),
+        Span::styled(
+            text[start..].to_owned(),
+            theme.status_idle_style().add_modifier(Modifier::UNDERLINED),
+        ),
+    ])
+}
+
+pub(super) fn body_line(text: &str, spans: &[(usize, ReplyTone)], theme: &Theme) -> Line<'static> {
+    let normal = Style::default().fg(theme.foreground);
+    let accent = normal.fg(theme.accent);
+    let mut start = 0;
+    let spans = spans.iter().map(|&(end, tone)| {
+        let style = match tone {
+            ReplyTone::Plain => normal,
+            ReplyTone::Strong => normal.add_modifier(Modifier::BOLD),
+            ReplyTone::Heading => accent.add_modifier(Modifier::BOLD),
+            ReplyTone::Code => normal.bg(user_prompt_bg(theme)),
+            ReplyTone::InlineCode => accent.bg(user_prompt_bg(theme)),
+            ReplyTone::Accent => accent,
+            ReplyTone::Muted => theme.status_idle_style(),
+        };
+        let span = Span::styled(text[start..end].to_owned(), style);
+        start = end;
+        span
+    });
+    Line::from(spans.collect::<Vec<_>>())
 }
 
 pub(super) fn remember(state: &mut AppState, row: &ThreadRow, line: usize, area: Rect, y: u16) {
-    let ThreadRowKind::FinishedBand {
-        artifact: Some(idx),
-    } = row.kind
-    else {
-        return;
+    let (start, action) = match row.kind {
+        ThreadRowKind::FinishedBand {
+            artifact: Some(idx),
+            ..
+        } => (
+            row.text[..action_start(&row.text)].width(),
+            ConsoleAction::Artifact(idx),
+        ),
+        ThreadRowKind::TeamUpdates { first } => (0, ConsoleAction::TeamUpdates(first)),
+        _ => return,
     };
-    if let Some(cols) = button_cols(&row.text) {
-        state.agents.console_rows_cache.remember_button(
-            area.x + cols.start as u16..area.x + cols.end as u16,
-            y,
-            line,
-            idx,
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn status_button_and_identity_fit_terminal_cells() {
-        for width in 5..85 {
-            let rows = rows("Completed", "分析-agent", Some("2s"), width, Some(42));
-            assert!(rows.iter().all(|r| r.text.width() <= width));
-            let row = &rows[0];
-            assert_eq!(button_cols(&row.text).unwrap().start, 0);
-            assert_eq!(rows.len(), 4);
-            assert!(matches!(
-                row.kind,
-                ThreadRowKind::FinishedBand { artifact: Some(42) }
-            ));
-            assert!(rows[2].text.contains('分'));
-        }
-    }
-}
-
-// Exec can send the same failure in both an error and a final turn event.
-// Never echo provider payloads (possibly including request data) in this band.
-pub(super) fn provider_failure(message: &str) -> &'static str {
-    if message.len() <= 64 * 1024 {
-        for part in message.rsplit(" | ").take(4) {
-            let payload = serde_json::from_str::<serde_json::Value>(part).ok();
-            let code = payload
-                .as_ref()
-                .and_then(|v| v.pointer("/error/code")?.as_str())
-                .unwrap_or(part);
-            if let Some(label) = crate::codex_runner::failure_label(code) {
-                return label;
-            }
-        }
-    }
-    "Failed"
+    state.agents.console_rows_cache.remember_button(
+        area.x + start as u16..area.x + row.text.width() as u16,
+        y,
+        line,
+        action,
+    );
 }
 
 #[test]
-fn failed_turns_explain_model_rejection_without_replaying_payloads() {
-    let failure = r#"{"type":"error","status":400,"error":{"code":"model_not_found","message":"sensitive response"}}"#;
-    assert_eq!(
-        provider_failure(&format!("{failure} | {failure}")),
-        "Failed · model unavailable for this account"
-    );
-    assert_eq!(
-        provider_failure("Failed · provider rate limit | Failed · provider rate limit"),
-        "Failed · provider rate limit"
-    );
-    assert_eq!(provider_failure("unknown provider error"), "Failed");
+fn header_and_action_fit_even_in_narrow_panes() {
+    for width in 1..85 {
+        let row = header("  ◆ 分析-agent", Some("2s"), width, Some(42));
+        assert_eq!(row.text.width(), width);
+        assert!(action_start(&row.text) < row.text.len());
+        assert!(matches!(
+            row.kind,
+            ThreadRowKind::FinishedBand {
+                artifact: Some(42),
+                ..
+            }
+        ));
+        if width >= 25 {
+            assert!(row.text.contains('分'));
+        }
+    }
 }

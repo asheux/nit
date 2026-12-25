@@ -408,11 +408,32 @@ pub struct AgentDiagnosticEvent {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ReplyTone {
+    Plain,
+    Strong,
+    InlineCode,
+    Heading,
+    Code,
+    Accent,
+    Muted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentConsoleRowKind {
     User,
     Agent,
     ArtifactLink,
-    FinishedBand { artifact: Option<usize> },
+    TeamUpdates {
+        first: usize,
+    },
+    FinishedBand {
+        artifact: Option<usize>,
+        label_end: usize,
+    },
+    /// End-exclusive UTF-8 byte offsets in the visible row text.
+    Reply {
+        spans: Box<[(usize, ReplyTone)]>,
+    },
     Breather,
     StatusHeader,
     StatusRow,
@@ -447,15 +468,24 @@ pub struct AgentConsoleRowsCache {
     /// Positions `(row_index, prompt_msg_idx)` where a breather row should
     /// be inserted before render.
     pub breather_slots: Vec<(usize, usize)>,
-    visible_buttons: Vec<ArtifactButton>,
+    pub expanded_updates: Option<usize>,
+    /// Only changing disclosure should hold the reader in place on reflow.
+    pub hold_scroll_on_refresh: bool,
+    visible_buttons: Vec<ConsoleButton>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleAction {
+    Artifact(usize),
+    TeamUpdates(usize),
 }
 
 #[derive(Clone, Debug)]
-struct ArtifactButton {
+struct ConsoleButton {
     columns: std::ops::Range<u16>,
     y: u16,
     line: usize,
-    message: usize,
+    action: ConsoleAction,
 }
 
 impl AgentConsoleRowsCache {
@@ -467,26 +497,38 @@ impl AgentConsoleRowsCache {
         columns: std::ops::Range<u16>,
         y: u16,
         line: usize,
-        message: usize,
+        action: ConsoleAction,
     ) {
-        self.visible_buttons.push(ArtifactButton {
+        self.visible_buttons.push(ConsoleButton {
             columns,
             y,
             line,
-            message,
+            action,
         });
     }
-    pub fn button_at(&self, x: u16, y: u16) -> Option<usize> {
+    pub fn button_at(&self, x: u16, y: u16) -> Option<ConsoleAction> {
         self.visible_buttons
             .iter()
             .find(|b| b.y == y && b.columns.contains(&x))
-            .map(|b| b.message)
+            .map(|b| b.action)
+    }
+    pub fn last_visible_updates(&self) -> Option<usize> {
+        self.visible_buttons
+            .iter()
+            .rev()
+            .find_map(|b| match b.action {
+                ConsoleAction::TeamUpdates(first) => Some(first),
+                _ => None,
+            })
     }
     pub fn button_on_line(&self, line: usize) -> Option<usize> {
         self.visible_buttons
             .iter()
             .find(|b| b.line == line)
-            .map(|b| b.message)
+            .and_then(|b| match b.action {
+                ConsoleAction::Artifact(idx) => Some(idx),
+                _ => None,
+            })
     }
 }
 

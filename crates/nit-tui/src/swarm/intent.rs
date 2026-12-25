@@ -6,10 +6,170 @@
 //! a numeric `MUST` it can't ignore, and gives the post-parse validator
 //! something concrete to enforce + auto-repair against.
 //!
-//! Heuristic, not perfect — false positives are cheap (push toward
-//! fanout, which is the safe direction) and false negatives just fall
-//! back to "ambiguous, planner picks". We never want to *block* on this,
-//! only to nudge.
+//! Ticket counts guide planning. Read-only requests also constrain the
+//! permissions of the tasks Nit dispatches for the current turn.
+
+// Share the edit verbs with automatic team selection.
+pub(crate) fn write_verb(word: &str) -> bool {
+    matches!(
+        word,
+        "implement"
+            | "build"
+            | "create"
+            | "add"
+            | "fix"
+            | "update"
+            | "migrate"
+            | "refactor"
+            | "replace"
+            | "rewrite"
+            | "extend"
+            | "edit"
+            | "change"
+            | "remove"
+            | "patch"
+    )
+}
+
+/// Only treat an exclusion as scoped when we can identify its target.
+/// Unknown or conditional prohibitions still win over a leading edit verb.
+fn named_exclusion(tail: &str) -> bool {
+    let object = tail.trim_start();
+    let object = object.strip_prefix("to ").unwrap_or(object);
+    let object = object.strip_prefix("the ").unwrap_or(object);
+    let name = object
+        .split(['!', '?', ',', ';', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    let path = name
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('`');
+    path.contains('/')
+        || path.contains('\\')
+        || path
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+        || matches!(
+            name,
+            "api"
+                | "public api"
+                | "tests"
+                | "test suite"
+                | "docs"
+                | "documentation"
+                | "schema"
+                | "database schema"
+                | "dependencies"
+                | "lockfile"
+        )
+}
+
+/// Conservative routing for the current operator turn. Never infer edit
+/// authority from a prior mission, a planner reply or an attached diff.
+pub(super) fn read_only_request(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase().replace('’', "'");
+    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty());
+    let first = words
+        .clone()
+        .find(|s| !matches!(*s, "please" | "just"))
+        .unwrap_or_default();
+    let explicit_edit = write_verb(first) || matches!(first, "write" | "save");
+    if [
+        "no edits",
+        "no file edits",
+        "no code changes",
+        "no file changes",
+        "no changes",
+        "no writes",
+        "without edits",
+        "without changes",
+        "do not edit",
+        "do not write",
+        "do not modify",
+        "do not change",
+        "do not make changes",
+        "do not make edits",
+        "don't edit",
+        "don't write",
+        "don't modify",
+        "don't change",
+        "without changing",
+        "without modifying",
+        "without editing",
+        "without writing",
+        "plan only",
+        "only plan",
+    ]
+    .iter()
+    .any(|&phrase| {
+        normalized.match_indices(phrase).any(|(start, _)| {
+            // A named exclusion narrows a requested edit. An unqualified
+            // prohibition still takes precedence, even after a write verb.
+            let tail = &normalized[start + phrase.len()..];
+            if tail.starts_with(char::is_alphanumeric)
+                || normalized[..start].ends_with(char::is_alphanumeric)
+            {
+                return false;
+            }
+            if !explicit_edit || matches!(phrase, "plan only" | "only plan") {
+                return true;
+            }
+            !named_exclusion(tail)
+        })
+    }) {
+        return true;
+    }
+    if normalized.split(['.', '!', '?', ',', ';']).any(|clause| {
+        matches!(
+            clause.trim(),
+            "read-only" | "read only" | "read-only please" | "read only please"
+        )
+    }) {
+        return true;
+    }
+    if explicit_edit {
+        // “Implement a read-only mode” describes the feature being built.
+        return false;
+    }
+    if normalized.contains("read-only") || normalized.contains("read only") {
+        return true;
+    }
+    if matches!(
+        first,
+        "why" | "which" | "where" | "when" | "what" | "how" | "who"
+    ) && normalized.ends_with('?')
+    {
+        return true;
+    }
+    let asks_for_changes = words.clone().any(|word| {
+        write_verb(word)
+            || matches!(
+                word,
+                "write" | "save" | "apply" | "commit" | "delete" | "implementing"
+            )
+    });
+    !asks_for_changes
+        && (normalized.ends_with('?')
+            || matches!(
+                first,
+                "inspect"
+                    | "compare"
+                    | "explain"
+                    | "review"
+                    | "audit"
+                    | "analyze"
+                    | "analyse"
+                    | "check"
+                    | "summarize"
+                    | "summarise"
+            ))
+}
 
 /// What the operator prompt seems to be asking for, in machine-readable
 /// terms.
@@ -127,6 +287,38 @@ fn count_files_blocks(prompt: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permissions_follow_the_current_request() {
+        for request in [
+            "No edits. How many grams for three cups?",
+            "And for four cups?",
+            "Compare the JavaScript and Go guards.",
+            "Which file should I change?",
+            "Compare implementations. Do NOT  modify files.",
+            "Review only. Don’t write to disk.",
+            "Please explain this function",
+            "Read-only. Fix suggestions only.",
+            "Implement X. Read-only.",
+            "Fix the parser. Do not edit any files.",
+            "Update the plan. No edits.",
+            "Fix the parser. No edits unless approved.",
+        ] {
+            assert!(read_only_request(request), "{request}");
+        }
+        for request in [
+            "Add a read-only mode",
+            "Implement the fix",
+            "Fix the parser without changing the public API",
+            "Update docs. Do not edit src/lib.rs.",
+            "Fix the parser. Do not edit tests.",
+            "Can you implement this?",
+            "Compare two approaches and implement one.",
+            "Compare alternatives and save the best to report.md",
+        ] {
+            assert!(!read_only_request(request), "{request}");
+        }
+    }
 
     #[test]
     fn empty_prompt_is_ambiguous() {

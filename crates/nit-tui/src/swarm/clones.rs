@@ -210,34 +210,27 @@ pub(super) fn drain_queued_turns_for_mission_agents(state: &mut AppState, agent_
 /// `queue_len` for each removed turn. Used when a task agent fails during
 /// swarm execution so that orphaned queued turns don't leak.
 pub(crate) fn drain_queued_turns_for_agent(state: &mut AppState, agent_id: &str) {
-    let codex_removed = state
-        .agents
-        .queued_codex_turns
-        .iter()
-        .filter(|t| t.agent_id == agent_id)
-        .count();
-    state
-        .agents
-        .queued_codex_turns
-        .retain(|t| t.agent_id != agent_id);
+    drain_matching_turns(state, agent_id, |_| true);
+}
 
-    let claude_removed = state
-        .agents
+pub(crate) fn drain_matching_turns(
+    state: &mut AppState,
+    agent_id: &str,
+    matches_mission: impl Fn(Option<&str>) -> bool,
+) -> usize {
+    let agents = &mut state.agents;
+    let before = agents.queued_codex_turns.len() + agents.queued_claude_turns.len();
+    agents
+        .queued_codex_turns
+        .retain(|t| t.agent_id != agent_id || !matches_mission(t.mission_id.as_deref()));
+    agents
         .queued_claude_turns
-        .iter()
-        .filter(|t| t.agent_id == agent_id)
-        .count();
-    state
-        .agents
-        .queued_claude_turns
-        .retain(|t| t.agent_id != agent_id);
-
-    let total_removed = codex_removed + claude_removed;
-    if total_removed > 0 {
-        if let Some(agent) = state.agents.agents_get_mut(agent_id) {
-            agent.queue_len = agent.queue_len.saturating_sub(total_removed);
-        }
+        .retain(|t| t.agent_id != agent_id || !matches_mission(t.mission_id.as_deref()));
+    let removed = before - agents.queued_codex_turns.len() - agents.queued_claude_turns.len();
+    if let Some(agent) = agents.agents_get_mut(agent_id) {
+        agent.queue_len = agent.queue_len.saturating_sub(removed);
     }
+    removed
 }
 
 pub(super) fn cleanup_swarm_clones_for_mission(state: &mut AppState, mission_id: &str) {

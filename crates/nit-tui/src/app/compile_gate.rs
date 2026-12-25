@@ -307,7 +307,9 @@ fn push_console_message(
         turn: None,
         kind: Some("compile-retry".into()),
     });
-    state.agents.console_scroll = nit_core::CONSOLE_SCROLL_BOTTOM;
+    if !state.station_chat_center() {
+        state.agents.console_scroll = nit_core::CONSOLE_SCROLL_BOTTOM;
+    }
 }
 
 fn push_diag_event(state: &mut AppState, agent_id: &str, attempt: u8, errors: &[CompileError]) {

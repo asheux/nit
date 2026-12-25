@@ -24,6 +24,17 @@ fn completed(agent: &str) -> AgentBusEvent {
         message: "Prior review result.\n<SWARM_TASK_COMPLETE>".into(),
     }
 }
+fn completed_with_finding(agent: &str, task_id: &str) -> AgentBusEvent {
+    let mut event = completed(agent);
+    if let AgentBusEvent::TurnCompleted { message, .. } = &mut event {
+        let artifacts = serde_json::json!({
+            "type": "swarm_artifacts", "version": 1, "task_id": task_id, "summary": "failure",
+            "artifacts": {"findings": [{"file": "src/fees.rs", "issue": "Missing test"}]}
+        });
+        *message = format!("```json\n{artifacts}\n```\n<SWARM_TASK_COMPLETE>");
+    }
+    event
+}
 fn receipt(workspace: &Path) -> Receipt {
     let file = fs::read_dir(directory(workspace, MID))
         .unwrap()
@@ -204,6 +215,12 @@ fn sibling_tasks_on_one_lane_keep_separate_turns_and_receipts() {
 
 #[test]
 fn finished_writer_followup_waits_for_existing_work_then_gets_independent_review() {
+    finished_writer_followup("Fix the zero-item invoice", "integrate", false);
+    finished_writer_followup("Check the zero-item invoice", "review", true);
+    finished_writer_followup("No edits. Explain the invoice.", "review", true);
+}
+
+fn finished_writer_followup(request: &str, role: &str, read_only: bool) {
     let (mut rt, mut state, dir) = fixture();
     {
         let original = &mut rt.runs.get_mut(MID).unwrap().tasks[0];
@@ -226,13 +243,7 @@ fn finished_writer_followup_waits_for_existing_work_then_gets_independent_review
     let original_output = rt.runs[MID].tasks[0].output.clone();
     assert_eq!(rt.runs[MID].tasks[0].state, SwarmTaskState::Done);
     let queued = rt
-        .queue_operator_followup(
-            &state,
-            MID,
-            None,
-            "Check the zero-item invoice",
-            Some(&source),
-        )
+        .queue_operator_followup(&state, MID, None, request, Some(&source))
         .unwrap();
     assert!(queued.contains("followup-01") && queued.contains("b reviews"));
     assert_eq!(rt.runs[MID].tasks[1].state, SwarmTaskState::Running);
@@ -241,8 +252,9 @@ fn finished_writer_followup_waits_for_existing_work_then_gets_independent_review
     let dispatch = rt.handle_event(&mut state, &completed("b"));
     assert_eq!(dispatch.len(), 1);
     assert_eq!(dispatch[0].agent_id, "a");
-    assert_eq!(dispatch[0].task_role.as_deref(), Some("integrate"));
-    assert!(dispatch[0].prompt.contains("Check the zero-item invoice"));
+    assert_eq!(dispatch[0].task_role.as_deref(), Some(role));
+    assert_eq!(dispatch[0].read_only, read_only);
+    assert!(dispatch[0].prompt.contains(request));
     assert_eq!(rt.runs[MID].tasks[0].output, original_output);
     let (tx, rx) = std::sync::mpsc::channel();
     report_provider_followup_input(&tx, "a", Some(MID), &dispatch[0].prompt);
@@ -252,7 +264,7 @@ fn finished_writer_followup_waits_for_existing_work_then_gets_independent_review
     assert_eq!(checked.len(), 1);
     assert_eq!(checked[0].agent_id, "b");
     assert_eq!(checked[0].task_role.as_deref(), Some("review"));
-    assert!(checked[0].prompt.contains("Check the zero-item invoice"));
+    assert!(checked[0].prompt.contains(request));
     assert_eq!(rt.runs[MID].stage, SwarmStage::Executing);
     rt.handle_event(&mut state, &completed("b"));
     assert!(!rt
@@ -285,23 +297,70 @@ fn followup_does_not_reopen_verification_or_create_an_unreviewable_write() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn deferred_writer_waits_for_repair_added_by_earlier_reviewer() {
-    let (mut rt, mut state, dir) = fixture();
+fn queued_after_integrator(note: &str) -> (SwarmRuntime, AppState, PathBuf) {
+    let (mut rt, state, dir) = fixture();
     let run = rt.runs.get_mut(MID).unwrap();
     run.integrator_agent_id = Some("a".into());
     run.tasks[0].writes = true;
     run.tasks[0].state = SwarmTaskState::Done;
     run.tasks[0].role = Some("integrate".into());
-    let note = "Check the boundary invoice";
     rt.queue_operator_followup(&state, MID, Some("task-00"), note, None)
         .unwrap();
-    let mut review = completed("b");
-    if let AgentBusEvent::TurnCompleted { message, .. } = &mut review {
-        *message = concat!("\u{60}\u{60}\u{60}json\n", r#"{"type":"swarm_artifacts","version":1,"task_id":"task-01","summary":"failure","artifacts":{"findings":[{"file":"src/fees.rs","issue":"Missing test"}]}}"#, "\n\u{60}\u{60}\u{60}\n<SWARM_TASK_COMPLETE>").into();
+    (rt, state, dir)
+}
+
+fn start_followup(note: &str, read_only: bool) -> (SwarmRuntime, AppState, PathBuf) {
+    let (mut rt, mut state, dir) = queued_after_integrator(note);
+    let answer = rt.handle_event(&mut state, &completed("b"));
+    assert_eq!(answer.len(), 1);
+    assert_eq!(answer[0].read_only, read_only);
+    let (tx, rx) = std::sync::mpsc::channel();
+    report_provider_followup_input(&tx, "a", Some(MID), &answer[0].prompt);
+    rt.handle_event(&mut state, &rx.try_recv().unwrap());
+    (rt, state, dir)
+}
+
+#[test]
+fn read_only_answer_and_check_preserve_findings_without_spending_repair_budget() {
+    let (mut rt, mut state, dir) = start_followup("No edits. Explain the invoice.", true);
+    let budget = rt.runs[MID].verifier_retry_budget;
+    assert!(budget > 0);
+    for (agent, task_id) in [("a", "followup-01"), ("b", "review-followup-01")] {
+        let next = rt.handle_event(&mut state, &completed_with_finding(agent, task_id));
+        assert_eq!(next.len(), 1);
+        assert!(next[0].read_only);
+        let run = &rt.runs[MID];
+        let task = run.tasks.iter().find(|task| task.id == task_id).unwrap();
+        assert_eq!(task.parsed_artifacts.as_ref().unwrap().findings.len(), 1);
+        assert_eq!(run.verifier_retry_budget, budget);
+        assert_eq!(run.tasks.len(), 4);
     }
-    let repair = rt.handle_event(&mut state, &review);
+    assert_eq!(rt.runs[MID].stage, SwarmStage::Synthesizing);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn writable_followup_review_can_still_dispatch_a_repair() {
+    let (mut rt, mut state, dir) = start_followup("Fix the zero-item invoice", false);
+    rt.handle_event(&mut state, &completed("a"));
+    let repair = rt.handle_event(
+        &mut state,
+        &completed_with_finding("b", "review-followup-01"),
+    );
     assert_eq!(repair.len(), 1);
+    assert!(!repair[0].read_only);
+    assert_eq!(repair[0].agent_id, "a");
+    assert!(repair[0].prompt.contains("Missing test"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn deferred_writer_waits_for_repair_added_by_earlier_reviewer() {
+    let note = "Check the boundary invoice";
+    let (mut rt, mut state, dir) = queued_after_integrator(note);
+    let repair = rt.handle_event(&mut state, &completed_with_finding("b", "task-01"));
+    assert_eq!(repair.len(), 1);
+    assert!(!repair[0].read_only);
     assert!(!repair[0].prompt.contains(note));
     assert!(rt.runs[MID].tasks[2]
         .deps

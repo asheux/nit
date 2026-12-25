@@ -93,6 +93,49 @@ fn token_count_mission_scoped_for_claude() {
 }
 
 #[test]
+fn station_replies_follow_the_bottom_but_preserve_scrollback() {
+    let root = temp_dir("station-scrollback");
+    let mut state = crate::test_helpers::test_state_in(root.clone());
+    state.center_tab = Some(crate::StationCenterTab::Chat);
+    state.agents.console_max_scroll = 20;
+    state.agents.console_scroll = 7;
+    add_codex_agent(&mut state, "gpt-test");
+    let answer = AgentBusEvent::TurnCompleted {
+        agent_id: "gpt-test".into(),
+        mission_id: None,
+        thread_id: None,
+        token_count: None,
+        message: "Answer".into(),
+    };
+    answer.apply(&mut state);
+    assert_eq!(state.agents.console_scroll, 7);
+    let append = AgentBusEvent::MessageAppend {
+        message: state.agents.messages.last().unwrap().clone(),
+    };
+    append.apply(&mut state);
+    assert_eq!(state.agents.console_scroll, 7);
+    AgentBusEvent::TurnFailed {
+        agent_id: "gpt-test".into(),
+        mission_id: None,
+        thread_id: None,
+        token_count: None,
+        message: "Provider failed".into(),
+    }
+    .apply(&mut state);
+    assert_eq!(state.agents.console_scroll, 7);
+
+    state.agents.console_scroll = state.agents.console_max_scroll;
+    answer.apply(&mut state);
+    assert_eq!(state.agents.console_scroll, crate::CONSOLE_SCROLL_BOTTOM);
+
+    state.center_tab = None;
+    state.agents.console_scroll = 7;
+    append.apply(&mut state);
+    assert_eq!(state.agents.console_scroll, crate::CONSOLE_SCROLL_BOTTOM);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn turn_completed_stores_thread_id_in_codex_maps() {
     let mut state = test_state();
     add_codex_agent(&mut state, "gpt-test");
@@ -400,6 +443,39 @@ fn mission_accumulator_survives_turn_started_clearing_per_turn_set() {
     let mission = state.genome_mission_modified.get("mis-001").unwrap();
     assert!(mission.contains(&PathBuf::from("a.rs")));
     assert!(mission.contains(&PathBuf::from("b.rs")));
+}
+
+#[test]
+fn only_explicitly_addressed_turns_are_broadcast_replies() {
+    let mut state = test_state();
+    add_claude_agent(&mut state, "claude-opus");
+    state.agents.messages.push(AgentMessage {
+        at: "t+0".into(),
+        channel: AgentChannel::Broadcast,
+        agent_id: None,
+        mission_id: Some("team".into()),
+        text: "status?".into(),
+        prompt_msg_idx: None,
+        turn: None,
+        kind: None,
+    });
+    state
+        .agents
+        .claude_turn_prompt_idx
+        .insert("claude-opus".into(), 0);
+    for kind in [Some("broadcast-reply"), None] {
+        AgentBusEvent::TurnCompleted {
+            agent_id: "claude-opus".into(),
+            mission_id: Some("team".into()),
+            thread_id: None,
+            token_count: None,
+            message: "response".into(),
+        }
+        .apply(&mut state);
+        let response = state.agents.messages.last().unwrap();
+        assert_eq!(response.prompt_msg_idx, Some(0));
+        assert_eq!(response.kind.as_deref(), kind);
+    }
 }
 
 #[test]

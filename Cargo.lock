@@ -969,6 +969,7 @@ dependencies = [
  "time",
  "toml",
  "tracing",
+ "unicode-segmentation",
  "unicode-width 0.1.14",
  "vt100",
 ]

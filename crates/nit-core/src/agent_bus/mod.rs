@@ -11,6 +11,7 @@ pub mod async_queue;
 mod claims_signals;
 mod file_ops;
 mod helpers;
+pub use helpers::{failure_label, provider_failure};
 mod mood_control;
 mod token_count;
 mod turn_completion;
@@ -509,7 +510,17 @@ fn apply_backend_models_loaded(
 fn apply_message_append(state: &mut AppState, message: &AgentMessage) {
     update_provenance_for_message(state, message);
     state.agents.messages.push(message.clone());
-    state.agents.console_scroll = CONSOLE_SCROLL_BOTTOM;
+    follow_console_if_at_bottom(state);
+}
+
+fn follow_console_if_at_bottom(state: &mut AppState) {
+    // Rendering resolves the bottom sentinel to the previous viewport's maximum.
+    // Keep that position pinned to new replies unless the reader scrolled back.
+    if !state.station_chat_center()
+        || state.agents.console_scroll >= state.agents.console_max_scroll
+    {
+        state.agents.console_scroll = CONSOLE_SCROLL_BOTTOM;
+    }
 }
 
 fn update_provenance_for_message(state: &mut AppState, message: &AgentMessage) {

@@ -63,3 +63,12 @@ fn no_change_when_area_height_zero() {
     assert!(!drag_auto_scroll(50, 10, 0, &mut scroll, 100));
     assert_eq!(scroll, 5);
 }
+
+#[test]
+fn rendered_columns_keep_combining_marks_and_emoji_together() {
+    let text = "  e\u{301}👩‍💻X\tZ";
+    let positions = (0..=9)
+        .map(|x| super::rendered_char_idx(text, x, 4))
+        .collect::<Vec<_>>();
+    assert_eq!(positions, [0, 1, 2, 4, 4, 7, 8, 8, 9, 10]);
+}

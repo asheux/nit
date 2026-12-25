@@ -77,6 +77,13 @@ impl SwarmRuntime {
             .then_some("local proof")
     }
 
+    /// The actual route for the selected conversation, including completed
+    /// missions that will reopen on the next follow-up.
+    pub(crate) fn conversation_labels(&self, mid: &str) -> Option<(&'static str, &'static str)> {
+        let run = self.run_for_mission(mid)?;
+        Some((run.template.label(), run.mission_kind.label()))
+    }
+
     pub fn session_config(&self, mission_id: &str) -> Option<SwarmSessionConfig> {
         let run = self.run_for_mission(mission_id)?;
         Some(SwarmSessionConfig {

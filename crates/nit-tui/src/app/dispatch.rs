@@ -242,8 +242,11 @@ pub(super) fn enqueue_codex_turn(
 
     // Increment queue_len only after all validation checks pass, right before
     // the turn is pushed so the two stay in sync.
+    // A turn accepted by the runner can still be waiting for a slot.
+    // A later queue entry must not replace its cancellation context.
+    let dispatched = state.agents.active_turns.contains_key(&model);
     if let Some(agent) = state.agents.agents_get_mut(&model) {
-        let is_running = matches!(agent.status, AgentStatus::Running);
+        let is_running = dispatched || matches!(agent.status, AgentStatus::Running);
         agent.queue_len = agent.queue_len.saturating_add(1);
         agent.heartbeat_age_secs = 0;
         agent.last_message = "queued".into();
@@ -668,8 +671,11 @@ pub(super) fn enqueue_claude_turn(
 
     // Increment queue_len only after all validation checks pass, right before
     // the turn is pushed so the two stay in sync.
+    // A turn accepted by the runner can still be waiting for a slot.
+    // A later queue entry must not replace its cancellation context.
+    let dispatched = state.agents.active_turns.contains_key(&model);
     if let Some(agent) = state.agents.agents_get_mut(&model) {
-        let is_running = matches!(agent.status, AgentStatus::Running);
+        let is_running = dispatched || matches!(agent.status, AgentStatus::Running);
         agent.queue_len = agent.queue_len.saturating_add(1);
         agent.heartbeat_age_secs = 0;
         agent.last_message = "queued".into();

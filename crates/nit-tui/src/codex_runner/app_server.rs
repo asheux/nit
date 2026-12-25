@@ -255,19 +255,30 @@ fn text_input(text: &str) -> Value {
     json!([{"type":"text","text":text,"text_elements":[]}])
 }
 fn provider_failure(message: String) -> String {
-    if !message.contains("model_not_found")
-        && !message.contains("not supported when using Codex with a ChatGPT account")
-    {
-        return message;
+    if let Some(label) = nit_core::agent_bus::provider_failure(&message) {
+        return label.to_owned();
     }
-    let parsed: Option<Value> = serde_json::from_str(&message).ok();
-    let detail = parsed
-        .as_ref()
-        .and_then(|v| v.pointer("/error/message"))
-        .and_then(Value::as_str)
-        .unwrap_or(&message);
-    format!("{detail} Choose another available model, or relaunch Nit with --codex-runtime auto and resend the prompt.")
+    if message.contains("not supported when using Codex with a ChatGPT account") {
+        return super::failure_label("model_not_supported")
+            .unwrap()
+            .to_owned();
+    }
+    message
 }
+
+#[test]
+fn model_rejection_keeps_the_diagnosis_without_the_request() {
+    let raw = r#"{"error":{"code":"model_not_found","message":"sensitive request"}}"#;
+    assert_eq!(
+        provider_failure(raw.into()),
+        "Failed · model unavailable for this account"
+    );
+    assert_eq!(
+        provider_failure("unrelated failure".into()),
+        "unrelated failure"
+    );
+}
+
 struct Task<'a> {
     agent: &'a str,
     mission: &'a Option<String>,

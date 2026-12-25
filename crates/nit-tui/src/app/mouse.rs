@@ -242,14 +242,18 @@ fn scroll_main_layout_panes(
             }
         }
         if let Some(thread_area) = agent_console_view::thread_text_area(layout.notes, state) {
-            let lines = agent_console_view::thread_lines_for_selection_with_swarm(
-                state,
-                swarm,
-                thread_area.width.max(1) as usize,
-            );
-            let max_scroll = lines
-                .len()
-                .saturating_sub(thread_area.height.max(1) as usize);
+            let width = thread_area.width.max(1) as usize;
+            let height = thread_area.height.max(1) as usize;
+            let max_scroll = if state.station_chat_center()
+                && state.agents.console_page_height == height
+                && agent_console_view::history_is_current(state, width)
+            {
+                state.agents.console_max_scroll
+            } else {
+                agent_console_view::thread_lines_for_selection_with_swarm(state, swarm, width)
+                    .len()
+                    .saturating_sub(height)
+            };
             let mut scroll = state.agents.console_scroll.min(max_scroll);
             bump_scroll(&mut scroll, delta);
             state.agents.console_scroll = scroll.min(max_scroll);
@@ -1053,10 +1057,18 @@ pub(super) fn handle_mouse_down_with_swarm(
         return true;
     }
     if state.station_chat_center() && point_in_rect(mouse.column, mouse.row, layout.notes) {
-        if let Some(message_idx) =
-            agent_console_view::completed_artifact_message_at(state, mouse.column, mouse.row)
+        if let Some(action) = agent_console_view::console_action_at(state, mouse.column, mouse.row)
         {
-            if super::popup_keys::open_station_reply_artifact(state, message_idx) {
+            let handled = match action {
+                nit_core::state::ConsoleAction::Artifact(idx) => {
+                    super::popup_keys::open_station_reply_artifact(state, idx)
+                }
+                nit_core::state::ConsoleAction::TeamUpdates(first) => {
+                    agent_console_view::toggle_updates(state, first);
+                    true
+                }
+            };
+            if handled {
                 state.focus = PaneId::Notes;
                 input_state.mouse_select_anchor = None;
                 return true;

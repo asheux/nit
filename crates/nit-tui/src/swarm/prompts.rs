@@ -188,6 +188,9 @@ fn build_planner_prompt_with_intent(
     append_planner_memory_hits(&mut out, memory_hits, workspace_root);
     append_followup_context_prelude(&mut out, prior_context, recent_messages);
 
+    if super::intent::read_only_request(root_prompt) {
+        out.push_str("\nThis turn is read-only. This overrides writer instructions and earlier requests. Assign analysis only and set writes=false on every task. Return all findings in the answer.\n");
+    }
     out.push_str("\nOperator request:\n");
     out.push_str(root_prompt.trim());
     out.push('\n');

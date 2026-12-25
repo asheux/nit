@@ -1,6 +1,6 @@
 use crate::state::{
     AgentAlertSeverity, AgentChannel, AgentDiagnosticEvent, AgentMessage, AgentStatus,
-    AgentTurnReceipt, AppState, TurnOutcome, CONSOLE_SCROLL_BOTTOM,
+    AgentTurnReceipt, AppState, TurnOutcome,
 };
 
 use super::helpers::{backend_source_for_agent, estimate_codex_context_tokens, timestamp_label};
@@ -140,21 +140,30 @@ pub(super) fn push_terminal_message(
     // Use the dispatch-time prompt index if available; check both Codex and
     // Claude prompt-index maps. Fall back to scanning recent messages for an
     // operator prompt that targets this mission.
-    let parent_prompt_idx = state
+    let dispatched = state
         .agents
         .codex_turn_prompt_idx
         .remove(agent_id)
-        .or_else(|| state.agents.claude_turn_prompt_idx.remove(agent_id))
-        .or_else(|| {
-            state
-                .agents
-                .messages
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, msg)| msg.agent_id.is_none() && msg.mission_id == *mission_id)
-                .map(|(idx, _)| idx)
+        .or_else(|| state.agents.claude_turn_prompt_idx.remove(agent_id));
+    // A worker that started earlier can finish after a broadcast. Only
+    // explicit dispatch provenance identifies a direct reply to @all.
+    let broadcast = dispatched
+        .and_then(|idx| state.agents.messages.get(idx))
+        .is_some_and(|msg| {
+            msg.channel == AgentChannel::Broadcast
+                && msg.agent_id.is_none()
+                && msg.mission_id == *mission_id
         });
+    let parent_prompt_idx = dispatched.or_else(|| {
+        state
+            .agents
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, msg)| msg.agent_id.is_none() && msg.mission_id == *mission_id)
+            .map(|(idx, _)| idx)
+    });
     state.agents.messages.push(AgentMessage {
         at: at.to_string(),
         channel: AgentChannel::Agent,
@@ -166,9 +175,9 @@ pub(super) fn push_terminal_message(
             outcome,
             elapsed_ms: elapsed.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
         }),
-        kind: None,
+        kind: broadcast.then(|| "broadcast-reply".into()),
     });
-    state.agents.console_scroll = CONSOLE_SCROLL_BOTTOM;
+    super::follow_console_if_at_bottom(state);
 }
 
 fn emit_done_marker(

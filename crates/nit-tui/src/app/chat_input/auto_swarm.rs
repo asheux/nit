@@ -4,7 +4,7 @@ use super::{
     chat_recipient, effective_swarm_mission_kind, AppState, SwarmCommand, SwarmLaunch,
     SwarmMissionKind, SwarmSize,
 };
-use crate::swarm::intent::detect_intent;
+use crate::swarm::intent::{detect_intent, write_verb};
 use crate::swarm::{
     effective_max_swarm_size, is_agent_busy, is_agent_family_busy, is_any_clone_agent_id,
     SwarmTemplate,
@@ -71,27 +71,6 @@ fn enabled(value: Option<&str>) -> bool {
             "0" | "no" | "false" | "off"
         )
     })
-}
-
-fn write_verb(word: &str) -> bool {
-    matches!(
-        word,
-        "implement"
-            | "build"
-            | "create"
-            | "add"
-            | "fix"
-            | "update"
-            | "migrate"
-            | "refactor"
-            | "replace"
-            | "rewrite"
-            | "extend"
-            | "edit"
-            | "change"
-            | "remove"
-            | "patch"
-    )
 }
 
 // Warn on a broader set of prompts than we automatically promote. A question

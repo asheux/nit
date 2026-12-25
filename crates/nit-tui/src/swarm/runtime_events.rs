@@ -135,9 +135,7 @@ impl SwarmRuntime {
                 &mut run,
                 agent_id,
                 message,
-                self.followups
-                    .get(mid)
-                    .map_or(&[], |inbox| inbox.deferred_writers.as_slice()),
+                self.followups.get(mid),
             ),
             SwarmStage::Verifying => {
                 handle_completed_verifying(state, outcome, &mut run, agent_id, message)
@@ -524,13 +522,16 @@ fn enrich_plan_with_required_tasks(
     // wired. If synthesis ran after role-deps, test/review would have no
     // integrate dep when the planner omitted the task and would dispatch
     // in parallel with proposers.
-    parsed.warnings.extend(ensure_integrate_task(
-        &mut parsed.tasks,
-        run.mission_kind,
-        run.integrator_agent_id
-            .as_deref()
-            .or(parsed.integrator_agent_id.as_deref()),
-    ));
+    let read_only = super::intent::read_only_request(&run.root_prompt);
+    if !read_only {
+        parsed.warnings.extend(ensure_integrate_task(
+            &mut parsed.tasks,
+            run.mission_kind,
+            run.integrator_agent_id
+                .as_deref()
+                .or(parsed.integrator_agent_id.as_deref()),
+        ));
+    }
     parsed.warnings.extend(ensure_proposer_task(
         &mut parsed.tasks,
         run.template,
@@ -551,11 +552,13 @@ fn enrich_plan_with_required_tasks(
     // task get fanned into N sequential shards (one writer agent, smaller
     // per-shard scope). Decision is workload-driven — the planner is not
     // told to shard, the runtime makes the call after the plan lands.
-    parsed.warnings.extend(shard_integrate_for_large_scope(
-        &mut parsed.tasks,
-        run.template,
-        run.scope_files.len(),
-    ));
+    if !read_only {
+        parsed.warnings.extend(shard_integrate_for_large_scope(
+            &mut parsed.tasks,
+            run.template,
+            run.scope_files.len(),
+        ));
+    }
     parsed.warnings.extend(apply_role_dependency_ordering(
         state.workspace_root.as_path(),
         &state.agents.swarm_role_by_agent_id,
@@ -583,6 +586,28 @@ fn enrich_plan_with_required_tasks(
         run.mission_kind,
         available,
     ));
+    // All plans, including repaired, legacy and fallback plans, converge
+    // here. Keep dependency IDs but remove writer instructions as well as
+    // permissions. No writable task means no automatic repair writer.
+    if read_only {
+        for task in &mut parsed.tasks {
+            if task.writes
+                || task
+                    .role
+                    .as_deref()
+                    .and_then(super::normalize_role_label)
+                    .as_deref()
+                    == Some("integrate")
+            {
+                task.writes = false;
+                task.role = Some("review".into());
+                task.title = "Review the evidence".into();
+                task.task_prompt = "Answer the current request from the workspace and dependency evidence. Keep the workspace unchanged.".into();
+                task.artifacts.clear();
+                task.done_when = None;
+            }
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -722,7 +747,7 @@ fn handle_completed_executing(
     run: &mut SwarmRun,
     agent_id: &str,
     message: &str,
-    deferred_writers: &[String],
+    inbox: Option<&super::operator_followups::Inbox>,
 ) -> RunFate {
     let agent_has_writes = state
         .genome_turn_modified
@@ -772,7 +797,7 @@ fn handle_completed_executing(
             run,
             state,
             &completed.task_id,
-            deferred_writers,
+            inbox,
         ) {
             outcome.dispatches.push(dispatch);
             refresh_task_readiness(run);
@@ -1283,7 +1308,7 @@ fn transition_after_tasks(
             format!("Starting VERIFY ({label}) on agent {verifier}"),
         );
         outcome.dispatches.push(SwarmDispatch {
-            read_only: false,
+            read_only: super::intent::read_only_request(&run.root_prompt),
             agent_id: verifier,
             mission_id: run.mission_id.clone(),
             prompt: build_verify_prompt(state, run),

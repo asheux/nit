@@ -27,10 +27,11 @@ pub use agent_types::{
     AgentAlert, AgentAlertSeverity, AgentChannel, AgentConsoleRow, AgentConsoleRowKind,
     AgentConsoleRowsCache, AgentConsoleRowsCacheKey, AgentConsoleTab, AgentDiagnosticEvent,
     AgentLane, AgentLaneKind, AgentMessage, AgentOpsTab, AgentStatus, AgentTurnReceipt,
-    AgentTurnState, EvidenceItem, GenomeEvalBatch, GlobalArchiveEntry, GlobalArchiveSourceKind,
-    McpConnectionState, McpStatus, MissionPhase, MissionRecord, PatchProposal, PatchStatus,
-    PendingIntake, QueuedClaudeTurn, QueuedCodexTurn, RosterTreeBranch, RosterTreeSelection,
-    SavedRunHistoryFilter, SavedRunHistoryPendingAction, TurnOutcome, TurnSession,
+    AgentTurnState, ConsoleAction, EvidenceItem, GenomeEvalBatch, GlobalArchiveEntry,
+    GlobalArchiveSourceKind, McpConnectionState, McpStatus, MissionPhase, MissionRecord,
+    PatchProposal, PatchStatus, PendingIntake, QueuedClaudeTurn, QueuedCodexTurn, ReplyTone,
+    RosterTreeBranch, RosterTreeSelection, SavedRunHistoryFilter, SavedRunHistoryPendingAction,
+    TurnOutcome, TurnSession,
 };
 pub use agents_state::{AgentsState, SwarmDraftTarget};
 pub use file_tree::{DirEntryModel, FileTreeKind, FileTreeRow, FileTreeState};

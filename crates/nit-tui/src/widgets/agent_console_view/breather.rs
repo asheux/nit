@@ -510,6 +510,15 @@ pub(super) fn breather_rows_for_user_prompt(
         _ => base_label,
     };
 
+    // A summary can arrive before verification finishes. Keep the live
+    // roster until the runtime records a terminal mission outcome.
+    if state.station_chat_center() && swarm_mission_complete && !working {
+        return vec![ThreadRow {
+            text: pad_to_width(&format!("  Mission · {label}"), width),
+            kind: ThreadRowKind::StatusSubRow,
+        }];
+    }
+
     // Cap the breather agent table to a manageable height. With swarms of
     // up to `MAX_SWARM_SIZE` clones, this view would otherwise dominate the
     // chat pane. `NIT_ROSTER_NO_TRUNCATE=1` opts out of the cap.
