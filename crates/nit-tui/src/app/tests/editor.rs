@@ -84,6 +84,41 @@ fn scratchpad_in_agent_ops_accepts_insert_input() {
 }
 
 #[test]
+fn scratchpad_ctrl_s_writes_only_the_focused_note() {
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("source.rs");
+    let notes = workspace.path().join("notes.md");
+    fs::write(&path, "base").unwrap();
+    let mut state = AppState::new(
+        workspace.path().to_owned(),
+        nit_core::Buffer::from_str("source.rs", "base", Some(path.clone())),
+        nit_core::Buffer::empty("notes", Some(notes.clone())),
+    );
+    state.editor_buffer_mut().insert_char('!');
+    state.focus = PaneId::JobOutput;
+    state.agents.dock_tab = AgentOpsTab::Scratchpad;
+    state.mode = Mode::Insert;
+    apply_action(&mut state, Action::InsertChar('n'));
+    let key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let save = map_key_to_action(key, &state, &mut InputState::new()).unwrap();
+    apply_action(&mut state, save);
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), "base");
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "n");
+    assert!(state.editor_buffer().is_dirty());
+    assert!(!state.notes_buffer().is_dirty());
+    assert!(state.genome_save_eval_pending.is_none());
+    assert_eq!(state.mode, Mode::Insert);
+
+    // The selected dock tab alone must not redirect an editor save.
+    state.focus = PaneId::Editor;
+    let save = map_key_to_action(key, &state, &mut InputState::new()).unwrap();
+    apply_action(&mut state, save);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "!base");
+    assert_eq!(state.genome_save_eval_pending, Some(path));
+}
+
+#[test]
 fn editor_ctrl_a_selects_all_and_ctrl_c_sets_yank() {
     let mut state = state_for_test();
     state.focus = PaneId::Editor;

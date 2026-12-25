@@ -35,6 +35,9 @@ pub struct Report {
     pub compared_rows: usize,
     pub mismatched_rows: usize,
     pub initial: Option<String>,
+    /// Present only after validating a complete version 2 observation table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_initial: Option<String>,
     pub witness: Option<Witness>,
     pub recovery: Option<Recovery>,
     pub mismatch: Option<Mismatch>,
@@ -144,11 +147,22 @@ impl Report {
                 ));
             }
         }
+        if let (Some(expected), Some(actual)) = (&self.initial, &self.observed_initial) {
+            if expected == actual {
+                out.push_str(&format!("\nInitial state agrees · {actual:?}"));
+            } else {
+                out.push_str(&format!(
+                    "\nInitial state differs before any event. Expected {expected:?}, got {actual:?}."
+                ));
+            }
+        } else if self.compared_rows > 0 {
+            out.push_str("\nVersion 1 rows omit the observed initial state.");
+        }
         match &self.mismatch {
             Some(m) => {
                 let replay = match &m.model_prefix {
                     Some(prefix) => format!(
-                        "Shortest prefix {}, then {:?} from {:?}.",
+                        "Shortest model prefix {}, then {:?} from {:?}.",
                         preview(prefix),
                         m.event,
                         m.from
@@ -163,7 +177,7 @@ impl Report {
                     self.mismatched_rows, self.compared_rows, m.expected, m.actual
                 ));
             }
-            None if self.observations_verdict == Some(Verdict::Verified) => {
+            None if self.compared_rows > 0 => {
                 out.push_str(&format!(
                     "\nAll {} supplied rows agree.",
                     self.compared_rows
@@ -225,8 +239,8 @@ fn limited<'de, D: Deserializer<'de>, T: Deserialize<'de>, const N: usize>(
     d.deserialize_seq(Array::<T, N>(PhantomData))
 }
 
-// An omitted goal opts out. An explicit null must not silently disable recovery.
-fn recovery_label<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+// An omitted field is distinct from an explicit null, which is always invalid.
+fn optional_label<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)
 }
 
@@ -241,7 +255,7 @@ struct Model {
     events: Vec<String>,
     #[serde(deserialize_with = "limited::<_, _, MAX_STATES>")]
     forbidden: Vec<String>,
-    #[serde(default, deserialize_with = "recovery_label")]
+    #[serde(default, deserialize_with = "optional_label")]
     recover_to: Option<String>,
     #[serde(deserialize_with = "limited::<_, _, MAX_ROWS>")]
     transitions: Vec<Object<Row>>,
@@ -251,6 +265,8 @@ struct Model {
 #[serde(deny_unknown_fields)]
 struct Observations {
     version: u8,
+    #[serde(default, deserialize_with = "optional_label")]
+    initial: Option<String>,
     #[serde(deserialize_with = "limited::<_, _, MAX_ROWS>")]
     transitions: Vec<Object<Row>>,
 }
@@ -463,8 +479,20 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
 
     if let Some(data) = observations {
         let Object(obs) = serde_json::from_slice::<Object<Observations>>(data)?;
-        ensure!(obs.version == 1, "expected version 1");
+        let start_differs = match (obs.version, obs.initial.as_deref()) {
+            (1, None) => false,
+            (2, Some(label)) => {
+                *states
+                    .get(label)
+                    .context("unknown observed initial state")?
+                    != start
+            }
+            (1, Some(_)) => anyhow::bail!("version 1 observations must omit initial"),
+            (2, None) => anyhow::bail!("version 2 observations require initial"),
+            _ => anyhow::bail!("expected observation version 1 or 2"),
+        };
         let actual = table(&states, &events, &obs.transitions)?;
+        report.observed_initial = obs.initial;
         // Prefer a shortest reachable disagreement. Also compare unreachable
         // rows, without presenting those as traces from the initial state.
         let unreachable = (0..states.len()).filter(|&s| s != start && parent[s].is_none());
@@ -488,13 +516,13 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
                 }
             }
         }
-        report.observations_verdict = Some(if report.mismatch.is_some() {
+        report.observations_verdict = Some(if start_differs || report.mismatch.is_some() {
             Verdict::Counterexample
         } else {
             Verdict::Verified
         });
     }
-    report.verdict = if report.mismatch.is_some() {
+    report.verdict = if report.observations_verdict == Some(Verdict::Counterexample) {
         Verdict::Counterexample
     } else {
         report.model_verdict
@@ -528,6 +556,7 @@ pub fn check(model: &[u8], observations: Option<&[u8]>) -> Result<Report> {
         compared_rows: 0,
         mismatched_rows: 0,
         initial: None,
+        observed_initial: None,
         witness: None,
         recovery: None,
         mismatch: None,
@@ -806,7 +835,7 @@ mod tests {
         assert!(report.summary().contains("2/6 rows"));
         assert!(report
             .summary()
-            .contains(r#"Shortest prefix ["unlock"], then "try" from "open""#));
+            .contains(r#"Shortest model prefix ["unlock"], then "try" from "open""#));
         let mismatch = report.mismatch.unwrap();
         assert_eq!(mismatch.from, "open");
         assert_eq!(mismatch.event, "try");
@@ -819,7 +848,97 @@ mod tests {
         assert_eq!(report.mismatched_rows, 3);
         assert!(report
             .summary()
-            .contains(r#"Shortest prefix [], then "unlock" from "locked""#));
+            .contains(r#"Shortest model prefix [], then "unlock" from "locked""#));
+    }
+
+    #[test]
+    fn agreement_requires_matching_initial_state_even_with_identical_rows() {
+        let m = model();
+        for state in ["locked", "open", "breach"] {
+            let obs = json!({"version":2, "initial":state, "transitions":m["transitions"]});
+            let report = run(&m, Some(&obs));
+            let expected = if state == "locked" {
+                Verified
+            } else {
+                Counterexample
+            };
+            assert_eq!(report.verdict, expected);
+            assert_eq!(report.model_verdict, Verified);
+            assert_eq!(report.observations_verdict, Some(expected));
+            assert_eq!(report.observed_initial.as_deref(), Some(state));
+            assert_eq!((report.compared_rows, report.mismatched_rows), (6, 0));
+            assert!(report.mismatch.is_none());
+            assert!(report.summary().contains("All 6 supplied rows agree"));
+            assert_eq!(
+                report.summary().contains("before any event"),
+                state != "locked"
+            );
+        }
+        let legacy = run(
+            &m,
+            Some(&json!({"version":1,"transitions":m["transitions"]})),
+        );
+        assert_eq!(legacy.verdict, Verified);
+        assert!(legacy.observed_initial.is_none());
+        assert!(legacy.summary().contains("omit the observed initial state"));
+    }
+
+    #[test]
+    fn row_prefix_belongs_to_the_model_when_observed_start_is_absorbing() {
+        let m = model();
+        let mut obs = json!({"version":2,"initial":"breach","transitions":m["transitions"]});
+        // The model can unlock, but neither event can leave the observed start.
+        obs["transitions"][3]["to"] = json!("breach");
+        let report = run(&m, Some(&obs));
+        let text = report.summary();
+        assert_eq!(report.verdict, Counterexample);
+        assert!(text.contains("Initial state differs before any event"));
+        assert!(text.contains(r#"Shortest model prefix ["unlock"], then "try" from "open""#));
+        assert_eq!(report.mismatch.unwrap().model_prefix.unwrap(), ["unlock"]);
+    }
+
+    #[test]
+    fn start_failure_keeps_row_and_model_witnesses() {
+        let mut m = model();
+        m["initial"] = json!("breach");
+        let mut obs = json!({"version":2,"initial":"open","transitions":m["transitions"]});
+        obs["transitions"][0]["to"] = json!("breach");
+        let report = run(&m, Some(&obs));
+        assert_eq!(report.verdict, Counterexample);
+        assert_eq!(report.observations_verdict, Some(Counterexample));
+        assert_eq!(report.model_verdict, Counterexample);
+        assert!(report.witness.unwrap().events.is_empty());
+        assert_eq!(report.observed_initial.as_deref(), Some("open"));
+        assert_eq!(report.mismatched_rows, 1);
+        assert!(report.mismatch.is_some());
+    }
+
+    #[test]
+    fn validate_start_and_whole_table_before_comparing() {
+        let m = model();
+        let rows = &m["transitions"];
+        for obs in [
+            json!({"version":1,"initial":"locked","transitions":rows}),
+            json!({"version":1,"initial":null,"transitions":rows}),
+            json!({"version":2,"initial":null,"transitions":rows}),
+            json!({"version":2,"initial":"unknown","transitions":rows}),
+            json!({"version":2,"initial":"open","transitions":[rows[0]]}),
+            json!({"version":3,"initial":"open","transitions":rows}),
+        ] {
+            let report = run(&m, Some(&obs));
+            assert_eq!(report.verdict, Inconclusive);
+            assert_eq!(report.observations_verdict, Some(Inconclusive));
+            assert!(report.observed_initial.is_none());
+            assert_eq!(report.compared_rows, 0);
+        }
+        let dup =
+            format!(r#"{{"version":2,"initial":"open","initial":"locked","transitions":{rows}}}"#);
+        assert_eq!(
+            check(m.to_string().as_bytes(), Some(dup.as_bytes()))
+                .unwrap()
+                .verdict,
+            Inconclusive
+        );
     }
 
     #[test]

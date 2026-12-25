@@ -71,24 +71,33 @@ pub(super) fn quit_or_close_buffer(state: &mut AppState) -> bool {
     }
 }
 
-/// Save the active editor buffer to its on-disk path. Returns `true` on
-/// success, `false` when the buffer has no path or the write fails (with
-/// the reason surfaced in `state.status`). Mirrors `Action::Save`'s
-/// effects so `:w` and `<leader>w` behave identically.
-fn save_active_buffer(state: &mut AppState) -> bool {
-    let buf = state.editor_buffer_mut();
-    if buf.path().is_none() {
-        state.status = Some("No path to save".into());
+/// A focused Scratchpad owns its save. Other non-editing panes keep
+/// the global editor shortcut. Never fall back if the notes write fails.
+pub(super) fn save_active_buffer(state: &mut AppState) -> bool {
+    let notes = state.notes_focused();
+    let buf = if notes {
+        state.notes_buffer_mut()
+    } else {
+        state.editor_buffer_mut()
+    };
+    let Some(path) = buf.path().cloned() else {
+        state.status = Some(if notes {
+            "No path to save Scratchpad".into()
+        } else {
+            "No path to save".into()
+        });
         return false;
-    }
+    };
     if let Err(e) = io::save_buffer(buf) {
         state.status = Some(format!("Save failed: {e}"));
         return false;
     }
     buf.mark_clean();
-    state.status = Some("Saved".into());
-    if let Some(file_path) = state.editor_buffer().path().cloned() {
-        state.genome_save_eval_pending = Some(file_path);
+    if notes {
+        state.status = Some("Scratchpad saved".into());
+    } else {
+        state.status = Some("Saved".into());
+        state.genome_save_eval_pending = Some(path);
     }
     true
 }
@@ -318,9 +327,8 @@ pub(super) fn handle_command_line(state: &mut AppState, input: &str) -> bool {
             false
         }
         ["wq"] | ["x"] => {
-            if !save_active_buffer(state) {
-                // Save failed (no path / write error). Don't quit/close —
-                // the user needs to see the error and decide what to do.
+            if !save_active_buffer(state) || state.notes_focused() {
+                // A note save must never close an unrelated editor buffer.
                 return false;
             }
             if state.launched_with_file_path {

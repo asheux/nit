@@ -15,9 +15,11 @@ The first command opens four agent pickers. The second limits each picker to Cla
 | Option | What it changes |
 |---|---|
 | `--panes N` | Opens 1–32 panes. The default is 8 in three columns. Enlarge the terminal or choose fewer panes if the grid cannot fit. |
-| `--cwd PATH` | Starting directory for the panes. Defaults to the directory where you launch nit. |
+| `--cwd PATH` | Use an existing directory. An equivalent spelling is `nit PATH multipane`. Supply only one of these. The default is the directory where you launch nit. |
 | `--backend ID` | A specific model ID opens chat in each pane. A family name (`codex`, `claude`, `gemini`, or `local`) filters the picker. Omit the flag to see the available roster. |
-| `--terminal-command COMMAND` | Launches a shell command directly. When using this option, supply one nonempty command per pane, in pane order. |
+| `--terminal-command COMMAND` | Runs once at launch in the requested workspace. Supply one nonempty command per pane, in pane order. |
+
+Saved pane directories still apply to chats and ordinary shells. A startup command always uses the launch workspace, even if the pane previously pointed elsewhere. After the command exits, opening **TERM** starts an interactive shell in the pane’s current directory. Switching tabs while a shell is alive preserves the session.
 
 ## Choose an agent and send work
 

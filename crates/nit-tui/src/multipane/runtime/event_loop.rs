@@ -872,34 +872,17 @@ fn reconcile_grid_terminal_popup(
 
 /// Spawn/kill per-pane terminals to match each pane's `terminal_active` flag,
 /// resync live winsizes, and revert a pane to chat when its shell exits.
-fn reconcile_pane_terminals(
+pub(super) fn reconcile_pane_terminals(
     state: &mut AppState,
     terminals: &mut HashMap<usize, crate::pty::PtySession>,
     area: Rect,
 ) {
-    let snapshot: Vec<(usize, bool, PathBuf, Option<String>)> = match state.multipane.as_ref() {
-        Some(mp) => mp
-            .panes
-            .iter()
-            .enumerate()
-            .map(|(idx, pane)| {
-                (
-                    idx,
-                    pane.terminal_active,
-                    pane.cwd.clone(),
-                    pane.terminal_command.clone(),
-                )
-            })
-            .collect(),
-        None => return,
+    let Some(mp) = state.multipane.as_mut() else {
+        return;
     };
-    let (cols, rows) = state
-        .multipane
-        .as_ref()
-        .map(|mp| (mp.grid_cols, mp.grid_rows))
-        .unwrap_or((0, 0));
-    terminals.retain(|idx, _| *idx < snapshot.len());
-    for (idx, active, cwd, command) in snapshot {
+    let (cols, rows) = (mp.grid_cols, mp.grid_rows);
+    terminals.retain(|idx, _| *idx < mp.panes.len());
+    for (idx, pane) in mp.panes.iter_mut().enumerate() {
         // Reap a session that exited (operator ran `exit`, or it
         // crashed). If the pane was visible, also revert it to chat
         // so the operator doesn't stare at a dead shell. If it was
@@ -909,9 +892,12 @@ fn reconcile_pane_terminals(
             if let Some(mut session) = terminals.remove(&idx) {
                 session.shutdown();
             }
-            if active {
-                set_pane_terminal_active(state, idx, false);
-            }
+            pane.terminal_active = false;
+            continue;
+        }
+        // Hidden shells stay alive. A launch command belongs to the
+        // requested workspace even when chat restored a different F2 cwd.
+        if !pane.terminal_active {
             continue;
         }
         let size = pane_terminal_inner(area, cols, rows, idx)
@@ -920,36 +906,24 @@ fn reconcile_pane_terminals(
                 cols: inner.width,
             })
             .unwrap_or(crate::pty::PtySize { rows: 24, cols: 80 });
-        match (active, terminals.contains_key(&idx)) {
-            (true, false) => match command.as_deref().map_or_else(
-                || crate::pty::PtySession::spawn(&cwd, size),
-                |command| crate::pty::PtySession::spawn_shell_command(&cwd, size, command),
-            ) {
-                Ok(session) => {
-                    terminals.insert(idx, session);
-                }
-                Err(_) => set_pane_terminal_active(state, idx, false),
-            },
-            (true, true) => {
-                if let Some(session) = terminals.get(&idx) {
-                    let _ = session.resize(size);
-                }
-            }
-            // PARKED: keep the session alive across NIT → TERM → NIT
-            // flips so history, running commands and the shell's
-            // $PWD survive. The only teardown is reaping above (on
-            // natural exit) and the runner's drop path at quit, which
-            // takes every session.
-            (false, true) => {}
-            (false, false) => {}
+        if let Some(session) = terminals.get(&idx) {
+            let _ = session.resize(size);
+            continue;
         }
-    }
-}
-
-fn set_pane_terminal_active(state: &mut AppState, idx: usize, value: bool) {
-    if let Some(mp) = state.multipane.as_mut() {
-        if let Some(pane) = mp.panes.get_mut(idx) {
-            pane.terminal_active = value;
+        let result = match pane.terminal_command.take() {
+            Some(command) => {
+                crate::pty::PtySession::spawn_shell_command(&state.workspace_root, size, &command)
+            }
+            None => crate::pty::PtySession::spawn(&pane.cwd, size),
+        };
+        match result {
+            Ok(session) => {
+                terminals.insert(idx, session);
+            }
+            Err(err) => {
+                pane.terminal_active = false;
+                state.status = Some(format!("Pane {} terminal: {err}", idx + 1));
+            }
         }
     }
 }
@@ -1023,12 +997,7 @@ fn overlay_pane_terminals(
             continue;
         }
         let is_focused = idx == focused;
-        let cwd_text = state
-            .multipane
-            .as_ref()
-            .and_then(|mp| mp.panes.get(idx))
-            .map(|pane| crate::multipane::runtime::render::pane_path_label(state, &pane.cwd))
-            .unwrap_or_default();
+        let cwd_text = super::render::pane_path_label(state, session.launch_dir());
         let context = session
             .title()
             .map(|title| format!("{cwd_text} · {title}"))
