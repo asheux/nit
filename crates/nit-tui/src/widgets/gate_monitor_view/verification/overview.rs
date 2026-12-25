@@ -2,6 +2,7 @@
 use super::*;
 use nit_core::verification::WorkspaceCoverage;
 use std::borrow::Cow;
+use unicode_width::UnicodeWidthChar;
 
 pub(super) fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
@@ -21,6 +22,57 @@ fn scope_name(scope: &ScanScope) -> Cow<'_, str> {
         ScanScope::Agent(name) => format!("Reported by {name}").into(),
         ScanScope::Workspace => "Workspace".into(),
     }
+}
+
+// A report may stay visible across later turns with no eligible edits. Name
+// its scope, including any unlisted paths, without claiming who wrote them.
+pub(super) fn agent_path(c: &WorkspaceCoverage, width: usize) -> Option<String> {
+    if !matches!(c.scope, ScanScope::Agent(_)) || c.unavailable || c.running_since.is_some() {
+        return None;
+    }
+    // Model failures already name the failing path in the warning below.
+    if c.model_problems() > 0 {
+        return None;
+    }
+    // A model may follow source files, even beyond the reported path preview.
+    let path = c
+        .models
+        .first()
+        .map(|m| &m.path)
+        .or_else(|| c.paths.first())?;
+    let more = match c.visited.saturating_sub(1) {
+        0 => String::new(),
+        n => format!(" +{n}"),
+    };
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    for prefix in ["Last scan · ", "Last · ", ""] {
+        let room = width.saturating_sub(prefix.width() + more.width());
+        if path.width() <= room {
+            return Some(format!("{prefix}{path}{more}"));
+        }
+        if file != path && file.width() + 2 <= room {
+            return Some(format!("{prefix}…/{file}{more}"));
+        }
+    }
+    // Even a long basename should reveal its distinguishing beginning.
+    // Leave room for both the ellipsis and the omitted count on narrow panes.
+    let prefix = if file == path { "" } else { "…/" };
+    let room = width.saturating_sub(prefix.width() + more.width() + 1);
+    if room < 4 {
+        return None;
+    }
+    let mut left = room;
+    let name: String = file
+        .chars()
+        .take_while(|ch| {
+            let Some(rest) = left.checked_sub(ch.width().unwrap_or(0)) else {
+                return false;
+            };
+            left = rest;
+            true
+        })
+        .collect();
+    Some(format!("{prefix}{name}…{more}"))
 }
 
 fn coverage(c: &WorkspaceCoverage, theme: &Theme) -> Vec<(String, Style)> {
@@ -485,6 +537,34 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn agent_path_fits_narrow_columns_and_counts_unlisted_paths() {
+        let mut c = sample(0);
+        c.scope = ScanScope::Agent("Codex".into());
+        assert_eq!(agent_path(&c, 60), None);
+        c.visited = 35;
+        c.paths = vec!["very/deep/tree/海図.rs".into(), "notes.py".into()];
+        assert_eq!(
+            agent_path(&c, 50).unwrap(),
+            "Last scan · very/deep/tree/海図.rs +34"
+        );
+        assert_eq!(agent_path(&c, 13).unwrap(), "…/海図.rs +34");
+        for width in 0..60 {
+            if let Some(label) = agent_path(&c, width) {
+                assert!(label.width() <= width, "{width} {label}");
+                assert!(label.ends_with(" +34"));
+            }
+        }
+        c.running_since = Some(std::time::Instant::now());
+        assert_eq!(agent_path(&c, 60), None);
+        c.running_since = None;
+        c.unavailable = true;
+        assert_eq!(agent_path(&c, 60), None);
+        c.unavailable = false;
+        c.scope = ScanScope::Workspace;
+        assert_eq!(agent_path(&c, 60), None);
     }
 
     #[test]
