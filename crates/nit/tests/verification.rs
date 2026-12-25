@@ -605,3 +605,26 @@ fn failed_single_report_writes_never_panic_or_claim_success() {
         "--json",
     ]));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_stdout_does_not_silently_accept_verification_reports() {
+    use std::process::Stdio;
+    let model = "portable/order.nit-model.json";
+    for flags in [["--model", model], ["--model-dir", "portable"]] {
+        let run = |out: Stdio| {
+            nit()
+                .arg("verify")
+                .args(flags)
+                .arg("--json")
+                .stdout(out)
+                .output()
+                .unwrap()
+        };
+        let file = fs::File::open(std::path::Path::new(EXAMPLES).join(model)).unwrap();
+        let failed = run(Stdio::from(file));
+        assert_eq!(failed.status.code(), Some(2), "{flags:?} {failed:?}");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("Incomplete"));
+        assert!(run(Stdio::null()).status.success());
+    }
+}

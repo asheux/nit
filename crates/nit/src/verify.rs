@@ -284,10 +284,7 @@ impl Verify {
 // Once a report has started, a delivery failure belongs on stderr. Appending a
 // second result could turn a partial JSON document into ambiguous evidence.
 fn deliver(verdict: Verdict, emit: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) -> Verdict {
-    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    let result = emit(&mut out).and_then(|()| out.flush());
-    let _ = out.into_parts(); // Never retry an interrupted report on drop.
-    if let Err(error) = result {
+    if let Err(error) = write_once(|out| Ok(emit(out)?)) {
         let _ = writeln!(
             std::io::stderr().lock(),
             "Incomplete verification report · {error}"
@@ -295,6 +292,26 @@ fn deliver(verdict: Verdict, emit: impl FnOnce(&mut dyn Write) -> std::io::Resul
         return Verdict::Inconclusive;
     }
     verdict
+}
+
+// On Unix std::io::stdout treats EBADF as a successful write. Use an owned
+// duplicate so a read-only descriptor cannot silently swallow a report.
+// Keep the standard console writer on other platforms (notably Windows).
+fn write_once<T>(emit: impl FnOnce(&mut dyn Write) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    #[cfg(unix)]
+    let sink = {
+        use std::os::fd::AsFd;
+        std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?)
+    };
+    #[cfg(not(unix))]
+    let sink = std::io::stdout().lock();
+    let mut out = std::io::BufWriter::new(sink);
+    let result = emit(&mut out).and_then(|value| {
+        out.flush()?;
+        Ok(value)
+    });
+    let _ = out.into_parts(); // Do not retry buffered bytes on drop.
+    result
 }
 
 fn inspect_file(path: &Path) -> anyhow::Result<String> {
