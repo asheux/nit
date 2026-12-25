@@ -49,23 +49,21 @@ fn inventory(root: &Path, directories: &[PathBuf]) -> Result<Vec<String>> {
     let mut files = Vec::new();
     let mut selected = std::collections::HashSet::new();
     for folder in directories {
-        let full = root.join(folder);
+        // A trailing slash or "/." makes lstat follow the last link on Unix.
+        // Normalize syntactic separators and dots, preserving parent components.
+        let full: PathBuf = root.join(folder).components().collect();
         ensure!(
             full.symlink_metadata()
-                .with_context(|| format!("Cannot inspect {}", folder.display()))?
+                .with_context(|| format!("Cannot inspect {folder:?}"))?
                 .is_dir(),
-            "Expected a directory, not a link: {}",
-            folder.display()
+            "Expected a directory, not a link: {folder:?}"
         );
         ensure!(
             selected.insert(full.canonicalize()?),
-            "Repeated model directory: {}",
-            folder.display()
+            "Repeated model directory: {folder:?}"
         );
         let begin = files.len();
-        for entry in
-            fs::read_dir(&full).with_context(|| format!("Cannot list {}", folder.display()))?
-        {
+        for entry in fs::read_dir(&full).with_context(|| format!("Cannot list {folder:?}"))? {
             let name = entry?.file_name();
             if !name.as_encoded_bytes().ends_with(SUFFIX.as_bytes()) {
                 continue;
@@ -79,8 +77,7 @@ fn inventory(root: &Path, directories: &[PathBuf]) -> Result<Vec<String>> {
         }
         ensure!(
             files.len() > begin,
-            "No direct *{SUFFIX} entries in {}",
-            folder.display()
+            "No direct *{SUFFIX} entries in {folder:?}"
         );
         files[begin..].sort_unstable();
     }
@@ -112,13 +109,27 @@ fn check(path: &Path) -> Result<model::Report> {
     model::check(&bytes, None)
 }
 
-pub(super) fn run(
-    root: &Path,
-    dirs: &[PathBuf],
-    json: bool,
-    mut out: impl Write,
-) -> Result<Verdict> {
+pub(super) fn run(root: &Path, dirs: &[PathBuf], json: bool) -> Result<Verdict> {
+    // Selection errors can still be reported as a standalone JSON document.
     let files = inventory(root, dirs)?;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let result = emit(root, &files, json, &mut out);
+    // Never append a diagnostic to a partial JSON document or retry a
+    // failed write when the buffered writer drops.
+    let _ = out.into_parts();
+    match result {
+        Ok(verdict) => Ok(verdict),
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Incomplete model report · {error}"
+            );
+            Ok(Verdict::Inconclusive)
+        }
+    }
+}
+
+fn emit(root: &Path, files: &[String], json: bool, mut out: impl Write) -> Result<Verdict> {
     let mut counts = Counts::default();
     if json {
         write!(out, "{{\"models\":[")?;
@@ -152,7 +163,7 @@ pub(super) fn run(
             }
             serde_json::to_writer(&mut out, &entry)?;
         } else {
-            writeln!(out, "{result:?} · {}", visible(name, 1024))?;
+            writeln!(out, "{result:?} · {}", visible(&format!("{name:?}"), 1024))?;
             if let Some(error) = entry.error {
                 writeln!(out, "{error}")?;
             }

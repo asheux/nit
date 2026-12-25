@@ -105,7 +105,8 @@ impl Verify {
             Ok(verdict) => verdict,
             Err(error) => {
                 if self.json {
-                    println!(
+                    let _ = writeln!(
+                        std::io::stdout().lock(),
                         "{}",
                         serde_json::json!({"verdict":"inconclusive","reason":format!("{error:#}")})
                     );
@@ -154,8 +155,7 @@ impl Verify {
 
     fn check(&self, root: &Path) -> anyhow::Result<Verdict> {
         if !self.model_dir.is_empty() {
-            let out = std::io::BufWriter::new(std::io::stdout().lock());
-            return directories::run(root, &self.model_dir, self.json, out);
+            return directories::run(root, &self.model_dir, self.json);
         }
         if self.workspace {
             let scan = nit_tui::app::scan_saved_sources(root)?;

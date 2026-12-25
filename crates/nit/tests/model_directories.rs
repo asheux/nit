@@ -179,7 +179,9 @@ fn reject_symlinked_roots_and_matching_entries_even_when_the_targets_are_valid()
     fs::create_dir(root.join("direct")).unwrap();
     fs::write(root.join("direct/good.nit-model.json"), model("queued")).unwrap();
     symlink("direct", root.join("alias")).unwrap();
-    inconclusive(root, &["--model-dir", "alias"]);
+    for spelling in ["alias", "alias/", "alias/.", "alias//./"] {
+        inconclusive(root, &["--model-dir", spelling]);
+    }
     let alias = root.join("direct/alias.nit-model.json");
     for target in ["good.nit-model.json", "missing.nit-model.json"] {
         symlink(target, &alias).unwrap();
@@ -257,4 +259,49 @@ fn text_output_lists_each_model_and_keeps_the_failure_exit_code() {
     assert!(text.contains("old.nit-model.json"), "{text}");
     assert!(text.contains("new.nit-model.json"), "{text}");
     assert!(text.contains("advance"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_closed_output_pipe_fails_without_panicking_or_retrying_json() {
+    use std::process::Stdio;
+    let temp = tempfile::tempdir().unwrap();
+    // Point stdout at a pipe whose reader has already exited.
+    let mut sink = Command::new("true").stdin(Stdio::piped()).spawn().unwrap();
+    let pipe = sink.stdin.take().unwrap();
+    sink.wait().unwrap();
+    fs::write(temp.path().join("a.nit-model.json"), model("queued")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nit"))
+        .current_dir(temp.path())
+        .args(["verify", "--model-dir", ".", "--json"])
+        .stdout(Stdio::from(pipe))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let diagnostic = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        diagnostic.contains("Incomplete model report"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("panicked"));
+}
+
+#[cfg(unix)]
+#[test]
+fn model_names_cannot_insert_extra_status_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("a\nVerified · other.nit-model.json"),
+        model("queued"),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nit"))
+        .current_dir(temp.path())
+        .args(["verify", "--model-dir", "."])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let result = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(result.lines().count(), 3, "{result}");
 }
