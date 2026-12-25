@@ -631,7 +631,15 @@ fn quoted_label(label: &str, output: bool) -> String {
     let mut encoded = format!("{label:?}");
     // At a line break, padding can swallow even preserved trailing spaces.
     // A literal backslash is already doubled by Debug before this rewrite.
-    if output || label.starts_with(' ') || label.ends_with(' ') || label.contains("  ") {
+    if output
+        || (label.contains(' ')
+            && label
+                .chars()
+                .any(|c| unicode_width::UnicodeWidthChar::width(c) == Some(2)))
+        || label.starts_with(' ')
+        || label.ends_with(' ')
+        || label.contains("  ")
+    {
         encoded = encoded.replace(' ', r"\x20");
     }
     if encoded.chars().count() <= 132 {
@@ -899,7 +907,7 @@ mod tests {
             super::model_trace(&vec!["wait".to_owned(); 6]),
             "wait → wait → wait → wait → wait … (6 events total, see --model --json)"
         );
-        for spaced in [" room", "room ", "room  A"] {
+        for spaced in [" room", "room ", "room  A", "A 界"] {
             let quoted = super::model_label(spaced);
             assert!(quoted.contains(r"\x20") && !quoted.contains(' '));
             assert_ne!(quoted, super::model_label(&spaced.replace(' ', r"\x20")));
