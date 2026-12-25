@@ -70,6 +70,36 @@ fn git_review_focuses_on_changed_functions_and_untracked_source() {
 }
 
 #[test]
+fn ruby_quality_scores_and_matches_each_receiver_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let name = "contract.rb";
+    let old = "module A\n  def run(x); x < 3; end\n  def self.run(x); x <= 3; end\n  def other.run(x); x > 3; end\nend\n";
+    fs::write(root.join(name), old).unwrap();
+    assert_eq!(review(root, &[name])["functions_considered"], 3);
+
+    git(root, &["init", "-q"]);
+    git(root, &["add", "--", name]);
+    git(root, &["commit", "-qm", "baseline"]);
+    let new = old.replace("<=", "==").replace("x >", "x >=");
+    fs::write(root.join(name), new).unwrap();
+    let report = review(root, &[]);
+    assert_eq!(report["functions_considered"], 2, "{report}");
+    for (line, before, after) in [(3, "<=", "=="), (4, ">", ">=")] {
+        let row = report["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["start_line"] == line)
+            .unwrap();
+        let changes = row["substitutions"].as_array().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["before_operator"], before);
+        assert_eq!(changes[0]["after_operator"], after);
+    }
+}
+
+#[test]
 fn individual_files_work_without_git_and_skips_are_explicit() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

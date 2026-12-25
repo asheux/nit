@@ -143,6 +143,7 @@ fn is_function_kind(kind: &str) -> bool {
             | "closure_expression"
             | "lambda"
             | "method"
+            | "singleton_method"
             | "method_declaration"
     )
 }

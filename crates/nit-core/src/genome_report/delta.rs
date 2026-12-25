@@ -1,7 +1,7 @@
 //! Syntax changes worth checking against boundary cases and tests. A change
 //! here is evidence of an edit, not evidence that either version is correct.
 
-use crate::source::parse_complete;
+use crate::source::{parse_complete, SourceLanguage};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -120,6 +120,22 @@ fn functions<'a>(source: &'a str, path: &Path) -> Result<Index<'a>, &'static str
     Ok(index)
 }
 
+// A computed Ruby receiver may designate a different object on every call.
+// Score its methods, but only compare bodies under a simple receiver name.
+fn ruby_receiver<'t>(node: Node<'t>, field: &str) -> Option<Node<'t>> {
+    node.child_by_field_name(field).filter(|receiver| {
+        matches!(
+            receiver.kind(),
+            "self"
+                | "identifier"
+                | "constant"
+                | "instance_variable"
+                | "class_variable"
+                | "global_variable"
+        )
+    })
+}
+
 fn collect<'a>(
     node: Node<'_>,
     parent: Option<Node<'_>>,
@@ -134,6 +150,8 @@ fn collect<'a>(
     let kind = node.kind();
     let saved = scope.len();
     if is_function(kind)
+        // Other grammars use `module` for unrelated nodes, including file roots.
+        || (kind == "module" && *node.language() == SourceLanguage::Ruby.ts_language())
         || matches!(
             kind,
             "impl_item"
@@ -145,11 +163,13 @@ fn collect<'a>(
                 | "class_specifier"
                 | "struct_specifier"
                 | "class"
+                | "singleton_class"
                 | "object"
         )
     {
         let name = match kind {
             "impl_item" => node.child_by_field_name("type"),
+            "singleton_class" => ruby_receiver(node, "value"),
             // Match JS object-literal methods only when we know which
             // variable owns the object. Anonymous objects are ambiguous.
             "object" | "arrow_function" => parent
@@ -160,7 +180,16 @@ fn collect<'a>(
                 .or_else(|| node.child_by_field_name("declarator")),
         };
         let Some(name) = name else { return Ok(()) };
-        scope.push((kind, &source[name.byte_range()]));
+        if kind == "singleton_method" {
+            // `def self.run` and `class << self; def run` share an owner.
+            let Some(receiver) = ruby_receiver(node, "object") else {
+                return Ok(());
+            };
+            scope.push(("singleton_class", &source[receiver.byte_range()]));
+            scope.push(("method", &source[name.byte_range()]));
+        } else {
+            scope.push((kind, &source[name.byte_range()]));
+        }
         for field in ["trait", "receiver"] {
             if let Some(value) = node.child_by_field_name(field) {
                 scope.push((field, &source[value.byte_range()]));
@@ -182,6 +211,9 @@ fn collect<'a>(
                     .entry(scope.clone())
                     .and_modify(|f| *f = None)
                     .or_insert(Some(function));
+            } else if matches!(kind, "method" | "singleton_method") {
+                // An empty Ruby definition can still redefine another method.
+                index.insert(scope.clone(), None);
             }
         }
     }
@@ -202,6 +234,7 @@ fn is_function(kind: &str) -> bool {
             | "function_declaration"
             | "method_declaration"
             | "method"
+            | "singleton_method"
             | "arrow_function"
     )
 }
@@ -434,6 +467,40 @@ mod tests {
         assert!(analyze_delta(old, &old.replace('<', ">"), path)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn ruby_singleton_methods_require_a_matching_unambiguous_owner() {
+        let path = Path::new("contract.rb");
+        let old = "module A\n  def self.run(x); x < 3; end\nend\n";
+        let new = "module A\n  class << self\n    def run(x); x <= 3; end\n  end\nend\n";
+        let changes = analyze_delta(old, new, path).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, Comparison);
+        assert_eq!(changes[0].function_start_line, 3);
+        for unrelated in [
+            new.replace("module A", "module B"),
+            new.replace("<< self", "<< other"),
+            old.replace("self.", "").replace('<', "<="),
+            old.replace("self.", "other.").replace('<', "<="),
+            new.repeat(2),
+            format!("{new}{old}"),
+            format!("{new}module A\n  def self.run; end\nend\n"),
+        ] {
+            assert!(
+                analyze_delta(old, &unrelated, path).unwrap().is_empty(),
+                "{unrelated}"
+            );
+        }
+        let computed = "def (factory()).run(x); x < 3; end\n";
+        assert!(analyze_delta(computed, &computed.replace('<', "<="), path)
+            .unwrap()
+            .is_empty());
+        let long = old.replace("self.", &format!("{}.", "a".repeat(1024)));
+        assert_eq!(
+            analyze_delta(old, &long, path),
+            Err("function identity exceeds review limit")
+        );
     }
 
     #[test]
