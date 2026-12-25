@@ -159,8 +159,8 @@ fn parse_task_artifacts_value(
     // Only JSON fences support legacy handoffs without a type. Inline
     // examples with an unrelated "artifacts" field are not file claims.
     if !typed {
-        let opener = prefix.trim_end().lines().next_back()?.trim();
-        if !opener.eq_ignore_ascii_case("```json") || !object.contains_key("artifacts") {
+        let opener = prefix.trim_end().lines().next_back()?;
+        if !super::json::opens_json_fence(opener) || !object.contains_key("artifacts") {
             return None;
         }
     }
@@ -468,7 +468,7 @@ pub(super) fn merge_task_artifacts(dst: &mut SwarmTaskArtifacts, src: SwarmTaskA
         dst.summary = Some(summary.to_string());
     }
 
-    // Case-sensitive workspaces can have two different files with these names.
+    // Preserve distinct paths on case-sensitive filesystems.
     dedup_extend(&mut dst.files, src.files, |entry| entry.path.clone());
 
     let diff_key = |entry: &SwarmArtifactDiff| {

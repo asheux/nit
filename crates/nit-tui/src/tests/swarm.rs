@@ -2890,7 +2890,7 @@ fn raw_handoffs_respect_json_boundaries_and_task_ownership() {
 #[test]
 fn mixed_handoffs_preserve_distinct_workspace_paths_and_order() {
     let reply = r#"
-    ```json
+    ```json title=handoff
     {"artifacts":{"files":["Crew.py"]}}
     ```
     {"type":"swarm_artifacts","summary":"Second","artifacts":{"files":["crew.py"]}}
