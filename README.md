@@ -16,13 +16,15 @@ nit is a terminal editor for coding on your own or with Codex and Claude. Edit f
 | Shell on macOS, Linux x86-64 or WSL | `curl -fsSL https://download.nit.tools/install.sh \| bash` |
 | Windows PowerShell | `irm https://download.nit.tools/install.ps1 \| iex` |
 
+If `nit --version` fails, follow the installer’s instructions and open a new terminal.
+
 ## Open a project
 
-Run `nit .` in your project folder and click a file to open it.
+Run `nit .` in a Git project and click a file to open it.
 
 1. Press **i** to edit. Press **Esc**, then **Ctrl+S** to save.
 2. Type `:changes` and press **Enter** to review what changed.
-3. Press **F4** to open a terminal. Run your project’s tests there.
+3. Press **F4** to open a terminal, run your tests, then press **F4** again to return to the editor.
 
 **F1** opens help. **Ctrl+Q** quits.
 
