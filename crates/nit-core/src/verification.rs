@@ -41,8 +41,30 @@ pub struct VerificationRecord {
     pub certificate: Option<Arc<[u8]>>,
 }
 
+/// File counts describe the whole workspace pass. Guard counts describe
+/// only the independent integer conditions that received a model.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceCoverage {
+    pub running_since: Option<Instant>,
+    pub visited: usize,
+    pub issues: Vec<String>,
+    pub parsed: usize,
+    pub skipped: usize,
+    pub errors: usize,
+    pub guards: usize,
+    pub constant: usize,
+    pub guard_files: usize,
+    pub truncated: bool,
+    pub unavailable: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct VerificationPanel {
+    pub coverage: WorkspaceCoverage,
+    pub source_record: Option<Arc<VerificationRecord>>,
+    pub scan_requested: bool,
+    pub workspace_snapshot: Option<WorkspaceCoverage>,
+    pub workspace_pin: Option<Arc<VerificationRecord>>,
     /// Only a single-pane workspace with a live checker can accept a request.
     pub enabled: bool,
     pub requested: bool,
@@ -67,6 +89,20 @@ pub struct VerificationPanel {
 }
 
 impl VerificationPanel {
+    /// A report opened mid-scan waits for that scan, then stays pinned while
+    /// the operator is reading or exporting it.
+    pub fn finish_pending_scan_view(&mut self) {
+        if self
+            .workspace_snapshot
+            .as_ref()
+            .is_some_and(|c| c.running_since.is_some())
+        {
+            self.workspace_snapshot = Some(self.coverage.clone());
+            self.workspace_pin.clone_from(&self.source_record);
+            self.scroll = 0;
+        }
+    }
+
     pub fn push(&mut self, mut record: VerificationRecord) {
         record.id = self.history.front().map_or(1, |r| r.id + 1);
         if record.mission.is_none() {
@@ -82,9 +118,10 @@ impl VerificationPanel {
                 .is_some_and(|r| self.current == Some(r.id));
             self.history.remove(HISTORY_LIMIT - usize::from(keep_last));
         }
-        if self
-            .selected
-            .is_none_or(|id| !self.history.iter().any(|row| row.id == id))
+        if self.workspace_snapshot.is_none()
+            && self
+                .selected
+                .is_none_or(|id| !self.history.iter().any(|row| row.id == id))
         {
             self.select(None);
         }
@@ -111,6 +148,9 @@ impl VerificationPanel {
     }
 
     pub fn step(&mut self, delta: isize) {
+        if self.workspace_snapshot.is_some() {
+            return;
+        }
         let i = if self.selected.is_none() && self.current.is_none() {
             0
         } else {

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod builtin;
+pub use builtin::is_capacity_proof;
 mod cbmc;
 pub mod certificate;
 mod control;

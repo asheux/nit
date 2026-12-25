@@ -9,7 +9,7 @@ Choose what a session can access before sending it a repository question. Openin
 | Use the embedded terminal | A shell running with your account’s permissions. Commands you enter can change files and make network requests. |
 | Send a Codex or Claude turn | An external provider CLI using its configured credentials. The prompt, repository material read by that CLI and tool results may reach the provider. |
 | Run a swarm verification command | The project’s tests or commands specified in `.nit/config.toml`. Read custom commands before running a mission in an unfamiliar checkout. |
-| Open the single-pane editor | Nit samples local source or checks the exact bundled swarm-sizing inputs with a locally installed Kani. A saved or explicit proof takes priority. |
+| Open the single-pane editor | Nit scans saved source. It can also check the exact bundled swarm-sizing inputs with a locally installed Kani. A saved or explicit proof takes priority. |
 | Run `nit verify`, use `--require-proof` or reopen a workspace with a saved proof | Local compiler and checker processes running with your OS account. Only use trusted inputs and tools. A swarm repair can send checker output to your provider. [Proof scope and limits](VERIFICATION.md) |
 | Start or update nit | The release check can contact `download.nit.tools`. Set `NIT_NO_VERSION_CHECK=1` to skip the startup check. Updating downloads release software. |
 
@@ -23,7 +23,7 @@ Nit caches successful catalogs for up to 24 hours under its user cache directory
 
 ## Automatic proof checks
 
-Without an explicitly selected or saved proof, the editor accepts no project command, build script or arbitrary harness. The integer guard checker reads source locally. The built-in Kani check recognizes two reviewed file digests in a Nit checkout and pins both during every run. It uses the existing Kani 0.69.0 installation in your home directory and trusts that installation, its toolchain and system tools. It does not run the setup proxy. Set `NIT_BUILTIN_KANI=0` to use only the source sample when no proof is configured.
+Without an explicitly selected or saved proof, the editor accepts no project command, build script or arbitrary harness. The branch condition checker reads source locally. The built-in Kani check recognizes two reviewed file digests in a Nit checkout and pins both during every run. It uses the existing Kani 0.69.0 installation in your home directory and trusts that installation, its toolchain and system tools. It does not run the setup proxy. Set `NIT_BUILTIN_KANI=0` to use only the workspace scan when no proof is configured.
 
 Exported evidence is unsigned and can contain source paths, diagnostics, assignments and mission identifiers. Review the JSON before sharing. Offline inspection checks the format and digest only. Anyone with the file can edit it and recompute its ID.
 

@@ -29,28 +29,88 @@ pub(super) fn lines(
     let muted = body.fg(theme.muted);
     let heading = body.fg(theme.accent).add_modifier(Modifier::BOLD);
     let Some(run) = record else {
-        push("AUTOMATIC · SAVED FILES", heading);
-        push("Nit samples up to 32 files and checks supported integer conditions for both true and false outcomes.", body);
+        push("What does the workspace scan check?", heading);
         push(
-            "For example, x > 0 && x < 1 is always false for an integer.",
+            "Nit scans up to 4,096 saved files and checks up to 512 supported if conditions.",
             body,
         );
-        push(
-            "Without a match, only syntax counts are available. They cannot establish behavior.",
-            muted,
-        );
-        push("", body);
-        push("v  Check saved files again", heading);
+        push("Can an integer make the condition true and another make it false? For example, x > 0 && x < 1 is always false for integers.", body);
+        push("If no condition matches, Nit reports syntax only. Program behavior remains unverified.", muted);
         return rows;
     };
 
-    let reason_style = match run.verdict {
-        VerificationVerdict::Verified => body,
-        VerificationVerdict::Counterexample => body.fg(theme.error),
-        VerificationVerdict::Inconclusive => body.fg(theme.warning),
-    };
+    let guards = run.checker == nit_verify::certificate::GUARD_CHECKER;
+    let kani = run.checker.split_whitespace().next() == Some("Kani");
+    let passed = heading.fg(theme.success);
+    match run.verdict {
+        VerificationVerdict::Verified
+            if kani
+                && run.harness == "swarm_size.rs"
+                && nit_verify::is_capacity_proof(&run.inputs) =>
+        {
+            push("Nit sets the swarm limit to 1–256 agents.", passed);
+            push("Why two files?", heading);
+            push("One file sets the cap. The other asks Kani to check every possible limit on open files.", body);
+            push("With 36 or more file descriptors, Nit reserves 32 and budgets 4 per agent. It picks the largest swarm that fits up to 256.", body);
+            push(
+                "Below 36, Nit keeps a one-agent minimum even though the budget falls short.",
+                body,
+            );
+            push(
+                "This proves the calculation only. Actual resource use can vary.",
+                muted,
+            );
+        }
+        VerificationVerdict::Verified if guards => {
+            push("Each checked condition can be true or false.", passed);
+        }
+        VerificationVerdict::Counterexample if guards => {
+            push(
+                "At least one condition always gives the same result.",
+                heading.fg(theme.warning),
+            );
+        }
+        VerificationVerdict::Verified => {
+            push(
+                if kani {
+                    "All Rust checks passed in Kani’s model."
+                } else if run.checker.starts_with("CBMC") {
+                    "CBMC reached every assertion and found no failures."
+                } else {
+                    "The modeled checks passed."
+                },
+                passed,
+            );
+            push(
+                "This covers the cases allowed by the test, within its stated bounds.",
+                body,
+            );
+        }
+        VerificationVerdict::Counterexample => {
+            push(
+                "The checker found a case that breaks a rule.",
+                heading.fg(theme.error),
+            );
+        }
+        VerificationVerdict::Inconclusive => {
+            push(
+                "The checker could not confirm the result.",
+                heading.fg(theme.warning),
+            );
+        }
+    }
+    if guards {
+        push("Nit treats names as independent, stable integers or booleans. Types, aliasing and earlier branches can affect actual behavior.", body);
+        push(
+            "Only files with checked conditions appear in this record.",
+            muted,
+        );
+    }
+
+    push("", body);
+    push("Technical evidence", heading);
     if !run.reason.is_empty() {
-        push(&run.reason, reason_style);
+        push(&run.reason, body);
     }
 
     // Keep failures and their assignments above the potentially long lists
@@ -109,7 +169,6 @@ pub(super) fn lines(
         );
     }
     push(&run.checker, body);
-    let guards = run.checker == nit_verify::certificate::GUARD_CHECKER;
     if guards {
         push(
             &format!("Saved inputs · Elapsed {}ms", run.elapsed_ms),
@@ -129,7 +188,7 @@ pub(super) fn lines(
     push(run.digest.as_deref().unwrap_or("Unavailable"), body);
     push(
         if guards {
-            "Unsigned local evidence for the listed integer conditions only."
+            "Unsigned local evidence for the listed conditions only."
         } else {
             "Unsigned local evidence for this harness, its assumptions and bound only."
         },
@@ -151,6 +210,66 @@ mod tests {
     use super::*;
     use nit_verify::{Check, Report, Verdict};
     use std::time::Duration;
+
+    fn text(run: Option<&VerificationRecord>) -> String {
+        lines(run, 32, &Theme::default())
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn swarm_explanation_requires_verified_reviewed_inputs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let plan = nit_verify::Plan::discover_builtin(&root).unwrap();
+        let report = Report {
+            verdict: Verdict::Verified,
+            checker: "Kani 0.69.0".into(),
+            harness: plan.harness().into(),
+            unwind: plan.unwind(),
+            inputs_blake3: plan.input_fingerprint().unwrap(),
+            reason: "All checks passed.".into(),
+            checks: vec![],
+        };
+        let mut run =
+            crate::verification::summarize(&report, None, Duration::ZERO, plan.timeout_secs());
+        let details = text(Some(&run));
+        let (intro, raw) = details.split_once("Technical evidence").unwrap();
+        for phrase in [
+            "1–256 agents",
+            "Why two files?",
+            "reserves 32",
+            "4 per agent",
+            "Below 36",
+        ] {
+            assert!(intro.contains(phrase), "{intro}");
+        }
+        for (path, digest) in &run.inputs {
+            assert!(!intro.contains(path));
+            assert!(raw.contains(path) && raw.contains(digest));
+        }
+        for verdict in [
+            VerificationVerdict::Inconclusive,
+            VerificationVerdict::Counterexample,
+        ] {
+            run.verdict = verdict;
+            assert!(!text(Some(&run)).contains("1–256"));
+        }
+        run.verdict = VerificationVerdict::Verified;
+        run.inputs[0].1 = "0".repeat(64);
+        let other = text(Some(&run));
+        assert!(!other.contains("1–256"));
+        assert!(other.contains("Rust checks"));
+    }
+
+    #[test]
+    fn no_result_explains_workspace_limits_without_claiming_verification() {
+        let details = text(None);
+        assert!(details.contains("up to 4,096 saved files"));
+        assert!(details.contains("up to 512"));
+        assert!(details.contains("syntax only"));
+        assert!(!details.contains("CERTIFICATE ID"));
+    }
 
     #[test]
     fn narrow_details_keep_failures_and_both_ids_intact() {

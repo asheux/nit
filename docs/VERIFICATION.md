@@ -83,21 +83,28 @@ While that mission is active, Nit keeps direct commands such as `@all`, `@new` a
 
 ## Check saved inputs on launch
 
-Run `nit .` in the single-pane editor. The lower-right **Verification** pane starts automatically. Its moving ring indicates work in progress. A stationary mark reports the outcome for the named inputs. Enter opens the evidence. Click **Verify** or press `v` in the pane to recheck the files on disk even if nothing changed. The button returns to live results and ignores repeated presses while the workspace check runs.
+Open the workspace directory with `nit .`. The single-pane editor starts a workspace scan and any available proof together. Click **Verify workspace** or press `v` in the lower-right pane to run both again on saved files. The moving ring means work is in progress. Repeated clicks during a run do not start additional workers.
 
-Nit chooses the first applicable check.
+**Scan report** (`w`) shows how many files Nit visited, parsed or skipped, up to 32 paths with parser warnings or reasons for skipping, and the conditions it could model. A parser warning means Tree-sitter could not parse a file. The compiler may still accept it. **Evidence** (Enter) explains the selected result. With a separate proof, press `w` then `e` to export the condition checks, or `e` from the proof to export that result.
 
-1. An explicit `--require-proof` plan or the workspace's remembered plan. If a saved harness changed, Nit stops and reports it. Only these plans require a separate fresh check to finish a swarm.
-2. The reviewed swarm-size property in this checkout, if both files match their built-in digests and the installed Kani 0.69.0 bundle is available. **AUTO** identifies this run. Editing either file invalidates the result. Nit will only stage the reviewed bytes. Use `NIT_BUILTIN_KANI=0` to skip this check.
-3. A local source sample. Nit prioritizes the open file and recent saves, then samples up to 32 files total, 512 KiB each and 4 MiB combined. It checks up to 64 matching integer conditions, or shows **SYNTAX** and the sample counts if it found none. A clean parse says nothing about behavior. No code from the project is executed by this sampler.
+The workspace scan walks recognized code files, prioritizing recent saves and the open file. It excludes hidden directories, links, `vendor`, `node_modules`, `target`, `__pycache__` and bare directory names from the root `.gitignore`. Globs, negations and nested ignore files do not affect this walk. Nit reads up to 4,096 files, 512 KiB each and 64 MiB combined. A partial scan label identifies a file, byte, timeout or 512-condition limit. Individual expressions outside the supported model or its per-condition budgets receive no result. Files with no matching property receive syntax checks only. Neither a clean parse nor a passing proof for one property establishes the correctness of an entire workspace. The scanner executes no project code.
 
-Saved changes invalidate the corresponding results. Nit also checks sampled input hashes every five seconds to catch edits with preserved timestamps. Unsaved changes are outside every result.
+When available, a separate model checker runs alongside the workspace scan.
 
-### What an integer guard result means
+- An explicit `--require-proof` plan takes priority over the workspace's remembered plan. If a saved harness changed, Nit stops and reports it. Only these plans require a separate fresh proof to finish a swarm.
+- In a Nit checkout, the installed Kani 0.69.0 bundle can check the swarm-sizing property with no profile. One file defines the property and the other provides the implementation. Both must match reviewed digests at discovery and on each run. Editing either invalidates the result. Use `NIT_BUILTIN_KANI=0` to skip this check.
+
+Nit checks saved changes in the background. It reuses parsed results only for unchanged content and revalidates the inputs before displaying results. Nit audits proof and condition inputs every five seconds and cycles through the remaining analyzed files in about a minute to catch edits that preserve timestamps. Unsaved changes are outside every result.
+
+### What a branch condition result means
 
 For example, `if x > 0 && x < 1` is always false over integers. Replacing 1 with 2 admits both outcomes. Nit can show `x = 1` for true and `x = 0` for false. **CONSTANT IF** identifies a condition with only one possible outcome. **BOTH OUTCOMES** means each listed expression admits both outcomes. A constant condition may be intentional.
 
-The model assumes one stable mathematical integer per condition. It accepts at least two comparisons to decimal signed 32-bit literals combined with logical AND or OR in supported Rust, C, C++, Go, Java, JavaScript, TypeScript, TSX and Python syntax. Each comparison has a constant truth value between adjacent literal boundaries. Testing each boundary and its two integer neighbors covers every nonempty interval and both unbounded tails. Only complete expressions matching this model get a result. Calls, unsupported operators, mixed variables, parse errors and work beyond the limits are skipped. Guard analysis is limited to 256 KiB per file, 128 syntax nodes per condition and a cooperative 40 ms budget per file.
+Nit models supported conditions in Rust, C, C++, Go, Java, JavaScript, TypeScript, TSX and Python. For each condition, names and simple field paths represent independent, stable mathematical integers or booleans. Repeated references to the same name have the same value. Rust integer range membership assumes standard library semantics. A Python chain such as `0 <= x < 10` is the conjunction of its comparisons. A Rust match-arm guard is checked independently of the pattern and other arms.
+
+For a single integer compared to decimal signed 32-bit literals, testing each boundary and its two integer neighbors covers each nonempty interval and both tails. When ordering comparisons link a group of *n* names, up to *n* distinct values in each interval suffice to represent every order and tie. Nit tries the literal boundaries and their first *n* neighbors on both sides. With no boundaries, it uses ranks from 0 through *n* − 1. Boolean inputs take both values. A pair of witnesses suffices to show both outcomes. A constant result requires exhausting the representative assignments.
+
+Analysis is limited to six names, 1,024 assignments and 128 syntax nodes per condition, with a cooperative 200 ms budget per file. Nit skips unsupported expressions, parser failures and conditions exceeding those limits. It never concludes a condition is constant from a partial search.
 
 Types, conversions, overloaded operators, macros, input restrictions and prior branches can change what happens in the program. These checks cannot establish path reachability, security or correctness of a whole file. The model is independent of any agent's judgment.
 
@@ -105,7 +112,7 @@ Types, conversions, overloaded operators, macros, input restrictions and prior b
 
 Select a timeline mark or press Left/Right to inspect a past run. Press `l` or Home to return to live checks. The pane keeps up to 32 records during the session, preserving the current workspace result. A mission report is a separate snapshot. The outer ring pattern helps distinguish records. Compare the full ID in Evidence when identity matters.
 
-Press `e` to write a new JSON file under Nit's local state directory outside the workspace. The pane displays its path. Records larger than 1 MiB cannot be exported. The unsigned `nit.verification.v1` payload binds the checker, procedure, input digests, reported checks and witnesses, host, origin and time. Integer records use `integer_guard_partition_v1`, use the primary source filename in the harness field, and have no unwind or timeout setting. Model checker records use `local_bounded_model_checking`.
+Press `e` to write a new JSON file under Nit's local state directory outside the workspace. The pane displays its path. Records larger than 1 MiB cannot be exported. The unsigned `nit.verification.v1` payload binds the checker, procedure, input digests, reported checks and witnesses, host, origin and time. Condition records use `branch_condition_partition_v1`, use the primary source filename in the harness field, and have no unwind or timeout setting. Model checker records use `local_bounded_model_checking`.
 
 ```sh
 nit verify --inspect-certificate PATH --json

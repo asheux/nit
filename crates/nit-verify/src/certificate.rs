@@ -8,10 +8,10 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 pub const MAX_BYTES: usize = 1024 * 1024;
-pub const GUARD_CHECKER: &str = "Nit integer guards";
+pub const GUARD_CHECKER: &str = "Nit branch conditions";
 const SCHEMA: &str = "nit.verification.v1";
 const BMC_PROCEDURE: &str = "local_bounded_model_checking";
-const GUARD_PROCEDURE: &str = "integer_guard_partition_v1";
+const GUARD_PROCEDURE: &str = "branch_condition_partition_v1";
 const TRUST: &str = "Unsigned local evidence. No authentication or independent proof.";
 
 // V1 uses compact serde_json, struct fields in declaration order, sorted
@@ -117,13 +117,21 @@ fn validate_guard_sources(report: &Report) -> Result<()> {
 
 fn validate<M>(report: &Report, timeout_secs: u64, origin: &Origin<M>) -> Result<&'static str> {
     let inputs = &report.inputs_blake3;
-    let procedure = if report.checker == GUARD_CHECKER {
+    let procedure = if matches!(
+        report.checker.as_str(),
+        GUARD_CHECKER | "Nit integer guards"
+    ) {
         ensure!(
             report.unwind == 0 && timeout_secs == 0 && matches!(origin, Origin::WorkspaceWatch),
-            "integer guards require a workspace watch without model checker bounds"
+            "branch checks require a workspace watch without model checker bounds"
         );
         validate_guard_sources(report)?;
-        GUARD_PROCEDURE
+        if report.checker == GUARD_CHECKER {
+            GUARD_PROCEDURE
+        } else {
+            // Keep records exported by the original integer-only preview readable.
+            "integer_guard_partition_v1"
+        }
     } else {
         crate::validate_bounds(report.unwind, timeout_secs)?;
         // Snapshot errors can occur before there are any input digests.
@@ -249,7 +257,16 @@ mod tests {
     #[test]
     fn procedure_must_match_the_checker_even_after_reissuing() {
         for (report, timeout, expected, other) in [
-            (guard(), 0, "integer_guard_partition_v1", BMC_PROCEDURE),
+            (guard(), 0, "branch_condition_partition_v1", BMC_PROCEDURE),
+            (
+                Report {
+                    checker: "Nit integer guards".into(),
+                    ..guard()
+                },
+                0,
+                "integer_guard_partition_v1",
+                BMC_PROCEDURE,
+            ),
             (
                 counterexample(),
                 30,

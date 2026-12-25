@@ -91,7 +91,8 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
         (
             "VERIFICATION",
             &[
-                ("v", " verify saved inputs again"),
+                ("v", " verify the workspace again"),
+                ("w", " inspect workspace coverage and conditions"),
                 ("Enter / Esc", " inspect evidence / return"),
                 ("← / → / l", " older / newer / live"),
                 ("e", " export the selected certificate"),

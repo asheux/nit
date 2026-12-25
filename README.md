@@ -23,7 +23,7 @@ For independent reviews, `nit multipane --panes 4` opens four conversations. For
 
 In a fresh chat, try “Fix the parser offset, add regression tests and update the documentation.” Nit can choose a small team automatically, explain its choice and assign one writer. Use `@queue` to keep a request on one lane or `NIT_AUTO_SWARM=0` to disable inference. [How routing works](docs/SWARM.md#start-from-one-prompt)
 
-The **Verification** pane opens with the single-pane editor. Nit checks saved files automatically. It can test whether supported integer conditions admit both outcomes, or run a reviewed CBMC or Kani proof. On this checkout, an installed Kani 0.69.0 bundle checks Nit's swarm-sizing arithmetic automatically. Click **Verify** or focus the pane and press `v` to rerun. Press Enter to inspect the evidence. Only an explicit or remembered proof gates a swarm. [See what Nit checks and try a failing example](docs/VERIFICATION.md)
+The **Verification** pane opens with the single-pane editor. Nit scans saved workspace files automatically and tests whether supported conditions can be both true and false. Open **Scan report** with `w` to see coverage and warnings. A reviewed CBMC or Kani proof can run alongside the scan. On this checkout, an installed Kani 0.69.0 bundle checks Nit's swarm-sizing arithmetic automatically. Click **Verify workspace** or focus the pane and press `v` to rerun. Press Enter to inspect the evidence. Only an explicit or remembered proof gates a swarm. [See what Nit checks and try a failing example](docs/VERIFICATION.md)
 
 ### Review a change
 

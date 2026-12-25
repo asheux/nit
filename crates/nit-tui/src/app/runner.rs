@@ -297,7 +297,9 @@ pub(super) fn run_loop(
     let mut startup_proof = proof
         .clone()
         .map(|plan| super::startup_proof::StartupProof::start(state, plan));
-    let mut startup_source = (startup_proof.is_none() && state.verification.enabled)
+    let mut startup_source = state
+        .verification
+        .enabled
         .then(|| super::startup_source::SourceWatch::start(state));
     // A discovered property is strictly observational. Only an explicitly
     // required or remembered proof is a mission completion condition.
@@ -1197,13 +1199,23 @@ pub(super) fn run_loop(
         );
         // Mission proof reports remain independent. A background result
         // never authorizes completion of a swarm or initiates a writer.
-        let verification = startup_proof
+        if state.verification.requested {
+            state.verification.scan_requested = true;
+            if startup_proof.is_none() {
+                state.verification.requested = false;
+            }
+        }
+        let proof_update = startup_proof.as_mut().and_then(|worker| worker.tick(state));
+        let source_update = startup_source
             .as_mut()
-            .and_then(|worker| worker.tick(state))
-            .or_else(|| startup_source.as_mut()?.tick(state));
-        if let Some(label) = verification {
-            state.verification_status = Some(label);
+            .and_then(|worker| worker.tick(state));
+        if proof_update.is_some() || source_update.is_some() {
             needs_redraw = true;
+            if let Some(label) = proof_update {
+                state.verification_status = Some(label);
+            } else if startup_proof.is_none() {
+                state.verification_status = source_update;
+            }
         }
         for (mid, retry) in swarm.poll_proofs(state) {
             mark_mission_provenance_dirty(state, &mid);

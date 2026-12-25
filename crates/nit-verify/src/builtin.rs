@@ -20,6 +20,21 @@ const SOURCE_DIGESTS: [&str; 2] = [
     "fd06dc541a9bb5b52d8aa38f48d48a69a5ba4c01acfdfce1ed3c78fbcbd84ef5",
 ];
 
+/// Recognize this property by both reviewed inputs, never by filename alone.
+pub fn is_capacity_proof(inputs: &[(String, String)]) -> bool {
+    inputs.len() == 2
+        && [
+            ("swarm_size.rs", HARNESS_DIGESTS),
+            ("capacity.rs", SOURCE_DIGESTS),
+        ]
+        .into_iter()
+        .all(|(name, digests)| {
+            inputs
+                .iter()
+                .any(|(file, digest)| file == name && digests.contains(&digest.as_str()))
+        })
+}
+
 #[cfg(unix)]
 const KANI_TOOLS: [&str; 5] = [
     "kani-driver",

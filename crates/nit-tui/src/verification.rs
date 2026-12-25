@@ -68,15 +68,21 @@ pub(crate) fn summarize(
             2
         }
     };
+    let guard = report.checker == nit_verify::certificate::GUARD_CHECKER;
     let properties = (0..=2)
         .flat_map(|rank| report.checks.iter().filter(move |c| priority(c) == rank))
-        .take(64)
+        .take(if guard { 512 } else { 64 })
         .map(|c| PropertyEvidence {
             property: clean(&c.property, 120),
             description: clean(&c.description, 280),
-            location: clean(&c.location, 180),
+            location: clean(&c.location, if guard { 288 } else { 180 }),
             status: clean(&c.status, 32),
-            witness: c.witness.iter().take(16).map(|s| clean(s, 128)).collect(),
+            witness: c
+                .witness
+                .iter()
+                .take(16)
+                .map(|s| clean(s, if guard { 960 } else { 128 }))
+                .collect(),
             harness_assertion: c.harness_assertion,
         })
         .collect();

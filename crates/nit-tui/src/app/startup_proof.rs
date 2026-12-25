@@ -82,7 +82,11 @@ impl Update {
         if let Some(record) = self.record {
             state.verification.push(record);
         }
-        self.label
+        if state.verification.builtin {
+            self.label.replace("swarm_size.rs", "swarm size")
+        } else {
+            self.label
+        }
     }
 }
 
