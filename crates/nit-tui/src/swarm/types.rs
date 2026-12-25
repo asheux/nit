@@ -675,6 +675,16 @@ pub struct SwarmTaskPersistenceView {
     pub artifacts: Option<SwarmTaskArtifacts>,
 }
 
+impl SwarmTaskPersistenceView {
+    pub(crate) fn missing_artifacts_note(&self) -> &'static str {
+        if self.writes {
+            "Workspace delivery failed. See the mission report for details."
+        } else {
+            "expected artifacts but no parseable swarm_artifacts JSON block was captured"
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SwarmPersistenceView {
     pub proof: Option<SwarmGateDashboardRow>,
@@ -976,8 +986,18 @@ pub(super) struct SwarmRun {
 }
 
 impl SwarmRun {
+    pub(super) fn delivery_failed(&self) -> bool {
+        self.tasks
+            .iter()
+            .any(|task| task.writes && task.failed && task.expected_artifacts_missing)
+    }
+
     /// A diagnostic cannot grant write access to a read-only lane.
     pub(super) fn retry_writer(&self) -> Option<String> {
+        // An independent reviewer can finish after delivery has failed.
+        if self.delivery_failed() {
+            return None;
+        }
         let id = self.integrator_agent_id.as_ref()?;
         self.tasks
             .iter()

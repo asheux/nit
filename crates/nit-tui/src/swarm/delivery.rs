@@ -7,6 +7,10 @@ use std::path::{Component, Path};
 pub(super) const BLOCKED: &str = "<SWARM_WRITE_BLOCKED>";
 const MAX_PATHS: usize = 1024;
 
+pub(super) fn blocked_instruction() -> String {
+    format!("If workspace writes are blocked, stop, explain the blocker, and replace the completion line with {BLOCKED} on its own final line. Never bypass restrictions.\n")
+}
+
 pub(super) fn failure(
     root: &Path,
     task: &SwarmTask,

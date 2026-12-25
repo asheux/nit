@@ -1309,11 +1309,7 @@ fn transition_after_tasks(
     if done != run.tasks.len() {
         return RunFate::Active;
     }
-    if run
-        .tasks
-        .iter()
-        .any(|task| task.writes && task.failed && task.expected_artifacts_missing)
-    {
+    if run.delivery_failed() {
         // No verification retries or model-generated success summary for
         // files that could not be delivered to the mission workspace.
         run.report_status = Some("FAILED".into());

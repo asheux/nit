@@ -71,7 +71,7 @@ pub(crate) fn build_swarm_task_lines(
     }
     if task.expected_artifacts_missing {
         out.push(popup_note_line(
-            " expected artifacts but no parseable swarm_artifacts JSON block was captured",
+            &format!(" {}", task.missing_artifacts_note()),
             theme.warning,
             theme,
         ));

@@ -246,6 +246,7 @@ pub(super) fn build_gate_retry_prompt(
         "\nBriefly describe the edits. Omit JSON and end your reply with {}.\n",
         super::prompts::TASK_COMPLETE_SENTINEL
     ));
+    out.push_str(&super::delivery::blocked_instruction());
     out
 }
 

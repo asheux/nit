@@ -1011,10 +1011,7 @@ pub(super) fn wrap_task_prompt(
     ));
 
     if task.writes {
-        out.push_str(&format!(
-            "If workspace writes are blocked, stop, explain the blocker, and replace the completion line with {} on its own final line. Never bypass restrictions.\n",
-            super::delivery::BLOCKED,
-        ));
+        out.push_str(&super::delivery::blocked_instruction());
     }
 
     out

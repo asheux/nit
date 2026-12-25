@@ -89,12 +89,14 @@ fn blocked_writer_stops_dependents_and_retains_failure_after_an_independent_turn
             ("writer", "integrate"),
             ("test", "test"),
             ("reviewer", "review"),
-            ("independent", "propose"),
+            ("independent", "review"),
         ],
     );
     let run = runtime.runs.get_mut(MID).unwrap();
     run.spawn_cwd = dir.path().into();
     run.tasks[0].writes = true;
+    run.integrator_agent_id = Some("writer".into());
+    run.verifier_retry_budget = 1;
     // Reverse dependency order to exercise transitive skipping.
     run.tasks[1].deps = vec!["task-02".into()];
     run.tasks[1].state = SwarmTaskState::Pending;
@@ -102,15 +104,64 @@ fn blocked_writer_stops_dependents_and_retains_failure_after_an_independent_turn
     run.tasks[2].state = SwarmTaskState::Ready;
     let blocked = completed("writer", &format!("Permission denied.\n{BLOCKED}\n"));
     assert!(runtime.handle_event(&mut state, &blocked).is_empty());
+    // A duplicate provider terminal must not reopen a writer for a missing sign-off.
+    assert!(runtime.handle_event(&mut state, &blocked).is_empty());
     let run = &runtime.runs[MID];
+    assert!(run.retry_writer().is_none());
     assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
     assert_eq!(run.tasks[0].retries, 0);
     assert_eq!(run.tasks[1].state, SwarmTaskState::Skipped);
     assert_eq!(run.tasks[2].state, SwarmTaskState::Skipped);
     assert_eq!(run.tasks[3].state, SwarmTaskState::Running);
-    let done = completed("independent", "done\n<SWARM_TASK_COMPLETE>");
+    let done = completed(
+        "independent",
+        r#"{"type":"swarm_artifacts","artifacts":{"findings":[{"file":"src/main.rs","issue":"fix this"}]}}
+<SWARM_TASK_COMPLETE>"#,
+    );
     assert!(runtime.handle_event(&mut state, &done).is_empty());
     let run = &runtime.completed_runs[MID];
+    assert_eq!(
+        run.tasks[3]
+            .parsed_artifacts
+            .as_ref()
+            .unwrap()
+            .findings
+            .len(),
+        1
+    );
     assert_eq!(run.report_status.as_deref(), Some("FAILED"));
     assert!(run.report_output.as_deref().unwrap().contains("blocked"));
+}
+
+#[test]
+fn queued_followup_cannot_consume_a_blocked_or_incomplete_delivery() {
+    for message in [
+        BLOCKED,
+        r#"{"type":"swarm_artifacts","artifacts":{"files":["missing.rs"]}}
+<SWARM_TASK_COMPLETE>"#,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(
+            dir.path().into(),
+            Buffer::empty("editor", None),
+            Buffer::empty("notes", None),
+        );
+        let mut rt = test_runtime_with_running_tasks(MID, &[("writer", "integrate")]);
+        rt.set_test_workspace(MID, dir.path());
+        rt.runs.get_mut(MID).unwrap().tasks[0].writes = true;
+        rt.queue_operator_followup(&state, MID, Some("task-00"), "Update the example", None)
+            .unwrap();
+        let id = rt.followups[MID].entries[0].id.clone();
+        assert!(rt
+            .handle_event(&mut state, &completed("writer", message))
+            .is_empty());
+        assert_eq!(
+            rt.completed_runs[MID].report_status.as_deref(),
+            Some("FAILED")
+        );
+        assert_eq!(
+            nit_core::followups::find(dir.path(), &id).unwrap().status,
+            nit_core::followups::Status::Failed
+        );
+    }
 }

@@ -210,5 +210,6 @@ fn build_verifier_retry_prompt(
         "End your reply with {}.\n",
         super::prompts::TASK_COMPLETE_SENTINEL
     ));
+    out.push_str(&super::delivery::blocked_instruction());
     out
 }

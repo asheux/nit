@@ -47,6 +47,14 @@ Nit starts a fresh provider turn for each swarm assignment, including queued tas
 
 Writing tasks and the command verifier use the provider permissions you configured. The plan controls which tasks may write. A file list in a task guides the agent and does not restrict filesystem access.
 
+For a trusted checkout where you want Codex to edit files, request workspace access for that session.
+
+```sh
+nit --agents codex --codex-sandbox workspace-write .
+```
+
+If a swarm writer reports blocked access or lists files Nit cannot find in the mission workspace, Nit fails the handoff and skips dependent tasks. Check the mission report and local changes before retrying. Use workspace-relative paths in the writer’s `files` list and describe deletions in `notes`. Nit checks the presence of up to 1,024 reported files per handoff. This check cannot establish who changed an existing file, whether its contents are correct or whether the list is complete.
+
 ## Decide what to share
 
 | Location | What to inspect |

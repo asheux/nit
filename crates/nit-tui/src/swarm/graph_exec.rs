@@ -453,14 +453,15 @@ pub(super) fn mark_task_finished(
         _ => {}
     }
 
+    // Retain late output for inspection without replaying sign-off,
+    // compliance or repair logic for a terminal task.
+    if already_finished {
+        return None;
+    }
     Some(TaskCompletion {
         delivery_failure,
         task_id: task.id.clone(),
-        expected_artifacts_missing: if already_finished {
-            false
-        } else {
-            expected_artifacts_missing
-        },
+        expected_artifacts_missing,
         writes_expected: task.writes,
         writes_detected: agent_has_file_writes,
     })

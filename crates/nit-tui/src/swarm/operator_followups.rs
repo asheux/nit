@@ -471,6 +471,16 @@ impl SwarmRuntime {
         if !pending || !success {
             return None;
         }
+        // A queued correction normally consumes the completion here.
+        // Let the normal failure path finish a blocked writer instead,
+        // so close_undelivered can retain the unsent receipt for recovery.
+        if task.writes {
+            let artifacts = super::parse_task_artifacts(&task.id, message);
+            if super::delivery::failure(&run.spawn_cwd, task, message, artifacts.as_ref()).is_some()
+            {
+                return None;
+            }
+        }
         let mut prompt = build_task_prompt(run, task, &collect_dependency_payload(run, task));
         prompt.push_str("\n\nContinue this same task with the operator follow-up. Preserve prior work and return the required final handoff. Previous turn output:\n");
         prompt.push_str(&super::truncate_chars(message, 8000));
