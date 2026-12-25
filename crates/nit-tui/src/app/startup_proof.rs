@@ -372,6 +372,7 @@ impl Watch {
                         "Kani unavailable on PATH"
                     }
                     "verification timed out" => "checker timed out",
+                    s if s.starts_with("missing function body:") => "missing implementation",
                     "insufficient loop or recursion bound" => "increase unwind bound",
                     "no explicit assertions in the harness" => "missing assertions",
                     "unreachable assertion" => "unreachable assertion",

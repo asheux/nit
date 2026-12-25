@@ -38,6 +38,14 @@ fn cbmc() {
 }
 
 #[test]
+#[ignore = "requires CBMC 6.x"]
+fn missing_implementation_cannot_supply_a_failure_trace() {
+    let report = run(&example("reserve.c"), &[], Verdict::Inconclusive);
+    assert_eq!(report.reason, "missing function body: fits");
+    assert!(report.checks.is_empty());
+}
+
+#[test]
 #[ignore = "requires Kani 0.69"]
 fn kani() {
     let production = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nit-tui/src/swarm/capacity.rs");
@@ -57,6 +65,38 @@ fn kani() {
     ] {
         std::fs::write(&file, format!("#[kani::proof] fn example(){{{body}}}")).unwrap();
         run(&file, &[], expected);
+    }
+}
+
+#[test]
+#[ignore = "requires Kani 0.69"]
+fn kani_distinguishes_assertion_messages_from_actual_unwinding_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bounds.rs");
+    std::fs::write(
+        &file,
+        r#"#[kani::proof] fn demo() {
+            let x:u32 = kani::any();
+            assert!(x != 23, "unwinding assertion");
+        }"#,
+    )
+    .unwrap();
+    let failure = run(&file, &[], Verdict::Counterexample);
+    assert!(failure
+        .checks
+        .iter()
+        .any(|c| c.status == "FAILURE" && c.description.contains("unwinding assertion")));
+    for body in [
+        "let mut i=0; while i<x { i+=1; } assert!(i==x);",
+        "fn down(n:u32)->u32 { if n==0 {0} else {down(n-1)} } assert!(down(x)==0);",
+    ] {
+        std::fs::write(
+            &file,
+            format!("#[kani::proof] fn demo(){{let x:u32=kani::any(); {body}}}"),
+        )
+        .unwrap();
+        let report = run(&file, &[], Verdict::Inconclusive);
+        assert_eq!(report.reason, "insufficient loop or recursion bound");
     }
 }
 

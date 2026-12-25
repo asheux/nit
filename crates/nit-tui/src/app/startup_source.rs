@@ -73,7 +73,11 @@ impl Request {
                 truncated: turn.truncated,
                 ..Default::default()
             };
-            check_scope(&root, turn.paths.iter().cloned(), cache, coverage, progress)
+            // Normalize separators and internal "." components before turning
+            // reported paths into certificate input names. Keep ".." and
+            // symlinks intact for read_source to reject.
+            let paths = turn.paths.iter().map(|p| p.components().collect());
+            check_scope(&root, paths, cache, coverage, progress)
         } else {
             check(
                 &root,
@@ -821,6 +825,48 @@ mod tests {
         });
         assert!(watch.active.is_none());
         assert_eq!(state.verification.history.len(), 2);
+    }
+
+    #[test]
+    fn agent_paths_with_dot_components_keep_exportable_evidence_and_invalidate() {
+        use nit_core::Buffer;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let path = root.join("src").join("check.rs");
+        std::fs::write(&path, "fn f(x:i32) { if x > 1 && x < 3 {} }").unwrap();
+        let mut state = AppState::new(
+            root.clone(),
+            Buffer::empty("editor", None),
+            Buffer::empty("notes", None),
+        );
+        state
+            .verification
+            .pending_turns
+            .push_back(VerificationTurn {
+                agent: "first".into(),
+                paths: vec![root.join("src/.//check.rs")],
+                truncated: false,
+            });
+        let mut watch = SourceWatch::start(None);
+        wait_for(&mut watch, &mut state, |s| {
+            s.verification.source_record.is_some()
+        });
+        let panel = &state.verification;
+        let record = panel.source_record.as_ref().unwrap();
+        assert_eq!(
+            nit_verify::certificate::inspect(record.certificate.as_deref().unwrap()).unwrap(),
+            record.digest.as_deref().unwrap()
+        );
+        let name = path.strip_prefix(&root).unwrap().to_str().unwrap();
+        assert_eq!(panel.coverage.paths, [name]);
+        assert_eq!(record.harness, name);
+        std::fs::remove_file(&path).unwrap();
+        watch.changed(&mut state, &path);
+        wait_for(&mut watch, &mut state, |s| {
+            s.verification.live_id().is_none()
+        });
+        assert!(watch.active.is_none());
     }
 
     #[test]

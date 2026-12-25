@@ -192,6 +192,17 @@ impl Harness {
             self.name
         );
         let c = &self.checks;
+        // Bound failures often make the remaining properties undetermined.
+        // Use CBMC's structured identifiers before the generic checks below.
+        // The description can contain an arbitrary user assertion message.
+        ensure!(
+            !self.failed_properties.iter().any(|failure| {
+                failure.class.contains("unwind")
+                    || failure.class == "recursion"
+                    || crate::cbmc::bound_check(&failure.id)
+            }),
+            "insufficient loop or recursion bound"
+        );
         ensure!(
             c.total > 0 && c.unreachable.is_empty(),
             "empty or unreachable checks in {}: {:?}",
@@ -250,11 +261,8 @@ impl Harness {
             ensure!(
                 failure.status == "FAILURE"
                     && failures.remove(&failure.id)
-                    && !failure.class.is_empty()
-                    && !failure.class.contains("unwind")
-                    && !failure.id.contains(".unwind.")
-                    && !failure.description.contains("unwinding assertion"),
-                "insufficient bound or incomplete Kani failure"
+                    && !failure.class.is_empty(),
+                "incomplete Kani failure"
             );
         }
         Ok(())
