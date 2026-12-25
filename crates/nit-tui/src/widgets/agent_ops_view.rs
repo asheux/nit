@@ -380,11 +380,14 @@ impl BackendInventoryRow {
         } else {
             "not found"
         };
-        (
-            name,
-            availability,
-            if self.active { "active" } else { "idle" },
-        )
+        let activity = if self.backend == BackendInventoryBackend::Gemini && self.available {
+            "view only"
+        } else if self.active {
+            "active"
+        } else {
+            "idle"
+        };
+        (name, availability, activity)
     }
 }
 
@@ -423,56 +426,40 @@ struct RosterHeaderOffsets {
 }
 
 fn roster_backend_inventory_rows(state: &AppState) -> Vec<BackendInventoryRow> {
-    let codex_available = state.agents.codex_cli_available
-        || state.agents.agents.iter().any(|agent| agent.is_codex());
-    let codex_active = codex_available;
-
-    let claude_active = state
-        .agents
-        .agents
-        .iter()
-        .any(|agent| matches!(agent.kind, AgentLaneKind::Claude));
-    let claude_available = state.agents.claude_cli_available || claude_active;
-    let claude_active = claude_available;
-
-    let gemini_active = state
-        .agents
-        .agents
-        .iter()
-        .any(|agent| matches!(agent.kind, AgentLaneKind::Gemini));
-    let gemini_available = state.agents.gemini_cli_available || gemini_active;
-    let gemini_active = gemini_available;
-
-    let local_active = state
-        .agents
-        .agents
-        .iter()
-        .any(|agent| matches!(agent.kind, AgentLaneKind::Mock));
-
-    let out = vec![
-        BackendInventoryRow {
-            backend: BackendInventoryBackend::Codex,
-            available: codex_available,
-            active: codex_active,
-        },
-        BackendInventoryRow {
-            backend: BackendInventoryBackend::Claude,
-            available: claude_available,
-            active: claude_active,
-        },
-        BackendInventoryRow {
-            backend: BackendInventoryBackend::Gemini,
-            available: gemini_available,
-            active: gemini_active,
-        },
-        BackendInventoryRow {
-            backend: BackendInventoryBackend::Local,
-            available: true,
-            active: local_active,
-        },
-    ];
-
-    out
+    let idle = |backend, available| BackendInventoryRow {
+        backend,
+        available,
+        active: false,
+    };
+    let mut codex = idle(
+        BackendInventoryBackend::Codex,
+        state.agents.codex_cli_available,
+    );
+    let mut claude = idle(
+        BackendInventoryBackend::Claude,
+        state.agents.claude_cli_available,
+    );
+    let mut gemini = idle(
+        BackendInventoryBackend::Gemini,
+        state.agents.gemini_cli_available,
+    );
+    let mut local = idle(BackendInventoryBackend::Local, true);
+    for agent in &state.agents.agents {
+        let row = match roster_backend_group_for_agent(agent) {
+            AgentLaneKind::Codex => &mut codex,
+            AgentLaneKind::Claude => &mut claude,
+            AgentLaneKind::Gemini => {
+                // Discovery is supported, dispatch is not.
+                gemini.available = true;
+                continue;
+            }
+            AgentLaneKind::Mock => &mut local,
+            AgentLaneKind::Unknown => continue,
+        };
+        row.available = true;
+        row.active |= agent.status == AgentStatus::Running;
+    }
+    vec![codex, claude, gemini, local]
 }
 
 fn roster_header_offsets(state: &AppState) -> RosterHeaderOffsets {
@@ -1616,7 +1603,7 @@ fn roster_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize) ->
             out.push(format!(
                 "{}{} {} {} {} {}",
                 ' ',
-                fit_left("  ⓘ display-only · view only", widths[0]),
+                fit_left("  ⓘ No Gemini runner", widths[0]),
                 fit_left("", widths[1]),
                 fit_right("", widths[2]),
                 fit_right("", widths[3]),
@@ -1910,6 +1897,7 @@ fn backend_fields<'a>(
         return (prefix, primary, secondary);
     }
     let primary = match primary {
+        "available" if secondary == "view only" => "found",
         "available" => "ready",
         "not found" => "missing",
         other => other,
@@ -1918,10 +1906,10 @@ fn backend_fields<'a>(
     (
         prefix,
         primary,
-        if secondary == "active" {
-            "on"
-        } else {
-            secondary
+        match secondary {
+            "active" => "on",
+            "view only" => "view",
+            other => other,
         },
     )
 }
@@ -2293,7 +2281,7 @@ fn dag_lines_for_dashboard(dashboard: &SwarmDashboardView, width: usize) -> Vec<
                 .as_deref()
                 .map(table_role_label)
                 .unwrap_or_else(|| "-".into());
-            let writes = if task.writes { "yes" } else { "no" };
+            let writer = if task.writes { "yes" } else { "no" };
             let out_present = if task.output_present { "yes" } else { "no" };
             let done_when = task
                 .done_when
@@ -2331,7 +2319,7 @@ fn dag_lines_for_dashboard(dashboard: &SwarmDashboardView, width: usize) -> Vec<
             }
 
             let details_2 = format!(
-                "deps: {deps}  block: {blocked}  writes: {writes}  out: {out_present}  \
+                "deps: {deps}  block: {blocked}  writer: {writer}  out: {out_present}  \
 done_when: {done_when}"
             );
             let details_2_chunks = wrap_cell_text(&details_2, task_widths[2].saturating_sub(2));
@@ -4410,7 +4398,7 @@ fn append_swarm_task_detail_lines(
         out,
         "meta",
         &format!(
-            "agent={} role={} writes={} output={}",
+            "agent={} role={} writer={} output={}",
             task.agent_id,
             role,
             if task.writes { "yes" } else { "no" },
@@ -7184,7 +7172,7 @@ fn roster_styled_line(
     // a non-runtime backend) don't have a `RosterBodyMeta` entry — they're
     // pure presentation, not selectable. Pattern-match on content and style
     // with the warning accent so they read as a callout rather than a lane.
-    if line.contains("ⓘ display-only") {
+    if line.contains("ⓘ No Gemini") {
         return Line::from(Span::styled(
             line.to_string(),
             Style::default()

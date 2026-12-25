@@ -41,6 +41,18 @@ nit --agents codex --codex-sandbox read-only .
 
 Codex uses its own sandbox configuration when you omit the flag. Nit defaults the Codex approval policy to `never` for noninteractive turns. The sandbox controls what commands may do, and the approval setting controls requests for escalation. Claude’s standard writing turns allow file editing, shell commands and web tools subject to the CLI and account configuration. File claims displayed by the station are advisory. Other processes can still write the same files. [Agent coordination](SUBSTRATE.md)
 
+## Choose access in Agent Chat
+
+When Nit recognizes an edit request, it asks before sending it. **Allow & send** grants workspace edits for the session. Codex receives `workspace-write` and Claude receives `acceptEdits`. **Ctrl+N** keeps the provider settings. **Esc** keeps the draft. Nit uses the words in the prompt to decide when to ask. Use explicit provider restrictions when reviewing untrusted projects. To skip this question and use provider settings, launch with `--inherit-permissions`.
+
+For unattended work, click **Auto** or type `/auto on` and confirm. You can also start with `nit --auto .`. This grants permission immediately, so use it only in a trusted environment. Explicit Codex policy flags take precedence and disable the switch.
+
+* **Codex** receives `danger-full-access` and `never`. Commands can change files outside the checkout and run without asking. Use an isolated development machine when working with unfamiliar code.
+* **Claude Code** receives `--permission-mode auto`. Claude can still decline actions or fall back to manual review if the account does not support automatic review.
+* Gemini is available for model discovery only. The local editor does not run an external agent.
+
+Click **Auto** again or send `/auto off` to restore the normal permission flow for future turns. Queued turns lose the Auto grant. A running command keeps its original permissions. A provider may start a fresh thread when permissions change. Nit does not save the grant to disk or change provider configuration.
+
 ## Understand swarm permissions
 
 Nit starts a fresh provider turn for each swarm assignment, including queued tasks. Planning, synthesis and tasks marked `writes=false` request the Codex read-only sandbox or restrict Claude to Read, Glob and Grep with configured MCP servers excluded. A read-only Claude task cannot run tests or fetch web sources. Look for the separate verification report to see which commands ran.

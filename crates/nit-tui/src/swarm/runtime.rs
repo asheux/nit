@@ -568,6 +568,14 @@ impl SwarmRuntime {
             .is_some_and(|run| matches!(run.launch, SwarmLaunch::Inferred(_)))
     }
 
+    pub(crate) fn has_running_writer(&self, mid: &str) -> bool {
+        self.runs.get(mid).is_some_and(|run| {
+            run.tasks
+                .iter()
+                .any(|task| task.writes && task.state == SwarmTaskState::Running)
+        })
+    }
+
     pub(super) fn run_for_mission(&self, mission_id: &str) -> Option<&SwarmRun> {
         self.runs
             .get(mission_id)

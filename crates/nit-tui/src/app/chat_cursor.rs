@@ -13,6 +13,9 @@ pub(crate) fn insert_chat_input_text(state: &mut AppState, text: &str) -> bool {
     if normalized.is_empty() {
         return false;
     }
+    // Bracketed paste bypasses the key handler. Invalidate even if a paste
+    // replaces a selection with byte-identical text.
+    super::chat_input::workspace_access::cancel(state);
     delete_chat_input_selection(state);
     let insert_at = chat_input_byte_index(&state.agents.chat_input, state.agents.chat_input_cursor);
     state.agents.chat_input.insert_str(insert_at, &normalized);

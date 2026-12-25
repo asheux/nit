@@ -48,6 +48,29 @@ pub struct CodexRunnerConfig {
 }
 
 impl CodexRunnerConfig {
+    // Resolve access once per dispatch. Explicit settings take precedence
+    // over workspace grants, and advisory lanes always stay read-only.
+    fn for_turn(&self, read_only: bool, workspace_edits: bool, auto: bool) -> Self {
+        let mut config = self.clone();
+        let explicit = self
+            .sandbox
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sandbox = if read_only {
+            Some("read-only")
+        } else if explicit.is_some() {
+            explicit
+        } else if auto {
+            config.approval_policy = Some("never".into());
+            Some("danger-full-access")
+        } else {
+            workspace_edits.then_some("workspace-write")
+        };
+        config.sandbox = sandbox.map(str::to_owned);
+        config
+    }
+
     fn command(&self) -> std::process::Command {
         // Use the selected launcher without extending PATH for the agent's own tools.
         std::process::Command::new(
@@ -95,9 +118,12 @@ pub enum CodexCommand {
         persist_session: bool,
         reasoning_effort: Option<String>,
         prompt: String,
-        /// Restrict the turn to a read-only sandbox (no workspace writes, no
-        /// shell). Used for shadow advisory agents.
+        /// Restrict advisory turns to the read-only sandbox.
         read_only: bool,
+        /// Operator approved workspace edits when there is no explicit sandbox.
+        workspace_edits: bool,
+        /// Revocable until the runner dequeues this turn for execution.
+        auto: Option<nit_core::state::AutoGrant>,
     },
     McpStart,
     McpStop,
@@ -376,6 +402,10 @@ fn runner_loop_process(
     let mut seq = 0u64;
     let mut queue: VecDeque<CodexCommand> = VecDeque::new();
     let mut active: Vec<ActiveTurn> = Vec::new();
+    // exec resume inherits the previous sandbox when -s is absent. Only
+    // resume unqualified threads we saw complete with default access here.
+    let (default_tx, default_rx) = mpsc::channel::<(String, PathBuf)>();
+    let mut default_threads = HashMap::new();
     let mut shutting_down = false;
     let mut shutdown_deadline: Option<Instant> = None;
     let max_parallel = config.max_parallel_turns.max(1);
@@ -483,10 +513,24 @@ fn runner_loop_process(
                     reasoning_effort,
                     prompt,
                     read_only,
+                    workspace_edits,
+                    auto,
                 } = cmd
                 else {
                     continue;
                 };
+                let auto = auto.is_some_and(|grant| grant.active());
+                let config = config.for_turn(read_only, workspace_edits, auto);
+                default_threads.extend(default_rx.try_iter());
+                let resume_thread_id = resume_thread_id.filter(|id| {
+                    if config.sandbox.is_some() {
+                        // Even an interrupted override may have changed the session.
+                        default_threads.remove(id);
+                        true
+                    } else {
+                        default_threads.get(id) == Some(&cwd)
+                    }
+                });
                 let _ = event_tx.send(AgentBusEvent::McpStatus {
                     status: McpStatus {
                         state: McpConnectionState::Connecting,
@@ -523,8 +567,8 @@ fn runner_loop_process(
                     persist_session,
                     reasoning_effort,
                     prompt,
-                    read_only,
-                    config.clone(),
+                    config.sandbox.is_none().then(|| default_tx.clone()),
+                    config,
                     live.clone(),
                 ));
             }
@@ -560,6 +604,9 @@ struct McpServer {
     _stdout_handle: JoinHandle<()>,
     _stderr_handle: JoinHandle<()>,
     next_id: u64,
+    // codex-reply cannot set a sandbox or cwd. Only reuse a thread with
+    // matching settings observed during this server's lifetime.
+    threads: HashMap<String, (PathBuf, Option<String>)>,
     endpoint: String,
     shutdown: Arc<AtomicBool>,
 }
@@ -617,6 +664,7 @@ impl McpServer {
             _stdout_handle: stdout_handle,
             _stderr_handle: stderr_handle,
             next_id: 0,
+            threads: HashMap::new(),
             endpoint: "stdio://codex-mcp-server".into(),
             shutdown,
         })
@@ -813,6 +861,7 @@ struct InFlightMcpTurn {
     agent_id: String,
     mission_id: Option<String>,
     resume_thread_id: Option<String>,
+    sandbox: Option<String>,
     cwd: PathBuf,
     started_at: Instant,
     last_activity_at: Instant,
@@ -1305,6 +1354,8 @@ fn runner_loop_mcp(
 
                             match extract_codex_mcp_output(result) {
                                 Some((thread_id, content)) => {
+                                    srv.threads
+                                        .insert(thread_id.clone(), (turn.cwd, turn.sandbox));
                                     let latency_ms =
                                         turn.started_at.elapsed().as_millis().min(u64::MAX as u128)
                                             as u64;
@@ -1454,6 +1505,8 @@ fn runner_loop_mcp(
                     reasoning_effort,
                     prompt,
                     read_only,
+                    workspace_edits,
+                    auto,
                 } = cmd
                 else {
                     continue;
@@ -1463,6 +1516,15 @@ fn runner_loop_mcp(
                     break;
                 };
 
+                let auto = auto.is_some_and(|grant| grant.active());
+                let config = config.for_turn(read_only, workspace_edits, auto);
+                let resume_thread_id = resume_thread_id.filter(|id| {
+                    !read_only
+                        && srv
+                            .threads
+                            .get(id)
+                            .is_some_and(|(dir, sandbox)| *dir == cwd && *sandbox == config.sandbox)
+                });
                 let _ = event_tx.send(AgentBusEvent::TurnStarted {
                     agent_id: model.clone(),
                     mission_id: mission_id.clone(),
@@ -1490,7 +1552,6 @@ fn runner_loop_mcp(
                     reasoning_effort.as_deref(),
                     &config,
                     resume_thread_id.as_deref(),
-                    read_only,
                 );
 
                 let stage = format!("tools/call({tool_name})");
@@ -1535,7 +1596,8 @@ fn runner_loop_mcp(
                         agent_id: model.clone(),
                         mission_id,
                         resume_thread_id,
-                        cwd: cwd.clone(),
+                        sandbox: config.sandbox,
+                        cwd,
                         started_at: now,
                         last_activity_at: now,
                         last_heartbeat_sent_at: now,
@@ -1849,6 +1911,15 @@ struct ExecStop {
     cancelled: AtomicBool,
     shutdown: AtomicBool,
     draining: AtomicBool,
+    default_thread: Option<Sender<(String, PathBuf)>>,
+}
+
+impl ExecStop {
+    fn remember_default_thread(&self, id: Option<&str>, cwd: Option<&std::path::Path>) {
+        if let (Some(tx), Some(id), Some(cwd)) = (&self.default_thread, id, cwd) {
+            let _ = tx.send((id.to_owned(), cwd.to_owned()));
+        }
+    }
 }
 
 struct ActiveTurn {
@@ -1975,13 +2046,16 @@ fn spawn_turn_worker(
     persist_session: bool,
     reasoning_effort: Option<String>,
     prompt: String,
-    read_only: bool,
+    default_thread: Option<Sender<(String, PathBuf)>>,
     config: CodexRunnerConfig,
     live: Option<app_server::LiveRoutes>,
 ) -> ActiveTurn {
     let agent_id = model.clone();
     let session = resume_thread_id.clone();
-    let cancel = Arc::new(ExecStop::default());
+    let cancel = Arc::new(ExecStop {
+        default_thread,
+        ..Default::default()
+    });
     let (done_tx, done_rx) = mpsc::channel();
     let event_tx = event_tx.clone();
     let cancel_worker = Arc::clone(&cancel);
@@ -1998,7 +2072,6 @@ fn spawn_turn_worker(
                     persist_session,
                     reasoning_effort,
                     prompt,
-                    read_only,
                     config,
                     cancel_worker,
                     live,
@@ -2014,7 +2087,6 @@ fn spawn_turn_worker(
                     persist_session,
                     reasoning_effort,
                     prompt,
-                    read_only,
                     config,
                     cancel_worker,
                 );
@@ -2042,7 +2114,6 @@ fn run_turn(
     persist_session: bool,
     reasoning_effort: Option<String>,
     prompt: String,
-    read_only: bool,
     config: CodexRunnerConfig,
     cancel: Arc<ExecStop>,
 ) {
@@ -2071,7 +2142,6 @@ fn run_turn(
         reasoning_effort.as_deref(),
         out_file.as_path(),
         resume_thread_id.as_deref(),
-        read_only,
         &config,
     );
     let cmd = prepare_codex_command(&config, cwd.as_path(), args);
@@ -2355,7 +2425,8 @@ fn run_exec_command(
             .expect("spawn codex stdout reader")
     };
 
-    let publish = |thread_id, message, token_count| {
+    let publish = |thread_id: Option<String>, message, token_count| {
+        cancel.remember_default_thread(thread_id.as_deref(), cmd.get_current_dir());
         let _ = event_tx.send(AgentBusEvent::McpStatus {
             status: McpStatus {
                 state: McpConnectionState::Connected,

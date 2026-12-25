@@ -39,11 +39,8 @@ pub(super) fn build_codex_mcp_tool_call(
     reasoning_effort: Option<&str>,
     config: &CodexRunnerConfig,
     resume_thread_id: Option<&str>,
-    read_only: bool,
 ) -> (&'static str, serde_json::Value) {
-    // codex-reply cannot supply a sandbox. A restricted turn must start
-    // its own thread even if a caller passes an existing session id.
-    if let Some(thread_id) = resume_thread_id.filter(|_| !read_only) {
+    if let Some(thread_id) = resume_thread_id {
         return (
             "codex-reply",
             serde_json::json!({ "threadId": thread_id, "prompt": prompt }),
@@ -69,15 +66,7 @@ pub(super) fn build_codex_mcp_tool_call(
             serde_json::json!({ "model_reasoning_effort": effort }),
         );
     }
-    let sandbox_override = if read_only { Some("read-only") } else { None };
-    let sandbox_value = sandbox_override.or_else(|| {
-        config
-            .sandbox
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    });
-    if let Some(sandbox) = sandbox_value {
+    if let Some(sandbox) = config.sandbox.as_deref() {
         args.insert(
             "sandbox".into(),
             serde_json::Value::String(sandbox.to_string()),
@@ -97,9 +86,7 @@ pub(super) fn build_codex_mcp_tool_call(
     ("codex", serde_json::Value::Object(args))
 }
 
-// Spawn-site cwd binding for the codex subprocess. `-C <cwd>` is dropped on
-// resume turns; `current_dir` is the only consistent cwd channel across fresh
-// and resumed dispatches.
+// Bind the child process cwd as well as the Codex session cwd.
 pub(super) fn prepare_codex_command(
     config: &CodexRunnerConfig,
     cwd: &Path,
@@ -110,7 +97,6 @@ pub(super) fn prepare_codex_command(
     cmd
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_codex_exec_args(
     agent_id: &str,
     cwd: &Path,
@@ -118,66 +104,42 @@ pub(super) fn build_codex_exec_args(
     reasoning_effort: Option<&str>,
     out_file: &Path,
     resume_thread_id: Option<&str>,
-    read_only: bool,
     config: &CodexRunnerConfig,
 ) -> Vec<String> {
-    let mut args = Vec::new();
+    // exec owns the sandbox and config options, including for resume.
+    // Codex accepts top-level "-a" but ignores it in exec mode.
+    let mut args = vec!["exec".into()];
+    if let Some(sandbox) = config.sandbox.as_deref() {
+        args.push("-s".into());
+        args.push(sandbox.to_string());
+    }
     if let Some(policy) = config
         .approval_policy
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        args.push("-a".into());
-        args.push(policy.to_string());
-    }
-    let sandbox_override = if read_only { Some("read-only") } else { None };
-    let sandbox_value = sandbox_override.or_else(|| {
-        config
-            .sandbox
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    });
-    if let Some(sandbox) = sandbox_value {
-        args.push("-s".into());
-        args.push(sandbox.to_string());
+        args.push("-c".into());
+        args.push(format!("approval_policy={policy:?}"));
     }
 
-    let model_slug = codex_model_slug_for_agent_id(agent_id);
-    if let Some(thread_id) = resume_thread_id {
-        args.push("exec".into());
-        args.push("resume".into());
-        args.push("--json".into());
-        args.push("-m".into());
-        args.push(model_slug.to_string());
-        if let Some(effort) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
-            // Override any global config (e.g. `xhigh`) that some models don't support.
-            args.push("-c".into());
-            args.push(format!("model_reasoning_effort={effort:?}"));
-        }
-        // nit-mcp override (when a back-channel socket is set): register
-        // `nit-mcp-server` as a Codex-discoverable tool server.
-        push_nit_mcp_config_args(&mut args, config, agent_id);
-        args.push("-o".into());
-        args.push(out_file.to_string_lossy().to_string());
-        // Positional SESSION_ID comes after options for `codex exec resume`.
-        args.push(thread_id.to_string());
-        args.push("-".into());
-        return args;
-    }
-
-    args.push("exec".into());
-    args.push("--json".into());
-    args.push("--color".into());
-    args.push("never".into());
-    if !persist_session {
-        args.push("--ephemeral".into());
-    }
-    args.push("-m".into());
-    args.push(model_slug.to_string());
+    // Without an explicit directory, resume restores the thread's old
+    // workspace even when we launch the subprocess in a different cwd.
     args.push("-C".into());
     args.push(cwd.to_string_lossy().to_string());
+    if resume_thread_id.is_some() {
+        args.push("resume".into());
+    }
+    args.push("--json".into());
+    if resume_thread_id.is_none() {
+        args.push("--color".into());
+        args.push("never".into());
+        if !persist_session {
+            args.push("--ephemeral".into());
+        }
+    }
+    args.push("-m".into());
+    args.push(codex_model_slug_for_agent_id(agent_id).to_string());
     if let Some(effort) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
         // Override any global config (e.g. `xhigh`) that some models don't support.
         args.push("-c".into());
@@ -186,6 +148,9 @@ pub(super) fn build_codex_exec_args(
     push_nit_mcp_config_args(&mut args, config, agent_id);
     args.push("-o".into());
     args.push(out_file.to_string_lossy().to_string());
+    if let Some(thread_id) = resume_thread_id {
+        args.push(thread_id.to_string());
+    }
     args.push("-".into());
     args
 }

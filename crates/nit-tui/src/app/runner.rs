@@ -632,6 +632,25 @@ pub(super) fn run_loop(
                             continue;
                         }
                     }
+                    if matches!(
+                        state.workspace_access,
+                        nit_core::state::WorkspaceAccess::Pending { .. }
+                            | nit_core::state::WorkspaceAccess::ConfirmAuto { .. }
+                    ) && matches!(key.code, event::KeyCode::Char('y' | 'n'))
+                        && key.modifiers.contains(event::KeyModifiers::CONTROL)
+                    {
+                        let area =
+                            layout::split_for_state(terminal.size().unwrap_or_default(), state)
+                                .notes;
+                        if !crate::widgets::agent_console_view::workspace_choice_visible(
+                            area, state,
+                        ) {
+                            state.status =
+                                Some("Resize Agent Chat to review the permission request.".into());
+                            needs_redraw = true;
+                            continue;
+                        }
+                    }
                     if handle_agent_station_key_with_clipboard(
                         key,
                         state,
@@ -805,6 +824,26 @@ pub(super) fn run_loop(
                         &mut clipboard,
                         theme,
                     );
+                    if let Some(choice) = input_state.access_choice.take() {
+                        // Mouse and keyboard choices share one consent check, including
+                        // the workspace, pending draft and active mission guards.
+                        if matches!(
+                            state.workspace_access,
+                            nit_core::state::WorkspaceAccess::Pending { .. }
+                                | nit_core::state::WorkspaceAccess::ConfirmAuto { .. }
+                        ) {
+                            super::agent_station::handle_agent_console_key(
+                                choice,
+                                state,
+                                &mut vitals,
+                                Some(&codex_runner),
+                                Some(&claude_runner),
+                                &mut swarm,
+                                &mut shadow,
+                                &mut clipboard,
+                            );
+                        }
+                    }
                     // Coalesce pending scroll events to prevent phantom-offset
                     // lag from trackpad momentum scrolling. Without this, each
                     // queued scroll event triggers a full render cycle, so

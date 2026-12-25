@@ -195,16 +195,32 @@ impl ClaudePool {
     /// underflows on platforms where the monotonic clock is anchored at
     /// boot and the process is only seconds old — e.g. CI Windows runners).
     pub(crate) fn gc_sweep_at(self: &Arc<Self>, now: Instant) {
-        let aged: VecDeque<Box<WorkerInner>> = {
+        self.retire_idle(|slot| {
+            now.saturating_duration_since(slot.last_used_at) >= POOL_IDLE_MAX
+                || slot.dead.load(Ordering::Acquire)
+        });
+    }
+
+    pub(crate) fn retire_session(&self, id: &str) {
+        self.retire_idle(|slot| {
+            slot.key
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == id)
+        });
+    }
+
+    fn retire_idle(&self, matches: impl Fn(&WorkerInner) -> bool) {
+        let retired: VecDeque<Box<WorkerInner>> = {
             let mut state = lock_recover(&self.state);
-            let (aged, keep): (VecDeque<_>, VecDeque<_>) = state.idle.drain(..).partition(|slot| {
-                now.saturating_duration_since(slot.last_used_at) >= POOL_IDLE_MAX
-                    || slot.dead.load(Ordering::Acquire)
-            });
+            let (retired, keep) = state.idle.drain(..).partition(|slot| matches(slot));
             state.idle = keep;
-            aged
+            retired
         };
-        for slot in aged {
+        if !retired.is_empty() {
+            self.available.notify_all();
+        }
+        for slot in retired {
             slot.shutdown();
         }
     }

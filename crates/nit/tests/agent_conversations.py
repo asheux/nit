@@ -141,7 +141,7 @@ def fixture():
     emit("turn.completed", usage={"input_tokens": 8, "output_tokens": 6})
 
 
-def check_calls(home, turn, template):
+def check_calls(home, turn, template, writer_sandbox):
     inspection = turn == 2 and template == "lab"
     calls = (home / "calls").read_text().splitlines()
     keys = [key for n, key in (call.split("-", 1) for call in calls) if int(n) == turn]
@@ -150,8 +150,9 @@ def check_calls(home, turn, template):
         argv, prompt = json.loads((home / f"{turn}-{key}.json").read_text())
         prompts[key] = prompt
         expect_read_only = not (turn == 1 and key == "integrate")
-        read_only = any(pair == ("-s", "read-only") for pair in zip(argv, argv[1:]))
-        assert read_only == expect_read_only, (turn, key, argv)
+        expected = "read-only" if expect_read_only else writer_sandbox
+        assert argv.count("-s") == 1 and argv[argv.index("-s") + 1] == expected, (turn, key, argv)
+        assert 'approval_policy="never"' in argv, argv
         assert (REQUEST if turn == 1 else QUESTION) in prompt, (turn, key)
         if key not in ("plan", "summary"):
             assert ("MODE: read-only" in prompt) == expect_read_only, (turn, key, prompt)
@@ -179,10 +180,31 @@ def conversation(terminal, workspace, home, *, mode):
     template = "bulk" if mode == "bulk" else "lab"
     prefix = "" if mode == "auto" else f"@swarm 4 t={template} "
     terminal.wait("READY")
+    if mode == "auto":
+        # The mouse switch must preserve the draft. An accidental Enter
+        # cannot grant full access. Disabling it takes effect immediately.
+        terminal.send("Implement ")
+        terminal.click("Auto  OFF")
+        terminal.wait("Enable Auto?", "outside this workspace")
+        terminal.send("\r")
+        terminal.wait("Enable Auto?", steady=0.1)
+        terminal.click("Ctrl+Y")
+        terminal.wait("Auto  ON", "Implement ")
+        terminal.click("Auto  ON")
+        terminal.wait("Auto  OFF", "Implement ")
+        terminal.send("\x7f" * len("Implement "))
+        terminal.send("/auto on\r")
+        terminal.wait("Enable Auto?")
+        terminal.send("\x19")
+        terminal.wait("Auto  ON")
     assert not (home / "calls").exists()
     for turn, request in enumerate([prefix + REQUEST, QUESTION], 1):
         (home / "turn").write_text(str(turn))
         terminal.send(request + "\r")
+        if turn == 1 and mode == "lab":
+            terminal.wait("Allow workspace edits?")
+            assert not (home / "calls").exists()
+            terminal.click("Allow & send")
         planning = "Planning" if turn == 1 else QUESTION
         for key, label in [("plan", planning), ("summary", "Synthesizing")]:
             terminal.wait(chat=(label, "AGENT", "ELAP", "HB", "OUT"))
@@ -190,7 +212,7 @@ def conversation(terminal, workspace, home, *, mode):
         frame = terminal.wait(
             chat=("Team summary", ANSWERS[turn - 1], "Mission · Done"), steady=0.3
         )
-        check_calls(home, turn, template)
+        check_calls(home, turn, template, "workspace-write" if mode == "lab" else "danger-full-access")
         for path, text in OUTPUTS.items():
             assert (workspace / path).read_text() == text
         assert ("Auto swarm chose lab with 4 agents" in frame) == (mode == "auto")
@@ -212,6 +234,8 @@ def failed_delivery(terminal, workspace, home, *, mode):
     (home / "1-plan.go").touch()
     (home / "1-summary.go").touch()
     terminal.send("@swarm 4 t=lab " + REQUEST + "\r")
+    terminal.wait("Allow workspace edits?")
+    terminal.send("\x0e")  # Ctrl+N keeps existing provider permissions.
     reason = DELIVERY_FAILURES[mode]
     frame = terminal.wait(chat=("Mission · Failed", reason), steady=0.2)
     assert "Mission · Done" not in frame and "Team summary" not in frame, frame
@@ -247,6 +271,7 @@ def main():
                 codex=f'#!/bin/sh\nexec {command} "$@"\n',
                 scenario=partial(scenario, mode=mode),
                 auto_swarm=(mode == "auto"),
+                extra_args=("--auto",) if mode == "bulk" else (),
             )
 
 

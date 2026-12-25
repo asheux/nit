@@ -225,6 +225,8 @@ fn swarm_dispatch_keeps_per_task_permissions_when_a_lane_is_reused() {
 
     for kind in [Codex, Claude] {
         let mut state = state_for_test();
+        state.workspace_access =
+            nit_core::state::WorkspaceAccess::enable_auto(state.workspace_root.clone());
         let mut vitals = VitalsState::default();
         let (codex, codex_rx) = CodexRunner::test_channel();
         let (claude, claude_rx) = ClaudeRunner::test_channel();
@@ -255,8 +257,9 @@ fn swarm_dispatch_keeps_per_task_permissions_when_a_lane_is_reused() {
             );
         }
         for expected in [true, false, true] {
-            let (restricted, resume) = if kind == Codex {
+            let (restricted, resume, granted) = if kind == Codex {
                 let CodexCommand::RunTurn {
+                    auto,
                     read_only,
                     resume_thread_id,
                     ..
@@ -264,9 +267,10 @@ fn swarm_dispatch_keeps_per_task_permissions_when_a_lane_is_reused() {
                 else {
                     panic!("expected Codex turn")
                 };
-                (read_only, resume_thread_id)
+                (read_only, resume_thread_id, auto)
             } else {
                 let ClaudeCommand::RunTurn {
+                    auto,
                     read_only,
                     resume_session_id,
                     ..
@@ -274,9 +278,10 @@ fn swarm_dispatch_keeps_per_task_permissions_when_a_lane_is_reused() {
                 else {
                     panic!("expected Claude turn")
                 };
-                (read_only, resume_session_id)
+                (read_only, resume_session_id, auto)
             };
             assert_eq!(restricted, expected);
+            assert_eq!(granted.is_some_and(|grant| grant.active()), !expected);
             assert!(resume.is_none());
             state.agents.active_turns.remove("worker");
             maybe_dispatch_next_queued_codex_turn(&mut state, &mut vitals, Some(&codex));

@@ -100,8 +100,7 @@ fn pending_initialization_reports_liveness_and_still_honors_cancellation() {
         persist: false,
         effort: None,
         prompt: "question",
-        read_only: true,
-        config: &CodexRunnerConfig::default(),
+        config: &CodexRunnerConfig::default().for_turn(true, false, false),
     };
     thread::scope(|scope| {
         let pending = scope.spawn(|| task.open(&mut rpc, &stop));
@@ -164,8 +163,7 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"tur
         persist: true,
         effort: Some("low"),
         prompt: "question",
-        read_only: true,
-        config: &config,
+        config: &config.for_turn(true, true, false),
     };
     let target = task.open(&mut rpc, &stop).unwrap();
     let (send, incoming) = mpsc::sync_channel(1);
@@ -296,8 +294,7 @@ fn missing_sandbox_confirmation_stops_before_any_model_input() {
         persist: false,
         effort: None,
         prompt: "private input",
-        read_only: true,
-        config: &config,
+        config: &config.for_turn(true, true, false),
     };
     assert!(task
         .open(&mut rpc, &stop)
@@ -305,4 +302,49 @@ fn missing_sandbox_confirmation_stops_before_any_model_input() {
         .contains("did not confirm"));
     drop(rpc);
     assert!(!dir.path().join("sent").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_requests_and_confirms_access_before_starting_a_turn() {
+    for (auto, mode, response, resume) in [
+        (false, "workspace-write", "workspaceWrite", None),
+        (true, "danger-full-access", "dangerFullAccess", Some("t")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(dir.path()).args(["-c", r#"
+read -r init; echo '{"id":1,"result":{}}'
+read -r initialized; IFS= read -r msg; printf '%s\n' "$msg" > request
+printf '{"id":2,"result":{"thread":{"id":"t"},"approvalPolicy":"never","sandbox":{"type":"%s"}}}\n' "$1"
+read -r turn; echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
+"#, "fixture", response]);
+        let mut rpc = Rpc::connect(cmd).unwrap();
+        let config = CodexRunnerConfig::default();
+        let (events, _) = mpsc::channel();
+        let task = Task {
+            events: &events,
+            agent: "writer",
+            mission: &None,
+            cwd: dir.path(),
+            resume,
+            persist: true,
+            effort: None,
+            prompt: "update project",
+            config: &config.for_turn(false, true, auto),
+        };
+        task.open(&mut rpc, &ExecStop::default()).unwrap();
+        let request: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("request")).unwrap()).unwrap();
+        assert_eq!(request["params"]["sandbox"], mode);
+        assert_eq!(request["params"]["approvalPolicy"], "never");
+        assert_eq!(
+            request["method"],
+            if resume.is_some() {
+                "thread/resume"
+            } else {
+                "thread/start"
+            }
+        );
+    }
 }

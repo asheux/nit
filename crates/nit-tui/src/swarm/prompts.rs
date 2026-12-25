@@ -1087,7 +1087,7 @@ fn append_task_execution_mode(out: &mut String, task: &SwarmTask) {
          - The orchestrator parses your output for a machine-checked completion sentinel (see SIGN-OFF section at the end). Missing the sentinel is treated as an incomplete task and you will be re-dispatched with your partial output as context.\n",
     );
     if task.writes {
-        out.push_str("MODE: single-writer integrator. Work only within the configured permissions. Confirm deliverables on disk in this workspace. Never use an external upload as a substitute for local delivery.\n");
+        out.push_str("MODE: single-writer integrator. Check write access first. If this workspace is read-only, report the blocker immediately using the blocked sign-off below. Work only within the configured permissions. Confirm deliverables on disk in this workspace. Never use an external upload as a substitute for local delivery.\n");
     } else {
         out.push_str("MODE: read-only (do not edit the workspace)\n");
     }

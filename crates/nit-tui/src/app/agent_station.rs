@@ -1452,6 +1452,30 @@ pub(super) fn handle_agent_console_key(
     shadow: &mut crate::shadow::ShadowRuntime,
     clipboard: &mut Option<Clipboard>,
 ) -> bool {
+    use super::chat_input::workspace_access::{self, Decision};
+
+    if let Some(decision) = workspace_access::key(state, swarm, key) {
+        let changed = match decision {
+            Decision::Send => {
+                submit_chat_input_and_dispatch(state, vitals, codex, claude, swarm, shadow)
+            }
+            Decision::Abort => super::chat_input::handle_abort(
+                state,
+                codex,
+                claude,
+                swarm,
+                shadow,
+                super::chat_input::AbortScope::Current,
+            ),
+            Decision::Handled => return true,
+        };
+        if changed {
+            state.agents.chat_input_scroll = usize::MAX;
+            state.agents.note_event();
+            vitals.record_agent_event(Instant::now());
+        }
+        return true;
+    }
     let mut changed = false;
     let mut handled = false;
     if cycle_followup_target(state, swarm, &key) {

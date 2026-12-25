@@ -22,6 +22,15 @@ pub(crate) struct Cli {
     #[arg(long, value_enum)]
     pub agents: Option<AgentsArg>,
 
+    /// Run unattended for this session. Codex gets full access outside the workspace
+    /// with no approval prompts. Claude uses its native auto permission mode.
+    #[arg(long, conflicts_with_all = ["codex_sandbox", "codex_approval_policy", "inherit_permissions"])]
+    pub auto: bool,
+
+    /// Use provider defaults for writes without Nit’s first-edit question.
+    #[arg(long)]
+    pub inherit_permissions: bool,
+
     /// Codex runtime. Auto uses MCP when supported, otherwise exec. App-server enables live steering.
     #[arg(long, value_enum, default_value_t = CodexRuntimeArg::Auto)]
     pub codex_runtime: CodexRuntimeArg,
@@ -31,8 +40,8 @@ pub(crate) struct Cli {
     pub codex_sandbox: Option<CodexSandboxArg>,
 
     /// Codex approval policy — defaults to `never` because nit drives Codex non-interactively.
-    #[arg(long, value_enum, default_value_t = CodexApprovalPolicyArg::Never)]
-    pub codex_approval_policy: CodexApprovalPolicyArg,
+    #[arg(long, value_enum)]
+    pub codex_approval_policy: Option<CodexApprovalPolicyArg>,
 
     /// Max concurrent in-flight agent turns across both Codex (MCP / Exec)
     /// and Claude runners — they share this cap. Each runner holds at most

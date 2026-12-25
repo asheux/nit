@@ -69,7 +69,7 @@ fn named_exclusion(tail: &str) -> bool {
 
 /// Conservative routing for the current operator turn. Never infer edit
 /// authority from a prior mission, a planner reply or an attached diff.
-pub(super) fn read_only_request(prompt: &str) -> bool {
+pub(crate) fn read_only_request(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase().replace('’', "'");
     let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
     let words = normalized

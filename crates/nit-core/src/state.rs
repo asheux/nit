@@ -184,12 +184,102 @@ pub struct Intervention {
     pub decided_at_gen: u64,
 }
 
+/// Shared only with turns submitted while Auto is on. Disabling it
+/// revokes queued work, even if a new session enables Auto again.
+#[derive(Clone, Debug, Default)]
+pub struct AutoGrant(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl AutoGrant {
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))
+    }
+
+    pub fn active(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn revoke(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PartialEq for AutoGrant {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for AutoGrant {}
+
+/// Interactive grants belong to this editor process. Do not serialize a
+/// decision (or a draft awaiting one) into workspace or session files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceAccess {
+    #[default]
+    Inherit,
+    Ask,
+    Pending {
+        root: PathBuf,
+        draft: String,
+        recipient: Option<String>,
+        mission: Option<String>,
+    },
+    /// Session consent for the selected workspace, never unrestricted access.
+    Auto(PathBuf),
+    /// Explicit operator opt-in for the lifetime of this grant.
+    Unattended(PathBuf, AutoGrant),
+    /// A CLI override is more specific than an interactive preset.
+    Configured,
+    ConfirmAuto {
+        root: PathBuf,
+        draft: String,
+        from_command: bool,
+        previous: Box<WorkspaceAccess>,
+    },
+}
+
+impl WorkspaceAccess {
+    pub fn allows_edits(&self, cwd: &Path) -> bool {
+        match self {
+            Self::Auto(root) => root == cwd,
+            Self::ConfirmAuto { previous, .. } => previous.allows_edits(cwd),
+            _ => false,
+        }
+    }
+
+    pub fn unattended(&self, cwd: &Path) -> bool {
+        self.grant_for(cwd).is_some()
+    }
+
+    pub fn enable_auto(root: PathBuf) -> Self {
+        Self::Unattended(root, AutoGrant::new())
+    }
+
+    pub fn grant_for(&self, cwd: &Path) -> Option<&AutoGrant> {
+        match self {
+            Self::Unattended(root, grant) if root == cwd && grant.active() => Some(grant),
+            _ => None,
+        }
+    }
+
+    pub fn for_root(self, root: &Path) -> Self {
+        if let Self::Unattended(_, grant) = self {
+            Self::Unattended(root.to_path_buf(), grant)
+        } else {
+            self
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AppState {
     /// Active center tab when using the station layout.
     #[serde(skip)]
     pub center_tab: Option<StationCenterTab>,
     pub workspace_root: PathBuf,
+    #[serde(skip)]
+    pub workspace_access: WorkspaceAccess,
     /// `true` when nit was launched with a file path (`nit foo.rs`), `false`
     /// when launched with a directory or no argument (`nit`, `nit src/`).
     /// Controls `:wq` semantics: file-launch → quit the app on save, dir-launch
@@ -638,6 +728,7 @@ impl AppState {
             pending_count: None,
             gitignored_dirs: Vec::new(),
             workspace_root,
+            workspace_access: WorkspaceAccess::default(),
             buffers: vec![editor, notes],
             active_editor_buffer_id: 0,
             notes_buffer_id: 1,

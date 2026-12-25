@@ -16,6 +16,9 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Instant;
 
+#[path = "codex_runner/access.rs"]
+mod access;
+
 /// `CodexRunnerConfig` with an explicit sandbox + approval policy — the
 /// shape every swarm/shadow test uses to exercise arg-building code paths.
 fn custom_config() -> CodexRunnerConfig {
@@ -27,9 +30,7 @@ fn custom_config() -> CodexRunnerConfig {
     }
 }
 
-// Pin the Lens-E spawn-site invariant: every codex turn (fresh or resume)
-// must spawn with current_dir bound to the per-pane cwd. `-C <cwd>` is
-// dropped on resume, so this is the only consistent channel.
+// Every Codex turn must spawn with current_dir bound to the per-pane cwd.
 #[test]
 fn prepare_codex_command_binds_current_dir_with_empty_args() {
     let cwd = Path::new("/tmp/pane0-cwd");
@@ -143,7 +144,6 @@ fn mcp_new_session_uses_base_model_slug_for_swarm_clone() {
         Some("high"),
         &config,
         None,
-        false,
     );
 
     assert_eq!(tool_name, "codex");
@@ -161,22 +161,6 @@ fn mcp_new_session_uses_base_model_slug_for_swarm_clone() {
 }
 
 #[test]
-fn restricted_mcp_turn_never_reuses_a_writer_thread() {
-    let (tool, args) = build_codex_mcp_tool_call(
-        "gpt-test",
-        "review the changes",
-        Path::new("/tmp/work"),
-        None,
-        &custom_config(),
-        Some("writer-thread"),
-        true,
-    );
-    assert_eq!(tool, "codex");
-    assert_eq!(args["sandbox"], "read-only");
-    assert!(args.get("threadId").is_none());
-}
-
-#[test]
 fn mcp_resume_uses_codex_reply_without_model_lookup() {
     let config = CodexRunnerConfig::default();
 
@@ -187,7 +171,6 @@ fn mcp_resume_uses_codex_reply_without_model_lookup() {
         Some("high"),
         &config,
         Some("thread-123"),
-        false,
     );
 
     assert_eq!(tool_name, "codex-reply");
@@ -211,26 +194,25 @@ fn exec_args_use_base_model_slug_for_swarm_clone() {
         Some("high"),
         Path::new("/tmp/out.txt"),
         None,
-        false,
         &config,
     );
 
     assert_eq!(
         args,
         vec![
-            "-a",
-            "never",
+            "exec",
             "-s",
             "workspace-write",
-            "exec",
+            "-c",
+            r#"approval_policy="never""#,
+            "-C",
+            "/tmp/work",
             "--json",
             "--color",
             "never",
             "--ephemeral",
             "-m",
             "gpt-5.2",
-            "-C",
-            "/tmp/work",
             "-c",
             "model_reasoning_effort=\"high\"",
             "-o",
@@ -251,16 +233,17 @@ fn exec_resume_args_use_base_model_slug_for_swarm_clone() {
         Some("medium"),
         Path::new("/tmp/out.txt"),
         Some("thread-123"),
-        false,
         &config,
     );
 
     assert_eq!(
         args,
         vec![
-            "-a",
-            "never",
             "exec",
+            "-c",
+            r#"approval_policy="never""#,
+            "-C",
+            "/tmp/work",
             "resume",
             "--json",
             "-m",
@@ -284,9 +267,8 @@ fn read_only_shadow_turn_forces_read_only_sandbox_in_mcp_args() {
         "propose something",
         Path::new("/tmp/work"),
         Some("medium"),
-        &config,
+        &config.for_turn(true, true, false),
         None,
-        true,
     );
     assert_eq!(
         arguments.get("sandbox"),
@@ -306,8 +288,7 @@ fn read_only_shadow_turn_forces_read_only_sandbox_in_exec_args() {
         Some("medium"),
         Path::new("/tmp/out.txt"),
         None,
-        true,
-        &config,
+        &config.for_turn(true, true, false),
     );
     let pos = args
         .iter()
@@ -621,6 +602,8 @@ fn queue_len_returns_to_zero_after_cancel_all_with_queued_turns() {
         reasoning_effort: None,
         prompt: "queued".into(),
         read_only: true,
+        workspace_edits: false,
+        auto: None,
     };
     let mut queue = std::collections::VecDeque::from([
         pending("gpt-test", "first"),
@@ -963,6 +946,8 @@ fn exec_resumes_same_lane_while_previous_cli_is_still_draining() {
                     reasoning_effort: None,
                     prompt: prompt.into(),
                     read_only: true,
+                    workspace_edits: false,
+                    auto: None,
                 })
                 .unwrap();
             loop {
@@ -1232,6 +1217,8 @@ read -r next
             reasoning_effort: None,
             prompt: agent.into(),
             read_only: false,
+            workspace_edits: false,
+            auto: None,
         }));
         assert!(
             matches!(next_turn_event(), AgentBusEvent::TurnStarted { agent_id, .. } if agent_id == agent)
@@ -1348,6 +1335,8 @@ read -r next
         reasoning_effort: None,
         prompt: "write".into(),
         read_only: false,
+        workspace_edits: false,
+        auto: None,
     };
     assert!(runner.send(turn("writer")));
     assert!(runner.send(turn("cancelled")));

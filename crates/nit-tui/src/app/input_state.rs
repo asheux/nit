@@ -79,6 +79,9 @@ pub(super) struct InputState {
     pub(super) normal_last_time: Instant,
     pub(super) pending_insert: Option<(char, Instant)>,
     pub(super) deferred_key: Option<KeyEvent>,
+    /// Hand a permission-button click to the normal chat action handler
+    /// before the next event. Never queue it as general keyboard input.
+    pub(super) access_choice: Option<KeyEvent>,
     pub(super) last_selection: Option<SelectionSignature>,
     pub(super) mouse_select_anchor: Option<MouseSelectAnchor>,
     pub(super) last_ui_selection: Option<UiSelectionSignature>,
@@ -93,6 +96,7 @@ impl InputState {
             normal_last_time: Instant::now(),
             pending_insert: None,
             deferred_key: None,
+            access_choice: None,
             last_selection: None,
             mouse_select_anchor: None,
             last_ui_selection: None,

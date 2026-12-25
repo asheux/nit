@@ -67,9 +67,17 @@ pub fn render(
 ) {
     let muted = theme.status_idle_style();
     let accent = theme.status_ok_style();
+    let auto = state.workspace_access.unattended(&state.workspace_root);
+    let mut title = Line::from(Span::styled(" nit ", accent));
+    if auto {
+        title.push_span(Span::styled(
+            " AUTO ",
+            theme.status_warn_style().bg(theme.selection_bg),
+        ));
+    }
     let mut block = Block::default()
         .borders(Borders::ALL)
-        .title(Span::styled(" nit ", accent))
+        .title(title)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.background));
 
@@ -78,7 +86,7 @@ pub fn render(
         .as_deref()
         .filter(|text| !text.is_empty())
     {
-        let available = area.width.saturating_sub(12) as usize;
+        let available = area.width.saturating_sub(if auto { 18 } else { 12 }) as usize;
         if available > 4 {
             let title = format!(" {} ", truncate_end(label, available));
             block = block.title(Line::styled(title, muted).alignment(Alignment::Right));

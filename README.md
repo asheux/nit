@@ -36,6 +36,8 @@ Choose a model in **Agent Ops**, press **Enter** and try this prompt.
 
 > Review my changes. Which test would catch a mistake here? Show me how to run it.
 
+For a coding task, approve workspace edits in Agent Chat. The **Auto** switch requests broader access, including unrestricted Codex commands. Use it only in an environment you trust.
+
 [Agent guide](docs/ARCHITECTURE.md) · [Permissions](docs/SECURITY.md) · [Practice a review](docs/SMOKE_TEST.md)
 
 ## Contribute

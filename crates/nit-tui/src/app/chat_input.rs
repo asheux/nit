@@ -2,6 +2,7 @@ use arboard::Clipboard;
 mod auto_swarm;
 mod receipts;
 mod recipient;
+pub(super) mod workspace_access;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nit_core::{
     AgentAlertSeverity, AgentChannel, AgentDiagnosticEvent, AgentMessage, AgentStatus, AppState,
@@ -1489,6 +1490,17 @@ pub(crate) fn submit_chat_input_and_dispatch(
     shadow: &mut ShadowRuntime,
 ) -> bool {
     let raw = state.agents.chat_input.clone();
+    if matches!(
+        state.workspace_access,
+        nit_core::state::WorkspaceAccess::Pending { .. }
+            | nit_core::state::WorkspaceAccess::ConfirmAuto { .. }
+    ) && parse_abort_command(&raw).is_none()
+    {
+        return false;
+    }
+    if let Some(handled) = workspace_access::command(state, swarm, &raw) {
+        return handled;
+    }
     if raw.trim().is_empty() {
         if chat_recipient(state).is_none() && super::followup_mission(state, swarm).is_none() {
             super::choose_chat_recipient(state);
@@ -1532,6 +1544,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
     // dispatch. Always clear the input regardless of outcome so the
     // operator doesn't accidentally re-submit the abort string.
     if let Some(scope) = parse_abort_command(&raw) {
+        workspace_access::cancel(state);
         let aborted = handle_abort(state, codex, claude, swarm, shadow, scope);
         reset_chat_input_and_history_nav(state);
         return aborted;
@@ -1695,6 +1708,12 @@ pub(crate) fn submit_chat_input_and_dispatch(
             })
     };
     if let Some((cmd, launch)) = cmd {
+        if chat_recipient(state)
+            .is_some_and(|id| recipient::runner_available(state, id, codex, claude))
+            && workspace_access::ask(state, swarm, &cmd.prompt)
+        {
+            return false;
+        }
         swarm_handled =
             try_dispatch_swarm_command(state, vitals, codex, claude, swarm, cmd, launch, &raw);
         if !swarm_handled
@@ -1794,6 +1813,9 @@ pub(crate) fn submit_chat_input_and_dispatch(
                     selected_agent.as_deref().unwrap_or_default()
                 ));
             }
+            return false;
+        }
+        if workspace_access::ask(state, swarm, &text) {
             return false;
         }
         if direct_address {

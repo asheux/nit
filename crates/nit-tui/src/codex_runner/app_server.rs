@@ -303,7 +303,6 @@ struct Task<'a> {
     persist: bool,
     effort: Option<&'a str>,
     prompt: &'a str,
-    read_only: bool,
     config: &'a CodexRunnerConfig,
 }
 impl Task<'_> {
@@ -324,11 +323,7 @@ impl Task<'_> {
             .to_str()
             .ok_or("Codex app-server requires a UTF-8 working directory")?;
         let mut p = json!({"cwd":cwd,"model":args::codex_model_slug_for_agent_id(self.agent)});
-        let sandbox = if self.read_only {
-            Some("read-only")
-        } else {
-            self.config.sandbox.as_deref()
-        };
+        let sandbox = self.config.sandbox.as_deref();
         if let Some(sandbox) = sandbox {
             p["sandbox"] = json!(sandbox);
         }
@@ -649,7 +644,6 @@ pub(super) fn run(
     persist: bool,
     effort: Option<String>,
     prompt: String,
-    read_only: bool,
     config: CodexRunnerConfig,
     cancel: Arc<ExecStop>,
     routes: LiveRoutes,
@@ -668,7 +662,6 @@ pub(super) fn run(
             persist,
             effort: effort.as_deref(),
             prompt: &prompt,
-            read_only,
             config: &config,
         };
         let target = task.open(&mut rpc, &cancel)?;
@@ -723,6 +716,9 @@ pub(super) fn run(
                 },
             });
         }
+    }
+    if run.is_ok() {
+        cancel.remember_default_thread(thread_id.as_deref(), Some(&cwd));
     }
     let event = match run {
         Ok(message) => AgentBusEvent::TurnCompleted {

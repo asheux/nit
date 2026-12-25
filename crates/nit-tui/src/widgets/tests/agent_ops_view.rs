@@ -101,6 +101,7 @@ fn dag_lines_include_tasks_and_gates() {
     let lines = dag_lines_for_dashboard(&dashboard, 80);
     assert!(lines.iter().any(|line| line.contains("Status:")));
     assert!(lines.iter().any(|line| line.contains("t1")));
+    assert!(lines.iter().any(|line| line.contains("writer: yes")));
     assert!(lines.iter().any(|line| line.contains("fmt")));
 }
 
@@ -541,19 +542,33 @@ fn roster_header_uses_compact_template_and_backend_labels() {
 }
 
 #[test]
-fn roster_header_marks_detected_backends_active() {
+fn roster_header_distinguishes_discovery_from_running_lanes() {
     let mut state = AppState::new(
         std::env::temp_dir(),
         Buffer::empty("x", None),
         Buffer::empty("n", None),
     );
     state.agents.dock_tab = AgentOpsTab::Roster;
+    state.agents.codex_cli_available = true;
     state.agents.claude_cli_available = true;
     state.agents.gemini_cli_available = true;
 
     let lines = current_lines_for_width(&state, 72);
-    assert_eq!(lines[2], "  Claude   available  active");
-    assert_eq!(lines[3], "  Gemini   available  active");
+    assert_eq!(lines[1], "  Codex    available  idle");
+    assert_eq!(lines[2], "  Claude   available  idle");
+    assert_eq!(lines[3], "  Gemini   available  view only");
+    assert_eq!(
+        current_lines_for_width(&state, 25)[3],
+        " Gemini found  view"
+    );
+
+    state.agents.agents.push(AgentLane {
+        status: AgentStatus::Running,
+        ..idle_lane("codex", "Codex", AgentLaneKind::Codex)
+    });
+    let lines = current_lines_for_width(&state, 72);
+    assert_eq!(lines[1], "  Codex    available  active");
+    assert_eq!(lines[2], "  Claude   available  idle");
 }
 
 #[test]
@@ -704,10 +719,10 @@ fn roster_lists_discovered_claude_and_gemini_models_as_rows() {
 
     assert!(lines
         .iter()
-        .any(|line| line.contains("  Claude   available  active")));
+        .any(|line| line.contains("  Claude   available  idle")));
     assert!(lines
         .iter()
-        .any(|line| line.contains("  Gemini   available  active")));
+        .any(|line| line.contains("  Gemini   available  view only")));
     assert!(lines.iter().any(|line| line.contains("claude-sonnet-4")));
     assert!(lines.iter().any(|line| line.contains("gemini-2.5-pro")));
 }
@@ -766,7 +781,10 @@ fn roster_header_uses_bold_primary_color_for_active_codex_backend() {
         Buffer::empty("n", None),
     );
     state.agents.dock_tab = AgentOpsTab::Roster;
-    state.agents.codex_cli_available = true;
+    state.agents.agents.push(AgentLane {
+        status: AgentStatus::Running,
+        ..idle_lane("codex", "Codex", AgentLaneKind::Codex)
+    });
 
     let theme = Theme::default();
     let lines = current_lines_for_width(&state, 72);

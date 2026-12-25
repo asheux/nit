@@ -104,9 +104,11 @@ fn main() -> anyhow::Result<()> {
 
     let (runtime_mode, codex_runner_config, claude_runner_config) =
         bootstrap::build_runner_configs(&cli);
+    let access = bootstrap::workspace_access(&cli);
     if let Some(Command::Multipane(args)) = cli.command {
         return multipane_setup::run_multipane(
             args,
+            access,
             cli.path,
             cli.agents.unwrap_or(AgentsArg::All),
             runtime_mode,
@@ -122,6 +124,7 @@ fn main() -> anyhow::Result<()> {
         &claude_runner_config,
     )?;
     let root = &app_state.workspace_root;
+    app_state.workspace_access = access.for_root(root);
     app_state.verification_status = Some("Verification ready".into());
     app_state.verification.enabled = true;
     let proof = if let Some(plan) = proof {

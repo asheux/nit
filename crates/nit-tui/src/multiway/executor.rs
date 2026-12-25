@@ -109,6 +109,8 @@ impl RunnerExecutor {
             self.seq.fetch_add(1, Ordering::Relaxed)
         );
         let queued = self.runner.send(ClaudeCommand::RunTurn {
+            auto: None,
+            workspace_edits: false,
             model: turn_id.clone(),
             cwd: worktree.to_path_buf(),
             mission_id: Some(self.mission_id.clone()),
