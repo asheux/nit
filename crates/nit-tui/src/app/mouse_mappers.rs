@@ -457,7 +457,7 @@ pub(super) fn map_mouse_to_line_col(
 
 // Ratatui lays out rendered lines by grapheme. Selection offsets refer
 // to scalar values, so advancing one glyph can skip several characters.
-fn rendered_char_idx(line: &str, target: usize, tab_width: usize) -> usize {
+pub(super) fn rendered_char_idx(line: &str, target: usize, tab_width: usize) -> usize {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
 
