@@ -13,6 +13,17 @@ pub fn pane_chat_mission_id(idx: usize) -> String {
     format!("mp-pane-{idx:02}-chat")
 }
 
+/// A late completion must be able to update only its own chat. Returning to
+/// the same directory starts a new visit, too.
+pub fn current_chat_id(pane: &nit_core::PaneSession) -> String {
+    let visit = pane.previous_chats.len();
+    if visit == 0 {
+        pane_chat_mission_id(pane.pane_id)
+    } else {
+        format!("mp-pane-{:02}-visit-{visit}-chat", pane.pane_id)
+    }
+}
+
 pub fn is_pane_chat_mission_id(id: &str) -> bool {
     id.starts_with("mp-pane-") && id.ends_with("-chat")
 }

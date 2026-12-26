@@ -31,11 +31,12 @@ pub struct PaneSession {
     pub chat_prompt_history_draft: Option<String>,
     pub dir_search: Option<DirSearchState>,
     pub mission_id: Option<String>,
-    /// Stable synthetic chat mission id (`mp-pane-NN-chat`) tagging this
-    /// pane's chat messages so render filters and `@all` / abort helpers
-    /// can scope per-pane. Recomputed from `pane_id` on load.
+    /// Synthetic chat mission id scoped to this pane and directory visit.
     #[serde(default, skip_serializing)]
     pub chat_mission_id: String,
+    /// Old chats stay in the transcript and retain their dispatch workspace.
+    #[serde(skip)]
+    pub previous_chats: BTreeMap<String, PathBuf>,
     /// Swarm mission ids bound to this pane this session — used by
     /// `/abort all` to scope cancellation without scanning all missions.
     #[serde(default)]
@@ -151,6 +152,7 @@ impl Default for PaneSession {
             dir_search: None,
             mission_id: None,
             chat_mission_id: String::new(),
+            previous_chats: BTreeMap::new(),
             mission_ids: Vec::new(),
             roster_cursor: 0,
             roster_scroll: 0,

@@ -81,7 +81,7 @@ pub(crate) fn direct_recipient_eligible(
         }
         let chat = (!pane.chat_mission_id.is_empty()).then_some(pane.chat_mission_id.as_str());
         let context = mission.or(chat);
-        if context.is_some_and(|mid| mid != agent_id::pane_chat_mission_id(pane.pane_id))
+        if context.is_some_and(|mid| mid != agent_id::current_chat_id(pane))
             || chat.is_some_and(|own| Some(own) != context)
         {
             return false;

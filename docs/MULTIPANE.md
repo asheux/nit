@@ -25,7 +25,7 @@ Saved pane directories still apply to chats and ordinary shells. A startup comma
 
 Use the arrows or `j`/`k` to select a model and press `Enter` to open its chat. Use Left/Right or `h`/`l` to collapse or expand a group. Use Down to reach a reasoning effort, then press `Space` or `Enter` to select it. Press Left to return to its model and `Enter` to start chat. `PageUp`/`PageDown` move through long rosters, and `g`/`G` jump to the ends. Click a **Template** or **Mission** choice to set how that pane starts a swarm.
 
-Type a prompt and press `Enter`. Use Up/Down for prompt history and `PageUp`/`PageDown` or the wheel to read replies. Use `Ctrl+R` to pick another agent. This clears that pane's draft and active mission selection. See [Swarm](SWARM.md) for task distribution and [Shadow](SHADOWS.md) for single-agent review.
+Type a prompt and press `Enter`. Use `Shift+Enter` for a newline on terminals that distinguish it. Prefix a prompt with `@new` to start a fresh conversation. Use Up/Down for prompt history and `PageUp`/`PageDown` or the wheel to read replies. Use `Ctrl+R` to pick another agent. This preserves the draft and clears the active mission selection. See [Swarm](SWARM.md) for task distribution and [Shadow](SHADOWS.md) for single-agent review.
 
 | While working | Control |
 |---|---|
@@ -42,6 +42,8 @@ In chat, press **F2** or **Ctrl+/**. An empty query lists the current directory'
 - Use Up/Down or `Ctrl+K`/`Ctrl+J` to highlight a result. Right/Left or `Ctrl+L`/`Ctrl+H` expands or collapses it.
 - Press `Alt+F` to include hidden directories. The search skips common build directories and directories excluded by workspace settings.
 - Click a result to highlight it. Press `Enter` to use the highlighted directory for subsequent agent work. Press `Esc` to return with the draft intact. Switching panes also closes the search.
+
+Changing directories starts a separate chat. Earlier replies stay in the transcript. Following up on an earlier reply in Artifacts uses its original directory.
 
 ## Leave and resume
 

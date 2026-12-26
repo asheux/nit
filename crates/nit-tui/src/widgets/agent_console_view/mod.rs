@@ -2573,6 +2573,10 @@ fn visible_messages_grouped_for_pane<'a>(
     agent: Option<&str>,
 ) -> GroupedThread<'a> {
     let multipane_active = state.multipane.is_some();
+    let previous_chats = pane_idx
+        .and_then(|idx| state.multipane.as_ref()?.panes.get(idx))
+        .filter(|pane| mission == Some(pane.chat_mission_id.as_str()))
+        .map(|pane| &pane.previous_chats);
     let visible: Vec<(usize, &AgentMessage)> = state
         .agents
         .messages
@@ -2594,7 +2598,12 @@ fn visible_messages_grouped_for_pane<'a>(
                     return false;
                 }
             }
-            message_matches_context(msg, mission, agent, multipane_active)
+            let historical = previous_chats.is_some_and(|chats| {
+                msg.mission_id
+                    .as_ref()
+                    .is_some_and(|mid| chats.contains_key(mid))
+            });
+            (historical || message_matches_context(msg, mission, agent, multipane_active))
                 && message_matches_pane(msg, pane_idx)
         })
         .collect();

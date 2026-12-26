@@ -387,3 +387,55 @@ fn explicit_new_skips_the_idle_thread_then_resumes_the_fresh_one() {
         finish(&mut state, command, thread, expected);
     }
 }
+
+#[test]
+fn directory_switch_separates_chats_in_both_completion_orders() {
+    use crate::codex_runner::CodexCommand;
+    for late in [true, false] {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let mut state = chat(old.path(), 2);
+        let first = send(&mut state, "first");
+        finish(&mut state, first, "A", None);
+        let previous = state.multipane.as_ref().unwrap().panes[0]
+            .chat_mission_id
+            .clone();
+        let second = send(&mut state, "second");
+        let switch = |state: &mut AppState| {
+            open_dir_search_with_results(state, vec![new.path().to_owned()]);
+            commit_dir_search(state);
+        };
+        if late {
+            switch(&mut state);
+        }
+        finish(&mut state, second, "A", Some("A"));
+        event_loop::capture_pane_mission_ids(&mut state);
+        if !late {
+            switch(&mut state);
+        }
+        let reply = state
+            .agents
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.text == "reply on A")
+            .unwrap();
+        assert_eq!(reply.mission_id.as_ref(), Some(&previous));
+        assert_eq!(
+            state.agents.messages[reply.prompt_msg_idx.unwrap()].text,
+            "second"
+        );
+        let next = send(&mut state, "third");
+        let CodexCommand::RunTurn {
+            cwd, mission_id, ..
+        } = &next
+        else {
+            panic!()
+        };
+        assert_eq!(cwd, new.path());
+        assert_ne!(mission_id.as_ref(), Some(&previous));
+        finish(&mut state, next, "B", None);
+        let final_turn = send(&mut state, "fourth");
+        finish(&mut state, final_turn, "B", Some("B"));
+    }
+}

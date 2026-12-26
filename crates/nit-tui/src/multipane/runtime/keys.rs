@@ -480,7 +480,6 @@ fn commit_roster_selection(
 
 pub(super) fn revert_focused_pane_to_roster(state: &mut AppState) {
     if let Some(pane) = focused_pane_mut(state) {
-        let pane_idx = pane.pane_id;
         pane.selected_agent_id = None;
         pane.agent_id.clear();
         pane.swarm_draft_target = None;
@@ -489,7 +488,7 @@ pub(super) fn revert_focused_pane_to_roster(state: &mut AppState) {
         // Re-derive the synthetic chat id so subsequent default-chat
         // dispatches (after re-committing an agent) still tag with a
         // stable per-pane id.
-        pane.chat_mission_id = crate::multipane::agent_id::pane_chat_mission_id(pane_idx);
+        pane.chat_mission_id = crate::multipane::agent_id::current_chat_id(pane);
         // Clear staleness from the cursor-driven latches and the dir
         // search overlay so a re-entered roster does not flash stale
         // state.
@@ -910,6 +909,19 @@ pub(super) fn commit_dir_search(state: &mut AppState) {
     let chosen = take_dir_search_choice(state);
     let Some(path) = chosen else { return };
     if let Some(pane) = focused_pane_mut(state) {
+        if pane.cwd == path {
+            return;
+        }
+        // Keep old thread identifiers attached to the old chat, whether its
+        // last event arrived before this keypress or is still in flight.
+        if !pane.chat_mission_id.is_empty() {
+            let old = std::mem::take(&mut pane.chat_mission_id);
+            if pane.mission_id.as_ref() == Some(&old) {
+                pane.mission_id = None;
+            }
+            pane.previous_chats.insert(old, pane.cwd.clone());
+            pane.chat_mission_id = crate::multipane::agent_id::current_chat_id(pane);
+        }
         pane.cwd = path.clone();
     }
     invalidate_focused_pane_resume_sessions(state);

@@ -757,7 +757,10 @@ fn invoke_pane_artifact_popup(
         Some(pane.agent_id.clone())
     };
     state.agents.selected_agent = pane_agent_id;
-    state.agents.selected_mission = pane.mission_id.clone();
+    state.agents.selected_mission = pane
+        .mission_id
+        .clone()
+        .or_else(|| (!pane.chat_mission_id.is_empty()).then(|| pane.chat_mission_id.clone()));
     state.agents.mission_selected = usize::MAX;
     // Pane-aware variant: the resolver must walk the same pane-scoped
     // message list the renderer used (`message_matches_pane`),

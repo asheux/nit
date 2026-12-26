@@ -713,7 +713,7 @@ pub(in crate::multipane) fn capture_pane_mission_ids(state: &mut AppState) {
             .or(pane.selected_agent_id.as_deref());
         let Some(lookup_id) = lookup_id else { continue };
         let candidate = lane_missions.get(lookup_id).cloned().unwrap_or(None);
-        if let Some(mid) = candidate {
+        if let Some(mid) = candidate.filter(|id| real_mission_ids.contains(id)) {
             pane.mission_id = Some(mid.clone());
             if !pane.mission_ids.iter().any(|m| m == &mid) {
                 pane.mission_ids.push(mid);

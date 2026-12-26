@@ -35,10 +35,22 @@ pub(crate) fn resolve_dispatch_cwd(state: &AppState, agent_id: &str) -> PathBuf 
         .unwrap_or_else(|| state.workspace_root.clone())
 }
 
-fn turn_workspace(state: &AppState, agent: &str, mid: Option<&str>) -> PathBuf {
-    mid.and_then(|id| state.agents.followup_workspaces.get(id))
-        .cloned()
-        .unwrap_or_else(|| resolve_dispatch_cwd(state, agent))
+pub(super) fn turn_workspace(state: &AppState, agent: &str, mid: Option<&str>) -> PathBuf {
+    // Historical Artifacts replies and queued turns belong to the original
+    // pane chat, even if the operator has changed directories since then.
+    mid.and_then(|id| {
+        let (_, owner) = crate::multipane::agent_id::parse_pane_agent_id(agent)?;
+        state
+            .multipane
+            .as_ref()?
+            .panes
+            .get(owner)?
+            .previous_chats
+            .get(id)
+    })
+    .or_else(|| mid.and_then(|id| state.agents.followup_workspaces.get(id)))
+    .cloned()
+    .unwrap_or_else(|| resolve_dispatch_cwd(state, agent))
 }
 
 fn remove_from_mission_map<V>(
