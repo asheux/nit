@@ -1,4 +1,5 @@
 use super::*;
+use nit_core::verification::ProofObservation;
 use nit_core::Buffer;
 use std::path::PathBuf;
 
@@ -28,6 +29,14 @@ fn write(state: &mut AppState, agent: &str, path: impl Into<PathBuf>) {
         agent_id: agent.into(),
         mission_id: None,
         path: path.into(),
+    }
+    .apply(state);
+}
+
+fn observe(state: &mut AppState, agent: &str, observation: ProofObservation) {
+    AgentBusEvent::ProofObserved {
+        agent_id: agent.into(),
+        observation,
     }
     .apply(state);
 }
@@ -62,6 +71,75 @@ fn finish(state: &mut AppState, agent: &str, failure: Option<&str>) {
         None,
         event,
     );
+}
+
+#[test]
+fn proof_observations_only_survive_the_corresponding_terminal() {
+    let (_dir, mut state) = workspace();
+    state.verification.harness = Some("proof.c".into());
+    let first = ProofObservation {
+        after: Some(Default::default()),
+        changed: true,
+    };
+    let second = ProofObservation {
+        after: None,
+        changed: false,
+    };
+    start(&mut state, "first");
+    observe(&mut state, "first", first.clone());
+    start(&mut state, "second");
+    observe(&mut state, "second", second.clone());
+    finish(&mut state, "second", Some("turn limit"));
+    assert_eq!(state.verification.pending_observation.take(), Some(second));
+    finish(&mut state, "second", None);
+    assert!(state.verification.pending_observation.is_none());
+    finish(&mut state, "first", None);
+    assert_eq!(state.verification.pending_observation.take(), Some(first));
+    assert!(state.verification.turn_observations.is_empty());
+    assert!(state.verification.pending_turns.is_empty());
+
+    for message in [
+        nit_core::OPERATOR_CANCEL_TURN_MESSAGE,
+        "Cancelled (MCP stop)",
+    ] {
+        start(&mut state, "writer");
+        observe(
+            &mut state,
+            "writer",
+            ProofObservation {
+                after: None,
+                changed: false,
+            },
+        );
+        write(&mut state, "writer", "partial.c");
+        finish(&mut state, "writer", Some(message));
+        assert!(state.verification.turn_observations.is_empty());
+        assert!(state.verification.pending_observation.is_none());
+        assert!(state.verification.pending_turns.is_empty());
+    }
+}
+
+#[test]
+fn evicting_a_reported_input_from_the_scan_queue_preserves_its_proof_request() {
+    let (_dir, mut state) = workspace();
+    state
+        .verification
+        .watched_paths
+        .insert(state.workspace_root.join("watched.c"));
+    start(&mut state, "first");
+    write(&mut state, "first", "watched.c");
+    finish(&mut state, "first", None);
+    for _ in 0..MAX_VERIFICATION_TURNS {
+        start(&mut state, "other");
+        write(&mut state, "other", "other.c");
+        finish(&mut state, "other", None);
+    }
+    assert!(state
+        .verification
+        .pending_turns
+        .iter()
+        .all(|turn| turn.agent == "other"));
+    assert!(state.verification.agent_proof_requested);
 }
 
 #[test]

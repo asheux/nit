@@ -136,11 +136,10 @@ struct Active {
 pub(super) struct SourceWatch {
     requests: Sender<Request>,
     active: Option<Active>,
-    proof_inputs: std::collections::HashSet<PathBuf>,
 }
 
 impl SourceWatch {
-    pub(super) fn start(plan: Option<&nit_verify::Plan>) -> Self {
+    pub(super) fn start() -> Self {
         let (requests, rx) = crossbeam_channel::unbounded::<Request>();
         // The worker starts idle. No startup verification or scheduling
         // from file-watcher events, even for a remembered proof.
@@ -164,15 +163,7 @@ impl SourceWatch {
         Self {
             requests,
             active: None,
-            proof_inputs: plan
-                .into_iter()
-                .flat_map(|p| p.input_paths().map(Path::to_owned))
-                .collect(),
         }
-    }
-
-    pub(super) fn watch_proof(&mut self, plan: &nit_verify::Plan) {
-        self.proof_inputs = plan.input_paths().map(Path::to_owned).collect();
     }
 
     fn reset(state: &mut AppState, coverage: WorkspaceCoverage) {
@@ -225,9 +216,10 @@ impl SourceWatch {
         });
         state.verification.agent_only = false;
         let (scope, label) = if let Some(turn) = &turn {
-            let matches = !self.proof_inputs.is_empty()
-                && turn.paths.iter().any(|p| self.proof_inputs.contains(p));
-            state.verification.agent_proof_requested |= matches;
+            let matches = turn
+                .paths
+                .iter()
+                .any(|p| state.verification.watched_paths.contains(p));
             state.verification.agent_only = !matches;
             (
                 ScanScope::Agent(turn.agent.clone()),
@@ -1114,7 +1106,6 @@ mod tests {
                 _cancel: crossbeam_channel::bounded(0).0,
                 changes: crossbeam_channel::bounded(1).0,
             }),
-            proof_inputs: Default::default(),
         };
         watch.tick(&mut state);
         assert!(state.verification.history.is_empty());
@@ -1143,7 +1134,7 @@ mod tests {
             Buffer::empty("editor", Some(path.clone())),
             Buffer::empty("notes", None),
         );
-        let mut watch = SourceWatch::start(None);
+        let mut watch = SourceWatch::start();
         assert!(watch.tick(&mut state).is_none());
         watch.changed(&mut state, &path);
         assert!(watch.tick(&mut state).is_none());
@@ -1182,7 +1173,7 @@ mod tests {
         state.verification.harness = Some("proof.rs".into());
         state.verification.agent_only = true;
         state.verification_status = Some("1 condition".into());
-        let mut watch = SourceWatch::start(None);
+        let mut watch = SourceWatch::start();
         let label = watch.retire(&mut state);
         assert_eq!(state.verification_status, Some(label));
         assert!(!state.verification.agent_only);
@@ -1205,7 +1196,7 @@ mod tests {
             Buffer::empty("editor", None),
             Buffer::empty("notes", None),
         );
-        let mut watch = SourceWatch::start(None);
+        let mut watch = SourceWatch::start();
         let mut check = |s: &mut AppState, agent: &str, path: &Path| {
             watch.run(
                 s,
@@ -1252,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_check_is_per_turn_and_requests_only_matching_proofs() {
+    fn agent_scan_only_displays_matching_proofs_and_never_requeues_them() {
         use nit_core::Buffer;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1267,8 +1258,8 @@ mod tests {
         );
         state.verification.harness = Some("proof.rs".into());
         state.verification.proof_waiting = true;
-        let mut watch = SourceWatch::start(None);
-        watch.proof_inputs.insert(files[1].clone());
+        let mut watch = SourceWatch::start();
+        state.verification.watched_paths.insert(files[1].clone());
         for (agent, path) in ["first", "second"].into_iter().zip(&files) {
             state
                 .verification
@@ -1285,7 +1276,8 @@ mod tests {
             assert_eq!(panel.coverage.scope, ScanScope::Agent(agent.to_string()));
             assert_eq!(panel.coverage.visited, 1);
             assert_eq!(panel.coverage.paths, [format!("{agent}.rs")]);
-            assert_eq!(panel.agent_proof_requested, i == 1);
+            assert!(!panel.agent_proof_requested);
+            assert_eq!(panel.agent_only, i == 0);
             assert_eq!(panel.live_id(), (i == 0).then_some(1));
             assert!(panel.current.is_none());
             let record = panel.source_record.as_ref().unwrap();
@@ -1327,7 +1319,7 @@ mod tests {
                 paths: vec![root.join("src/.//check.rs")],
                 truncated: false,
             });
-        let mut watch = SourceWatch::start(None);
+        let mut watch = SourceWatch::start();
         wait_for(&mut watch, &mut state, |s| {
             s.verification.source_record.is_some()
         });
@@ -1624,7 +1616,7 @@ mod tests {
         state.verification.running_since = Some(started);
         state.verification.current = Some(17);
         state.verification_status = Some("Checking proof".into());
-        let mut watch = SourceWatch::start(None);
+        let mut watch = SourceWatch::start();
         state.verification.scan_requested = true;
         watch.tick(&mut state);
         while state.verification.coverage.running_since.is_some() {

@@ -75,6 +75,12 @@ pub enum AgentBusEvent {
     McpStatus {
         status: McpStatus,
     },
+    /// A local observation only. Providers cannot supply proof inputs.
+    #[serde(skip)]
+    ProofObserved {
+        agent_id: String,
+        observation: crate::verification::ProofObservation,
+    },
     TurnStarted {
         agent_id: String,
         mission_id: Option<String>,
@@ -270,12 +276,27 @@ impl AgentBusEvent {
                 state.agents.mcp = status.clone();
             }
             AgentBusEvent::OperatorFollowupInput { .. } => {}
+            AgentBusEvent::ProofObserved {
+                agent_id,
+                observation,
+            } => {
+                let panel = &mut state.verification;
+                if panel.enabled
+                    && panel.harness.is_some()
+                    && state.agents.active_turns.contains_key(agent_id)
+                {
+                    panel
+                        .turn_observations
+                        .insert(agent_id.clone(), observation.clone());
+                }
+            }
             AgentBusEvent::TurnStarted {
                 agent_id,
                 mission_id,
                 resume_thread_id: _,
             } => {
                 state.verification.turn_hints.remove(agent_id);
+                state.verification.turn_observations.remove(agent_id);
                 turn_lifecycle::handle_turn_started(state, agent_id, mission_id);
             }
             AgentBusEvent::TurnHeartbeat {

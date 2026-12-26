@@ -91,6 +91,7 @@ Open the workspace with `nit .`. The single-pane editor starts at **Ready**. Ope
 | --- | --- |
 | Click **Verify workspace** or press `v` in the pane | Scan saved workspace code and run the selected proof if available. Repeated clicks during a run do not launch extra workers. |
 | An agent finishes a turn and reports file writes | Check the reported source files as a separate batch for that turn. A matching proof runs when a reported path is one of its inputs. |
+| A saved proof input changes during single-pane direct chat outside a mission | Run the proof you selected or confirmed, even if the provider omitted the write from its report. |
 | A swarm with a required proof reaches completion | Run the required proof independently of the pane. A previous result cannot authorize completion. |
 | A file on disk changes | Retire affected live evidence. Keep earlier records in history. |
 
@@ -98,7 +99,11 @@ Open the workspace with `nit .`. The single-pane editor starts at **Ready**. Ope
 
 **Reading the pane.** The badge describes the latest scan. If another agent reports only a C file after a model check, the badge can say **Syntax**. **Earlier model** shows the previous result for the saved definition. Press **w** to see its reporter, paths and findings. That snapshot is no longer monitored. A new model batch or workspace scan replaces it. Separate CLI runs, including checks against observations or temporary deadline variants, stay in the terminal or agent reply.
 
-**Agent checks** use deduplicated paths reported by the provider for a turn, including writes reported before a failure. Canceled turns and turns without reported writes submit no batch. Nit checks the saved file contents when the worker runs. It cannot establish authorship, isolate individual hunks or detect every shell write. Some tools can report an attempted edit. Use **Verify workspace** for changes outside the reported paths. The queue holds up to 32 pending turns. Overload drops the oldest pending batch and marks the newest partial.
+**Direct chat proofs.** In single-pane chat outside a mission, Nit compares the saved contents of your proof inputs when the provider starts and when the turn finishes, including after a provider failure. This comparison covers `--require-proof`, a remembered plan or a confirmed `:prove` session. It excludes the built-in Kani check. A changed implementation or header triggers the configured checker if those saved bytes are still current when the worker starts. An unavailable input or a changed harness leaves the proof inconclusive. Changes reverted between the two samples are invisible.
+
+Reading unchanged files, mentioning a command or stopping the turn does not request a proof. When a difference is detected, the pane shows **Inputs changed · author unknown**. Another process can change the same files during a turn. This check leaves swarm completion requirements unchanged.
+
+**Agent scans** use deduplicated paths from the provider’s structured write reports, including writes reported before a failure. Canceled turns submit no batch. For files beyond the selected proof inputs, Nit checks only reported paths. Nit checks the saved file contents when the worker runs. It cannot isolate individual hunks or detect every shell write. Some tools can report an attempted edit. Use **Verify workspace** for changes outside the reported paths. The queue holds up to 32 pending turns. Overload drops the oldest pending batch and marks the newest partial.
 
 Press **Scan report** (`w`) for a workspace or agent scan. The report lists up to 32 reported paths for agent work and up to 32 file diagnostics. A parser warning means Tree-sitter could not parse a file. The compiler may still accept it. **Evidence** (Enter) explains the selected result. With a separate proof, press `w` then `e` to export the condition checks, or `e` from the proof to export that result.
 
@@ -121,7 +126,7 @@ In a trusted project, review the harness and its implementation. Type `:prove ha
 
 Read the input list, scroll to the end if needed, and press **Ctrl+R** to run or **Esc** to cancel. Nit rejects changes made during review. The checker uses an unwind bound of 16 and a 60-second limit. Press **Enter** for individual assertions and **e** for the local certificate. A proof covers the saved inputs, assumptions and bound. Check that the harness actually exercises the intended code.
 
-This command starts a session watch in a single-pane workspace with no existing proof. Reported edits to those inputs request a fresh check. The harness stays pinned. Restart to change the plan. Use `--require-proof` at launch when the proof must block swarm completion.
+This command starts a session watch in a single-pane workspace with no existing proof. Reported edits and changes detected by the direct chat comparison request a fresh check. The harness stays pinned. Restart to change the plan. Use `--require-proof` at launch when the proof must block swarm completion.
 
 ### What a branch condition result means
 

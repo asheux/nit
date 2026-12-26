@@ -1,3 +1,4 @@
+use crate::verification::{ProviderEvents, TurnProof};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -232,6 +233,7 @@ pub enum CodexCommand {
 }
 
 pub struct CodexRunner {
+    pub(crate) proof: TurnProof,
     live: app_server::LiveRoutes,
     cmd_tx: Sender<CodexCommand>,
     pub events: Receiver<AgentBusEvent>,
@@ -256,6 +258,7 @@ impl CodexRunner {
         let (_, events) = mpsc::channel();
         (
             Self {
+                proof: Default::default(),
                 live: Default::default(),
                 cmd_tx,
                 events,
@@ -273,6 +276,8 @@ impl CodexRunner {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
+        let proof = TurnProof::default();
+        let event_tx = proof.events(event_tx);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_worker = Arc::clone(&shutdown);
         let config = CodexRunnerConfig {
@@ -305,6 +310,7 @@ impl CodexRunner {
             })
             .expect("spawn codex runner");
         Self {
+            proof,
             live,
             cmd_tx,
             events: event_rx,
@@ -398,10 +404,10 @@ fn runner_loop(
     config: CodexRunnerConfig,
     shutdown: Arc<AtomicBool>,
     cmd_rx: Receiver<CodexCommand>,
-    event_tx: Sender<AgentBusEvent>,
+    event_tx: ProviderEvents,
 ) {
     if mode == CodexRuntimeMode::Exec {
-        runner_loop_exec(cmd_rx, event_tx, config);
+        runner_loop_process(cmd_rx, event_tx, config, None);
         return;
     }
     let reason = mcp_unavailable_reason(&config, &shutdown);
@@ -429,7 +435,7 @@ fn runner_loop(
                 last_error: None,
             },
         });
-        runner_loop_exec(cmd_rx, event_tx, config);
+        runner_loop_process(cmd_rx, event_tx, config, None);
         return;
     }
 
@@ -536,16 +542,17 @@ fn mcp_unavailable_reason(config: &CodexRunnerConfig, shutdown: &AtomicBool) -> 
     }
 }
 
+#[cfg(test)]
 fn runner_loop_exec(
     cmd_rx: Receiver<CodexCommand>,
     event_tx: Sender<AgentBusEvent>,
     config: CodexRunnerConfig,
 ) {
-    runner_loop_process(cmd_rx, event_tx, config, None);
+    runner_loop_process(cmd_rx, TurnProof::default().events(event_tx), config, None);
 }
 fn runner_loop_process(
     cmd_rx: Receiver<CodexCommand>,
-    event_tx: Sender<AgentBusEvent>,
+    event_tx: ProviderEvents,
     config: CodexRunnerConfig,
     live: Option<app_server::LiveRoutes>,
 ) {
@@ -1030,7 +1037,7 @@ fn cancel_mcp_turns(
     mut server: Option<&mut McpServer>,
     active: &mut HashMap<u64, InFlightMcpTurn>,
     by_agent: &mut HashMap<String, u64>,
-    events: &Sender<AgentBusEvent>,
+    events: &ProviderEvents,
     target: Option<&str>,
 ) {
     active.retain(|id, turn| {
@@ -1116,7 +1123,7 @@ fn fail_queued_mcp_turns(
 
 fn runner_loop_mcp(
     cmd_rx: Receiver<CodexCommand>,
-    event_tx: Sender<AgentBusEvent>,
+    event_tx: ProviderEvents,
     config: CodexRunnerConfig,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -2200,7 +2207,7 @@ fn push_json_error_capped(errors: &mut Vec<String>, msg: String) {
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_turn_worker(
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &ProviderEvents,
     seq: u64,
     model: String,
     cwd: PathBuf,
@@ -2268,7 +2275,7 @@ fn spawn_turn_worker(
 
 #[allow(clippy::too_many_arguments)]
 fn run_turn(
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &ProviderEvents,
     seq: u64,
     model: String,
     cwd: PathBuf,
@@ -2383,7 +2390,7 @@ impl ExecChanges {
 #[allow(clippy::too_many_arguments)]
 fn run_exec_command(
     mut cmd: std::process::Command,
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &ProviderEvents,
     seq: u64,
     model: String,
     mission_id: Option<String>,

@@ -252,6 +252,9 @@ pub(super) fn lines(
     let strong = heading.fg(tone);
     let mut lines = Vec::new();
     if !historical && panel.enabled {
+        if panel.observed_change && !panel.agent_only && panel.workspace_snapshot.is_none() {
+            lines.push(("Inputs changed · author unknown".into(), muted));
+        }
         lines.extend(coverage(&panel.coverage, theme));
     }
     if !panel.missions.is_empty() {

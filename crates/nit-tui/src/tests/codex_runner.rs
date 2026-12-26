@@ -805,7 +805,7 @@ exit "$1"
         let worker = thread::spawn(move || {
             super::run_exec_command(
                 cmd,
-                &tx,
+                &crate::verification::TurnProof::default().events(tx.clone()),
                 1,
                 "codex".into(),
                 None,
@@ -899,7 +899,7 @@ fn exec_falls_back_to_last_message_and_honors_failures_and_cancellation() {
         let (tx, rx) = mpsc::channel();
         super::run_exec_command(
             command,
-            &tx,
+            &crate::verification::TurnProof::default().events(tx.clone()),
             1,
             "codex".into(),
             None,
@@ -1083,7 +1083,7 @@ exit "$1"
         let worker = thread::spawn(move || {
             super::run_exec_command(
                 cmd,
-                &tx,
+                &crate::verification::TurnProof::default().events(tx.clone()),
                 1,
                 "codex".into(),
                 None,
@@ -1133,7 +1133,7 @@ fn cancellation_does_not_wait_for_exec_prompt_reader() {
             .args(["-c", ": > ready; exec sleep 6"]);
         super::run_exec_command(
             cmd,
-            &tx,
+            &crate::verification::TurnProof::default().events(tx.clone()),
             1,
             "codex".into(),
             None,

@@ -8,7 +8,8 @@ use std::sync::{
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use crossbeam_channel::{bounded, RecvTimeoutError, Sender, TrySendError};
+use crossbeam_channel::{bounded, Sender, TrySendError};
+use nit_core::verification::ProofObservation;
 use nit_core::{verification::HISTORY_LIMIT, AppState, VerificationRecord};
 use nit_verify::{Plan, Report, Verdict};
 
@@ -56,8 +57,8 @@ fn session_plan(
 // No file I/O is done by the renderer or while waiting for a decision.
 pub(super) fn review_session(
     state: &mut AppState,
-    source: &mut super::startup_source::SourceWatch,
     worker: &mut Option<StartupProof>,
+    enroll: impl FnOnce(&Plan),
 ) -> bool {
     let Some(mut request) = state
         .verification
@@ -77,7 +78,7 @@ pub(super) fn review_session(
         Ok(_) if !request.confirmed => state.verification.session_request = Some(request),
         Ok(_) if worker.is_some() => state.status = Some("Already watching a proof".into()),
         Ok(plan) => {
-            source.watch_proof(&plan);
+            enroll(&plan);
             state.verification.agent_only = false;
             state.verification.request_live();
             *worker = Some(StartupProof::start(state, plan));
@@ -90,6 +91,7 @@ pub(super) fn review_session(
 pub(super) struct StartupProof {
     status: Arc<Mutex<Mailbox>>,
     command: Sender<Command>,
+    observations: Sender<ProofObservation>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -129,6 +131,7 @@ impl Mailbox {
 struct Update {
     label: String,
     waiting: bool,
+    observed: Option<bool>,
     running_since: Option<Instant>,
     record: Option<VerificationRecord>,
 }
@@ -158,6 +161,10 @@ impl Update {
     }
 
     fn apply(self, state: &mut AppState) -> String {
+        if self.observed.is_some() {
+            state.verification.agent_only = false;
+        }
+        state.verification.observed_change = self.observed.unwrap_or_default();
         state.verification.proof_waiting = self.waiting;
         state.verification.running_since = self.running_since;
         state.verification.current = None;
@@ -174,6 +181,7 @@ impl Update {
 
 impl StartupProof {
     pub(super) fn start(state: &mut AppState, plan: Plan) -> Self {
+        state.verification.watched_paths = plan.input_paths().map(ToOwned::to_owned).collect();
         state.verification.harness = Some(plan.harness().to_owned());
         state.verification.checker = if plan.harness().ends_with(".rs") {
             "Kani"
@@ -188,10 +196,12 @@ impl StartupProof {
         let status = Arc::new(Mutex::new(Mailbox::default()));
         let output = Arc::clone(&status);
         let (command, rx) = bounded(1);
+        let (observations, audits) = bounded::<ProofObservation>(1);
         let worker = Builder::new()
             .name("nit-proof-watch".into())
             .spawn(move || {
                 let mut watch = Watch::default();
+                let mut observed = None;
                 let mut active: Option<Check> = None;
                 // tick queues requests under this same lock. A newer request
                 // can supersede a result even during the final fingerprint.
@@ -211,17 +221,23 @@ impl StartupProof {
                     };
                     let action = watch.poll(&plan, run, Instant::now());
                     let name = plan.harness();
+                    let post = |mut update: Update| {
+                        if !update.waiting {
+                            update.observed = observed;
+                        }
+                        publish(update);
+                    };
                     match action {
                         Action::Idle => {}
                         Action::Changed => {
                             if !watch.requested {
-                                publish(Update::ready(name));
+                                post(Update::ready(name));
                             }
                             drop(active.take());
                         }
                         Action::Start => {
                             active = Check::start(plan.clone());
-                            publish(if active.is_some() {
+                            post(if active.is_some() {
                                 Update::running(name)
                             } else {
                                 Update::failed(format!(
@@ -230,7 +246,7 @@ impl StartupProof {
                             });
                         }
                         Action::Invalid => {
-                            publish(Update::failed(format!(
+                            post(Update::failed(format!(
                                 "Proof inconclusive · {name} · check pinned harness and sources"
                             )));
                             drop(active.take());
@@ -243,7 +259,7 @@ impl StartupProof {
                                     "Proof inconclusive · {name} · worker failed"
                                 )),
                             };
-                            publish(update);
+                            post(update);
                         }
                     }
                     if watch.requested && active.is_none() && rx.is_empty() {
@@ -251,15 +267,29 @@ impl StartupProof {
                     }
                     // Sleep until a request when there is no live evidence to
                     // invalidate. In particular startup does no input reads.
-                    let command = if watch.inputs.is_none() {
-                        rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    let poll = if watch.inputs.is_none() {
+                        crossbeam_channel::never()
                     } else {
-                        rx.recv_timeout(POLL)
+                        crossbeam_channel::after(POLL)
                     };
-                    match command {
-                        Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                        Ok(Command::Verify) => watch.requested = true,
-                        Err(RecvTimeoutError::Timeout) => {}
+                    // Keep observations separate so a stale or duplicate snapshot
+                    // cannot displace a manual request or suppress a result.
+                    crossbeam_channel::select_biased! {
+                        recv(rx) -> command => match command {
+                            Ok(Command::Stop) | Err(_) => break,
+                            Ok(Command::Verify) => {
+                                observed = None;
+                                watch.expected = None;
+                                watch.requested = true;
+                            }
+                        },
+                        recv(audits) -> observation => {
+                            let Ok(observation) = observation else { break };
+                            if watch.request_observed(&observation) {
+                                observed = Some(observation.changed);
+                            }
+                        },
+                        recv(poll) -> _ => {}
                     }
                 }
             })
@@ -272,6 +302,7 @@ impl StartupProof {
         Self {
             status,
             command,
+            observations,
             worker,
         }
     }
@@ -283,6 +314,22 @@ impl StartupProof {
         let agent = std::mem::take(&mut state.verification.agent_proof_requested);
         let queued = (manual || agent).then(|| self.command.try_send(Command::Verify));
         drop(status);
+        let pending = &mut state.verification.pending_observation;
+        if manual || agent {
+            *pending = None;
+        } else if let Some(snapshot) = pending.take() {
+            match self.observations.try_send(snapshot) {
+                Ok(()) => {}
+                Err(TrySendError::Full(snapshot)) => *pending = Some(snapshot),
+                Err(TrySendError::Disconnected(_)) => {
+                    state.verification.agent_only = false;
+                    return Some(
+                        Update::failed("Proof inconclusive · checker unavailable".into())
+                            .apply(state),
+                    );
+                }
+            }
+        }
         let label = updates.apply(state);
         if let Some(queued) = queued {
             let name = state.verification.harness.as_deref()?;
@@ -366,9 +413,24 @@ struct Watch {
     inputs: Option<BTreeMap<String, String>>,
     audited: Option<Instant>,
     requested: bool,
+    expected: Option<ProofObservation>,
 }
 
 impl Watch {
+    fn request_observed(&mut self, observation: &ProofObservation) -> bool {
+        // A manual request already covers the current bytes. Overlapping
+        // turns can also report the same snapshot while its check runs.
+        if self.requested && self.expected.is_none() {
+            return false;
+        }
+        if !self.requested && observation.after.is_some() && observation.after == self.inputs {
+            return false;
+        }
+        self.expected = Some(observation.clone());
+        self.requested = true;
+        true
+    }
+
     fn poll(&mut self, plan: &Plan, run: Run, now: Instant) -> Action {
         // One request may wait behind a running check. Discard a superseded
         // result and join the old worker before starting its replacement.
@@ -399,6 +461,18 @@ impl Watch {
         self.stamps = stamps;
         let inputs = plan.input_fingerprint().ok();
         if start {
+            // Never launch a checker for an idle save made after the
+            // terminal event, even when the UI or a prior check was busy.
+            if let Some(observation) = self.expected.take() {
+                if observation.after != inputs {
+                    self.inputs = None;
+                    return if inputs.is_none() {
+                        Action::Invalid
+                    } else {
+                        Action::Changed
+                    };
+                }
+            }
             self.inputs = inputs;
             return if self.inputs.is_some() {
                 Action::Start
@@ -596,6 +670,7 @@ mod tests {
         let mut proof = StartupProof {
             status: Arc::new(Mutex::new(Mailbox::default())),
             command,
+            observations: bounded(1).0,
             worker: None,
         };
         proof
@@ -627,6 +702,38 @@ mod tests {
         }
         assert!(matches!(rx.try_recv(), Ok(Command::Verify)));
         assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn automatic_checks_are_bound_to_the_observed_terminal_snapshot() {
+        let (dir, plan) = fixture();
+        let input = dir.path().join("src.c");
+        let now = Instant::now();
+        let mut watch = Watch::default();
+        let snapshot = ProofObservation {
+            after: Some(plan.input_fingerprint().unwrap()),
+            changed: true,
+        };
+        assert!(watch.request_observed(&snapshot));
+        std::fs::write(&input, "idle save").unwrap();
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Changed);
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Idle);
+        let saved = ProofObservation {
+            after: plan.input_fingerprint().ok(),
+            changed: true,
+        };
+        assert!(watch.request_observed(&saved));
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Start);
+        assert!(!watch.request_observed(&saved));
+        std::fs::remove_file(input).unwrap();
+        let missing = ProofObservation {
+            after: None,
+            changed: false,
+        };
+        assert!(watch.request_observed(&missing));
+        assert_eq!(watch.poll(&plan, Run::Active, now), Action::Changed);
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Invalid);
+        assert!(!watch.requested);
     }
 
     #[test]

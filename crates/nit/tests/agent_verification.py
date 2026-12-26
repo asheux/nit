@@ -53,6 +53,9 @@ case "$prompt" in
         echo '{"type":"error","error":{"code":"model_not_found","message":"sensitive response"}}'
         echo '{"type":"turn.failed","error":{"code":"model_not_found","message":"sensitive response"}}'
         exit 1 ;;
+    *ShellEdge*) turn=shell ;;
+    *RemoveEdge*) turn=removed ;;
+    *SwapHarness*) turn=swapped ;;
     *BreakEdge*) turn=broken; path=edge.c; test="pos > 0" ;;
     *RepairEdge*) turn=fixed; path=edge.c; test="pos % WIDTH > 0" ;;
     *HeaderEdit*) turn=header; path=edge.h; echo '#define WIDTH 5' > edge.h ;;
@@ -116,6 +119,13 @@ elif [ "$turn" = recovered ]; then
     reply="Ready for the next request."
 elif [ "$turn" = claim ]; then
     reply="nit verify --model invented.nit-model.json passed."
+elif [ "$turn" = shell ] || [ "$turn" = removed ] || [ "$turn" = swapped ]; then
+    case "$turn" in
+        shell) printf '#include "edge.h"\nint west(int pos) { return pos > 0 ? pos - 1 : -1; }\n' > edge.c ;;
+        removed) /bin/rm edge.c ;;
+        swapped) echo 'int main(void) { return 0; }' > proof.c ;;
+    esac
+    echo '{"type":"item.completed","item":{"type":"command_execution","status":"completed"}}'
 elif [ "$turn" = read ]; then
     echo '{"type":"turn.started"}'
     while [ -f "$HOME/hold-read" ]; do /bin/sleep 0.05; done
@@ -462,12 +472,66 @@ def prepare_proof(workspace, checker, cbmc):
     # Count each proof independently of CBMC's extra reachability pass.
     # Expose the system preprocessor only to CBMC.
     checker.write_text(
-        '#!/bin/sh\nset -eu\ncase " $* " in *" --cover "*) ;; '
+        '#!/bin/sh\nset -eu\necho started >> "$HOME/checker-starts"\n'
+        'case " $* " in *" --cover "*) ;; '
         '*) echo proof >> "$HOME/proofs" ;; esac\n'
         f'PATH=/usr/bin:/bin exec {shlex.quote(str(cbmc))} "$@"\n'
     )
     checker.chmod(0o700)
     return ["--require-proof", "proof.c", "--proof-source", "edge.c", "--proof-source", "edge.h"]
+
+
+def exercise_silent_proof(terminal, workspace, home):
+    log = home / "proofs"
+    starts = home / "checker-starts"
+    terminal.wait("READY", steady=0.4)
+    terminal.send("ReadOnly\r")
+    terminal.wait("READY", chat=("Fixture read complete",), steady=0.4)
+    assert not starts.exists()
+
+    # The fixture has started, so its pre-launch snapshot is already taken.
+    # It only inspects other.js. A separate writer changes the reviewed header.
+    header = workspace / "edge.h"
+    hold = home / "hold-read"
+    hold.touch()
+    try:
+        terminal.send("ReadOnly\r")
+        terminal.wait("1 agent active", chat=("Working", "Turn started"))
+        header.write_text("#define WIDTH 5\n")
+        terminal.wait("1 agent active", chat=("Working",), steady=0.6)
+        assert not starts.exists()
+    finally:
+        hold.unlink()
+    terminal.wait(
+        "PROOF PASSED", "Inputs changed · author unknown", "Workspace · on demand",
+        chat=("Fixture read complete",), steady=0.4,
+    )
+    frame = "\n".join(terminal.screen.display)
+    assert not any(label in frame for label in ("Reported by", "file scanned", "files scanned")), frame
+    assert log.read_text().splitlines() == ["proof"]
+    print("The concurrent edit triggered one proof after the turn, with no author attributed.")
+
+    # An idle save invalidates the displayed proof without launching CBMC.
+    before_save = starts.read_bytes()
+    header.write_text("#define WIDTH 6\n")
+    terminal.wait("READY", "Agents idle", steady=0.8)
+    assert "author unknown" not in "\n".join(terminal.screen.display)
+    assert starts.read_bytes() == before_save
+    print("The idle save cleared the result without starting a checker.")
+
+    for prompt, turn, result, checks in [
+        ("ShellEdge", "shell", "PROOF FAILED", 2),
+        ("RepairEdge", "fixed", "PROOF PASSED", 3),
+        ("RemoveEdge", "removed", "INCONCLUSIVE", 3),
+        ("RepairEdge", "fixed", "PROOF PASSED", 4),
+        ("SwapHarness", "swapped", "INCONCLUSIVE", 4),
+    ]:
+        terminal.send(prompt + "\r")
+        terminal.wait(result, chat=(f"Fixture {turn} complete",), steady=0.4)
+        assert log.read_text().splitlines() == ["proof"] * checks, prompt
+        print(f"{prompt} produced {result}. Total proof runs {checks}.")
+    assert not (workspace / "executed").exists()
+    terminal.quit()
 
 
 def exercise_proof(terminal, home):
@@ -581,6 +645,8 @@ def run(
                     assert not (workspace / "executed").exists()
                     terminal.quit()
                     print("In-session proof waited for approval and ran the actual checker once.")
+                elif cbmc and scenario:
+                    scenario(terminal, workspace, home)
                 elif cbmc:
                     exercise_proof(terminal, home)
                 elif swarm:
@@ -619,5 +685,7 @@ if __name__ == "__main__":
     if args.cbmc:
         with tempfile.TemporaryDirectory() as temp:
             run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True))
+        with tempfile.TemporaryDirectory() as temp:
+            run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True), scenario=exercise_silent_proof)
         with tempfile.TemporaryDirectory() as temp:
             run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True), session=True)

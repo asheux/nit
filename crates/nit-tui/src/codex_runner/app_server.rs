@@ -663,7 +663,7 @@ impl Session<'_> {
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
-    events: &Sender<AgentBusEvent>,
+    events: &crate::verification::ProviderEvents,
     agent: String,
     cwd: PathBuf,
     mission: Option<String>,
