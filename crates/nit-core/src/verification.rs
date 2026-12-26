@@ -1,7 +1,7 @@
 //! Session-local evidence. Only a freshly revalidated watch result can be
 //! current. A selected historical record never authorizes a mission.
 
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Instant};
 
 pub const HISTORY_LIMIT: usize = 32;
 pub const MAX_VERIFICATION_TURNS: usize = 32;
@@ -135,8 +135,21 @@ impl WorkspaceCoverage {
     }
 }
 
+/// Only the operator's command and explicit confirmation can start a session proof.
+/// Never read this request from the workspace or from a provider message.
+#[derive(Clone, Debug)]
+pub struct ProofRequest {
+    pub harness: PathBuf,
+    pub sources: Vec<PathBuf>,
+    pub snapshot: Option<std::collections::BTreeMap<String, String>>,
+    pub shown: Option<(u16, u16, usize)>,
+    pub confirmed: bool,
+    pub scroll: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct VerificationPanel {
+    pub session_request: Option<ProofRequest>,
     /// One bounded, verification-only batch per active exec lane.
     pub turn_hints: std::collections::HashMap<String, VerificationTurn>,
     pub pending_turns: VecDeque<VerificationTurn>,
@@ -174,6 +187,15 @@ pub struct VerificationPanel {
 }
 
 impl VerificationPanel {
+    pub fn request_live(&mut self) {
+        self.workspace_pin = None;
+        self.workspace_snapshot = None;
+        self.select(None);
+        self.expanded = false;
+        self.requested = true;
+        self.scan_requested = true;
+    }
+
     /// A report opened mid-scan waits for that scan, then stays pinned while
     /// the operator is reading or exporting it.
     pub fn finish_pending_scan_view(&mut self) {

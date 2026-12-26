@@ -11,6 +11,9 @@ use std::path::Path;
 pub struct SavedScan {
     pub status: &'static str,
     pub scope: &'static str,
+    /// A workspace scan does not run implementation harnesses or capture live observations.
+    pub implementation_proof_run: bool,
+    pub observations_compared: bool,
     pub coverage: WorkspaceCoverage,
     pub branch_certificate: Option<serde_json::Value>,
     // Preserve exact bytes covered by the digest. Pretty-printing a Value changes
@@ -91,6 +94,8 @@ pub fn scan_saved_sources(root: &Path) -> io::Result<SavedScan> {
     Ok(SavedScan {
         status,
         scope: "Saved files only. Each condition and model stands alone. No whole-program proof.",
+        implementation_proof_run: false,
+        observations_compared: false,
         coverage: c,
         label: sample.label,
         branch_certificate,

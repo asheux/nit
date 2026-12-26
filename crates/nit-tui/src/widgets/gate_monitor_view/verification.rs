@@ -3,6 +3,7 @@
 mod detail;
 mod export;
 mod overview;
+mod review;
 mod seal;
 
 use crate::{theme::Theme, widgets::text_utils::truncate_with_ellipsis};
@@ -65,8 +66,8 @@ fn verdict(v: VerificationVerdict, theme: &Theme) -> (char, &'static str, Color)
 fn badge(r: &VerificationRecord, theme: &Theme) -> (char, &'static str, Color) {
     if r.checker == nit_verify::certificate::GUARD_CHECKER {
         match r.verdict {
-            VerificationVerdict::Verified => return ('✓', "BOTH OUTCOMES", theme.accent),
-            VerificationVerdict::Counterexample => return ('×', "CONSTANT IF", theme.warning),
+            VerificationVerdict::Verified => return ('◇', "BRANCH SCAN", theme.accent),
+            VerificationVerdict::Counterexample => return ('!', "CONSTANT IF", theme.warning),
             _ => {}
         }
     }
@@ -237,6 +238,10 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
     if area.is_empty() {
         return;
     }
+    if let Some(request) = &mut state.verification.session_request {
+        review::render(frame, area, request, theme);
+        return;
+    }
     let panel = &state.verification;
     let record = selected(panel);
     let since = panel
@@ -314,7 +319,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             if area.width < 34 {
                 "MODEL"
             } else {
-                "BRANCH MODEL"
+                "MODEL ONLY"
             }
         }
         None if panel.mission_since.is_some() && panel.running_since.is_none() => "SWARM RUN",
@@ -326,6 +331,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
                 "PROOF"
             }
         }
+        Some(r) if r.inputs.len() == 1 => "HARNESS ONLY",
         _ if panel.builtin => "Swarm size",
         _ if panel.harness.is_some() => "ON DISK",
         _ if !panel.enabled => "EDITOR ONLY",
@@ -571,12 +577,7 @@ fn activate(state: &mut AppState, action: Action) {
     match action {
         Action::Verify => {
             if p.enabled && !busy(p) && !p.requested {
-                p.workspace_pin = None;
-                p.workspace_snapshot = None;
-                p.select(None);
-                p.expanded = false;
-                p.requested = true;
-                p.scan_requested = true;
+                p.request_live();
             }
         }
         Action::Workspace => {
@@ -621,7 +622,13 @@ fn activate(state: &mut AppState, action: Action) {
 }
 
 pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent, area: Rect) -> bool {
-    if !active(state) || !super::skills::pane_focused(state) || !key.modifiers.is_empty() {
+    if !active(state) || !super::skills::pane_focused(state) {
+        return false;
+    }
+    if state.verification.session_request.is_some() {
+        return review::key(state, key, inner(area));
+    }
+    if !key.modifiers.is_empty() {
         return false;
     }
     let page = area.height.saturating_sub(6).max(1) as isize;
@@ -667,6 +674,9 @@ pub(crate) fn click(state: &mut AppState, area: Rect, point: Position) -> bool {
         return false;
     }
     state.focus = PaneId::GateMonitor;
+    if state.verification.session_request.is_some() {
+        return true;
+    }
     if let Some((_, _, act)) = buttons(a, &state.verification)
         .into_iter()
         .find(|(r, _, _)| r.contains(point))
@@ -689,6 +699,10 @@ pub(crate) fn wheel(state: &mut AppState, area: Rect, point: Position, delta: i3
         return false;
     }
     let p = &mut state.verification;
+    if let Some(request) = p.session_request.as_mut() {
+        request.scroll = request.scroll.saturating_add_signed(delta as isize);
+        return true;
+    }
     let on_track = timeline(inner(area), p).iter().any(|(r, _)| r.y == point.y);
     if p.expanded && !on_track {
         p.scroll = p
@@ -736,7 +750,14 @@ mod tests {
                 ]
                 .into(),
                 reason: "All checks passed.".into(),
-                checks: vec![],
+                checks: vec![nit_verify::Check {
+                    property: "main.assertion.1".into(),
+                    location: "proof.c:4".into(),
+                    status: "SUCCESS".into(),
+                    description: "Validate site index".into(),
+                    witness: vec![],
+                    harness_assertion: true,
+                }],
             },
             mid,
             Duration::from_millis(55),
@@ -791,6 +812,7 @@ mod tests {
         run.verdict = VerificationVerdict::Counterexample;
         run.reason.clear();
         run.total_properties = 1;
+        run.properties.clear();
         run.properties.push(nit_core::PropertyEvidence {
             property: "range".into(),
             status: "FAILURE".into(),
@@ -804,6 +826,99 @@ mod tests {
         // Eight text columns inside the borders, with more rows below.
         let rendered = draw(&mut s, 8, 12);
         assert!(rendered.contains("size=999"), "{rendered}");
+    }
+
+    #[test]
+    fn session_confirmation_needs_a_visible_final_page_and_a_fresh_press() {
+        use crossterm::event::{KeyEventKind, KeyModifiers};
+        let mut s = state();
+        s.verification.harness = None;
+        s.verification.session_request = Some(nit_core::verification::ProofRequest {
+            harness: "proof.c".into(),
+            sources: vec!["src/game.c".into()],
+            confirmed: false,
+            scroll: 0,
+            snapshot: Some(Default::default()),
+            shown: None,
+        });
+        let confirm = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        let area = Rect::new(0, 0, 80, 20);
+        let approved = |s: &AppState| s.verification.session_request.as_ref().unwrap().confirmed;
+        assert!(review::key(&mut s, confirm, area));
+        assert!(!approved(&s));
+        let small = draw(&mut s, 32, 5);
+        assert!(small.contains("More") && !small.contains("Ctrl+R"));
+        assert!(review::key(&mut s, confirm, Rect::new(0, 0, 32, 5)));
+        assert!(!approved(&s));
+        assert!(draw(&mut s, 80, 20).contains("Ctrl+R Run"));
+        assert!(review::key(
+            &mut s,
+            KeyEvent {
+                kind: KeyEventKind::Repeat,
+                ..confirm
+            },
+            area
+        ));
+        assert!(!approved(&s));
+        draw(&mut s, 80, 20);
+        assert!(review::key(&mut s, confirm, Rect::new(0, 0, 79, 20)));
+        assert!(!approved(&s));
+        draw(&mut s, 80, 20);
+        assert!(review::key(&mut s, confirm, area));
+        assert!(approved(&s));
+    }
+
+    #[test]
+    fn branch_examples_have_no_pass_mark_even_in_history_and_evidence() {
+        let mut s = state();
+        s.verification.harness = None;
+        s.verification.coverage.scope = ScanScope::Agent("Astra".into());
+        s.verification.coverage.visited = 1;
+        s.verification.coverage.guards = 1;
+        s.verification.coverage.guard_files = 1;
+        let mut guard = result(None);
+        guard.checker = nit_verify::certificate::GUARD_CHECKER.into();
+        guard.properties[0].witness = vec!["site = -1 → true".into(), "site = 0 → false".into()];
+        s.verification.push_source(guard);
+        for width in [22, 42, 100] {
+            let page = draw(&mut s, width, 28);
+            assert!(
+                page.contains("BRANCH SCAN") && !page.contains('✓'),
+                "{page}"
+            );
+        }
+        let live = draw(&mut s, 100, 28);
+        for row in [
+            "MODEL ONLY",
+            "Both outcomes in the model",
+            "site = -1 → true",
+            "site = 0 → false",
+        ] {
+            assert!(live.contains(row), "{live}");
+        }
+        activate(&mut s, Action::Detail);
+        let details = draw(&mut s, 92, 26);
+        assert!(
+            details.contains("Model examples") && !details.contains('✓'),
+            "{details}"
+        );
+        activate(&mut s, Action::Live);
+        s.verification.push(result(None));
+        let proof = draw(&mut s, 100, 28);
+        assert!(
+            proof.contains("✓ PROOF PASSED") && proof.contains("Validate site index"),
+            "{proof}"
+        );
+        assert!(
+            proof.contains("CBMC") && proof.contains("unwind 16"),
+            "{proof}"
+        );
+        s.verification.step(1);
+        let old = draw(&mut s, 100, 28);
+        assert!(
+            old.contains("PAST RUN") && old.contains("◇ BRANCH SCAN"),
+            "{old}"
+        );
     }
 
     #[test]
@@ -1160,21 +1275,21 @@ mod tests {
                 for expected in ["REVIEW MODELS", "Reported by Ada", "1 model · 0 passed"] {
                     assert!(page.contains(expected), "{expected}: {page}");
                 }
-                assert!(!page.contains("BOTH OUTCOMES"));
+                assert!(!page.contains("BRANCH SCAN"));
             }
         }
         s.verification.step(-1);
         assert_eq!(s.verification.selected, s.verification.live_id());
         assert!(draw(&mut s, 26, 6).contains("REVIEW MODELS"));
         activate(&mut s, Action::Detail);
-        assert!(draw(&mut s, 100, 28).contains("BOTH OUTCOMES"));
+        assert!(draw(&mut s, 100, 28).contains("BRANCH SCAN"));
         activate(&mut s, Action::Live);
         s.verification.coverage.scope = ScanScope::Workspace;
         activate(&mut s, Action::Workspace);
         s.verification.coverage.models[0].verdict = Verified;
         assert!(draw(&mut s, 100, 28).contains("REVIEW MODELS"));
         activate(&mut s, Action::Live);
-        assert!(draw(&mut s, 100, 28).contains("BOTH OUTCOMES"));
+        assert!(draw(&mut s, 100, 28).contains("BRANCH SCAN"));
         activate(&mut s, Action::Workspace);
         s.verification.coverage.models[0].verdict = Counterexample;
         assert!(!draw(&mut s, 100, 28).contains("REVIEW MODELS"));
@@ -1184,7 +1299,7 @@ mod tests {
         assert!(draw(&mut s, 100, 28).contains("PROOF PASSED"));
         s.verification.step(1);
         let past = draw(&mut s, 100, 28);
-        assert!(past.contains("PAST RUN") && past.contains("BOTH OUTCOMES"));
+        assert!(past.contains("PAST RUN") && past.contains("BRANCH SCAN"));
     }
 
     #[test]

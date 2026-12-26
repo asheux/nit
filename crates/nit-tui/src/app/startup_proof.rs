@@ -15,6 +15,78 @@ use nit_verify::{Plan, Report, Verdict};
 const POLL: Duration = Duration::from_millis(300);
 const AUDIT: Duration = Duration::from_secs(5);
 
+/// Session proofs monitor saved files only. This never changes a required
+/// swarm gate or remembers a plan for the next session.
+fn session_plan(
+    state: &AppState,
+    request: &nit_core::verification::ProofRequest,
+) -> Result<Plan, String> {
+    if !state.verification.enabled
+        || state.verification.harness.is_some()
+        || request.sources.is_empty()
+    {
+        return Err("expected confirmation and an unoccupied proof slot".into());
+    }
+    let root = &state.workspace_root;
+    let sources: Vec<_> = request.sources.iter().map(|p| root.join(p)).collect();
+    let harness = root.join(&request.harness);
+    // Reject links before reading any file contents, including links in
+    // intermediate directories. The plan also revalidates on each check.
+    let canonical = root.canonicalize().map_err(|_| "workspace unavailable")?;
+    for name in std::iter::once(&request.harness).chain(&request.sources) {
+        let direct = canonical.join(name);
+        if !direct.starts_with(&canonical) || direct.canonicalize().as_ref().ok() != Some(&direct) {
+            return Err("expected direct files in the workspace".into());
+        }
+    }
+    let plan = Plan::new(&harness, &sources, 16, 60).map_err(|err| err.to_string())?;
+    if !plan.direct_inputs_within(&canonical) {
+        return Err("proof inputs must be inside the workspace".into());
+    }
+    if request.confirmed {
+        let now = plan.input_fingerprint().map_err(|err| err.to_string())?;
+        if request.snapshot.as_ref() != Some(&now) {
+            return Err("inputs changed during review · run :prove again".into());
+        }
+    }
+    Ok(plan)
+}
+
+// Hash the reviewed inputs once, then compare a fresh snapshot on confirmation.
+// No file I/O is done by the renderer or while waiting for a decision.
+pub(super) fn review_session(
+    state: &mut AppState,
+    source: &mut super::startup_source::SourceWatch,
+    worker: &mut Option<StartupProof>,
+) -> bool {
+    let Some(mut request) = state
+        .verification
+        .session_request
+        .take_if(|r| r.confirmed || r.snapshot.is_none())
+    else {
+        return false;
+    };
+    let prepared = session_plan(state, &request).and_then(|plan| {
+        if !request.confirmed {
+            request.snapshot = Some(plan.input_fingerprint().map_err(|e| e.to_string())?);
+        }
+        Ok(plan)
+    });
+    match prepared {
+        Err(error) => state.status = Some(format!("Proof unavailable · {error}")),
+        Ok(_) if !request.confirmed => state.verification.session_request = Some(request),
+        Ok(_) if worker.is_some() => state.status = Some("Already watching a proof".into()),
+        Ok(plan) => {
+            source.watch_proof(&plan);
+            state.verification.agent_only = false;
+            state.verification.request_live();
+            *worker = Some(StartupProof::start(state, plan));
+            state.status = Some("Session proof enabled · matching edits will rerun it".into());
+        }
+    }
+    true
+}
+
 pub(super) struct StartupProof {
     status: Arc<Mutex<Mailbox>>,
     command: Sender<Command>,
@@ -356,10 +428,13 @@ impl Watch {
             self.inputs = None;
             return Update::ready(name);
         }
-        let label = match report.verdict {
-            Verdict::Verified => format!("Proof verified on disk · {name}"),
-            Verdict::Counterexample => format!("Proof failed on disk · {name}"),
-            Verdict::Inconclusive => {
+        let record = crate::verification::summarize(&report, None, elapsed, plan.timeout_secs());
+        let label = match record.verdict {
+            nit_core::VerificationVerdict::Verified => format!("Proof verified on disk · {name}"),
+            nit_core::VerificationVerdict::Counterexample => {
+                format!("Proof failed on disk · {name}")
+            }
+            nit_core::VerificationVerdict::Inconclusive => {
                 // Checker diagnostics can include file contents, paths and witnesses.
                 let reason = match report.reason.as_str() {
                     s if s.starts_with("could not start cbmc from PATH") => {
@@ -383,12 +458,7 @@ impl Watch {
         };
         Update {
             label,
-            record: Some(crate::verification::summarize(
-                &report,
-                None,
-                elapsed,
-                plan.timeout_secs(),
-            )),
+            record: Some(record),
             ..Update::default()
         }
     }
@@ -424,9 +494,75 @@ mod tests {
             harness: plan.harness().into(),
             unwind: 4,
             inputs_blake3: plan.input_fingerprint().unwrap(),
-            checks: vec![],
+            checks: vec![nit_verify::Check {
+                property: "main.assertion.1".into(),
+                description: "range".into(),
+                location: "proof.c:5".into(),
+                status: "SUCCESS".into(),
+                witness: vec![],
+                harness_assertion: true,
+            }],
             reason: "secret\n\x1b[1m".into(),
         }
+    }
+
+    #[test]
+    fn session_proof_needs_review_and_never_replaces_a_gate() {
+        let (dir, _) = fixture();
+        let mut s = state();
+        s.workspace_root = dir.path().to_owned();
+        s.verification.enabled = true;
+        let mut req = nit_core::verification::ProofRequest {
+            harness: "proof.c".into(),
+            sources: vec!["src.c".into()],
+            snapshot: None,
+            shown: None,
+            confirmed: false,
+            scroll: 0,
+        };
+        let preview = session_plan(&s, &req).unwrap();
+        req.confirmed = true;
+        assert!(session_plan(&s, &req).is_err());
+        req.snapshot = Some(preview.input_fingerprint().unwrap());
+        let plan = session_plan(&s, &req).unwrap();
+        assert_eq!(plan.sources().collect::<Vec<_>>(), ["src.c"]);
+        std::fs::write(dir.path().join("proof.c"), "changed").unwrap();
+        assert!(plan.input_fingerprint().is_err());
+        assert!(session_plan(&s, &req).is_err());
+        std::fs::write(dir.path().join("proof.c"), "reviewed").unwrap();
+        assert!(session_plan(&s, &req).is_ok());
+        s.verification.harness = Some("required.c".into());
+        assert!(session_plan(&s, &req).is_err());
+        #[cfg(unix)]
+        {
+            s.verification.harness = None;
+            std::os::unix::fs::symlink(dir.path(), dir.path().join("alias")).unwrap();
+            req.sources = vec!["alias/src.c".into()];
+            assert!(session_plan(&s, &req).is_err());
+        }
+    }
+
+    #[test]
+    fn incomplete_proofs_never_receive_a_success_mark_or_export() {
+        let (_dir, plan) = fixture();
+        let mut r = report(&plan);
+        let check = |r: &Report| {
+            let row = crate::verification::summarize(r, None, POLL, 60);
+            assert_eq!(row.verdict, VerificationVerdict::Inconclusive);
+            assert!(row.certificate.is_none());
+        };
+        r.checks[0].harness_assertion = false;
+        check(&r);
+        r.checks[0].harness_assertion = true;
+        r.checks[0].status = "UNKNOWN".into();
+        check(&r);
+        r.checks.clear();
+        check(&r);
+        r.checker = "Kani".into();
+        check(&r);
+        let mut r = report(&plan);
+        r.inputs_blake3.clear();
+        check(&r);
     }
 
     #[test]
