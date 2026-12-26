@@ -65,7 +65,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     if let Some(Command::Followups { id }) = &cli.command {
-        let workspace = std::env::current_dir()?;
+        let (workspace, _) = open_target(cli.path.as_deref())?;
         let output = match id {
             Some(id) => nit_core::followups::describe(&nit_core::followups::find(&workspace, id)?),
             None => nit_core::followups::list(&workspace, None)?,

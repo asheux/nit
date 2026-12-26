@@ -585,7 +585,7 @@ pub(super) fn handle_agent_ops_key(
             modifiers,
             ..
         } if modifiers.is_empty() => {
-            spawn_mock_mission(state);
+            create_mission_draft(state);
             changed = true;
         }
         KeyEvent {
@@ -994,7 +994,8 @@ pub(super) fn move_agent_ops_selection(
             state.agents.alert_selected = next;
             true
         }
-        AgentOpsTab::Patch
+        AgentOpsTab::Mcp
+        | AgentOpsTab::Patch
         | AgentOpsTab::Diagnostics
         | AgentOpsTab::Dag
         | AgentOpsTab::Scratchpad => {
@@ -1006,7 +1007,6 @@ pub(super) fn move_agent_ops_selection(
             bump_scroll_clamped(&mut state.agents.ops_scroll, delta, max_scroll);
             true
         }
-        AgentOpsTab::Mcp => false,
     }
 }
 
