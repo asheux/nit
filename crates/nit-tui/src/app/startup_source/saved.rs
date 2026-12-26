@@ -1,6 +1,6 @@
 //! Synchronous entry point to the same saved-source pass used by the editor.
 //! Even a clean scan is not a proof of the workspace.
-use super::{check, unchanged, Cache};
+use super::{check, condition_count, unchanged, Cache};
 use nit_core::verification::{VerificationVerdict, WorkspaceCoverage};
 use nit_verify::Verdict;
 use serde::Serialize;
@@ -38,8 +38,11 @@ impl SavedScan {
         let mut lines = vec![format!("{} · {}", self.status, self.label)];
         for (lang, counts) in &c.languages {
             lines.push(format!(
-                "{lang} · {} parsed · {} conditions · {} constant",
-                counts.parsed, counts.conditions, counts.constant
+                "{lang} · {} parsed · {} · {} constant · {} unmodeled",
+                counts.parsed,
+                condition_count(counts.conditions),
+                counts.constant,
+                counts.unmodeled_conditions
             ));
         }
         for model in &c.models {
@@ -52,6 +55,14 @@ impl SavedScan {
             }
         }
         lines.extend(c.issues.iter().cloned());
+        if c.unmodeled_conditions > 0 {
+            lines.push(format!(
+                "Unmodeled conditions · showing {} of {}",
+                c.unmodeled_locations.len(),
+                c.unmodeled_conditions
+            ));
+            lines.extend(c.unmodeled_locations.iter().map(|name| format!("  {name}")));
+        }
         lines.push(self.scope.into());
         lines.join("\n")
     }

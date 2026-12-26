@@ -168,6 +168,12 @@ fn coverage(c: &WorkspaceCoverage, theme: &Theme) -> Vec<(String, Style)> {
     } else if c.parsed > 0 {
         lines.push((format!("{} parsed · syntax only", c.parsed), muted));
     }
+    if c.unmodeled_conditions > 0 {
+        lines.push((
+            format!("{} unmodeled · w for locations", c.unmodeled_conditions),
+            muted,
+        ));
+    }
     lines
 }
 
@@ -481,9 +487,9 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
     );
     add(
         &format!(
-            "{} · {} skipped",
+            "{} · {}",
             count(c.errors, "parser warning", "parser warnings"),
-            c.skipped
+            count(c.skipped, "skipped file", "skipped files")
         ),
         body,
     );
@@ -507,7 +513,10 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
         model_rows(&c.models, c.scope == ScanScope::Workspace, &mut add, theme);
     }
     if !c.languages.is_empty() {
-        add("Language · files parsed · conditions · constant", title);
+        add(
+            "Language · files parsed · conditions · constant · unmodeled",
+            title,
+        );
         for (name, info) in &c.languages {
             let tone = if info.constant > 0 {
                 body.fg(theme.warning)
@@ -516,8 +525,8 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
             };
             add(
                 &format!(
-                    "{name} · {} · {} · {}",
-                    info.parsed, info.conditions, info.constant
+                    "{name} · {} · {} · {} · {}",
+                    info.parsed, info.conditions, info.constant, info.unmodeled_conditions
                 ),
                 tone,
             );
@@ -546,7 +555,23 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
             add(&format!("{more} more paths omitted"), body.fg(theme.muted));
         }
     }
-    if c.parsed > 0 && c.guards == 0 {
+    if c.unmodeled_conditions > 0 {
+        add(
+            &format!(
+                "Unmodeled conditions · showing {} of {}",
+                c.unmodeled_locations.len(),
+                c.unmodeled_conditions
+            ),
+            title,
+        );
+        add(
+            "These conditions received no result. Their files parsed successfully.",
+            body.fg(theme.muted),
+        );
+        for location in &c.unmodeled_locations {
+            add(location, body);
+        }
+    } else if c.parsed > 0 && c.guards == 0 {
         add("No supported conditions found.", body);
     }
     if matches!(c.scope, ScanScope::Agent(_)) {
@@ -618,6 +643,27 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn report_separates_unmodeled_conditions_from_file_skips() {
+        let mut c = sample(0);
+        c.visited = 2;
+        c.parsed = 1;
+        c.skipped = 1;
+        c.guards = 1;
+        c.guard_files = 1;
+        c.unmodeled_conditions = 40;
+        c.unmodeled_locations = (1..=32).map(|i| format!("route.c:{i}")).collect();
+        for scope in [ScanScope::Workspace, ScanScope::Agent("Rowan".into())] {
+            c.scope = scope;
+            let rows = text(&c);
+            assert!(rows.contains("1 skipped file"));
+            assert!(rows.contains("1 condition in 1 file"));
+            assert!(rows.contains("Unmodeled conditions · showing 32 of 40"));
+            assert!(rows.contains("route.c:32"));
+            assert!(!rows.contains("Partial scan"));
+        }
     }
 
     #[test]
