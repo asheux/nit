@@ -57,6 +57,8 @@ pub struct ChangeReview {
     /// Old and new source coordinates per preview row. Zero means absent.
     pub line_numbers: Vec<(usize, usize)>,
     pub preview_path: Option<PathBuf>,
+    /// A staged deletion and an untracked copy can share a path.
+    pub preview_untracked: bool,
     pub message: Option<String>,
     pub truncated: bool,
     pub refresh: bool,

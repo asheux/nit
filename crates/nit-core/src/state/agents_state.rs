@@ -204,6 +204,9 @@ pub struct AgentsState {
     /// Last compact roster height and selected document row, so manual scrolling is retained.
     #[serde(skip)]
     pub compact_roster_anchor: Option<(usize, usize)>,
+    /// Follow mission selection and resizing without fighting manual scrolling.
+    #[serde(skip)]
+    pub mission_scroll_anchor: Option<(usize, usize)>,
     /// `CONSOLE_SCROLL_BOTTOM` (`usize::MAX`) means "auto-scroll to bottom".
     #[serde(skip)]
     pub console_scroll: usize,
@@ -564,6 +567,7 @@ impl Default for AgentsState {
             ops_viewport_width: 0,
             ops_viewport_height: 0,
             compact_roster_anchor: None,
+            mission_scroll_anchor: None,
             console_scroll: CONSOLE_SCROLL_BOTTOM,
             console_max_scroll: 0,
             console_page_height: 0,
