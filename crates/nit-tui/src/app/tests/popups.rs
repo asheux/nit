@@ -485,13 +485,9 @@ fn artifacts_popup_wheel_clamps_forward_at_max_and_allows_reverse() {
 
 #[test]
 fn swarm_artifacts_popup_follows_completed_clone_task() {
-    let editor = nit_core::Buffer::from_str("editor", "", None);
-    let notes = nit_core::Buffer::from_str("notes", "", None);
-    let mut state = AppState::new(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-        editor,
-        notes,
-    );
+    let (workspace, mut state) = isolated_test_state();
+    // The initial verification card requires a detected gate bundle.
+    std::fs::write(workspace.path().join("Cargo.toml"), "[workspace]\n").unwrap();
     state.agents.messages.clear();
     state.agents.missions.clear();
     state.agents.agents.clear();

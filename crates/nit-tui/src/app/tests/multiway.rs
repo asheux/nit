@@ -75,7 +75,9 @@ fn flag_off_never_routes_to_multiway() {
         "@multiway-graph",
         "@multiway-popup",
     ] {
+        let workspace = tempfile::tempdir().unwrap();
         let mut state = chat_state(false, input);
+        state.workspace_root = workspace.path().to_path_buf();
         submit(&mut state);
         assert!(
             state.agents.pending_multiway.is_none(),
@@ -105,7 +107,9 @@ fn off_path_is_byte_identical_across_front_ends() {
         (true, "mode=linear do it", "mode=linear"),
     ];
     for (enabled, input, literal) in cases {
+        let workspace = tempfile::tempdir().unwrap();
         let mut state = chat_state(enabled, input);
+        state.workspace_root = workspace.path().to_path_buf();
         assert!(submit(&mut state));
         assert!(
             state.agents.pending_multiway.is_none(),

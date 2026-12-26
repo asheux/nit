@@ -136,7 +136,7 @@ fn codex_dispatch_marks_turn_waiting_until_backend_starts() {
 
 #[test]
 fn codex_turn_completed_stores_mission_thread_id_and_marks_live() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.missions.push(MissionRecord {
         id: "mis-001".into(),
         title: "Test mission".into(),
@@ -191,7 +191,7 @@ fn codex_turn_completed_stores_mission_thread_id_and_marks_live() {
 
 #[test]
 fn reset_context_in_mission_forgets_codex_thread_id_and_clears_mission_thread() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.missions.push(MissionRecord {
         id: "mis-001".into(),
         title: "Test mission".into(),
@@ -694,7 +694,7 @@ fn claude_dispatch_uses_stored_session_id_for_context_continuity() {
 
 #[test]
 fn turn_completed_stores_thread_id_for_codex() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.agents.push(nit_core::AgentLane {
         id: "gpt-test".into(),
         role: "Test".into(),
@@ -740,7 +740,7 @@ fn turn_completed_stores_thread_id_for_codex() {
 
 #[test]
 fn turn_completed_stores_session_id_for_claude_via_apply_claude_event() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.agents.push(nit_core::AgentLane {
         id: "claude-opus".into(),
         role: "Opus".into(),
@@ -787,7 +787,7 @@ fn turn_completed_stores_session_id_for_claude_via_apply_claude_event() {
 
 #[test]
 fn turn_completed_stores_mission_scoped_session_for_claude() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.agents.push(nit_core::AgentLane {
         id: "claude-opus".into(),
         role: "Opus".into(),

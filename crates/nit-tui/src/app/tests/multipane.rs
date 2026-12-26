@@ -5,13 +5,7 @@ use super::*;
 
 #[test]
 fn multipane_runtime_drains_swarm_completion_into_completed_runs() {
-    let editor = nit_core::Buffer::from_str("editor", "", None);
-    let notes = nit_core::Buffer::from_str("notes", "", None);
-    let mut state = AppState::new(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-        editor,
-        notes,
-    );
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.messages.clear();
     state.agents.missions.clear();
     state.agents.agents.clear();
@@ -107,13 +101,7 @@ fn multipane_runtime_drains_swarm_completion_into_completed_runs() {
 /// not call this — queue depth grew without bound.
 #[test]
 fn multipane_runtime_drains_queued_codex_turn_on_finish() {
-    let editor = nit_core::Buffer::from_str("editor", "", None);
-    let notes = nit_core::Buffer::from_str("notes", "", None);
-    let mut state = AppState::new(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-        editor,
-        notes,
-    );
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.messages.clear();
     state.agents.missions.clear();
     state.agents.agents.clear();

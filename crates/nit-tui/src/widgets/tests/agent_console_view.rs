@@ -404,8 +404,9 @@ fn artifact_message_index_for_line_maps_transcript_artifact_row() {
 
 #[test]
 fn swarm_planning_message_stays_plain_done_when_no_artifact_exists() {
+    let workspace = tempfile::tempdir().unwrap();
     let mut state = AppState::new(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        workspace.path().to_path_buf(),
         Buffer::empty("editor", None),
         Buffer::empty("notes", None),
     );
@@ -470,8 +471,9 @@ fn swarm_planning_message_stays_plain_done_when_no_artifact_exists() {
 
 #[test]
 fn swarm_report_message_renders_artifact_link() {
+    let workspace = tempfile::tempdir().unwrap();
     let mut state = AppState::new(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        workspace.path().to_path_buf(),
         Buffer::empty("editor", None),
         Buffer::empty("notes", None),
     );
@@ -1565,8 +1567,9 @@ fn swarm_clones_without_message_render_as_skipped_after_mission_complete() {
     // status check fell back to "did this agent emit a message?". Once
     // `mission_is_complete(mid)` is true, those clones should render as
     // "Swarm skipped" instead.
+    let workspace = tempfile::tempdir().unwrap();
     let mut state = AppState::new(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        workspace.path().to_path_buf(),
         Buffer::empty("editor", None),
         Buffer::empty("notes", None),
     );

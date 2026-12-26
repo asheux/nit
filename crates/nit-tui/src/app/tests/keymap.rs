@@ -628,13 +628,7 @@ fn write_swarm_run_provenance_persists_final_report_markdown() {
 
 #[test]
 fn non_artifact_swarm_console_row_does_not_open_artifact_popup() {
-    let editor = nit_core::Buffer::from_str("editor", "", None);
-    let notes = nit_core::Buffer::from_str("notes", "", None);
-    let mut state = AppState::new(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-        editor,
-        notes,
-    );
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.messages.clear();
     state.agents.missions.clear();
     state.agents.agents.clear();

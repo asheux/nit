@@ -10,7 +10,7 @@ fn swarm_bulk_preserves_operator_selected_ops_tab() {
     // away from the tab they were watching. The dispatch now leaves
     // dock_tab alone; operators can switch to DAG themselves if they want
     // to watch the graph build.
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.focus = PaneId::Notes;
     state.agents.dock_tab = AgentOpsTab::Roster;
     state.agents.agents.push(nit_core::AgentLane {
@@ -58,7 +58,7 @@ fn swarm_bulk_preserves_operator_selected_ops_tab() {
 
 #[test]
 fn swarm_auto_detects_template_line_without_prefix() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.focus = PaneId::Notes;
     state.agents.agents.push(nit_core::AgentLane {
         id: "planner".into(),
@@ -112,7 +112,7 @@ fn swarm_auto_detects_template_line_without_prefix() {
 
 #[test]
 fn swarm_auto_detects_swarm_role_and_uses_default_template() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.focus = PaneId::Notes;
     state.agents.dock_tab = AgentOpsTab::Roster;
     state.agents.swarm_default_template = "bulk".into();
@@ -166,7 +166,7 @@ fn swarm_auto_detects_swarm_role_and_uses_default_template() {
 
 #[test]
 fn swarm_auto_detects_plain_prompt_when_bulk_template_selected() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.focus = PaneId::Notes;
     state.agents.dock_tab = AgentOpsTab::Roster;
     state.agents.swarm_default_template = "bulk".into();
@@ -220,7 +220,7 @@ fn swarm_auto_detects_plain_prompt_when_bulk_template_selected() {
 
 #[test]
 fn swarm_autostart_uses_codex_max_parallel_turns_as_size_hint() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.focus = PaneId::Notes;
     state.agents.swarm_default_template = "bulk".into();
     state.agents.codex_max_parallel_turns = 6;
@@ -270,7 +270,7 @@ fn swarm_autostart_uses_codex_max_parallel_turns_as_size_hint() {
 
 #[test]
 fn swarm_uses_roster_default_template_when_argument_missing() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.focus = PaneId::Notes;
     state.agents.swarm_default_template = "parallel".into();
     state.agents.agents.push(nit_core::AgentLane {
@@ -322,7 +322,7 @@ fn swarm_uses_roster_default_template_when_argument_missing() {
 
 #[test]
 fn swarm_uses_roster_default_mission_when_argument_missing() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.focus = PaneId::Notes;
     state.agents.swarm_default_template = "parallel".into();
     state.agents.swarm_default_mission = "research".into();
@@ -375,7 +375,7 @@ fn swarm_uses_roster_default_mission_when_argument_missing() {
 
 #[test]
 fn explicit_prompt_mission_overrides_roster_default_mission() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.focus = PaneId::Notes;
     state.agents.swarm_default_template = "parallel".into();
     state.agents.swarm_default_mission = "general".into();

@@ -261,7 +261,7 @@ fn station_chat_pages_overlap_and_leave_the_composer_untouched() {
 
 #[test]
 fn agent_chat_prompt_history_cycles_with_up_down() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     let (runner, _commands) = select_test_recipient(&mut state);
     state.focus = PaneId::Notes;
     let mut vitals = VitalsState::default();
@@ -335,7 +335,7 @@ fn agent_chat_prompt_history_cycles_with_up_down() {
 
 #[test]
 fn agent_chat_prompt_history_restores_draft() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     let (runner, _commands) = select_test_recipient(&mut state);
     state.focus = PaneId::Notes;
     let mut vitals = VitalsState::default();

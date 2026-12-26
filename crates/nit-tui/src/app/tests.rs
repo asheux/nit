@@ -149,6 +149,15 @@ fn state_for_test() -> AppState {
     AppState::new(std::path::PathBuf::from("."), editor, notes)
 }
 
+/// Keep the guard alive while dispatch and completion handlers persist workspace data.
+fn isolated_test_state() -> (tempfile::TempDir, AppState) {
+    let workspace = tempfile::tempdir().unwrap();
+    let editor = nit_core::Buffer::from_str("editor", "", None);
+    let notes = nit_core::Buffer::from_str("notes", "", None);
+    let state = AppState::new(workspace.path().to_path_buf(), editor, notes);
+    (workspace, state)
+}
+
 fn state_for_test_in_workspace(label: &str) -> AppState {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

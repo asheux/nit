@@ -391,13 +391,7 @@ fn click_in_chat_header_does_not_start_thread_selection() {
 
 #[test]
 fn clicking_swarm_clone_artifact_row_opens_matching_task_card() {
-    let editor = nit_core::Buffer::from_str("editor", "", None);
-    let notes = nit_core::Buffer::from_str("notes", "", None);
-    let mut state = AppState::new(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-        editor,
-        notes,
-    );
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.messages.clear();
     state.agents.missions.clear();
     state.agents.agents.clear();
