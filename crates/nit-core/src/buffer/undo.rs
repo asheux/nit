@@ -7,9 +7,8 @@ impl Buffer {
         let Some(step) = self.undo_log.pop_undo() else {
             return false;
         };
-        let (cursor, dirty_before) = step.apply_undo(&mut self.rope);
-        self.cursor = cursor;
-        self.dirty = dirty_before;
+        self.cursor = step.apply_undo(&mut self.rope);
+        self.dirty = self.undo_log.dirty_relative_to_save();
         self.clear_selection();
         self.record_full_reparse();
         self.clamp_col();
@@ -21,9 +20,8 @@ impl Buffer {
         let Some(step) = self.undo_log.pop_redo() else {
             return false;
         };
-        let (cursor, dirty_after) = step.apply_redo(&mut self.rope);
-        self.cursor = cursor;
-        self.dirty = dirty_after;
+        self.cursor = step.apply_redo(&mut self.rope);
+        self.dirty = self.undo_log.dirty_relative_to_save();
         self.clear_selection();
         self.record_full_reparse();
         self.clamp_col();
@@ -74,7 +72,6 @@ impl Buffer {
         if text.is_empty() {
             return;
         }
-        let dirty_before = self.dirty;
         let cursor_after = self.cursor;
         self.undo_log.record(
             EditDelta::Insert {
@@ -84,8 +81,6 @@ impl Buffer {
                 cursor_after,
             },
             hint,
-            dirty_before,
-            true,
         );
     }
 
@@ -99,7 +94,6 @@ impl Buffer {
         if text.is_empty() {
             return;
         }
-        let dirty_before = self.dirty;
         let cursor_after = self.cursor;
         self.undo_log.record(
             EditDelta::Delete {
@@ -109,8 +103,6 @@ impl Buffer {
                 cursor_after,
             },
             hint,
-            dirty_before,
-            true,
         );
     }
 

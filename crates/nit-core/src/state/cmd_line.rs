@@ -323,9 +323,13 @@ pub(super) fn handle_command_line(state: &mut AppState, input: &str) -> bool {
     // Vim `:<N>` jump-to-line. Bare-number command, no other tokens.
     if tokens.len() == 1 {
         if let Ok(line) = tokens[0].parse::<usize>() {
+            let origin = state.current_jump_entry();
             if let Some(buf) = state.focused_buffer_mut() {
                 buf.go_to_line(line);
                 buf.ensure_visible();
+            }
+            if state.current_jump_entry() != origin {
+                state.jumplist.push(origin);
             }
             state.status = Some(format!("Line {line}"));
             return false;

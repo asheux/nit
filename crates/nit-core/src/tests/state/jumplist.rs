@@ -346,3 +346,22 @@ fn closing_a_middle_buffer_keeps_surviving_jump_positions_on_their_files() {
     assert_eq!(state.editor_buffer().path(), Some(&file_c));
     assert_eq!(state.editor_buffer().cursor.col, 3);
 }
+
+#[test]
+fn numeric_command_records_only_actual_jumps_and_supports_forward() {
+    let mut state = state_with("one\ntwo\nthree");
+    state.editor_buffer_mut().cursor.col = 1;
+    let origin = state.current_jump_entry();
+    for _ in 0..2 {
+        apply_action(&mut state, Action::CommandPromptOpen);
+        apply_action(&mut state, Action::CommandPromptInput('3'));
+        apply_action(&mut state, Action::CommandPromptExecute);
+        assert_eq!(state.editor_buffer().cursor.line, 2);
+        assert_eq!(state.jumplist.len(), 1);
+    }
+    let destination = state.current_jump_entry();
+    apply_action(&mut state, Action::JumpBack);
+    assert_eq!(state.current_jump_entry(), origin);
+    apply_action(&mut state, Action::JumpForward);
+    assert_eq!(state.current_jump_entry(), destination);
+}

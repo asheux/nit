@@ -730,6 +730,8 @@ pub(super) fn handle_fuzzy_search_key(
             let Some((path, location)) = target else {
                 return true;
             };
+            let origin = state.current_jump_entry();
+            let origin_document = state.editor_buffer().document_id();
             let _ = apply_action_with_syntax(state, syntax, Action::OpenFile(path.clone()));
             if state.editor_buffer().path() != Some(&path) {
                 if let Some(message) = &state.status {
@@ -745,6 +747,11 @@ pub(super) fn handle_fuzzy_search_key(
                     .min(buf.line_char_len(buf.cursor.line));
                 buf.cursor.desired_col = None;
                 buf.ensure_visible();
+                // OpenFile already records cross-document jumps, including a
+                // fresh file replacing the initial untitled slot.
+                if buf.document_id() == origin_document && state.current_jump_entry() != origin {
+                    state.jumplist.push(origin);
+                }
             }
             state.file_tree.open = state.station_chat_center();
             state.fuzzy_search.close();

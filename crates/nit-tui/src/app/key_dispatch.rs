@@ -327,29 +327,7 @@ pub(super) fn handle_editor_buffer_shortcuts(
         let Ok(text) = cb.get_text() else {
             return true;
         };
-        let normalized = normalize_buffer_input_text(&text);
-        if normalized.is_empty() {
-            return true;
-        }
-        if is_editor {
-            let buf = state.editor_buffer_mut();
-            let before_version = buf.version();
-            buf.break_undo_group();
-            buf.insert_str(normalized.as_ref());
-            buf.ensure_visible();
-            if buf.version() != before_version {
-                syntax.note_buffer_change(buffer_id, buf);
-            }
-        } else {
-            let buf = state.notes_buffer_mut();
-            let before_version = buf.version();
-            buf.break_undo_group();
-            buf.insert_str(normalized.as_ref());
-            buf.ensure_visible();
-            if buf.version() != before_version {
-                syntax.note_buffer_change(buffer_id, buf);
-            }
-        }
+        insert_text_into_focused_buffer(state, syntax, &text);
         return true;
     }
 
@@ -541,8 +519,17 @@ pub(super) fn handle_paste_event(
         return changed;
     }
 
-    if pane_accepts_text_input(state, state.focus) && state.mode == Mode::Insert {
-        return insert_text_into_focused_buffer(state, syntax, text);
+    if pane_accepts_text_input(state, state.focus) && !state.tree_focused() {
+        let replacing_selection = state.mode == Mode::Visual
+            && state
+                .focused_buffer_mut()
+                .is_some_and(|buf| buf.selection_range().is_some());
+        if (state.mode == Mode::Insert || replacing_selection)
+            && insert_text_into_focused_buffer(state, syntax, text)
+        {
+            state.mode = Mode::Insert;
+            return true;
+        }
     }
 
     false
@@ -1235,14 +1222,14 @@ pub(super) fn map_key_to_action(
             ..
         } if is_motion_mode(state) => input
             .last_find
-            .map(|(ch, forward, till)| Action::FindChar(ch, forward, till)),
+            .map(|(ch, forward, till)| Action::RepeatFindChar(ch, forward, till)),
         KeyEvent {
             code: KeyCode::Char(','),
             modifiers: KeyModifiers::NONE,
             ..
         } if is_motion_mode(state) => input
             .last_find
-            .map(|(ch, forward, till)| Action::FindChar(ch, !forward, till)),
+            .map(|(ch, forward, till)| Action::RepeatFindChar(ch, !forward, till)),
         // --- Vim scroll: Ctrl-d / Ctrl-u ---
         KeyEvent {
             code: KeyCode::Char('d'),

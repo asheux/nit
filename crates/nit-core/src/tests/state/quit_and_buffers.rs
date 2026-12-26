@@ -495,3 +495,23 @@ fn command_x_is_alias_for_wq() {
     assert!(handle_command_line(&mut state, "x"));
     assert_eq!(fs::read_to_string(&file_a).unwrap(), "!alpha");
 }
+
+#[test]
+fn quit_follows_saved_revision_after_undo_and_redo() {
+    let (root, mut state) = empty_state("quit-saved-revision");
+    state.launched_with_file_path = true;
+    state.editor_buffer_mut().set_path(root.join("saved.txt"));
+    state.editor_buffer_mut().insert_char('Z');
+    assert!(state.editor_buffer_mut().undo());
+    assert!(handle_command_line(&mut state, "q"));
+    assert!(state.prompt.is_none());
+    assert!(state.editor_buffer_mut().redo());
+    assert!(!handle_command_line(&mut state, "w"));
+    assert_eq!(fs::read_to_string(root.join("saved.txt")).unwrap(), "Z");
+    assert!(state.editor_buffer_mut().undo());
+    assert!(!handle_command_line(&mut state, "q"));
+    assert!(matches!(state.prompt.take(), Some(Prompt::ConfirmQuit)));
+    assert!(state.editor_buffer_mut().redo());
+    assert!(handle_command_line(&mut state, "q"));
+    assert!(state.prompt.is_none());
+}

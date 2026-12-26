@@ -34,7 +34,6 @@ pub struct CursorPlacement {
 
 struct LineData {
     content: String,
-    chars: Vec<char>,
     base_style: Style,
     is_cursor_line: bool,
     mapped_segments: Option<Vec<nit_syntax::MappedLineSegment>>,
@@ -205,13 +204,18 @@ pub fn render_buffer(
     frame.render_widget(paragraph, area);
 
     if show_cursor && focused {
-        Some(cursor_placement(
-            buffer,
-            area,
-            start,
-            gutter_width,
-            tab_width,
-        ))
+        let row = buffer.cursor.line.checked_sub(start)?;
+        let line = &line_data.get(row)?.content;
+        let (column, _) = nit_core::viewport::cursor_cells(line, buffer.cursor.col, tab_width);
+        let col = column.checked_sub(buffer.viewport.offset_col)?;
+        let inner_width = usize::from(area.width.saturating_sub(2)).saturating_sub(gutter_width);
+        if col >= inner_width || row >= usize::from(area.height.saturating_sub(2)) {
+            return None;
+        }
+        Some(CursorPlacement {
+            x: area.x + 1 + gutter_width as u16 + col as u16,
+            y: area.y + 1 + row as u16,
+        })
     } else {
         None
     }
@@ -302,7 +306,6 @@ fn collect_line_data(
         let content = line_text_at(buffer, line_idx, total_lines);
         let is_cursor_line = line_idx == buffer.cursor.line;
         let base_style = base_line_style(theme, content_bg, is_cursor_line, selection_active);
-        let chars: Vec<char> = content.chars().collect();
         let diff_status = diff_statuses
             .get(line_idx)
             .copied()
@@ -314,7 +317,6 @@ fn collect_line_data(
 
         line_data.push(LineData {
             content,
-            chars,
             base_style,
             is_cursor_line,
             mapped_segments,
@@ -406,7 +408,8 @@ fn render_lines<'a>(
     let mut lines: Vec<Line> = Vec::with_capacity(line_data.len());
     for (row, data) in line_data.iter().enumerate() {
         let line_idx = start + row;
-        let mut styles = vec![data.base_style; data.chars.len()];
+        let char_count = data.content.chars().count();
+        let mut styles = vec![data.base_style; char_count];
         if let Some(mapped) = data.mapped_segments.as_ref() {
             apply_syntax_spans(mapped, &mut styles, theme);
         }
@@ -417,7 +420,7 @@ fn render_lines<'a>(
             line_idx,
             actual_lines,
             selection,
-            data.chars.len(),
+            char_count,
             theme,
         );
         apply_bracket_pair_highlight(&mut styles, line_idx, bracket_pair, theme);
@@ -443,12 +446,10 @@ fn render_lines<'a>(
             Span::styled(format!("{diff_indicator} "), diff_sep_style),
         ];
 
-        let offset_display =
-            display_col_for_char_idx(&data.content, buffer.viewport.offset_col, tab_width);
         spans.extend(build_spans(
-            &data.chars,
+            &data.content,
             &styles,
-            offset_display,
+            buffer.viewport.offset_col,
             content_width,
             tab_width,
             data.base_style,
@@ -657,28 +658,6 @@ fn diff_sep_style(sep_style: Style, status: LineDiffStatus, theme: &Theme) -> St
     }
 }
 
-fn cursor_placement(
-    buffer: &Buffer,
-    area: Rect,
-    start: usize,
-    gutter_width: usize,
-    tab_width: usize,
-) -> CursorPlacement {
-    let cursor_line = buffer.cursor.line.saturating_sub(start);
-    let cursor_line_index = buffer.cursor.line.min(buffer.lines_len().saturating_sub(1));
-    let line_str = buffer.line_as_string(cursor_line_index);
-    let mut line = line_str.as_str();
-    if line.ends_with('\n') {
-        line = &line[..line.len().saturating_sub(1)];
-    }
-    let cursor_display_col = display_col_for_char_idx(line, buffer.cursor.col, tab_width);
-    let offset_display = display_col_for_char_idx(line, buffer.viewport.offset_col, tab_width);
-    let x =
-        area.x + 1 + gutter_width as u16 + cursor_display_col.saturating_sub(offset_display) as u16;
-    let y = area.y + 1 + cursor_line as u16;
-    CursorPlacement { x, y }
-}
-
 fn apply_syntax_spans(
     segments: &[nit_syntax::MappedLineSegment],
     styles: &mut [Style],
@@ -695,92 +674,44 @@ fn apply_syntax_spans(
     }
 }
 
-fn display_col_for_char_idx(line: &str, char_idx: usize, tab_width: usize) -> usize {
-    let mut col = 0;
-    for (count, ch) in line.chars().enumerate() {
-        if count >= char_idx {
-            break;
-        }
-        if ch == '\t' {
-            let tab = tab_width.max(1);
-            let advance = tab - (col % tab);
-            col += advance;
-        } else {
-            let w = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
-            col += w;
-        }
-    }
-    col
-}
-
 fn build_spans(
-    chars: &[char],
+    line: &str,
     styles: &[Style],
     offset_col: usize,
     width: usize,
     tab_width: usize,
     base_style: Style,
 ) -> Vec<Span<'static>> {
-    if chars.is_empty() {
-        return vec![Span::styled(" ".repeat(width.max(1)), base_style)];
-    }
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut current_style = styles[0];
+    let mut spans = Vec::new();
+    let mut current_style = base_style;
     let mut buffer = String::new();
-    let mut col = 0;
     let visible_end = offset_col.saturating_add(width);
-
-    let push_char = |ch: char,
-                     style: Style,
-                     spans: &mut Vec<Span<'static>>,
-                     buffer: &mut String,
-                     current_style: &mut Style| {
-        if style != *current_style {
-            if !buffer.is_empty() {
-                spans.push(Span::styled(buffer.clone(), *current_style));
-                buffer.clear();
-            }
-            *current_style = style;
-        }
-        buffer.push(ch);
-    };
-
-    for (idx, ch) in chars.iter().enumerate() {
-        let style = styles[idx];
-        if *ch == '\t' {
-            let tab = tab_width.max(1);
-            let advance = tab - (col % tab);
-            for _ in 0..advance {
-                if col >= visible_end {
-                    break;
-                }
-                if col + 1 > offset_col {
-                    push_char(' ', style, &mut spans, &mut buffer, &mut current_style);
-                }
-                col += 1;
-            }
-            continue;
-        }
-
-        let width = UnicodeWidthChar::width(*ch).unwrap_or(1).max(1);
-        let start_col = col;
-        let end_col = col + width;
-        if end_col <= offset_col {
-            col = end_col;
-            continue;
-        }
-        if start_col >= visible_end {
+    for glyph in nit_core::viewport::display_glyphs(line, tab_width) {
+        if glyph.column >= visible_end {
             break;
         }
-        push_char(*ch, style, &mut spans, &mut buffer, &mut current_style);
-        col = end_col;
+        let end = glyph.column + glyph.width;
+        if end <= offset_col || glyph.width == 0 {
+            continue;
+        }
+        let style = styles[glyph.char_index];
+        if style != current_style {
+            if !buffer.is_empty() {
+                spans.push(Span::styled(std::mem::take(&mut buffer), current_style));
+            }
+            current_style = style;
+        }
+        if glyph.text == "\t" || glyph.column < offset_col || end > visible_end {
+            // A clipped wide glyph can't be drawn in half a cell. Reserve
+            // its visible part so subsequent text still aligns with clicks.
+            let cells = end.min(visible_end) - glyph.column.max(offset_col);
+            buffer.extend(std::iter::repeat_n(' ', cells));
+        } else {
+            buffer.push_str(glyph.text);
+        }
     }
-
     if !buffer.is_empty() {
         spans.push(Span::styled(buffer, current_style));
-    }
-    if spans.is_empty() {
-        spans.push(Span::styled("", base_style));
     }
     spans.push(Span::styled(" ".repeat(width.max(1)), base_style));
     spans

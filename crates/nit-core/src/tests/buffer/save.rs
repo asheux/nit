@@ -214,3 +214,14 @@ fn deletion_keeps_the_snapshot_until_reappearance_or_save() {
     assert_eq!(new_file.reload_if_clean(), ReloadOutcome::Unchanged);
     assert!(!new_file.is_missing_on_disk());
 }
+
+#[test]
+fn split_and_save_preserves_crlf_bytes() {
+    let (_dir, path, mut state) = editor();
+    fs::write(&path, b"alpha\r\nbeta\r\n").unwrap();
+    assert!(state.editor_buffer_mut().reload_from_disk());
+    state.editor_buffer_mut().cursor.col = 2;
+    apply_action(&mut state, Action::InsertNewline);
+    write_command(&mut state);
+    assert_eq!(fs::read(&path).unwrap(), b"al\r\npha\r\nbeta\r\n");
+}
