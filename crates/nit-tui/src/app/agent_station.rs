@@ -1573,7 +1573,8 @@ pub(super) fn handle_agent_console_key(
     }
     let mut changed = false;
     let mut handled = false;
-    if cycle_followup_target(state, swarm, &key) {
+    if cycle_followup_target(state, swarm, &key) || crate::composer::handle_key(state, swarm, &key)
+    {
         return true;
     }
     let mut follow_chat_cursor = false;

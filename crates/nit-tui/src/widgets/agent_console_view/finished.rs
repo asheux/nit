@@ -35,6 +35,7 @@ pub(super) fn work_kind(state: &AppState, msg: &AgentMessage) -> Option<&'static
             "synth"
             | "broadcast-reply"
             | "nit-skills"
+            | "nit-tools"
             | "followup-history"
             | "multipane-system"
             | crate::swarm::SYSTEM_ALERT_KIND,

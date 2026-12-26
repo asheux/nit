@@ -29,7 +29,7 @@ Type a prompt and press `Enter`. Use Up/Down for prompt history and `PageUp`/`Pa
 
 | While working | Control |
 |---|---|
-| Focus another pane | Click it, or cycle with `Tab` / `Shift+Tab`. |
+| Focus another pane | Click it, or cycle with `Tab` / `Shift+Tab`. While [chat suggestions](KEYBINDINGS.md#work-with-agents) are open, `Tab` inserts the highlighted item. Press `Esc` to dismiss them first. |
 | Open a shell in this pane | Click **TERM** or press `Ctrl+\`. Click **NIT** to resume chat. See [Terminal](TERMINAL.md). |
 | Cancel work in this pane | Send `/abort`, press `Ctrl+C` with empty input, or press `Esc` twice quickly. |
 | Cancel all work owned by this pane | Send `/abort all`. Other panes continue. Use `/abort AGENT-ID` for one agent in this pane. |

@@ -33,7 +33,7 @@ pub use agent_types::{
     ReplyTone, RosterTreeBranch, RosterTreeSelection, SavedRunHistoryFilter,
     SavedRunHistoryPendingAction, TurnOutcome, TurnSession,
 };
-pub use agents_state::{AgentsState, SwarmDraftTarget};
+pub use agents_state::{AgentsState, ComposerSelection, SwarmDraftTarget};
 pub use file_tree::{DirEntryModel, FileTreeKind, FileTreeRow, FileTreeState};
 pub use multipane::{DirSearchState, MultipaneState, PaneSelection, PaneSession};
 pub use multiway_view::{

@@ -18,6 +18,14 @@ static TOOLS_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
         .expect("embedded tools_schema.json must be valid JSON")
 });
 
+/// The local definitions advertised by `tools/list`, independent of any
+/// client connection or provider configuration.
+pub fn tool_catalog() -> &'static [Value] {
+    TOOLS_SCHEMA["tools"]
+        .as_array()
+        .expect("embedded MCP catalog has a tools array")
+}
+
 pub(crate) fn handle_initialize(_params: Value) -> Result<Value, JsonRpcError> {
     Ok(json!({
         "protocolVersion": "2024-11-05",

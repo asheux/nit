@@ -9,3 +9,4 @@ pub mod server;
 pub(crate) mod tools;
 
 pub use backchannel::Backchannel;
+pub use tools::tool_catalog;

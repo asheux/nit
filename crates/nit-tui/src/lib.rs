@@ -17,6 +17,7 @@ mod change_review;
 pub mod claude_pool;
 pub mod claude_runner;
 pub mod codex_runner;
+mod composer;
 pub mod intake;
 pub mod multipane;
 pub mod multiway;

@@ -38,6 +38,16 @@ pub struct SwarmDraftTarget {
     pub choice_cursor: usize,
 }
 
+/// Transient picker navigation. Store the insertion, since live tasks can reorder.
+#[derive(Clone, Debug)]
+pub struct ComposerSelection {
+    pub pane_id: Option<usize>,
+    pub cursor: usize,
+    pub token: String,
+    /// None dismisses the menu until the next edit.
+    pub insert: Option<String>,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AgentsState {
     pub selected_agent: Option<String>,
@@ -45,6 +55,8 @@ pub struct AgentsState {
     pub dock_tab: AgentOpsTab,
     pub console_tab: AgentConsoleTab,
     pub chat_input: String,
+    #[serde(skip)]
+    pub composer_selection: Option<ComposerSelection>,
     /// A draft is waiting for explicit confirmation of a roster recipient.
     #[serde(skip)]
     pub chat_needs_recipient: bool,
@@ -489,6 +501,7 @@ impl Default for AgentsState {
             dock_tab: AgentOpsTab::Roster,
             console_tab: AgentConsoleTab::Thread,
             chat_input: String::new(),
+            composer_selection: None,
             chat_needs_recipient: false,
             swarm_draft_target: None,
             chat_input_cursor: 0,

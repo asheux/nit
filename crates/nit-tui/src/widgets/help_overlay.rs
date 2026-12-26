@@ -193,6 +193,9 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
         (
             "AGENT CHAT (FOCUSED)",
             &[
+                ("@ /", " find agents, tasks, context or commands"),
+                ("↑/↓ then Tab or Enter", " insert a suggestion, Esc dismisses"),
+                ("/tools [NAME]", " inspect MCP tools and arguments locally"),
                 ("/skills [NAME]", " list or read built-in NitSkills"),
                 ("Enter", " send message (@all <msg> broadcasts)"),
                 ("Shift+Enter", " newline (preserves indentation)"),
