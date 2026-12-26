@@ -329,3 +329,61 @@ fn keyboard_keeps_the_highlight_in_the_small_pane_after_rows_move() {
         }
     }
 }
+
+fn send(state: &mut AppState, text: &str) -> crate::codex_runner::CodexCommand {
+    let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
+    let (claude, _) = crate::claude_runner::ClaudeRunner::test_channel();
+    let pane = &mut state.multipane.as_mut().unwrap().panes[0];
+    pane.chat_input = text.into();
+    pane.chat_input_cursor = text.chars().count();
+    crate::multipane::dispatch_focused::submit_focused_pane_input(
+        state,
+        &mut VitalsState::default(),
+        &codex,
+        &claude,
+        &mut SwarmRuntime::default(),
+        &mut crate::shadow::ShadowRuntime::default(),
+    );
+    commands.try_recv().unwrap()
+}
+
+fn finish(
+    state: &mut AppState,
+    command: crate::codex_runner::CodexCommand,
+    thread: &str,
+    expected: Option<&str>,
+) {
+    let crate::codex_runner::CodexCommand::RunTurn {
+        model,
+        mission_id,
+        resume_thread_id,
+        ..
+    } = command
+    else {
+        panic!()
+    };
+    assert_eq!(resume_thread_id.as_deref(), expected);
+    nit_core::AgentBusEvent::TurnCompleted {
+        agent_id: model,
+        mission_id,
+        thread_id: Some(thread.into()),
+        token_count: None,
+        message: format!("reply on {thread}"),
+    }
+    .apply(state);
+}
+
+#[test]
+fn explicit_new_skips_the_idle_thread_then_resumes_the_fresh_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = chat(dir.path(), 1);
+    for (text, thread, expected) in [
+        ("first", "a", None),
+        ("ordinary", "a", Some("a")),
+        ("@new fresh", "b", None),
+        ("continue", "b", Some("b")),
+    ] {
+        let command = send(&mut state, text);
+        finish(&mut state, command, thread, expected);
+    }
+}

@@ -110,6 +110,15 @@ pub(super) struct TurnPrompt {
     session: TurnSession,
 }
 
+impl TurnPrompt {
+    pub(super) fn fresh(text: String) -> Self {
+        Self {
+            text,
+            session: TurnSession::Fresh,
+        }
+    }
+}
+
 impl From<String> for TurnPrompt {
     fn from(text: String) -> Self {
         Self {
