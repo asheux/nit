@@ -80,7 +80,12 @@ pub(super) fn sanitize_for_filename(input: &str) -> String {
 /// the walk returns empty rather than git-diff — silently scoping to whatever
 /// is dirty in the tree is a more misleading outcome than no scope at all.
 pub(crate) fn enumerate_scope_files(workspace_root: &Path, prompt: &str) -> Vec<String> {
-    enumerate_scope_files_with_deadline(workspace_root, prompt, scope_walk_timeout())
+    let timeout = std::env::var("NIT_SCOPE_WALK_TIMEOUT_MS").ok();
+    enumerate_scope_files_with_deadline(
+        workspace_root,
+        prompt,
+        scope_walk_timeout(timeout.as_deref()),
+    )
 }
 
 pub(crate) fn enumerate_scope_files_with_deadline(
@@ -230,7 +235,7 @@ fn git_changed_scope_files(workspace_root: &Path) -> Vec<String> {
     let base = git_diff_base(workspace_root).unwrap_or_else(|| "HEAD".to_string());
 
     let output = Command::new("git")
-        .args(["diff", "--name-only", &base])
+        .args(["diff", "--name-only", "--relative", "-z", &base, "--"])
         .current_dir(workspace_root)
         .output();
     let Ok(output) = output else {
@@ -239,14 +244,12 @@ fn git_changed_scope_files(workspace_root: &Path) -> Vec<String> {
     if !output.status.success() {
         return Vec::new();
     }
-    let stdout = match String::from_utf8(output.stdout) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut files: Vec<String> = stdout
-        .lines()
-        .map(str::trim)
+    // Keep names relative to the directory Nit opened. Line-oriented
+    // output quotes tabs and Unicode, and trimming changes legal names.
+    let mut files: Vec<String> = output
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter_map(|name| std::str::from_utf8(name).ok())
         .filter(|line| !line.is_empty())
         .filter(|line| has_source_basename(line))
         .filter(|line| !line_is_in_skipped_dir(line))
@@ -348,20 +351,9 @@ fn has_source_basename_path(path: &Path) -> bool {
     has_source_basename(path.to_str().unwrap_or(""))
 }
 
-pub(super) fn scope_walk_timeout() -> Duration {
-    let default = Duration::from_millis(SCOPE_WALK_DEFAULT_TIMEOUT_MS);
-    let Ok(raw) = std::env::var("NIT_SCOPE_WALK_TIMEOUT_MS") else {
-        return default;
-    };
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return default;
-    }
-    match raw.parse::<u64>() {
-        // `0` = "skip the walk entirely". Worker thread is still spawned but
-        // the foreground returns Vec::new() right away.
-        Ok(0) => Duration::ZERO,
-        Ok(ms) => Duration::from_millis(ms),
-        Err(_) => default,
-    }
+pub(super) fn scope_walk_timeout(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(SCOPE_WALK_DEFAULT_TIMEOUT_MS);
+    Duration::from_millis(ms)
 }

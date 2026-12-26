@@ -36,6 +36,10 @@ on:
       - "crates/nit-tui/src/tests/swarm.rs"
       - "crates/nit/src/proof_profile.rs"
       - "crates/nit/tests/startup.py"
+      - "crates/nit/tests/terminal_resize.py"
+      - "crates/nit-tui/src/app/draw.rs"
+      - "crates/nit-tui/src/app/terminal.rs"
+      - "crates/nit-tui/src/pty.rs"
       - "crates/nit/src/verify.rs"
       - "crates/nit/src/quality.rs"
       - "crates/nit/src/quality/**"
@@ -82,6 +86,7 @@ jobs:
         run: |
           cargo build --locked -p nit --bin nit
           python3 crates/nit/tests/startup.py target/debug/nit
+          python3 crates/nit/tests/terminal_resize.py target/debug/nit
       - name: Check portable models and agent repairs in a real terminal
         run: |
           demo=examples/verification/portable

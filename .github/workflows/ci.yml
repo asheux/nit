@@ -71,8 +71,10 @@ jobs:
           log-level: warn
 
   test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Test (${{ matrix.check_name || matrix.os }})
+    # Only the first automatic retry changes images. Keep the same matrix
+    # entry and required gate for all attempts, including manual reruns.
+    runs-on: ${{ github.run_attempt == '2' && github.triggering_actor == 'github-actions[bot]' && matrix.fallback || matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -80,7 +82,9 @@ jobs:
         include:
           - os: ubuntu-24.04
             install_deps: true
-          - os: macos-26
+          - os: macos-15
+            check_name: macOS arm64
+            fallback: macos-26
             install_deps: false
           - os: windows-2022
             install_deps: false
@@ -102,8 +106,9 @@ jobs:
         with:
           toolchain: "1.88.0"
 
-      - name: Ensure cargo is on PATH (macOS runner image workaround)
-        if: runner.os == 'macOS'
+      - name: Verify Apple Silicon and expose the macOS toolchain
+        if: matrix.os == 'macos-15'
+        id: apple
         shell: bash
         # The macOS runner image periodically rotates with a broken
         # cargo proxy at $HOME/.cargo/bin/cargo (resolves to rustup-init
@@ -114,6 +119,8 @@ jobs:
         # the real cargo and prepend its containing dir.
         run: |
           set -euo pipefail
+          [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
+          echo "image=macos-$(sw_vers -productVersion | cut -d. -f1)" >> "$GITHUB_OUTPUT"
           REAL_CARGO="$(rustup which cargo)"
           REAL_CARGO_DIR="$(dirname "$REAL_CARGO")"
           echo "Real cargo: $REAL_CARGO"
@@ -122,7 +129,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: test-${{ matrix.os }}
+          shared-key: test-${{ steps.apple.outputs.image || matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
 
       - name: cargo build (tests)
@@ -132,6 +139,16 @@ jobs:
         env:
           NIT_SNAPSHOT_QUEUE: "64"
         run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Check tests left the checkout free of Nit session data
+        shell: bash
+        run: |
+          for dir in .nit crates/*/.nit; do
+            if [[ -e "$dir" ]]; then
+              echo "::error::Tests wrote session data to $dir. Use a temporary workspace."
+              exit 1
+            fi
+          done
 
   msrv:
     name: MSRV (1.88.0 build check)

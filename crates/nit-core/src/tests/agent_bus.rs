@@ -7,6 +7,14 @@ use std::path::PathBuf;
 use crate::state::{AgentAlertSeverity, AgentChannel, AgentStatus, MissionPhase, MissionRecord};
 use crate::test_helpers::{add_claude_agent, add_codex_agent, temp_dir, test_state};
 
+// Completed turns, hard failures and mood changes persist a substrate snapshot.
+// Keep the workspace alive until the test drops its state, even during unwinding.
+fn persistent_test_state() -> (tempfile::TempDir, AppState) {
+    let workspace = tempfile::tempdir().expect("isolated agent workspace");
+    let state = crate::test_helpers::test_state_in(workspace.path().to_path_buf());
+    (workspace, state)
+}
+
 #[test]
 fn token_count_routes_to_codex_maps_for_codex_agent() {
     let mut state = test_state();
@@ -137,7 +145,7 @@ fn station_replies_follow_the_bottom_but_preserve_scrollback() {
 
 #[test]
 fn turn_completed_stores_thread_id_in_codex_maps() {
-    let mut state = test_state();
+    let (_workspace, mut state) = persistent_test_state();
     add_codex_agent(&mut state, "gpt-test");
 
     AgentBusEvent::TurnCompleted {
@@ -165,7 +173,7 @@ fn turn_completed_stores_thread_id_in_codex_maps() {
 
 #[test]
 fn turn_completed_stores_mission_scoped_thread_id() {
-    let mut state = test_state();
+    let (_workspace, mut state) = persistent_test_state();
     add_codex_agent(&mut state, "gpt-test");
 
     AgentBusEvent::TurnCompleted {
@@ -191,7 +199,7 @@ fn turn_completed_stores_mission_scoped_thread_id() {
 
 #[test]
 fn turn_failed_source_label_matches_backend() {
-    let mut state = test_state();
+    let (_workspace, mut state) = persistent_test_state();
     add_claude_agent(&mut state, "claude-opus");
 
     AgentBusEvent::TurnFailed {
@@ -521,7 +529,7 @@ fn mission_accumulator_survives_turn_started_clearing_per_turn_set() {
 
 #[test]
 fn only_explicitly_addressed_turns_are_broadcast_replies() {
-    let mut state = test_state();
+    let (_workspace, mut state) = persistent_test_state();
     add_claude_agent(&mut state, "claude-opus");
     state.agents.messages.push(AgentMessage {
         at: "t+0".into(),
@@ -554,7 +562,7 @@ fn only_explicitly_addressed_turns_are_broadcast_replies() {
 
 #[test]
 fn turn_completed_prompt_idx_checks_both_codex_and_claude_maps() {
-    let mut state = test_state();
+    let (_workspace, mut state) = persistent_test_state();
     add_claude_agent(&mut state, "claude-opus");
 
     state
@@ -616,7 +624,7 @@ fn emit_signal_event_round_trip_and_apply() {
 
 #[test]
 fn turn_completed_advances_substrate_generation() {
-    let mut state = test_state();
+    let (_workspace, mut state) = persistent_test_state();
     add_codex_agent(&mut state, "gpt-test");
 
     // Pre-seed a low-strength HelpNeeded that decays past the prune
@@ -654,10 +662,8 @@ fn turn_completed_advances_substrate_generation() {
 
 #[test]
 fn turn_completed_persists_substrate_to_disk() {
-    let dir = temp_dir("apply-persist");
-    let editor = crate::Buffer::from_str("editor", "", None);
-    let notes = crate::Buffer::from_str("notes", "", None);
-    let mut state = AppState::new(dir.clone(), editor, notes);
+    let (workspace, mut state) = persistent_test_state();
+    let dir = workspace.path();
     add_codex_agent(&mut state, "gpt-test");
 
     AgentBusEvent::EmitSignal {
@@ -685,7 +691,7 @@ fn turn_completed_persists_substrate_to_disk() {
     let path = dir.join(".nit").join("substrate").join("state.json");
     assert!(path.exists(), "substrate state.json should be written");
 
-    let reloaded = crate::substrate::SubstrateState::load(&dir);
+    let reloaded = crate::substrate::SubstrateState::load(dir);
     assert_eq!(reloaded.current_generation(), 1);
     // Both the manually-emitted and auto-emitted DoneMarker survive at gen=1.
     assert_eq!(reloaded.signals.len(), 2);
@@ -704,7 +710,7 @@ fn turn_completed_persists_substrate_to_disk() {
 
 #[test]
 fn turn_completed_emits_done_marker_signal() {
-    let mut state = test_state();
+    let (_workspace, mut state) = persistent_test_state();
     add_codex_agent(&mut state, "gpt-test");
     assert_eq!(state.substrate.signals.len(), 0);
 
@@ -738,7 +744,7 @@ fn turn_completed_emits_done_marker_signal() {
 
 #[test]
 fn turn_failed_emits_warning_signal() {
-    let mut state = test_state();
+    let (_workspace, mut state) = persistent_test_state();
     add_claude_agent(&mut state, "claude-opus");
     let before_gen = state.substrate.current_generation();
 
@@ -765,6 +771,8 @@ fn turn_failed_emits_warning_signal() {
         signal.payload.get("message").and_then(|v| v.as_str()),
         Some("rate limited"),
     );
+    let saved = crate::substrate::SubstrateState::load(&state.workspace_root);
+    assert_eq!(saved.signals[&signal.id].payload, signal.payload);
     // TurnFailed does NOT advance the generation.
     assert_eq!(state.substrate.current_generation(), before_gen);
 }
@@ -845,7 +853,7 @@ fn file_write_auto_claim_conflict_emits_violation_and_queues_retry() {
 
 #[test]
 fn turn_completed_expires_stale_claims() {
-    let mut state = test_state();
+    let (_workspace, mut state) = persistent_test_state();
     add_codex_agent(&mut state, "gpt-test");
     // Claim with TTL=1 at gen=0. After TurnCompleted advances gen to 1,
     // expire_claims drops it.
@@ -1096,7 +1104,7 @@ fn file_write_global_assumption_invalidated_by_any_path() {
 fn set_mood_event_applies_and_sets_override_lock() {
     use crate::mood::Mood;
 
-    let mut state = test_state();
+    let (_workspace, mut state) = persistent_test_state();
     state.substrate.generation = 5;
     assert_eq!(state.substrate.mood, Mood::Consolidation);
 
@@ -1251,7 +1259,7 @@ fn model_discovery_keeps_running_turns_clones_and_mission_assignments() {
 
 #[test]
 fn model_discovery_keeps_completed_chat_without_a_session_id() {
-    let mut state = test_state();
+    let (_workspace, mut state) = persistent_test_state();
     add_claude_agent(&mut state, "claude");
     state.agents.selected_agent = Some("claude".into());
     AgentBusEvent::TurnCompleted {

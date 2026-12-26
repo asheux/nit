@@ -29,6 +29,10 @@ const POOL_CHECKOUT_TIMEOUT: Duration = Duration::from_millis(250);
 pub struct ClaudeRunnerConfig {
     /// Absolute path found during discovery, including installations outside PATH.
     pub executable: Option<PathBuf>,
+    // Run generated fixtures as interpreter input. Concurrent cold launches
+    // of new executables on macOS can exceed the real protocol deadlines.
+    #[cfg(test)]
+    pub fixture_script: Option<PathBuf>,
     /// Use the same interpreter search path that succeeded during discovery.
     pub search_path: Option<std::ffi::OsString>,
     pub max_parallel_turns: usize,
@@ -42,6 +46,8 @@ impl Default for ClaudeRunnerConfig {
     fn default() -> Self {
         Self {
             executable: None,
+            #[cfg(test)]
+            fixture_script: None,
             search_path: None,
             max_parallel_turns: usize::MAX,
             permission_mode: None,
@@ -72,6 +78,8 @@ impl ClaudeRunnerConfig {
                 .as_deref()
                 .unwrap_or_else(|| Path::new("claude")),
         );
+        #[cfg(test)]
+        cmd.args(&self.fixture_script);
         if let Some(path) = &self.search_path {
             cmd.env("PATH", path);
         }

@@ -95,10 +95,8 @@ pub(crate) enum Command {
     Skills { name: Option<String> },
     /// Multipane mode: a grid of independent chat panes, one cwd each.
     Multipane(MultipaneArgs),
-    /// Check for a newer release and install it (Homebrew if installed
-    /// that way, the install-script one-liner otherwise; Windows
-    /// prints the PowerShell snippet). Honors `NIT_NO_VERSION_CHECK=1`.
-    #[command(alias = "upgrade")]
+    /// Check for a newer release and install it using Homebrew or the bundled installer
+    #[command(visible_alias = "self-update", alias = "upgrade")]
     Update,
 }
 

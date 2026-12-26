@@ -10,7 +10,8 @@ The thin blue-gray outline marks the focused pane. The bottom bar also names it 
 |---|---|
 | Browse the file tree (NITTree) | `Ctrl+T` or `:tree` focuses NITTree. Click a file to open it or a directory to expand it. With the keyboard, move with Up/Down or `k`/`j` and press Enter. Esc brings you back to the center pane. |
 | Find a file inside NITTREE | Press `/` and type part of its name or path. Search includes collapsed folders. Use ↑/↓ to choose, Enter or a click to open, Esc to return to the tree, and Tab for content search. F2 toggles hidden files, F3 toggles ignored files and F5 refreshes the search index. |
-| Create, rename, or refresh in the tree | `n` creates a file, `N` creates a directory, `r` renames, and `R` refreshes. Use `.` for hidden files and `i` for ignored files. |
+| Create a file or directory | Press `Home` to select the workspace root, select a directory to create inside it, or select a file to create alongside it. Press `n` for a file or `N` for a directory. Type or paste a single name and press `Enter` to confirm or `Esc` to cancel. |
+| Rename or refresh in the tree | `r` renames the selected entry. Open files follow a successful rename, including files inside a renamed directory. `R` refreshes the tree. Use `.` for hidden files and `i` for ignored files. |
 | Find by name | `Ctrl+P` or `:find`. Type part of the filename. |
 | Find text across files | `Ctrl+F` or `:grep`. Type the text to find. Open a result with `Enter` to visit its location. |
 | Open a known path | In Normal mode, type `:e path/to/file` and press `Enter`. Relative paths start at the workspace directory. |
@@ -28,6 +29,8 @@ In the search popup, `Tab` switches between filenames and contents. Up/Down or `
 ## Edit and save
 
 The center pane shows the open file's path. A `●` beside it means the buffer has unsaved edits. The gutter marks additions with `+`, modifications with `~`, and a deletion above a line with `▔`. Saving clears the dot and resets the gutter. Use `:changes` to review the saved patch against Git.
+
+Reopening an existing path, including through a directory alias, reuses its buffer. Nit refreshes clean buffers when you return to them. If another program changes a file while you have unsaved edits, Nit keeps those edits and refuses to overwrite different contents on disk. Atomic saves preserve supported extended attributes on macOS and user attributes on Linux.
 
 When reading unfamiliar code in the default theme, look for gold function and method names, blue types, lavender keywords, green strings and peach numbers. The current line has a shaded background. A Markdown code fence with a recognized language tag uses that language’s colors.
 

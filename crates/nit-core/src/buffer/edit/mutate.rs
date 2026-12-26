@@ -101,7 +101,7 @@ impl Buffer {
             return false;
         }
         let current = self.rope.char(idx);
-        if current == '\n' {
+        if matches!(current, '\n' | '\r') {
             return false;
         }
         let next = f(current);

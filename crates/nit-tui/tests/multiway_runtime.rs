@@ -524,13 +524,16 @@ fn runtime_start_then_abort_tears_down_without_leaking() {
     let pristine = OperatorState::capture(op);
 
     // Drive the runtime seam, not the engine stack: `start` spawns the search
-    // thread that owns the `GitWorldStore`, and `abort` flips the cancel flag the
-    // executor checks at the top of its first `run_turn` — so the turn returns
-    // before spawning a real `claude`, keeping this deterministic and offline.
+    // thread that owns the `GitWorldStore`, and `abort` flips its cancel flag.
+    // Use an absent absolute path so even a turn racing ahead of cancellation
+    // cannot discover an installed Claude CLI.
     // `start` ignores the env flag (that only gates the caller), so the seam runs
     // regardless of the ambient `NIT_MULTIWAY`.
     let mission = format!("mis-rt-abort-{}", std::process::id());
-    let runner = ClaudeRunner::spawn(ClaudeRunnerConfig::default());
+    let runner = ClaudeRunner::spawn(ClaudeRunnerConfig {
+        executable: Some(op.join("no-provider-for-this-test")),
+        ..Default::default()
+    });
     let mut runtime = MultiwayRuntime::from_env();
     runtime
         .start(

@@ -94,12 +94,7 @@ pub(super) fn pane_tab_prefix_width(idx: usize) -> u16 {
 /// corner; the prefix `" pane N "` is skipped; the two pills sit
 /// side by side separated by one space.
 pub(super) fn pane_tab_at_column(idx: usize, col_in_rect: u16) -> Option<PaneTab> {
-    if col_in_rect == 0 {
-        return None;
-    }
-    let after_prefix = col_in_rect
-        .saturating_sub(1)
-        .saturating_sub(pane_tab_prefix_width(idx));
+    let after_prefix = col_in_rect.checked_sub(1 + pane_tab_prefix_width(idx))?;
     let nit_end = PANE_TAB_NIT_LABEL.len() as u16;
     let term_start = nit_end + PANE_TAB_SEP_WIDTH;
     let term_end = term_start + PANE_TAB_TERM_LABEL.len() as u16;
@@ -320,7 +315,12 @@ fn render_one_pane(
 
     let search_cursor = pane.dir_search.as_ref().and_then(|ds| {
         let (_, bar, _) = compute_dir_search_layout(inner, &pane)?;
-        let col = unicode_width::UnicodeWidthStr::width(ds.query.as_str()).saturating_add(9);
+        let end = ds
+            .query
+            .char_indices()
+            .nth(ds.query_cursor)
+            .map_or(ds.query.len(), |(i, _)| i);
+        let col = unicode_width::UnicodeWidthStr::width(&ds.query[..end]).saturating_add(9);
         Some(ChatCursor {
             x: bar.x + col.min(bar.width.saturating_sub(1) as usize) as u16,
             y: bar.y,
@@ -331,7 +331,11 @@ fn render_one_pane(
             .multipane
             .as_ref()
             .and_then(|mp| mp.backend_filter.clone());
-        clamp_roster_scroll(state, idx, inner.height as usize);
+        clamp_roster_scroll(
+            state,
+            idx,
+            dir_search_body_rect(inner, &pane).height as usize,
+        );
         let updated_pane = state
             .multipane
             .as_ref()
@@ -443,7 +447,7 @@ pub(super) fn compute_dropdown_rows(inner_height: u16, results_len: usize) -> u1
     clamped.min(results_len.max(1) as u16)
 }
 
-fn compute_dir_search_layout(
+pub(super) fn compute_dir_search_layout(
     inner: Rect,
     pane: &nit_core::PaneSession,
 ) -> Option<(u16, Rect, Rect)> {
@@ -583,11 +587,20 @@ pub(super) fn clamp_roster_scroll(state: &mut AppState, pane_idx: usize, height:
         return;
     };
     pane.roster_scroll = pane.roster_scroll.min(max_scroll);
-    pane.roster_cursor = if stops == 0 {
-        0
-    } else {
-        pane.roster_cursor.min(stops - 1)
-    };
+    pane.roster_cursor = pane.roster_cursor.min(stops.saturating_sub(1));
+    if pane.roster_manual_scroll {
+        return;
+    }
+    if let Some((index, _)) = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.is_selectable())
+        .nth(pane.roster_cursor)
+    {
+        pane.roster_scroll = pane
+            .roster_scroll
+            .clamp((index + 1).saturating_sub(height.max(1)), index);
+    }
 }
 
 fn paint_pane_chrome(

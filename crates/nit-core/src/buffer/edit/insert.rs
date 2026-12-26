@@ -174,7 +174,7 @@ impl Buffer {
         };
 
         let insert_at = self.rope.line_to_char(line) + self.line_char_len(line);
-        let mut text = String::from("\n");
+        let mut text = String::from(self.line_ending());
         text.push_str(&indent);
         text.push_str(&extra_indent);
         let before = self.cursor;
@@ -199,7 +199,7 @@ impl Buffer {
         };
         let idx = self.rope.line_to_char(line);
         let mut text = indent.clone();
-        text.push('\n');
+        text.push_str(self.line_ending());
         let before = self.cursor;
         self.record_insert(idx, &text);
         self.rope.insert(idx, &text);
@@ -223,7 +223,7 @@ impl Buffer {
         // line can't fuse into the line it pushes down.
         let mut insert_text = text.to_string();
         if !insert_text.ends_with('\n') {
-            insert_text.push('\n');
+            insert_text.push_str(self.line_ending());
         }
         let before = self.cursor;
         self.record_insert(idx, &insert_text);
@@ -249,14 +249,14 @@ impl Buffer {
         };
         let mut insert_text = String::new();
         if idx > 0 && self.rope.char(idx.saturating_sub(1)) != '\n' {
-            insert_text.push('\n');
+            insert_text.push_str(self.line_ending());
         }
         insert_text.push_str(text);
         // Terminate the payload so the block's last line lands on its own row
         // instead of fusing into the existing next line (the `}    args = …`
         // collision when a visual `y` slice ends mid-line).
         if !insert_text.ends_with('\n') {
-            insert_text.push('\n');
+            insert_text.push_str(self.line_ending());
         }
         let before = self.cursor;
         self.record_insert(idx, &insert_text);
@@ -323,11 +323,11 @@ impl Buffer {
             indent.to_string()
         };
 
-        let mut text = String::from("\n");
+        let mut text = String::from(self.line_ending());
         text.push_str(&leading_indent);
         text.push_str(&extra_indent);
         if bracket_pair {
-            text.push('\n');
+            text.push_str(self.line_ending());
             text.push_str(indent);
         }
         let cursor_col = leading_indent.chars().count() + extra_indent.chars().count();

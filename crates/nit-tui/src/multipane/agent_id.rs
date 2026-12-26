@@ -13,6 +13,34 @@ pub fn pane_chat_mission_id(idx: usize) -> String {
     format!("mp-pane-{idx:02}-chat")
 }
 
+/// A late completion must be able to update only its own chat. Returning to
+/// the same directory starts a new visit, too.
+pub fn current_chat_id(pane: &nit_core::PaneSession) -> String {
+    let visit = pane.previous_chats.len();
+    if visit == 0 {
+        pane_chat_mission_id(pane.pane_id)
+    } else {
+        format!("mp-pane-{:02}-visit-{visit}-chat", pane.pane_id)
+    }
+}
+
+pub(crate) fn next_chat_id(pane: &nit_core::PaneSession) -> String {
+    format!(
+        "mp-pane-{:02}-visit-{}-chat",
+        pane.pane_id,
+        pane.previous_chats.len() + 1
+    )
+}
+
+/// Keep earlier threads reachable from their Artifacts replies.
+pub(crate) fn advance_chat(pane: &mut nit_core::PaneSession, next: String) {
+    let old = std::mem::replace(&mut pane.chat_mission_id, next);
+    if pane.mission_id.as_ref() == Some(&old) {
+        pane.mission_id = None;
+    }
+    pane.previous_chats.insert(old, pane.cwd.clone());
+}
+
 pub fn is_pane_chat_mission_id(id: &str) -> bool {
     id.starts_with("mp-pane-") && id.ends_with("-chat")
 }

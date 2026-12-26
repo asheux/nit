@@ -124,7 +124,8 @@ pub(crate) fn test_runtime_with_running_tasks_and_template(
 /// planner prompt. Each `(agent_id, role, artifact_note)` tuple becomes a
 /// Done task with a single-entry `parsed_artifacts.notes` so the
 /// `## Prior task artifacts` block has a deterministic 80-char headline to
-/// assert against. Returns the runtime + agent_ids list for caller use.
+/// assert against. Keep the temporary workspace alive while the
+/// planner reads and rebuilds its mission memory index.
 pub(crate) fn completed_run_with_synthesis(
     mission_id: &str,
     mission_kind: SwarmMissionKind,
@@ -132,7 +133,8 @@ pub(crate) fn completed_run_with_synthesis(
     tasks: &[(&str, &str, &str)],
     synthesis: &str,
     scope_files: &[&str],
-) -> (SwarmRuntime, Vec<String>) {
+) -> (tempfile::TempDir, SwarmRuntime, nit_core::AppState) {
+    let workspace = tempfile::tempdir().unwrap();
     let mut runtime = SwarmRuntime::default();
     let agent_ids: Vec<String> = tasks.iter().map(|(id, _, _)| id.to_string()).collect();
     let swarm_tasks: Vec<SwarmTask> = tasks
@@ -157,7 +159,7 @@ pub(crate) fn completed_run_with_synthesis(
         root_prompt: String::new(),
         template,
         mission_kind,
-        spawn_cwd: std::path::PathBuf::from("."),
+        spawn_cwd: workspace.path().to_path_buf(),
         planner_agent_id: agent_ids
             .first()
             .cloned()
@@ -188,14 +190,11 @@ pub(crate) fn completed_run_with_synthesis(
         prior_followup_snapshot: None,
     };
     runtime.completed_runs.insert(mission_id.to_string(), run);
-    (runtime, agent_ids)
-}
 
-pub(crate) fn new_state_with_lanes(agent_ids: &[String]) -> nit_core::AppState {
     let editor = nit_core::Buffer::from_str("editor", "", None);
     let notes = nit_core::Buffer::from_str("notes", "", None);
-    let mut state = nit_core::AppState::new(std::path::PathBuf::from("."), editor, notes);
-    for id in agent_ids {
+    let mut state = nit_core::AppState::new(workspace.path().to_path_buf(), editor, notes);
+    for id in &agent_ids {
         state.agents.agents.push(nit_core::AgentLane {
             id: id.clone(),
             role: "all".into(),
@@ -209,7 +208,7 @@ pub(crate) fn new_state_with_lanes(agent_ids: &[String]) -> nit_core::AppState {
             shadow: false,
         });
     }
-    state
+    (workspace, runtime, state)
 }
 
 pub(crate) fn push_mission_message(

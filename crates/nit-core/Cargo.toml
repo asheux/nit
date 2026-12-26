@@ -54,11 +54,12 @@ tree-sitter-kotlin-ng = "1.1"
 tree-sitter-sequel = "0.3"
 tree-sitter-zig = "1.1"
 tree-sitter-make = "1.1"
-tree-sitter-lean4 = "0.3"
+tree-sitter-lean4.workspace = true
 tree-sitter-swift = "0.7"
 # AWK has no crates.io grammar; it is vendored at `vendor/tree-sitter-awk`
 # (see nit-syntax's Cargo.toml).
 tree-sitter-awk = { path = "../../vendor/tree-sitter-awk" }
 
 [dev-dependencies]
+tempfile = { version = "3", default-features = false }
 toml = { workspace = true }

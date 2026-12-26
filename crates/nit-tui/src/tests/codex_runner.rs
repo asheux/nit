@@ -945,79 +945,7 @@ fn exec_falls_back_to_last_message_and_honors_failures_and_cancellation() {
 #[cfg(unix)]
 #[test]
 fn exec_resumes_same_lane_while_previous_cli_is_still_draining() {
-    use std::{os::unix::fs::PermissionsExt, process::Command, thread, time::Duration};
-    const KEY: &str = "NIT_TEST_RESUME_DRAIN_TMP";
-    if let Some(dir) = std::env::var_os(KEY) {
-        let dir = std::path::PathBuf::from(dir);
-        let (request, cmds) = mpsc::channel();
-        let (events, rx) = mpsc::channel();
-        let runner = thread::spawn(move || {
-            super::runner_loop_exec(
-                cmds,
-                events,
-                CodexRunnerConfig {
-                    max_parallel_turns: 1,
-                    ..custom_config()
-                },
-            )
-        });
-        for (prompt, resume) in [("first", None), ("second", Some("saved-session"))] {
-            request
-                .send(super::CodexCommand::RunTurn {
-                    model: "codex".into(),
-                    cwd: dir.clone(),
-                    mission_id: None,
-                    resume_thread_id: resume.map(str::to_owned),
-                    persist_session: true,
-                    reasoning_effort: None,
-                    prompt: prompt.into(),
-                    read_only: true,
-                    workspace_edits: false,
-                    auto: None,
-                })
-                .unwrap();
-            loop {
-                match rx
-                    .recv_timeout(Duration::from_secs(3))
-                    .expect("next turn must run before the old exit gate opens")
-                {
-                    AgentBusEvent::TurnCompleted {
-                        message, thread_id, ..
-                    } => {
-                        assert_eq!(message, prompt);
-                        assert_eq!(thread_id.as_deref(), Some("saved-session"));
-                        break;
-                    }
-                    AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
-                    _ => {}
-                }
-            }
-        }
-        std::fs::write(dir.join("exit-gate"), []).unwrap();
-        let mut stale = false;
-        while let Ok(event) = rx.recv_timeout(Duration::from_millis(400)) {
-            if matches!(
-                event,
-                AgentBusEvent::TokenCount { .. }
-                    | AgentBusEvent::TurnStage { .. }
-                    | AgentBusEvent::TurnLog { .. }
-                    | AgentBusEvent::TurnFailed { .. }
-                    | AgentBusEvent::TurnCompleted { .. }
-                    | AgentBusEvent::McpStatus { .. }
-            ) {
-                stale = true;
-            }
-        }
-        request.send(super::CodexCommand::Shutdown).unwrap();
-        runner.join().unwrap();
-        assert!(
-            !stale,
-            "finished worker changed the lane after the next reply"
-        );
-        return;
-    }
-    // Isolate the fake CLI on this test process's PATH without changing the
-    // environment observed by parallel tests.
+    use std::{thread, time::Duration};
     let dir = tempfile::tempdir().unwrap();
     let cli = dir.path().join("codex");
     std::fs::write(
@@ -1040,25 +968,72 @@ fi
 "#,
     )
     .unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let path = std::env::join_paths(std::iter::once(dir.path().to_owned()).chain(
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-    ))
-    .unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "codex_runner::tests::exec_resumes_same_lane_while_previous_cli_is_still_draining",
-            "--nocapture",
-        ])
-        .env(KEY, dir.path())
-        .env("PATH", path)
-        .output()
-        .unwrap();
+    let (request, cmds) = mpsc::channel();
+    let (events, rx) = mpsc::channel();
+    let runner = thread::spawn(move || {
+        super::runner_loop_exec(
+            cmds,
+            events,
+            CodexRunnerConfig {
+                executable: Some("/bin/sh".into()),
+                fixture_script: Some(cli),
+                max_parallel_turns: 1,
+                ..custom_config()
+            },
+        )
+    });
+    for (prompt, resume) in [("first", None), ("second", Some("saved-session"))] {
+        request
+            .send(super::CodexCommand::RunTurn {
+                model: "codex".into(),
+                cwd: dir.path().to_owned(),
+                mission_id: None,
+                resume_thread_id: resume.map(str::to_owned),
+                persist_session: true,
+                reasoning_effort: None,
+                prompt: prompt.into(),
+                read_only: true,
+                workspace_edits: false,
+                auto: None,
+            })
+            .unwrap();
+        loop {
+            match rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("next turn must run before the old exit gate opens")
+            {
+                AgentBusEvent::TurnCompleted {
+                    message, thread_id, ..
+                } => {
+                    assert_eq!(message, prompt);
+                    assert_eq!(thread_id.as_deref(), Some("saved-session"));
+                    break;
+                }
+                AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+    std::fs::write(dir.path().join("exit-gate"), []).unwrap();
+    let mut stale = false;
+    while let Ok(event) = rx.recv_timeout(Duration::from_millis(400)) {
+        if matches!(
+            event,
+            AgentBusEvent::TokenCount { .. }
+                | AgentBusEvent::TurnStage { .. }
+                | AgentBusEvent::TurnLog { .. }
+                | AgentBusEvent::TurnFailed { .. }
+                | AgentBusEvent::TurnCompleted { .. }
+                | AgentBusEvent::McpStatus { .. }
+        ) {
+            stale = true;
+        }
+    }
+    request.send(super::CodexCommand::Shutdown).unwrap();
+    runner.join().unwrap();
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        !stale,
+        "finished worker changed the lane after the next reply"
     );
 }
 
@@ -1175,7 +1150,7 @@ fn cancellation_does_not_wait_for_exec_prompt_reader() {
 #[test]
 fn mcp_cancellation_targets_live_requests_and_keeps_the_server_usable() {
     use super::{CodexCommand, CodexRunner, CodexRuntimeMode};
-    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    use std::{fs, time::Duration};
 
     let dir = tempfile::tempdir().unwrap();
     let executable = dir.path().join("codex");
@@ -1214,9 +1189,9 @@ read -r next
 "#,
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let config = CodexRunnerConfig {
-        executable: Some(executable),
+        executable: Some("/bin/sh".into()),
+        fixture_script: Some(executable),
         ..custom_config()
     };
     let runner = CodexRunner::spawn(CodexRuntimeMode::Auto, config, None);
@@ -1346,7 +1321,7 @@ fn mcp_failed_stop_all_releases_all_slots_without_replaying_work() {
 #[cfg(unix)]
 fn exercise_mcp_broken_pipe(cancel: Option<super::CodexCommand>) {
     use super::{CodexCommand, CodexRunner, CodexRuntimeMode};
-    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    use std::{fs, time::Duration};
 
     let dir = tempfile::tempdir().unwrap();
     let executable = dir.path().join("codex");
@@ -1383,9 +1358,9 @@ exec sleep 30
 "#,
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let config = CodexRunnerConfig {
-        executable: Some(executable),
+        executable: Some("/bin/sh".into()),
+        fixture_script: Some(executable),
         max_parallel_turns: 3,
         ..custom_config()
     };
@@ -1572,7 +1547,7 @@ exec sleep 30
 #[test]
 fn mcp_startup_failure_finishes_waiters_and_reconnect_only_runs_fresh_turns() {
     use super::{CodexCommand, CodexRunner, CodexRuntimeMode};
-    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    use std::{fs, time::Duration};
 
     let dir = tempfile::tempdir().unwrap();
     let executable = dir.path().join("codex");
@@ -1603,9 +1578,9 @@ read -r next
 "#,
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let config = CodexRunnerConfig {
-        executable: Some(executable),
+        executable: Some("/bin/sh".into()),
+        fixture_script: Some(executable),
         ..custom_config()
     };
     let runner = CodexRunner::spawn(CodexRuntimeMode::Auto, config, None);

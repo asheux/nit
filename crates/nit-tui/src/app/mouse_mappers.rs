@@ -457,26 +457,10 @@ pub(super) fn map_mouse_to_line_col(
 
 // Ratatui lays out rendered lines by grapheme. Selection offsets refer
 // to scalar values, so advancing one glyph can skip several characters.
-fn rendered_char_idx(line: &str, target: usize, tab_width: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    use unicode_width::UnicodeWidthStr;
-
-    let tab = tab_width.max(1);
-    let mut col = 0;
-    let mut idx = 0;
-    for glyph in line.graphemes(true) {
-        let cells = if glyph == "\t" {
-            tab - col % tab
-        } else {
-            glyph.width()
-        };
-        if col + cells > target {
-            break;
-        }
-        col += cells;
-        idx += glyph.chars().count();
-    }
-    idx
+pub(super) fn rendered_char_idx(line: &str, target: usize, tab_width: usize) -> usize {
+    nit_core::viewport::display_glyphs(line, tab_width)
+        .find(|glyph| glyph.column + glyph.width > target)
+        .map_or_else(|| line.chars().count(), |glyph| glyph.char_index)
 }
 
 pub(super) fn set_buffer_cursor_from_mouse(
@@ -543,61 +527,11 @@ pub(super) fn mouse_to_buffer_pos(
         .saturating_add(row)
         .min(total_lines.saturating_sub(1));
 
-    let mut line = buffer.line_as_string(line_idx);
-    if line.ends_with('\n') {
-        line.pop();
-    }
-
-    let display_offset = display_col_for_char_idx(&line, buffer.viewport.offset_col, tab_width);
-    let display_col = if mouse.column <= content_x {
-        0
-    } else {
-        (mouse.column - content_x) as usize
-    };
-    let target_display = display_offset.saturating_add(display_col);
-    let col = char_idx_for_display_col(&line, target_display, tab_width);
+    let line = buffer.line_as_string(line_idx);
+    let display_col = mouse.column.saturating_sub(content_x) as usize;
+    let target = buffer.viewport.offset_col.saturating_add(display_col);
+    let col = rendered_char_idx(line.trim_end_matches(['\r', '\n']), target, tab_width);
     Some((line_idx, col))
-}
-
-pub(super) fn display_col_for_char_idx(line: &str, char_idx: usize, tab_width: usize) -> usize {
-    let mut col = 0;
-    for (count, ch) in line.chars().enumerate() {
-        if count >= char_idx {
-            break;
-        }
-        if ch == '\t' {
-            let tab = tab_width.max(1);
-            let advance = tab - (col % tab);
-            col += advance;
-        } else {
-            let w = unicode_width::UnicodeWidthChar::width(ch)
-                .unwrap_or(1)
-                .max(1);
-            col += w;
-        }
-    }
-    col
-}
-
-pub(super) fn char_idx_for_display_col(line: &str, target_col: usize, tab_width: usize) -> usize {
-    let mut col = 0;
-    let mut idx = 0;
-    for ch in line.chars() {
-        let w = if ch == '\t' {
-            let tab = tab_width.max(1);
-            tab - (col % tab)
-        } else {
-            unicode_width::UnicodeWidthChar::width(ch)
-                .unwrap_or(1)
-                .max(1)
-        };
-        if col + w > target_col {
-            break;
-        }
-        col += w;
-        idx += 1;
-    }
-    idx
 }
 
 #[cfg(test)]

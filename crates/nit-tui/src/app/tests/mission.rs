@@ -78,9 +78,7 @@ fn codex_dispatch_marks_turn_waiting_until_backend_starts() {
     });
 
     let mut vitals = VitalsState::default();
-    let codex = CodexRunner::spawn(CodexRuntimeMode::Exec, CodexRunnerConfig::default(), None);
-    // Don't shutdown: we only care about the immediate UI state set by the dispatch call.
-    // The runner thread will receive the command but won't affect AppState before assertions run.
+    let (codex, commands) = CodexRunner::test_channel();
 
     maybe_dispatch_codex_turn(
         &mut state,
@@ -92,6 +90,11 @@ fn codex_dispatch_marks_turn_waiting_until_backend_starts() {
         true,
     );
 
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        CodexCommand::RunTurn { model, mission_id: Some(id), .. }
+            if model == "gpt-test" && id == "mis-001"
+    ));
     let agent = state
         .agents
         .agents
@@ -133,7 +136,7 @@ fn codex_dispatch_marks_turn_waiting_until_backend_starts() {
 
 #[test]
 fn codex_turn_completed_stores_mission_thread_id_and_marks_live() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.missions.push(MissionRecord {
         id: "mis-001".into(),
         title: "Test mission".into(),
@@ -188,7 +191,7 @@ fn codex_turn_completed_stores_mission_thread_id_and_marks_live() {
 
 #[test]
 fn reset_context_in_mission_forgets_codex_thread_id_and_clears_mission_thread() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.missions.push(MissionRecord {
         id: "mis-001".into(),
         title: "Test mission".into(),
@@ -509,7 +512,7 @@ fn archive_saved_run_snapshot_prunes_old_history_entries() {
 fn codex_dispatch_uses_stored_thread_id_for_context_continuity() {
     let mut state = state_for_test();
     let mut vitals = VitalsState::default();
-    let codex = CodexRunner::spawn(CodexRuntimeMode::Exec, CodexRunnerConfig::default(), None);
+    let (codex, commands) = CodexRunner::test_channel();
 
     // Create a Codex agent.
     state.agents.agents.push(nit_core::AgentLane {
@@ -546,7 +549,11 @@ fn codex_dispatch_uses_stored_thread_id_for_context_continuity() {
         true,
     );
 
-    // The agent should be queued/running.
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        CodexCommand::RunTurn { model, resume_thread_id: Some(id), .. }
+            if model == "gpt-test" && id == "thread-abc-123"
+    ));
     assert!(state.agents.active_turns.contains_key("gpt-test"));
 }
 
@@ -628,7 +635,7 @@ fn claude_session_ids_scoped_per_mission() {
 fn claude_dispatch_uses_stored_session_id_for_context_continuity() {
     let mut state = state_for_test();
     let mut vitals = VitalsState::default();
-    let claude = ClaudeRunner::spawn(ClaudeRunnerConfig::default());
+    let (claude, commands) = ClaudeRunner::test_channel();
 
     // Create a Claude agent.
     state.agents.agents.push(nit_core::AgentLane {
@@ -677,13 +684,17 @@ fn claude_dispatch_uses_stored_session_id_for_context_continuity() {
         true,
     );
 
-    // The agent should be queued/running.
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        crate::claude_runner::ClaudeCommand::RunTurn { model, resume_session_id: Some(id), .. }
+            if model == "claude-opus" && id == "session-xyz-789"
+    ));
     assert!(state.agents.active_turns.contains_key("claude-opus"));
 }
 
 #[test]
 fn turn_completed_stores_thread_id_for_codex() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.agents.push(nit_core::AgentLane {
         id: "gpt-test".into(),
         role: "Test".into(),
@@ -729,7 +740,7 @@ fn turn_completed_stores_thread_id_for_codex() {
 
 #[test]
 fn turn_completed_stores_session_id_for_claude_via_apply_claude_event() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.agents.push(nit_core::AgentLane {
         id: "claude-opus".into(),
         role: "Opus".into(),
@@ -776,7 +787,7 @@ fn turn_completed_stores_session_id_for_claude_via_apply_claude_event() {
 
 #[test]
 fn turn_completed_stores_mission_scoped_session_for_claude() {
-    let mut state = state_for_test();
+    let (_workspace, mut state) = isolated_test_state();
     state.agents.agents.push(nit_core::AgentLane {
         id: "claude-opus".into(),
         role: "Opus".into(),

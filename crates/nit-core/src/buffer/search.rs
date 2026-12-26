@@ -5,19 +5,30 @@ impl Buffer {
     /// vim `f` / `F` / `t` / `T`: search for `ch` on the current line only.
     /// Returns `true` if the character was found and the cursor moved.
     pub fn find_char_in_line(&mut self, ch: char, forward: bool, till: bool) -> bool {
+        self.find_in_line(ch, forward, till, false)
+    }
+
+    pub(crate) fn find_in_line(
+        &mut self,
+        ch: char,
+        forward: bool,
+        till: bool,
+        repeat: bool,
+    ) -> bool {
         self.end_edit_group();
         let line = self.clamped_cursor_line();
         let line_start = self.rope.line_to_char(line);
         let line_len = self.line_char_len(line);
         let cur_col = self.cursor.col.min(line_len);
 
+        // t/T leave the matched character adjacent to the cursor. Repeating
+        // from there must skip that character, while a fresh t/T may match it.
+        let skip = usize::from(till && repeat);
         let landing = if forward {
-            let probe = cur_col.saturating_add(1);
+            let probe = cur_col.saturating_add(1 + skip);
             (probe..line_len).find(|&col| self.rope.char(line_start + col) == ch)
-        } else if cur_col == 0 {
-            None
         } else {
-            (0..cur_col)
+            (0..cur_col.saturating_sub(skip))
                 .rev()
                 .find(|&col| self.rope.char(line_start + col) == ch)
         };
@@ -30,10 +41,7 @@ impl Buffer {
             (false, true) => landing + 1,
             _ => landing,
         };
-        // till must not snap onto-or-past the cursor (vim disallows zero/backward t-jumps).
-        if till && ((forward && target < cur_col) || (!forward && target > cur_col)) {
-            return false;
-        }
+        self.cursor.desired_col = None;
         self.cursor.col = target;
         true
     }

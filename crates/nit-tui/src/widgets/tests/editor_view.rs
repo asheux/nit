@@ -16,10 +16,10 @@ fn spans_to_string(spans: &[Span<'_>]) -> String {
 
 #[test]
 fn build_spans_fills_trailing_spaces() {
-    let chars: Vec<char> = "ab".chars().collect();
+    let line = "ab";
     let base = Style::default();
-    let styles = vec![base; chars.len()];
-    let spans = build_spans(&chars, &styles, 0, 6, 4, base);
+    let styles = vec![base; line.len()];
+    let spans = build_spans(line, &styles, 0, 6, 4, base);
     let rendered = spans_to_string(&spans);
     let visible: String = rendered.chars().take(6).collect();
     assert_eq!(&visible[..2], "ab");
@@ -28,11 +28,11 @@ fn build_spans_fills_trailing_spaces() {
 
 #[test]
 fn tab_expands_with_style() {
-    let chars: Vec<char> = "a\tb".chars().collect();
+    let line = "a\tb";
     let base = Style::default();
     let tab_style = Style::default().fg(Color::Red);
     let styles = vec![base, tab_style, base];
-    let spans = build_spans(&chars, &styles, 0, 8, 4, base);
+    let spans = build_spans(line, &styles, 0, 8, 4, base);
     let mut found = false;
     for span in &spans {
         let text = span.content.as_ref();
@@ -101,4 +101,14 @@ fn pane_focus_changes_border_color_and_keeps_single_line_edges() {
             assert_eq!(cell.fg, color);
         }
     }
+}
+
+#[test]
+fn clipping_tabs_and_wide_glyphs_preserves_visible_cell_alignment() {
+    let base = Style::default();
+    let text = "界a\tcafe\u{301}T界";
+    let styles = vec![base; text.chars().count()];
+    let rendered = spans_to_string(&build_spans(text, &styles, 1, 9, 4, base));
+    assert!(rendered.starts_with(" a cafe\u{301}T "));
+    assert!(!rendered.contains('界'));
 }

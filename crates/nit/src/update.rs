@@ -2,11 +2,8 @@
 //!
 //! Two operator-facing flows:
 //!
-//!   1. `nit update` — compares `CARGO_PKG_VERSION` against
-//!      `https://download.nit.tools/latest.json` and re-runs the
-//!      appropriate install command (Homebrew when nit is installed
-//!      under a known Homebrew prefix, the install-script one-liner
-//!      otherwise, a printed PowerShell snippet on Windows).
+//!   1. `nit self-update` (also `nit update` and `nit upgrade`) checks
+//!      latest.json and invokes Homebrew or the bundled platform installer.
 //!   2. Startup prompt — `check_and_prompt_for_update` does the same
 //!      comparison, then on a TTY launches an interactive picker
 //!      (`[i]nstall now` / `[s]kip` / `[m]ute this version`) before the
@@ -14,23 +11,24 @@
 //!      tmux pipes) fall back to the passive one-line notice so they
 //!      don't wedge waiting on a keypress.
 //!
-//! Both honour `NIT_NO_VERSION_CHECK=1` to silence network access in
-//! sandboxed / offline environments. The startup prompt additionally
-//! honours a per-version mute persisted in
-//! `<cache_dir>/version_check.json`; when a newer release lands the
-//! mute is auto-cleared so the operator hears about the next bump.
+//! Only the startup prompt honours `NIT_NO_VERSION_CHECK=1` and the
+//! per-version mute persisted in `<cache_dir>/version_check.json`.
 //!
-//! Network access is via `curl` subprocess (already a transitive
-//! requirement: install.sh / install.ps1 both depend on it). Avoids
-//! adding an HTTP client crate just for this. Failures are
-//! best-effort: a network blip on startup is silent, and `nit update`
-//! returns an `anyhow::Error` the caller surfaces.
+//! Manifest checks use curl. Startup silently tolerates a network failure,
+//! while an explicit update reports a failure to the caller.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-const REMOTE_URL: &str = "https://download.nit.tools/latest.json";
+fn manifest_url() -> String {
+    let base = std::env::var("NIT_DOWNLOAD_BASE")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "https://download.nit.tools".into());
+    format!("{}/latest.json", base.trim_end_matches('/'))
+}
+
 const CACHE_FILENAME: &str = "version_check.json";
 const CACHE_TTL_SECS: u64 = 60 * 60 * 24; // 24h
 /// Hard cap on the latest.json fetch. Default 1s keeps startup snappy on
@@ -76,15 +74,15 @@ fn now_unix() -> u64 {
 }
 
 /// Fetches the latest release tag from the CDN. Returns `None` if curl
-/// fails, times out, or the JSON doesn't parse. Network failures here
-/// are non-fatal — every caller treats `None` as "no update info".
-fn fetch_latest_tag() -> Option<String> {
+/// fails, times out, or the JSON contains no valid stable release tag.
+fn fetch_latest_tag(timeout: u32) -> Option<String> {
     let output = std::process::Command::new("curl")
         .args([
             "-fsSL",
             "--max-time",
-            &FETCH_TIMEOUT_SECS.to_string(),
-            REMOTE_URL,
+            &timeout.to_string(),
+            "--",
+            &manifest_url(),
         ])
         .output()
         .ok()?;
@@ -93,7 +91,15 @@ fn fetch_latest_tag() -> Option<String> {
     }
     let body = String::from_utf8(output.stdout).ok()?;
     let parsed: RemoteLatest = serde_json::from_str(&body).ok()?;
-    Some(parsed.tag)
+    // latest.json advertises only stable tags, never pre-releases.
+    let mut parts = parsed.tag.strip_prefix('v')?.split('.');
+    for _ in 0..3 {
+        let part = parts.next()?;
+        if !part.bytes().all(|ch| ch.is_ascii_digit()) || part.parse::<u32>().is_err() {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(parsed.tag)
 }
 
 fn load_cache() -> Option<CachedCheck> {
@@ -126,7 +132,7 @@ fn cached_or_fresh_check() -> Option<CachedCheck> {
             return Some(cached);
         }
     }
-    let tag = fetch_latest_tag()?;
+    let tag = fetch_latest_tag(FETCH_TIMEOUT_SECS)?;
     // Preserve any existing mute decision if it still applies to the
     // freshly fetched tag. If the tag advanced, the old mute is dropped
     // — the operator's "mute this version" decision doesn't transfer.
@@ -291,10 +297,10 @@ fn installed_via_homebrew() -> bool {
 /// version delta, then exec's the appropriate upgrade command.
 pub(crate) fn run_update() -> anyhow::Result<()> {
     let current = env!("CARGO_PKG_VERSION");
-    let Some(latest) = fetch_latest_tag() else {
+    let Some(latest) = fetch_latest_tag(15) else {
         anyhow::bail!(
-            "could not reach {REMOTE_URL} \u{2014} check your network connection \
-             (or set NIT_NO_VERSION_CHECK=1 to disable update checks)"
+            "could not read a stable release tag from {}",
+            manifest_url()
         );
     };
     let latest_v = latest.trim_start_matches('v');
@@ -311,17 +317,6 @@ pub(crate) fn run_update() -> anyhow::Result<()> {
     eprintln!("Updating to {latest}...");
     eprintln!();
 
-    if cfg!(target_os = "windows") {
-        // Can't reliably replace a running .exe on Windows from the same
-        // process. The install.ps1 script handles the post-launch
-        // replacement cleanly; we surface it for the operator to run.
-        eprintln!("Run this in PowerShell to install the new version:");
-        eprintln!();
-        eprintln!("  irm https://download.nit.tools/install.ps1 | iex");
-        eprintln!();
-        return Ok(());
-    }
-
     if installed_via_homebrew() {
         eprintln!("Detected Homebrew install \u{2014} running: brew upgrade asheux/tap/nit");
         eprintln!();
@@ -332,13 +327,28 @@ pub(crate) fn run_update() -> anyhow::Result<()> {
             anyhow::bail!("brew upgrade exited with status {status}");
         }
     } else {
-        eprintln!("Running: curl -fsSL https://download.nit.tools/install.sh | bash");
-        eprintln!();
-        let status = std::process::Command::new("sh")
-            .args([
-                "-c",
-                "curl -fsSL https://download.nit.tools/install.sh | bash",
-            ])
+        // Use the reviewed installer in this build, pinned to the very tag
+        // we compared. An empty curl response must never look like success.
+        #[cfg(windows)]
+        let mut installer = {
+            let mut command = std::process::Command::new("powershell.exe");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("../../../install.ps1"),
+            ]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut installer = {
+            let mut command = std::process::Command::new("bash");
+            command.args(["-c", include_str!("../../../install.sh")]);
+            command
+        };
+        let status = installer
+            .env("NIT_VERSION", &latest)
+            .env("NIT_NO_MODIFY_PATH", "1")
             .status()?;
         if !status.success() {
             anyhow::bail!("install script exited with status {status}");

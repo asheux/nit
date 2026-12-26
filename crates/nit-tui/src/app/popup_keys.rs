@@ -79,7 +79,7 @@ pub fn maybe_open_artifact_popup_from_console_line_for_pane(
     ) else {
         return false;
     };
-    if state.station_chat_center() {
+    if state.station_chat_center() || pane_idx.is_some() {
         return open_station_reply_artifact(state, message_idx);
     }
     let Some(message) = state.agents.messages.get(message_idx).cloned() else {
@@ -136,6 +136,10 @@ pub(super) fn open_station_reply_artifact(state: &mut AppState, message_idx: usi
         .is_none_or(|msg| msg.agent_id.is_none())
     {
         return false;
+    }
+    if state.multipane.is_some() {
+        close_artifacts_popup(state);
+        state.agents.restore_pane_reply_draft(message_idx);
     }
     state.agents.global_archive_opened_entry = None;
     state.agents.artifacts_popup_reply_idx = Some(message_idx);
@@ -623,7 +627,7 @@ pub(crate) fn forward_terminal_key(
         paste_clipboard_into_terminal(session, clipboard);
     } else if is_terminal_copy_key(&key) {
         copy_terminal_selection(state, clipboard);
-    } else if let Some(bytes) = crate::pty::encode_key(key) {
+    } else if let Some(bytes) = crate::pty::encode_session_key(key, Some(session)) {
         let _ = session.write_input(&bytes);
     }
 }
@@ -708,7 +712,14 @@ pub(super) fn handle_multiway_popup_key(key: &KeyEvent, state: &mut AppState) ->
 ///     less / fzf can react, second Esc also closes the popup.
 ///   * Click outside the popup rect — handled in the runner's mouse
 ///     branch, not here.
+#[cfg(test)]
 pub(crate) fn terminal_popup_key(key: &KeyEvent) -> TerminalPopupKey {
+    terminal_popup_session_key(key, None)
+}
+pub(crate) fn terminal_popup_session_key(
+    key: &KeyEvent,
+    session: Option<&crate::pty::PtySession>,
+) -> TerminalPopupKey {
     if is_terminal_popup_toggle_key(key) {
         clear_popup_esc_state();
         return TerminalPopupKey::Close;
@@ -725,7 +736,7 @@ pub(crate) fn terminal_popup_key(key: &KeyEvent) -> TerminalPopupKey {
     // Any other key in the popup resets the double-Esc tracker so a
     // stray Esc minutes ago can't pair with a fresh one to close.
     clear_popup_esc_state();
-    match crate::pty::encode_key(*key) {
+    match crate::pty::encode_session_key(*key, session) {
         Some(bytes) => TerminalPopupKey::Forward(bytes),
         None => TerminalPopupKey::Ignore,
     }

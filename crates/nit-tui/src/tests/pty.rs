@@ -294,3 +294,87 @@ fn paste_bytes_translates_newlines_and_brackets_when_asked() {
     assert_eq!(paste_bytes("a\r\nb", false), b"a\rb".to_vec());
     assert_eq!(paste_bytes("x", true), b"\x1b[200~x\x1b[201~".to_vec());
 }
+
+#[test]
+fn arrows_encode_all_modifier_combinations_in_both_modes() {
+    for (code, suffix) in [
+        (KeyCode::Up, 'A'),
+        (KeyCode::Down, 'B'),
+        (KeyCode::Left, 'D'),
+        (KeyCode::Right, 'C'),
+    ] {
+        for app in [false, true] {
+            for bits in 0..8 {
+                let mut modifiers = KeyModifiers::empty();
+                modifiers.set(KeyModifiers::SHIFT, bits & 1 != 0);
+                modifiers.set(KeyModifiers::ALT, bits & 2 != 0);
+                modifiers.set(KeyModifiers::CONTROL, bits & 4 != 0);
+                let lead = if app { "\x1bO" } else { "\x1b[" };
+                let expected = if bits == 0 {
+                    format!("{lead}{suffix}")
+                } else {
+                    format!("\x1b[1;{}{suffix}", bits + 1)
+                };
+                assert_eq!(
+                    encode_key_with_mode(key(code, modifiers), app).unwrap(),
+                    expected.as_bytes()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cursor_reports_are_positioned_at_the_query_even_across_reads() {
+    let (sender, rx) = mpsc::channel();
+    let tx = Arc::new(sender);
+    let mut parser = TerminalParser::new_with_callbacks(
+        4,
+        10,
+        20,
+        TerminalMetadata {
+            replies: Arc::downgrade(&tx),
+            ..Default::default()
+        },
+    );
+    for c in b"\x1b[2;3H\x1b[6nabc\x1b[6n\x1b[?6n\x1b[6;2n\x1b[4;10HX\x1b[6n" {
+        parser.process(&[*c]);
+    }
+    let replies: Vec<_> = rx
+        .try_iter()
+        .map(|b| String::from_utf8(b).unwrap())
+        .collect();
+    assert_eq!(
+        replies,
+        ["\x1b[2;3R", "\x1b[2;6R", "\x1b[?2;6R", "\x1b[4;10R"]
+    );
+    drop(tx);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+}
+#[cfg(unix)]
+#[test]
+fn real_pty_replies_to_cursor_query_and_preserves_wide_text() {
+    let dir = std::env::temp_dir();
+    let mut session=PtySession::spawn_shell_command(&dir,PtySize{rows:6,cols:40},
+        r#"stty raw -echo; printf '\033[1;1H\033[?1h\033[6n'; answer=$(dd bs=1 count=6 2>/dev/null); if [ "$answer" = "$(printf '\033[1;1R')" ]; then printf 'WIDE<日本語>END'; fi"#).unwrap();
+    let start = std::time::Instant::now();
+    while !session.has_exited() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let lines = crate::widgets::terminal_view::visible_text_lines(
+        ratatui::layout::Rect::new(0, 0, 40, 6),
+        &session,
+    );
+    assert!(
+        lines.iter().any(|s| s.contains("WIDE<日本語>END")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        encode_session_key(key(KeyCode::Up, KeyModifiers::NONE), Some(&session)).unwrap(),
+        b"\x1bOA"
+    );
+    session.shutdown();
+}

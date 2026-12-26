@@ -17,7 +17,7 @@ use nit_core::{
     PaneSession,
 };
 
-use crate::claude_runner::{ClaudeRunner, ClaudeRunnerConfig};
+use crate::claude_runner::ClaudeRunner;
 use crate::intake::{
     self, clear_test_responses, install_test_response, parse_intake_lane_id, IntakeResume,
     IntakeStartContext,
@@ -376,7 +376,7 @@ fn intake_prefix_violation_falls_back_to_raw_prompt_with_warn() {
 fn intake_disabled_skips_intake_turn() {
     clear_test_responses();
     let cwd = cargo_workspace("disabled");
-    let claude = ClaudeRunner::spawn(ClaudeRunnerConfig::default());
+    let (claude, commands) = ClaudeRunner::test_channel();
 
     let mut state = make_state(cwd.clone(), false);
     state.agents.claude_cli_available = true;
@@ -395,6 +395,7 @@ fn intake_disabled_skips_intake_turn() {
 
     assert!(intake_lane_id_in_state(&state).is_none());
     assert!(state.agents.pending_intake.is_none());
+    assert!(commands.try_recv().is_err());
     // Operator's prompt landed in the queue verbatim.
     let queued: Vec<_> = state.agents.queued_claude_turns.iter().collect();
     assert_eq!(queued.len(), 1);
@@ -623,43 +624,40 @@ fn intake_override_lets_claude_lane_run_for_codex_target() {
     let _ = fs::remove_dir_all(&cwd);
 }
 
-// `NIT_INTAKE_DISABLED` is a process-wide env var that every `intake::start`
-// call reads. The static LOCK serializes against any other test that might
-// race on it (today none — but the lock is cheap insurance).
+// Never change a process-wide setting while sibling tests are dispatching.
 #[test]
 fn intake_kill_switch_takes_precedence() {
-    use std::sync::Mutex;
-    static LOCK: Mutex<()> = Mutex::new(());
-    let _guard = LOCK.lock().unwrap();
-    const VAR: &str = "NIT_INTAKE_DISABLED";
-    let prior = std::env::var(VAR).ok();
-
-    let cwd = cargo_workspace("kill_switch");
-    let mut state = make_state(cwd.clone(), true);
-    let target_cwd = state.workspace_root.clone();
-    let ctx = ctx_for(&state);
-
-    // Sanity: intake fires when the kill switch is unset.
-    std::env::remove_var(VAR);
-    let dispatch = intake::start(&mut state, RAW_REAL_WORK, target_cwd.as_path(), &ctx);
-    assert!(dispatch.is_some(), "intake must fire without kill switch");
-    if let Some(d) = dispatch {
-        intake::cleanup_intake_lane_after_failed_dispatch(&mut state, &d.agent_id);
+    const CHILD: &str = "NIT_TEST_INTAKE_SWITCH";
+    if let Ok(case) = std::env::var(CHILD) {
+        let cwd = cargo_workspace("kill_switch");
+        let mut state = make_state(cwd.clone(), true);
+        let ctx = ctx_for(&state);
+        let dispatch = intake::start(&mut state, RAW_REAL_WORK, &cwd, &ctx);
+        assert_eq!(dispatch.is_some(), case == "enabled", "case {case}");
+        let _ = fs::remove_dir_all(&cwd);
+        return;
     }
-
-    // With the kill switch on, intake skips even when intake_enabled is true.
-    std::env::set_var(VAR, "1");
-    let dispatch = intake::start(&mut state, RAW_REAL_WORK, target_cwd.as_path(), &ctx);
-    assert!(
-        dispatch.is_none(),
-        "kill switch must override intake_enabled"
-    );
-
-    match prior {
-        Some(value) => std::env::set_var(VAR, value),
-        None => std::env::remove_var(VAR),
+    for value in [None, Some("0"), Some("1"), Some("TrUe")] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "intake::tests::intake_kill_switch_takes_precedence",
+        ]);
+        child.env_remove("NIT_INTAKE_DISABLED");
+        if let Some(value) = value {
+            child.env("NIT_INTAKE_DISABLED", value);
+        }
+        let case = if matches!(value, None | Some("0")) {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        let output = child.env(CHILD, case).output().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "intake switch {value:?}: {output:?}"
+        );
     }
-    let _ = fs::remove_dir_all(&cwd);
 }
 
 // The dispatch helpers tie `read_only` to `parse_shadow_lane_id ||

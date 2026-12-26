@@ -112,6 +112,22 @@ fn multipane_uses_the_panes_own_template_and_mission_labels() {
 }
 
 #[test]
+fn wrapped_tab_uses_the_new_rows_tab_stop_for_caret_selection_and_click() {
+    let input = "12345\tX";
+    let (lines, row, col) = wrap_input_with_cursor("", input, 6, 6);
+    assert_eq!(lines, ["12345", "    X"]);
+    assert_eq!((row, col), (1, 4));
+    assert_eq!(
+        super::chat_input_display_pos_for_char_idx(input, 6, 6),
+        (1, 4)
+    );
+    assert_eq!(
+        super::chat_input_char_index_for_display_pos(input, 6, 1, 4),
+        6
+    );
+}
+
+#[test]
 fn wrap_input_with_cursor_expands_tabs_and_keeps_markdown_lines() {
     let markdown = "# Plan\n- item\tone\n```rust\n\tlet x = 1;\n```";
     let (lines, _, _) = wrap_input_with_cursor("", markdown, markdown.chars().count(), 80);
@@ -388,8 +404,9 @@ fn artifact_message_index_for_line_maps_transcript_artifact_row() {
 
 #[test]
 fn swarm_planning_message_stays_plain_done_when_no_artifact_exists() {
+    let workspace = tempfile::tempdir().unwrap();
     let mut state = AppState::new(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        workspace.path().to_path_buf(),
         Buffer::empty("editor", None),
         Buffer::empty("notes", None),
     );
@@ -454,8 +471,9 @@ fn swarm_planning_message_stays_plain_done_when_no_artifact_exists() {
 
 #[test]
 fn swarm_report_message_renders_artifact_link() {
+    let workspace = tempfile::tempdir().unwrap();
     let mut state = AppState::new(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        workspace.path().to_path_buf(),
         Buffer::empty("editor", None),
         Buffer::empty("notes", None),
     );
@@ -1549,8 +1567,9 @@ fn swarm_clones_without_message_render_as_skipped_after_mission_complete() {
     // status check fell back to "did this agent emit a message?". Once
     // `mission_is_complete(mid)` is true, those clones should render as
     // "Swarm skipped" instead.
+    let workspace = tempfile::tempdir().unwrap();
     let mut state = AppState::new(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        workspace.path().to_path_buf(),
         Buffer::empty("editor", None),
         Buffer::empty("notes", None),
     );
@@ -2676,7 +2695,9 @@ fn pane_artifact_hits_straddle_the_moved_followup_panel() {
 fn live_reply_before_primary_completion_follows_only_at_the_bottom() {
     use ratatui::{backend::TestBackend, Terminal};
     for scroll_back in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
         let mut state = test_state();
+        state.workspace_root = workspace.path().to_path_buf();
         state.center_tab = Some(nit_core::StationCenterTab::Chat);
         let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
         let mut draw = |state: &mut AppState| {

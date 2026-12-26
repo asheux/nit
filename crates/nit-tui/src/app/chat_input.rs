@@ -33,7 +33,7 @@ use crate::vitals::VitalsState;
 use super::dispatch::{
     dispatch_agent_prompt, dispatch_swarm_prompt, enqueue_claude_turn, enqueue_codex_turn,
     estimate_codex_context_tokens, maybe_dispatch_claude_turn, maybe_dispatch_codex_turn,
-    maybe_dispatch_next_queued_claude_turn, maybe_dispatch_next_queued_codex_turn,
+    maybe_dispatch_next_queued_claude_turn, maybe_dispatch_next_queued_codex_turn, TurnPrompt,
 };
 use super::{
     chat_current_line_indent, chat_cursor_move_word_left, chat_cursor_move_word_right,
@@ -345,7 +345,11 @@ fn dispatch_to_selected_targets(
         // the FILE CHECKLIST decision now; chat dispatch hands the
         // operator's prompt to the runner verbatim. The legacy
         // `is_real_work` heuristic was deleted along with this branch.
-        let target_prompt = prompt.to_string();
+        let target_prompt = if force_new {
+            TurnPrompt::fresh(prompt.to_owned())
+        } else {
+            prompt.into()
+        };
 
         if force_new && is_agent_family_busy(state, &base_model) {
             if let Some(clone_id) = create_chat_clone(state, &base_model) {
@@ -358,7 +362,6 @@ fn dispatch_to_selected_targets(
                     mission_id,
                     target_prompt,
                     prompt_msg_idx,
-                    true,
                     is_claude,
                 );
             } else if is_claude {
@@ -367,7 +370,7 @@ fn dispatch_to_selected_targets(
                     vitals,
                     Some(base_model),
                     mission_id.clone(),
-                    target_prompt.into(),
+                    target_prompt,
                     Some(prompt_msg_idx),
                 );
             } else {
@@ -376,7 +379,7 @@ fn dispatch_to_selected_targets(
                     vitals,
                     Some(base_model),
                     mission_id.clone(),
-                    target_prompt.into(),
+                    target_prompt,
                     Some(prompt_msg_idx),
                 );
             }
@@ -387,7 +390,7 @@ fn dispatch_to_selected_targets(
                     vitals,
                     Some(base_model),
                     mission_id.clone(),
-                    target_prompt.into(),
+                    target_prompt,
                     Some(prompt_msg_idx),
                 );
             } else {
@@ -396,7 +399,7 @@ fn dispatch_to_selected_targets(
                     vitals,
                     Some(base_model),
                     mission_id.clone(),
-                    target_prompt.into(),
+                    target_prompt,
                     Some(prompt_msg_idx),
                 );
             }
@@ -410,7 +413,6 @@ fn dispatch_to_selected_targets(
                 mission_id,
                 target_prompt,
                 prompt_msg_idx,
-                false,
                 is_claude,
             );
         }
@@ -435,44 +437,13 @@ fn dispatch_agent_turn_for_model_kind(
     claude: Option<&ClaudeRunner>,
     agent_id: &str,
     mission_id: &Option<String>,
-    prompt: String,
+    prompt: TurnPrompt,
     prompt_msg_idx: usize,
-    force_new: bool,
     is_claude: bool,
 ) {
     // This is a fresh user request. Internal corrections bypass this path.
     state.genome_retry_counts.remove(agent_id);
-    if force_new {
-        if is_claude {
-            state
-                .agents
-                .claude_turn_prompt_idx
-                .insert(agent_id.to_string(), prompt_msg_idx);
-            maybe_dispatch_claude_turn(
-                state,
-                vitals,
-                claude,
-                Some(agent_id.to_string()),
-                mission_id.clone(),
-                prompt.into(),
-                true,
-            );
-        } else {
-            state
-                .agents
-                .codex_turn_prompt_idx
-                .insert(agent_id.to_string(), prompt_msg_idx);
-            maybe_dispatch_codex_turn(
-                state,
-                vitals,
-                codex,
-                Some(agent_id.to_string()),
-                mission_id.clone(),
-                prompt.into(),
-                true,
-            );
-        }
-    } else if is_claude {
+    if is_claude {
         state
             .agents
             .claude_turn_prompt_idx
@@ -483,7 +454,7 @@ fn dispatch_agent_turn_for_model_kind(
             claude,
             Some(agent_id.to_string()),
             mission_id.clone(),
-            prompt.into(),
+            prompt,
             true,
         );
     } else {
@@ -497,7 +468,7 @@ fn dispatch_agent_turn_for_model_kind(
             codex,
             Some(agent_id.to_string()),
             mission_id.clone(),
-            prompt.into(),
+            prompt,
             true,
         );
     }
@@ -1967,6 +1938,22 @@ pub(crate) fn submit_chat_input_and_dispatch(
         } else {
             targets
         };
+        // An idle @new reuses the lane. Give it a distinct synthetic chat
+        // so replies to older artifacts still resume their original thread.
+        // A busy family already dispatches @new to a separate clone.
+        let next_chat = state
+            .multipane
+            .as_ref()
+            .and_then(|mp| mp.panes.get(mp.focused))
+            .filter(|p| {
+                force_new
+                    && !completed_team
+                    && Some(&p.chat_mission_id) == mission_id.as_ref()
+                    && !targets.is_empty()
+                    && targets.iter().all(|id| !is_agent_family_busy(state, id))
+            })
+            .map(crate::multipane::agent_id::next_chat_id);
+        let dispatch_mission = next_chat.clone().or(mission_id);
         dispatch_to_selected_targets(
             state,
             vitals,
@@ -1974,7 +1961,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
             claude,
             targets,
             &prompt,
-            &mission_id,
+            &dispatch_mission,
             prompt_msg_idx,
             force_new,
         );
@@ -1983,6 +1970,16 @@ pub(crate) fn submit_chat_input_and_dispatch(
                 state.status =
                     Some("Draft kept. The selected agent did not accept this turn.".into());
                 return false;
+            }
+            if let Some(next) = next_chat {
+                if let Some(pane) = state
+                    .multipane
+                    .as_mut()
+                    .and_then(|mp| mp.panes.get_mut(mp.focused))
+                {
+                    crate::multipane::agent_id::advance_chat(pane, next.clone());
+                    state.agents.selected_mission = Some(next);
+                }
             }
             record_chat_message(state, channel, &prompt, &raw);
         }

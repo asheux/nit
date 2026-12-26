@@ -23,26 +23,30 @@ Saved pane directories still apply to chats and ordinary shells. A startup comma
 
 ## Choose an agent and send work
 
-Use the arrows or `j`/`k` to select a model and press `Enter` to open its chat. Use Left/Right or `h`/`l` to collapse or expand a group. On a reasoning-effort option, press `Space` or `Enter` to select it. `PageUp`/`PageDown` move through long rosters, and `g`/`G` jump to the ends. Click a **Template** or **Mission** choice to set how that pane starts a swarm.
+Use the arrows or `j`/`k` to select a model and press `Enter` to open its chat. Use Left/Right or `h`/`l` to collapse or expand a group. Use Down to reach a reasoning effort, then press `Space` or `Enter` to select it. Press Left to return to its model and `Enter` to start chat. `PageUp`/`PageDown` move through long rosters, and `g`/`G` jump to the ends. Click a **Template** or **Mission** choice to set how that pane starts a swarm.
 
-Type a prompt and press `Enter`. Use Up/Down for prompt history and `PageUp`/`PageDown` or the wheel to read replies. Use `Ctrl+R` to pick another agent. This clears that pane's draft and active mission selection. See [Swarm](SWARM.md) for task distribution and [Shadow](SHADOWS.md) for single-agent review.
+Type a prompt and press `Enter`. Use `Shift+Enter` for a newline on terminals that distinguish it. Prefix a prompt with `@new` to start a fresh conversation. Use Up/Down for prompt history and `PageUp`/`PageDown` or the wheel to read replies. Use `Ctrl+R` to pick another agent. This preserves the draft and clears the active mission selection. See [Swarm](SWARM.md) for task distribution and [Shadow](SHADOWS.md) for single-agent review.
+
+When a turn finishes, its header shows the outcome, elapsed time when available, and an **Artifacts** action. Narrow panes abbreviate the action to **Art**. Click it to read the original reply or send a follow-up. If you dismiss the popup, reopening that reply during the same run restores its unsent text.
 
 | While working | Control |
 |---|---|
 | Focus another pane | Click it, or cycle with `Tab` / `Shift+Tab`. While [chat suggestions](KEYBINDINGS.md#work-with-agents) are open, `Tab` inserts the highlighted item. Press `Esc` to dismiss them first. |
-| Open a shell in this pane | Click **TERM** or press `Ctrl+\`. Click **NIT** to resume chat. See [Terminal](TERMINAL.md). |
+| Open a shell in this pane | Click **TERM** or press `Ctrl+\`. Click **NIT** to resume chat. Traditional terminals encode the shortcut as `Ctrl+4`, which also toggles the shell. See [Terminal](TERMINAL.md). |
 | Cancel work in this pane | Send `/abort`, press `Ctrl+C` with empty input, or press `Esc` twice quickly. |
 | Cancel all work owned by this pane | Send `/abort all`. Other panes continue. Use `/abort AGENT-ID` for one agent in this pane. |
 | See the grid's shortcuts | Press `F1`, or `?` with empty chat input. |
 
 ## Point a pane at another directory
 
-In chat, press **F2** or **Ctrl+/**. An empty query lists the current directory's children. Type part of a name to search descendants. Start with `../` or `../../` to search from a parent, `/` for an absolute path, or `~/` for your home directory.
+In chat, press **F2** or **Ctrl+/**. An empty query lists the current directory's children. Type or paste part of a name to search descendants. Start with `../` or `../../` to search from a parent, `/` for an absolute path, or `~/` for your home directory.
 
 - Use Up/Down or `Ctrl+K`/`Ctrl+J` to highlight a result. Right/Left or `Ctrl+L`/`Ctrl+H` expands or collapses it.
 - Press `Alt+F` to include hidden directories. The search skips common build directories and directories excluded by workspace settings.
-- Press `Enter` to use the highlighted directory for subsequent agent work. Press `Esc` to return with the draft intact. Switching panes also closes the search.
+- Click a result to highlight it. Press `Enter` to use the highlighted directory for subsequent agent work. Press `Esc` to return with the draft intact. Switching panes also closes the search.
+
+Changing directories starts a separate chat. Earlier replies stay in the transcript. Following up on an earlier reply in Artifacts uses its original directory and conversation, including after you start another chat with `@new`.
 
 ## Leave and resume
 
-`Ctrl+Q` exits the grid immediately and ends its shells. Relaunch in the same workspace with the same pane count to restore a saved layout, including working directories, focus, drafts (up to 4 KiB per pane), prompt histories, and swarm settings. A first session in which no pane has run a mission leaves no saved layout. Use plain `nit` to return to the editor and Git change review.
+`Ctrl+Q` exits the grid and ends its shells, including while Help or the terminal popup is open. If saving fails, nit reports the error after restoring the terminal. On macOS, layouts live in the per-user Application Support directory. Relaunch in the same workspace with the same pane count to restore a saved layout, including working directories, focus, drafts (up to 4 KiB per pane), prompt histories, and swarm settings. If you quit while browsing prompt history, press Down through the remaining history to recover the unsent draft. A first session in which no pane has run a mission leaves no saved layout. Use plain `nit` to return to the editor and Git change review.

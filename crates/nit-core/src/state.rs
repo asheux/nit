@@ -842,11 +842,36 @@ impl AppState {
             .any(|(id, buf)| id != self.notes_buffer_id && buf.is_dirty())
     }
 
-    pub(crate) fn find_editor_buffer_by_path(&self, path: &Path) -> Option<usize> {
-        self.buffers.iter().enumerate().find_map(|(id, buf)| {
-            (id != self.notes_buffer_id && buf.path().is_some_and(|buf_path| buf_path == path))
-                .then_some(id)
+    fn find_editor_buffer_by_path(&self, path: &Path) -> Option<usize> {
+        let mut editors = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter_map(|(id, buf)| (id != self.notes_buffer_id).then_some((id, buf.path()?)));
+        // Exact paths also cover files that have disappeared since opening.
+        if let Some((id, _)) = editors.clone().find(|(_, p)| *p == path) {
+            return Some(id);
+        }
+        let target = path.canonicalize().ok()?;
+        editors.find_map(|(id, p)| {
+            (p == &target || p.canonicalize().is_ok_and(|found| found == target)).then_some(id)
         })
+    }
+
+    /// Pickers can open an alias of a file already held under a different name.
+    pub fn editor_has_path(&self, path: &Path) -> bool {
+        self.find_editor_buffer_by_path(path) == Some(self.active_editor_buffer_id)
+    }
+
+    fn activate_cached_editor(&mut self, id: usize) {
+        self.active_editor_buffer_id = id;
+        self.select_station_center(StationCenterTab::Editor);
+        self.mode = Mode::Normal;
+        // The watcher may not cover this path (including files outside the
+        // workspace). Reuse its conflict rules before restoring the cursor.
+        if self.editor_buffer_mut().reload_if_clean() == crate::buffer::ReloadOutcome::Conflict {
+            self.status = Some("File changed on disk. Review the changes before saving".into());
+        }
     }
 
     fn notes_focused(&self) -> bool {

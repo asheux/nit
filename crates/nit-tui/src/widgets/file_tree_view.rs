@@ -288,6 +288,13 @@ fn tree_row(
     }
     let mut style = Style::default().fg(theme.foreground);
     let (icon, color) = match row.kind {
+        FileTreeKind::Root => {
+            spans.push(Span::styled(
+                short_name(&row.text, width),
+                Style::default().fg(theme.title),
+            ));
+            return spans;
+        }
         FileTreeKind::Loading => {
             let text = if tree.loading_dirs.contains(&row.path) {
                 "Loading…"

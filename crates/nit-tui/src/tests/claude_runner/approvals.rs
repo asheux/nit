@@ -56,7 +56,7 @@ fn host_review_only_applies_to_interactive_writers() {
 
 #[cfg(unix)]
 fn launch(dir: &Path, prompt: &str) -> (ClaudeRunner, ApprovalQueue) {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     let cli = dir.join("claude");
     fs::write(
         &cli,
@@ -116,10 +116,10 @@ sys.stdin.read()
 "#,
     )
     .unwrap();
-    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
     let queue = ApprovalQueue::default();
     let config = ClaudeRunnerConfig {
-        executable: Some(cli),
+        executable: Some("python3".into()),
+        fixture_script: Some(cli),
         approvals: Some(queue.clone()),
         ..Default::default()
     };

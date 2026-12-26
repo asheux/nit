@@ -62,13 +62,31 @@ pub fn rebuild_view(state: &mut AppState, preserve_path: Option<PathBuf>) {
     }
 
     let mut rows = Vec::new();
-    append_dir(state, &root, 0, &mut rows);
+    // Empty listings already target the root and have their own filter hints.
+    // On first load keep Enter on the first child, with Home one row above it.
+    let first_listing = state
+        .file_tree
+        .rows
+        .first()
+        .is_none_or(|r| r.kind == FileTreeKind::Loading);
+    if !state.file_tree.cache[&root].is_empty() {
+        rows.push(FileTreeRow {
+            text: "./ Workspace root".into(),
+            path: root.clone(),
+            kind: FileTreeKind::Root,
+            depth: 0,
+        });
+        append_dir(state, &root, 0, &mut rows);
+    }
 
     let fallback_selected = state.file_tree.selected.min(rows.len().saturating_sub(1));
-    let new_selected = rows
-        .iter()
-        .position(|r| r.path == desired)
-        .unwrap_or(fallback_selected);
+    let new_selected = if first_listing && desired == root && rows.len() > 1 {
+        1
+    } else {
+        rows.iter()
+            .position(|r| r.path == desired)
+            .unwrap_or(fallback_selected)
+    };
     state.file_tree.selected = new_selected;
     state.file_tree.scroll_offset = if rows.is_empty() {
         0

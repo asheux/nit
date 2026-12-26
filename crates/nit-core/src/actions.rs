@@ -115,6 +115,8 @@ pub enum Action {
     ///   forward=false → F / T
     ///   till=true     → stop one character before the target (t / T)
     FindChar(char, bool, bool),
+    /// Repeat the preceding f/F/t/T motion with ; or ,.
+    RepeatFindChar(char, bool, bool),
     // --- Vim-style scroll / viewport ---
     ScrollHalfPageDown,
     ScrollHalfPageUp,

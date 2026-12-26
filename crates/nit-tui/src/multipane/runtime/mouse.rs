@@ -33,13 +33,13 @@ pub(super) fn handle_mouse(
     let grid_area = super::render::grid_area(area);
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            PICKER_CLICK.set(false);
+            CONSUMED_CLICK.set(false);
             handle_mouse_left_down(state, swarm, theme, clipboard, grid_area, mouse);
         }
-        MouseEventKind::Drag(MouseButton::Left) if !PICKER_CLICK.get() => {
+        MouseEventKind::Drag(MouseButton::Left) if !CONSUMED_CLICK.get() => {
             handle_mouse_left_drag(state, swarm, theme, clipboard, grid_area, mouse);
         }
-        MouseEventKind::Up(MouseButton::Left) if !PICKER_CLICK.replace(false) => {
+        MouseEventKind::Up(MouseButton::Left) if !CONSUMED_CLICK.replace(false) => {
             handle_mouse_left_up(state, swarm, grid_area, mouse.column, mouse.row);
         }
         MouseEventKind::ScrollUp => {
@@ -58,8 +58,8 @@ pub(super) fn handle_mouse(
 // is bounded by a single mouse-down → drag → up gesture, so leaking
 // it across multipane / single-pane boundaries would just be noise.
 thread_local! {
-    // The picker closes on Down. Don't let Drag or Up reach the thread underneath.
-    static PICKER_CLICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // A click handled on Down must not send Drag or Up to a covered surface.
+    static CONSUMED_CLICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static POPUP_BODY_ANCHOR: std::cell::Cell<Option<(usize, usize)>>
         = const { std::cell::Cell::new(None) };
     /// Per-gesture sentinel: which pane currently owns an in-progress
@@ -257,70 +257,79 @@ fn handle_mouse_left_down(
             return;
         }
         // Outside the popup → close.
-        state.agents.artifacts_popup_open = false;
+        crate::app::dismiss_artifacts_popup(state);
         clear_popup_anchor();
-        if matches!(state.ui_selection, Some(s) if s.pane == UiSelectionPane::ArtifactsPopup) {
-            state.ui_selection = None;
+        CONSUMED_CLICK.set(true);
+        return;
+    }
+    // Validate even title and picker clicks against the actual pane count.
+    // One focus transition closes the old search before routing the gesture.
+    let Some(mp) = state.multipane.as_mut() else {
+        return;
+    };
+    let previous = mp.focused;
+    let Some(pane_idx) = focus::focus_at_point(mp, area, x, y) else {
+        CONSUMED_CLICK.set(true);
+        return;
+    };
+    let was_focused = previous == pane_idx;
+    let pane = &mut mp.panes[pane_idx];
+    let pane_rect = grid::pane_rect(area, mp.grid_cols, mp.grid_rows, pane_idx);
+    if y == pane_rect.y {
+        if let Some(tab) = super::render::pane_tab_at_column(pane_idx, x - pane_rect.x) {
+            pane.terminal_active = matches!(tab, super::render::PaneTab::Terminal);
+        }
+        CONSUMED_CLICK.set(true);
+        return;
+    }
+    // A shell covers the entire pane body. Until the newly focused
+    // terminal has a rendered selection region, consume the whole click.
+    if pane.terminal_active {
+        if !try_start_terminal_selection(state, clipboard, x, y) {
+            CONSUMED_CLICK.set(true);
         }
         return;
     }
-    // Pane title tabs: clicking the NIT or TERM pill on the focused
-    // pane's title row flips that pane's `terminal_active` flag (the
-    // same flag Ctrl+\ toggles). Tested BEFORE the input-box / chat-
-    // thread hit-tests so a click on the title row never falls into
-    // the chat surface below.
-    if let Some(mp) = state.multipane.as_ref() {
-        if let Some(pane_idx) = grid::pane_at_point(area, mp.grid_cols, mp.grid_rows, x, y) {
-            let pane_rect = grid::pane_rect(area, mp.grid_cols, mp.grid_rows, pane_idx);
-            if let Some(hit) = mp.panes.get(pane_idx).and_then(|pane| {
-                agent_console_view::task_picker::pane_hit(
-                    pane_inner_after_chrome(pane_rect),
-                    pane,
-                    x,
-                    y,
-                )
-            }) {
-                PICKER_CLICK.set(true);
-                if let Some(mp) = state.multipane.as_mut() {
-                    mp.focused = pane_idx;
-                }
-                if let agent_console_view::task_picker::Hit::Task(index) = hit {
-                    with_pane_aliased(state, pane_idx, |state| {
-                        crate::app::choose_followup_task(state, swarm, index);
-                    });
-                }
-                return;
-            }
-            if pane_idx == mp.focused {
-                if let Some(pane) = mp.panes.get(pane_idx) {
-                    if let Some(menu) = crate::composer::menu(state, Some(pane), Some(swarm)) {
-                        if let Some(hit) = agent_console_view::mentions::pane_hit(
-                            pane_inner_after_chrome(pane_rect),
-                            pane,
-                            &menu,
-                            x,
-                            y,
-                        ) {
-                            PICKER_CLICK.set(true);
-                            if let agent_console_view::mentions::Hit::Item(index) = hit {
-                                crate::composer::accept(state, swarm, &menu, index);
-                            }
-                            return;
-                        }
+    if let Some((_, bar, dropdown)) =
+        super::render::compute_dir_search_layout(pane_inner_after_chrome(pane_rect), pane)
+    {
+        if point_in_rect(x, y, dropdown) || point_in_rect(x, y, bar) {
+            CONSUMED_CLICK.set(true);
+            if let Some(ds) = pane.dir_search.as_mut() {
+                if point_in_rect(x, y, dropdown) {
+                    let index = ds.view_offset + (y - dropdown.y) as usize;
+                    if index < ds.results.len() {
+                        ds.selected = index;
                     }
                 }
             }
-            if y == pane_rect.y {
-                let col_in_rect = x.saturating_sub(pane_rect.x);
-                if let Some(tab) = super::render::pane_tab_at_column(pane_idx, col_in_rect) {
-                    if let Some(mp_mut) = state.multipane.as_mut() {
-                        mp_mut.focused = pane_idx;
-                        if let Some(pane) = mp_mut.panes.get_mut(pane_idx) {
-                            let want_terminal = matches!(tab, super::render::PaneTab::Terminal);
-                            if pane.terminal_active != want_terminal {
-                                pane.terminal_active = want_terminal;
-                            }
-                        }
+            return;
+        }
+    }
+    if let Some(hit) = mp.panes.get(pane_idx).and_then(|pane| {
+        agent_console_view::task_picker::pane_hit(pane_inner_after_chrome(pane_rect), pane, x, y)
+    }) {
+        CONSUMED_CLICK.set(true);
+        if let agent_console_view::task_picker::Hit::Task(index) = hit {
+            with_pane_aliased(state, pane_idx, |state| {
+                crate::app::choose_followup_task(state, swarm, index);
+            });
+        }
+        return;
+    }
+    if was_focused {
+        if let Some(pane) = pane_at(state, pane_idx) {
+            if let Some(menu) = crate::composer::menu(state, Some(pane), Some(swarm)) {
+                if let Some(hit) = agent_console_view::mentions::pane_hit(
+                    pane_inner_after_chrome(pane_rect),
+                    pane,
+                    &menu,
+                    x,
+                    y,
+                ) {
+                    CONSUMED_CLICK.set(true);
+                    if let agent_console_view::mentions::Hit::Item(index) = hit {
+                        crate::composer::accept(state, swarm, &menu, index);
                     }
                     return;
                 }
@@ -332,9 +341,6 @@ fn handle_mouse_left_down(
     // Tested BEFORE the chat-thread hit-test so an input-box click
     // never spills into the thread-selection branch.
     if let Some((pane_idx, cursor_char_idx)) = resolve_pane_input_box_hit(state, area, x, y) {
-        if let Some(mp) = state.multipane.as_mut() {
-            mp.focused = pane_idx;
-        }
         with_pane_aliased(state, pane_idx, |state| {
             if let Some(target) = state.agents.swarm_draft_target.as_mut() {
                 target.task_choices.clear();
@@ -357,13 +363,6 @@ fn handle_mouse_left_down(
             crate::app::copy_chat_input_selection(state, clipboard);
         });
         INPUT_BOX_DRAG_PANE.with(|cell| cell.set(Some(pane_idx)));
-        return;
-    }
-    // Focused pane's inline terminal: select its grid. Only the focused
-    // pane registers a region (the shared `Terminal` pane id can't
-    // disambiguate multiple grids), so clicking an unfocused terminal first
-    // focuses it and a follow-up drag selects.
-    if !state.terminal_popup.visible && try_start_terminal_selection(state, clipboard, x, y) {
         return;
     }
     // Drag-to-select takes precedence over artifact-popup open: seed
@@ -645,7 +644,7 @@ fn handle_mouse_left_up(state: &mut AppState, swarm: &SwarmRuntime, area: Rect, 
     }
 }
 
-/// Resolve a screen `(x, y)` to `(pane_idx, logical_line, char_col)`
+/// Resolve a screen `(x, y)` to `(pane_idx, logical_line, cell_col)`
 /// inside that pane's chat thread. `logical_line` already includes
 /// `chat_thread_scroll`, so it's directly usable as a row index into
 /// `build_pane_thread_rows`. The `swarm` argument is required when
@@ -665,7 +664,7 @@ fn resolve_chat_thread_hit_with_swarm(
     let mp = state.multipane.as_ref()?;
     let pane_idx = grid::pane_at_point(area, mp.grid_cols, mp.grid_rows, x, y)?;
     let pane = mp.panes.get(pane_idx)?;
-    if pane.selected_agent_id.is_none() && pane.agent_id.is_empty() {
+    if pane.terminal_active || (pane.selected_agent_id.is_none() && pane.agent_id.is_empty()) {
         return None;
     }
     let thread_area = pane_thread_area_for_pane(state, area, pane_idx, pane)?;
@@ -722,10 +721,8 @@ pub(super) fn try_open_chat_pane_artifact(
     )
 }
 
-/// On a successful open `popup_keys` deliberately writes
-/// `selected_mission` to bind the popup to the clicked artifact —
-/// leave those values in place. Restore on miss so other panes don't
-/// see contaminated globals.
+/// The popup pins the original message, so we can restore the global
+/// selection after every lookup, including a successful one.
 fn invoke_pane_artifact_popup(
     state: &mut AppState,
     swarm: &SwarmRuntime,
@@ -748,7 +745,10 @@ fn invoke_pane_artifact_popup(
         Some(pane.agent_id.clone())
     };
     state.agents.selected_agent = pane_agent_id;
-    state.agents.selected_mission = pane.mission_id.clone();
+    state.agents.selected_mission = pane
+        .mission_id
+        .clone()
+        .or_else(|| (!pane.chat_mission_id.is_empty()).then(|| pane.chat_mission_id.clone()));
     state.agents.mission_selected = usize::MAX;
     // Pane-aware variant: the resolver must walk the same pane-scoped
     // message list the renderer used (`message_matches_pane`),
@@ -761,11 +761,9 @@ fn invoke_pane_artifact_popup(
         text_width,
         line_idx,
     );
-    if !opened {
-        state.agents.selected_agent = saved_agent;
-        state.agents.selected_mission = saved_mission;
-        state.agents.mission_selected = saved_mission_selected;
-    }
+    state.agents.selected_agent = saved_agent;
+    state.agents.selected_mission = saved_mission;
+    state.agents.mission_selected = saved_mission_selected;
     opened
 }
 
@@ -860,14 +858,8 @@ fn seek_pane_cursor_to(
     rows: &[roster_view::PaneRosterRow],
     row_idx: usize,
 ) {
-    let Some(cursor) = roster_view::cursor_for_row_index(rows, row_idx) else {
-        return;
-    };
-    let row = rows.get(row_idx).cloned();
-    if let Some(pane) = pane_at_mut(state, pane_idx) {
-        pane.roster_cursor = cursor;
-        roster_view::sync_tree_selection(pane, row.as_ref());
-        roster_view::sync_auto_expansion(pane, row.as_ref());
+    if let Some(row) = rows.get(row_idx).filter(|row| row.is_selectable()) {
+        roster_view::select_row(state, pane_idx, row);
     }
 }
 
@@ -926,6 +918,7 @@ pub(super) fn handle_mouse_scroll(
         let current = p.roster_scroll as i32;
         let next = (current + delta).max(0) as usize;
         p.roster_scroll = next.min(max_scroll);
+        p.roster_manual_scroll = true;
     } else {
         // Wheel uses the same sentinel-resolution path as the
         // keyboard scroll — see `resolve_chat_scroll_sentinel` and
@@ -964,6 +957,7 @@ fn roster_max_scroll(
 /// wrap boundaries match what the operator saw at drag time.
 pub(super) fn try_copy_focused_pane_selection(
     state: &mut AppState,
+    swarm: &SwarmRuntime,
     clipboard: &mut Option<arboard::Clipboard>,
     area: Rect,
 ) -> bool {
@@ -981,15 +975,14 @@ pub(super) fn try_copy_focused_pane_selection(
     if !in_chat_mode {
         return false;
     }
-    let pane_rect = grid::pane_rect(area, mp.grid_cols, mp.grid_rows, pane_idx);
-    let inner = pane_inner_after_chrome(pane_rect);
-    let Some(thread_area) = agent_console_view::pane_thread_text_area(inner, &pane) else {
+    let area = super::render::grid_area(area);
+    let Some(thread_area) = pane_thread_area_for_pane(state, area, pane_idx, &pane) else {
         return false;
     };
     let width = thread_area.width.max(1) as usize;
-    let rows = agent_console_view::build_pane_thread_rows_for_pane(
+    let rows = agent_console_view::build_pane_thread_rows_with_breathers_for_pane(
         state,
-        None,
+        Some(swarm),
         Some(pane.pane_id),
         Some(pane.agent_id.as_str()),
         pane.mission_id.as_deref().or_else(|| {
@@ -1006,8 +999,10 @@ pub(super) fn try_copy_focused_pane_selection(
         return false;
     };
     if let Some(cb) = clipboard.as_mut() {
-        let _ = cb.set_text(text);
+        let _ = cb.set_text(text.clone());
     }
+    state.yank_kind = nit_core::YankKind::Char;
+    state.yank = Some(text);
     if let Some(p) = pane_at_mut(state, pane_idx) {
         selection::clear(p);
     }
@@ -1024,7 +1019,7 @@ pub(super) fn dispatch_commit(
             // Enter on a Backend row drills the cursor down into the
             // group's first child, mirroring `l` / Right.
             if pane_idx == super::keys::focused_pane_idx(state) {
-                super::keys::move_roster_cursor(state, 1);
+                super::keys::expand_at_cursor(state);
             }
         }
         roster_view::PaneRosterRow::SizeBranch { agent_id } => {

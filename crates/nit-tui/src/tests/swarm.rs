@@ -8185,45 +8185,27 @@ mod scope_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // Reads a process-wide env var; serialise against any other test that
-    // touches the same var.
     #[test]
     fn scope_walk_timeout_env_parsing() {
-        use std::sync::Mutex;
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _guard = LOCK.lock().unwrap();
-        const VAR: &str = "NIT_SCOPE_WALK_TIMEOUT_MS";
-
-        let prior = std::env::var(VAR).ok();
-
-        std::env::remove_var(VAR);
-        assert_eq!(
-            scope_walk_timeout(),
-            Duration::from_millis(SCOPE_WALK_DEFAULT_TIMEOUT_MS)
-        );
-
-        std::env::set_var(VAR, "  ");
-        assert_eq!(
-            scope_walk_timeout(),
-            Duration::from_millis(SCOPE_WALK_DEFAULT_TIMEOUT_MS)
-        );
-
-        std::env::set_var(VAR, "0");
-        assert_eq!(scope_walk_timeout(), Duration::ZERO);
-
-        std::env::set_var(VAR, "750");
-        assert_eq!(scope_walk_timeout(), Duration::from_millis(750));
-
-        std::env::set_var(VAR, "garbage");
-        assert_eq!(
-            scope_walk_timeout(),
-            Duration::from_millis(SCOPE_WALK_DEFAULT_TIMEOUT_MS)
-        );
-
-        match prior {
-            Some(value) => std::env::set_var(VAR, value),
-            None => std::env::remove_var(VAR),
+        // Keep the timeout local. Changing the environment here could
+        // disable a simultaneous Git fallback in a different test.
+        for value in [None, Some("  "), Some("garbage"), Some("-1")] {
+            assert_eq!(
+                scope_walk_timeout(value),
+                Duration::from_millis(SCOPE_WALK_DEFAULT_TIMEOUT_MS)
+            );
         }
+        assert_eq!(scope_walk_timeout(Some("0")), Duration::ZERO);
+        assert_eq!(
+            scope_walk_timeout(Some(" 750 ")),
+            Duration::from_millis(750)
+        );
+    }
+
+    // These assertions concern the contents of the result. The UI's
+    // 200 ms budget is independent of the speed of Git on a busy runner.
+    fn git_scope(root: &std::path::Path, prompt: &str) -> Vec<String> {
+        enumerate_scope_files_with_deadline(root, prompt, Duration::from_secs(10))
     }
 
     fn run_git(args: &[&str], cwd: &std::path::Path) -> std::process::Output {
@@ -8255,12 +8237,41 @@ mod scope_tests {
             .success());
         fs::write(root.join("crates/foo/src/lib.rs"), "// changed\n").unwrap();
 
-        let scope = enumerate_scope_files(&root, "fix the bug");
+        let scope = git_scope(&root, "fix the bug");
         assert!(
             scope.iter().any(|p| p.ends_with("crates/foo/src/lib.rs")),
             "expected git fallback to include the modified .rs file, got {scope:?}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_scope_preserves_literal_names_relative_to_the_workspace() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = fresh_root("git_literal");
+        let project = root.join("app");
+        fs::create_dir_all(&project).unwrap();
+        assert!(run_git(&["init", "-q", "-b", "main"], &root)
+            .status
+            .success());
+        let paths = [" leading.rs", "name\twith-tab.rs", "日本語.rs"];
+        let mut files: Vec<_> = paths.iter().map(|path| project.join(path)).collect();
+        files.push(root.join("outside.rs"));
+        for path in &files {
+            fs::write(path, "before\n").unwrap();
+        }
+        assert!(run_git(&["add", "-A"], &root).status.success());
+        assert!(run_git(&["commit", "-q", "-m", "seed"], &root)
+            .status
+            .success());
+        for path in &files {
+            fs::write(path, "modified\n").unwrap();
+        }
+        let actual = git_scope(&project, "review changes");
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(actual, paths);
     }
 
     #[test]
@@ -8285,12 +8296,12 @@ mod scope_tests {
         assert!(run_git(&["commit", "-q", "-m", "seed"], &root)
             .status
             .success());
-        fs::write(root.join("crates/foo/target/keep.rs"), "y").unwrap();
-        fs::write(root.join("crates/foo/.cache/keep.rs"), "y").unwrap();
-        fs::write(root.join("crates/foo/src/keep.rs"), "y").unwrap();
-        fs::write(root.join("notes.txt"), "y").unwrap();
+        fs::write(root.join("crates/foo/target/keep.rs"), "changed").unwrap();
+        fs::write(root.join("crates/foo/.cache/keep.rs"), "changed").unwrap();
+        fs::write(root.join("crates/foo/src/keep.rs"), "changed").unwrap();
+        fs::write(root.join("notes.txt"), "changed").unwrap();
 
-        let scope = enumerate_scope_files(&root, "general cleanup");
+        let scope = git_scope(&root, "general cleanup");
         assert!(scope.iter().any(|p| p.ends_with("src/keep.rs")));
         for path in &scope {
             assert!(!path.contains("target/"), "leaked target/: {path}");
@@ -8324,7 +8335,7 @@ mod scope_tests {
         fs::write(root.join(".tmux.conf"), "set -g mouse off\n").unwrap();
         fs::write(root.join("README.md"), "# dotfiles updated\n").unwrap();
 
-        let scope = enumerate_scope_files(&root, "general cleanup");
+        let scope = git_scope(&root, "general cleanup");
         assert!(scope.iter().any(|p| p.ends_with(".zshrc")));
         assert!(scope.iter().any(|p| p.ends_with("tmux-gpu.sh")));
         assert!(scope.iter().any(|p| p.ends_with(".tmux.conf")));
@@ -8335,7 +8346,7 @@ mod scope_tests {
     #[test]
     fn git_fallback_returns_empty_when_not_a_git_repo() {
         let root = fresh_root("not_a_repo");
-        let scope = enumerate_scope_files(&root, "do something");
+        let scope = git_scope(&root, "do something");
         assert!(scope.is_empty(), "expected empty scope, got {scope:?}");
         let _ = fs::remove_dir_all(&root);
     }

@@ -257,3 +257,37 @@ fn long_session_does_not_lose_recent_history() {
         assert!(b.undo(), "undo ran out before exhausting recent history");
     }
 }
+
+#[test]
+fn saving_mid_word_seals_a_clean_revision_for_undo_and_redo() {
+    let mut b = buf("alpha");
+    b.insert_char('Z');
+    b.mark_clean();
+    b.insert_char('Y');
+    assert!(b.is_dirty());
+    assert!(b.undo());
+    assert_eq!(b.content_as_string(), "Zalpha");
+    assert!(!b.is_dirty());
+    assert!(b.undo());
+    assert!(b.is_dirty());
+    assert!(b.redo());
+    assert!(!b.is_dirty());
+    assert!(b.redo());
+    assert!(b.is_dirty());
+    assert!(b.undo());
+    assert!(b.undo());
+    b.insert_char('X');
+    assert!(b.is_dirty());
+    assert!(!b.redo());
+}
+
+#[test]
+fn exhausting_truncated_history_does_not_mark_unsaved_text_clean() {
+    let mut b = buf("");
+    for _ in 0..1025 {
+        b.insert_char('.');
+    }
+    while b.undo() {}
+    assert_eq!(b.content_as_string(), ".");
+    assert!(b.is_dirty());
+}

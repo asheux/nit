@@ -301,8 +301,13 @@ pub(crate) fn map_terminal_region(
     }
     let last_line = region.lines.len().saturating_sub(1);
     let line_idx = (y.saturating_sub(region.y) as usize).min(last_line);
-    let line_len = region.lines[line_idx].chars().count();
-    let col = (x.saturating_sub(region.x) as usize).min(line_len);
+    // The PTY grid has already expanded tabs. Selection offsets address
+    // the text snapshot, which excludes wide continuation cells.
+    let col = super::mouse_mappers::rendered_char_idx(
+        &region.lines[line_idx],
+        usize::from(x.saturating_sub(region.x)),
+        1,
+    );
     Some((line_idx, col, region.lines.clone()))
 }
 
@@ -349,7 +354,11 @@ mod terminal_selection_tests {
             pane,
             x,
             y,
-            width: lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16,
+            width: lines
+                .iter()
+                .map(|l| unicode_width::UnicodeWidthStr::width(*l))
+                .max()
+                .unwrap_or(0) as u16,
             height: lines.len() as u16,
             lines: lines.iter().map(|s| s.to_string()).collect(),
         }
@@ -378,6 +387,23 @@ mod terminal_selection_tests {
         let (line, col, lines) = map_terminal_region(&r, 13, 6, false).unwrap();
         assert_eq!((line, col), (1, 3));
         assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn terminal_hit_maps_wide_cells_and_combining_marks_to_snapshot_offsets() {
+        for pane in [UiSelectionPane::Terminal, UiSelectionPane::TerminalPopup] {
+            let r = region(pane, 10, 5, &["日本語END", "e\u{301}界!"]);
+            for (row, expected) in [
+                (5, &[0, 0, 1, 1, 2, 2, 3, 4, 5][..]),
+                (6, &[0, 2, 2, 3][..]),
+            ] {
+                for (cell, &index) in expected.iter().enumerate() {
+                    let (_, col, _) =
+                        map_terminal_region(&r, 10 + cell as u16, row, false).unwrap();
+                    assert_eq!(col, index);
+                }
+            }
+        }
     }
 
     #[test]

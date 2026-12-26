@@ -117,6 +117,10 @@ impl ToolStages {
 pub struct CodexRunnerConfig {
     /// Absolute launcher selected at startup, before any pane changes directory.
     pub executable: Option<PathBuf>,
+    // Run generated fixtures as interpreter input. Concurrent cold launches
+    // of new executables on macOS can exceed the real protocol deadlines.
+    #[cfg(test)]
+    pub fixture_script: Option<PathBuf>,
     pub sandbox: Option<String>,
     pub approval_policy: Option<String>,
     /// Interactive, turn-bound requests from the Codex app-server only.
@@ -162,11 +166,17 @@ impl CodexRunnerConfig {
 
     fn command(&self) -> std::process::Command {
         // Use the selected launcher without extending PATH for the agent's own tools.
-        std::process::Command::new(
-            self.executable
-                .as_deref()
-                .unwrap_or_else(|| std::path::Path::new("codex")),
-        )
+        let program = self
+            .executable
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("codex"));
+        #[cfg(test)]
+        if let Some(script) = &self.fixture_script {
+            let mut command = std::process::Command::new(program);
+            command.arg(script);
+            return command;
+        }
+        std::process::Command::new(program)
     }
 }
 
@@ -174,6 +184,8 @@ impl Default for CodexRunnerConfig {
     fn default() -> Self {
         Self {
             executable: None,
+            #[cfg(test)]
+            fixture_script: None,
             sandbox: None,
             approval_policy: Some("never".into()),
             approvals: None,

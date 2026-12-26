@@ -52,7 +52,7 @@ use super::super::{CodexCommand, CodexRunner, CodexRuntimeMode};
 #[cfg(unix)]
 use nit_core::state::AutoGrant;
 #[cfg(unix)]
-use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+use std::{fs, time::Duration};
 
 #[cfg(unix)]
 fn send_turn(runner: &CodexRunner, cwd: &Path, mode: &str, resume: bool) {
@@ -118,9 +118,9 @@ read -r next
 "#,
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let config = CodexRunnerConfig {
-        executable: Some(executable),
+        executable: Some("/bin/sh".into()),
+        fixture_script: Some(executable),
         ..Default::default()
     };
     let runner = CodexRunner::spawn(CodexRuntimeMode::Mcp, config, None);
@@ -241,9 +241,9 @@ echo '{"type":"turn.completed"}'
 "#,
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let config = CodexRunnerConfig {
-        executable: Some(executable),
+        executable: Some("/bin/sh".into()),
+        fixture_script: Some(executable),
         ..Default::default()
     };
     CodexRunner::spawn(CodexRuntimeMode::Exec, config, None)

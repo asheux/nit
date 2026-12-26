@@ -454,3 +454,234 @@ fn writing_proof_artifacts_ignores_preexisting_temporary_symlinks() {
     assert_eq!(fs::read_to_string(target).unwrap(), "unchanged");
     assert_eq!(fs::read_to_string(path).unwrap(), "new proof");
 }
+
+#[test]
+fn bracketed_paste_replaces_visual_selection_in_one_undo() {
+    let mut state = state_for_test();
+    state.focus = PaneId::Editor;
+    state.mode = Mode::Normal;
+    state.file_tree.open = false;
+    state.buffers[state.active_editor_buffer_id] =
+        nit_core::Buffer::from_str("test", "alpha beta\r\n", None);
+    let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
+    let mut runtime = FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+    let mut vitals = VitalsState::default();
+    assert!(!handle_paste_event(
+        "NEW",
+        &mut state,
+        &mut syntax,
+        &mut runtime,
+        &mut vitals
+    ));
+    apply_action(&mut state, Action::EnterVisual);
+    state.editor_buffer_mut().cursor.col = 4;
+    assert!(handle_paste_event(
+        "NEW\nline",
+        &mut state,
+        &mut syntax,
+        &mut runtime,
+        &mut vitals
+    ));
+    assert_eq!(state.mode, Mode::Insert);
+    assert_eq!(
+        state.editor_buffer().content_as_string(),
+        "NEW\r\nline beta\r\n"
+    );
+    assert!(state.editor_buffer().selection_range().is_none());
+    assert!(state.editor_buffer_mut().undo());
+    assert_eq!(state.editor_buffer().content_as_string(), "alpha beta\r\n");
+    assert!(!state.editor_buffer().is_dirty());
+}
+
+fn editor_keys(state: &mut AppState, input: &mut InputState, keys: &str) {
+    for ch in keys.chars() {
+        let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        if let Some(action) = map_key_to_action(key, state, input) {
+            apply_action(state, action);
+        }
+    }
+}
+
+#[test]
+fn normal_dollar_targets_the_last_character_and_x_never_joins_lines() {
+    let mut state = state_for_test();
+    let mut input = InputState::new();
+    state.focus = PaneId::Editor;
+    state.mode = Mode::Normal;
+    state.buffers[state.active_editor_buffer_id] =
+        nit_core::Buffer::from_str("test", "alpha beta\n\nsecond line", None);
+    editor_keys(&mut state, &mut input, "$");
+    assert_eq!(state.editor_buffer().cursor.col, 9);
+    editor_keys(&mut state, &mut input, "rX");
+    assert_eq!(
+        state.editor_buffer().content_as_string(),
+        "alpha betX\n\nsecond line"
+    );
+    editor_keys(&mut state, &mut input, "$x");
+    assert_eq!(state.editor_buffer().cursor.col, 8);
+    editor_keys(&mut state, &mut input, "j$x");
+    assert_eq!(
+        state.editor_buffer().content_as_string(),
+        "alpha bet\n\nsecond line"
+    );
+    state.mode = Mode::Insert;
+    state.editor_buffer_mut().cursor.line = 0;
+    apply_action(&mut state, Action::End);
+    assert_eq!(state.editor_buffer().cursor.col, 9);
+    apply_action(&mut state, Action::InsertChar('!'));
+    assert_eq!(
+        state.editor_buffer().content_as_string(),
+        "alpha bet!\n\nsecond line"
+    );
+}
+
+#[test]
+fn repeat_till_skips_the_previous_match_in_both_directions() {
+    let mut state = state_for_test();
+    state.focus = PaneId::Editor;
+    state.mode = Mode::Normal;
+    state.buffers[state.active_editor_buffer_id] =
+        nit_core::Buffer::from_str("test", "alpha beta", None);
+    let mut input = InputState::new();
+    for (keys, expected) in [
+        ("ta", 3),
+        (";", 8),
+        (";", 8),
+        (",", 5),
+        (",", 1),
+        (";", 3),
+        ("$Ta", 5),
+        (";", 1),
+        (",", 3),
+        ("0fa;", 9),
+        (",", 4),
+    ] {
+        editor_keys(&mut state, &mut input, keys);
+        assert_eq!(state.editor_buffer().cursor.col, expected, "{keys}");
+    }
+}
+
+#[test]
+fn content_search_records_one_jump_within_and_across_files() {
+    for same_file in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = state_for_test();
+        state.workspace_root = root.path().to_owned();
+        let source = root.path().join("source.txt");
+        let target = if same_file {
+            source.clone()
+        } else {
+            root.path().join("other.txt")
+        };
+        let body = "one\ntwo\nthree unique";
+        fs::write(&source, body).unwrap();
+        fs::write(&target, body).unwrap();
+        state.buffers[state.active_editor_buffer_id] =
+            nit_core::Buffer::from_str("source.txt", body, Some(source));
+        state.editor_buffer_mut().cursor.col = 1;
+        let origin = state.current_jump_entry();
+        state.fuzzy_search.open = true;
+        state.fuzzy_search.mode = SearchMode::Content;
+        state.fuzzy_search.match_results = vec![nit_core::SearchResultMatch {
+            rel_path: target.file_name().unwrap().to_string_lossy().into_owned(),
+            abs_path: target,
+            line: 3,
+            col: 7,
+            snippet: "three unique".into(),
+            match_start: 6,
+            match_len: 6,
+        }];
+        let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
+        let mut runtime =
+            FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+        assert!(handle_fuzzy_search_key(
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut syntax,
+            &mut runtime,
+            ratatui::layout::Rect::new(0, 0, 120, 40)
+        ));
+        let destination = state.current_jump_entry();
+        assert_eq!((destination.line, destination.col), (2, 6));
+        assert_eq!(state.jumplist.len(), 1);
+        for (ch, target) in [('o', origin), ('i', destination)] {
+            assert!(handle_jumplist_shortcut(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
+                &mut state
+            ));
+            assert_eq!(state.current_jump_entry(), target);
+        }
+    }
+}
+
+#[test]
+fn editor_search_render_and_mouse_agree_on_cells_after_tabs_and_clusters() {
+    use crate::widgets::editor_view::render_editor;
+    use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+
+    let area = Rect::new(31, 2, 57, 8);
+    for (prefix, tab_width) in [
+        ("cafe\u{301}".to_string(), 4),
+        ("\t".repeat(25), 4),
+        ("\t".repeat(25), 8),
+        ("界👩‍💻\te\u{301}".repeat(10), 3),
+    ] {
+        let mut state = state_for_test();
+        state.focus = PaneId::Editor;
+        state.mode = Mode::Normal;
+        let text = format!("{prefix}TARGET\r\n");
+        *state.editor_buffer_mut() = nit_core::Buffer::from_str("test", &text, None);
+        state.editor_buffer_mut().resize_viewport(6, 48, tab_width);
+        apply_action(&mut state, Action::SearchPromptOpen);
+        for ch in "TARGET".chars() {
+            apply_action(&mut state, Action::SearchPromptInput(ch));
+        }
+        apply_action(&mut state, Action::SearchPromptExecute);
+        assert_eq!(state.editor_buffer().cursor.col, prefix.chars().count());
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 42)).unwrap();
+        let mut cursor = None;
+        terminal
+            .draw(|frame| {
+                cursor = render_editor(
+                    frame,
+                    area,
+                    state.editor_buffer(),
+                    None,
+                    None,
+                    PaneId::Editor,
+                    Mode::Normal,
+                    &Theme::default(),
+                    tab_width.into(),
+                );
+            })
+            .unwrap();
+        let cursor = cursor.expect("cursor in the editor");
+        let screen = terminal.backend().buffer();
+        let x = (area.x + 8..area.right() - 1)
+            .find(|x| screen.get(*x, area.y + 1).symbol() == "T")
+            .expect("visible target");
+        assert_eq!((cursor.x, cursor.y), (x, area.y + 1));
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: x,
+            row: area.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        state.editor_buffer_mut().cursor.col = 0;
+        set_buffer_cursor_from_mouse(
+            &mut state,
+            PaneId::Editor,
+            click,
+            area,
+            tab_width.into(),
+            false,
+        );
+        assert_eq!(state.editor_buffer().cursor.col, prefix.chars().count());
+        editor_keys(&mut state, &mut InputState::new(), "rX");
+        assert_eq!(
+            state.editor_buffer().content_as_string(),
+            format!("{prefix}XARGET\r\n")
+        );
+    }
+}

@@ -420,7 +420,7 @@ pub(super) fn run_loop(
                             needs_redraw = true;
                             continue;
                         }
-                        match terminal_popup_key(&key) {
+                        match terminal_popup_session_key(&key, terminal_popup_session.as_ref()) {
                             TerminalPopupKey::Close => {
                                 state.terminal_popup.toggle_requested = true;
                             }
@@ -1103,6 +1103,9 @@ pub(super) fn run_loop(
         // syntax ticks
         let editor_id = state.active_editor_buffer_id;
         let notes_id = state.notes_buffer_id;
+        // Cross-buffer reactivation and tree renames can request a full
+        // reparse outside the focused editor's key dispatch.
+        syntax.note_buffer_change(editor_id, state.editor_buffer_mut());
         syntax.tick(editor_id, state.editor_buffer());
         syntax.tick(notes_id, state.notes_buffer());
         needs_redraw |= syntax.poll_results(editor_id, state.editor_buffer().version());

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{actions::Action, buffer::JumpEntry, io};
+use crate::{actions::Action, buffer::JumpEntry};
 
 use super::jumplist::{apply_step as jumplist_apply_step, JumpDirection};
 
@@ -500,7 +500,8 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
             with_focused_buffer(state, |buf| buf.backspace());
         }
         Action::Delete => {
-            with_focused_buffer(state, |buf| buf.delete_forward());
+            let mode = state.mode;
+            with_focused_buffer(state, |buf| buf.delete_forward_in_mode(mode));
         }
         Action::DeleteLine => {
             // vim `dd`: yank the line linewise so `p` later pastes it on a
@@ -549,7 +550,14 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
             with_focused_buffer(state, |buf| buf.move_home());
         }
         Action::End => {
-            with_focused_buffer(state, |buf| buf.move_end());
+            let insert = state.mode == Mode::Insert;
+            with_focused_buffer(state, |buf| {
+                buf.move_end();
+                if !insert {
+                    // A motion lands on the final cell, Insert needs the gap after it.
+                    buf.cursor.col = buf.cursor.col.saturating_sub(1);
+                }
+            });
         }
         Action::MoveWordEnd => {
             repeat_motion(state, |buf| buf.move_word_end());
@@ -707,57 +715,7 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
         Action::CloseSearchPopup => {
             state.fuzzy_search.close();
         }
-        Action::OpenFile(path) => {
-            // Snapshot where we're leaving so `Ctrl-O` can come back to
-            // it. NITTree row activation, the Ctrl-P fuzzy picker, the
-            // Ctrl-F content picker, and `:e` all funnel through this
-            // arm, so a single push here covers every cross-buffer
-            // entry point. The push is gated on actually changing
-            // buffers — re-opening the already-focused file would
-            // otherwise spam the ring with no-op jumps.
-            let pre_open = state.current_jump_entry();
-            if let Some(buffer_id) = state.find_editor_buffer_by_path(&path) {
-                if buffer_id != state.active_editor_buffer_id {
-                    state.jumplist.push(pre_open);
-                }
-                state.active_editor_buffer_id = buffer_id;
-                state.select_station_center(StationCenterTab::Editor);
-                state.status = Some(format!("Opened {}", path.display()));
-            } else {
-                match io::load_to_string(&path) {
-                    Ok(content) => {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "untitled".into());
-                        let buf = Buffer::from_str(name, &content, Some(path.clone()));
-                        // The active slot is "blank-and-disposable" only
-                        // when it has no path (the fresh untitled buffer
-                        // nit launches with when no file argument is
-                        // given). A clean *real* file is preserved so the
-                        // jumplist can walk back to it — without this, a
-                        // Ctrl-P open from a never-edited file would
-                        // silently evict that file from `buffers` and
-                        // strand the Ctrl-O return.
-                        let active_is_initial_blank = state.editor_buffer().path().is_none()
-                            && !state.editor_buffer().is_dirty();
-                        state.jumplist.push(pre_open);
-                        if active_is_initial_blank {
-                            state.buffers[state.active_editor_buffer_id] = buf;
-                        } else {
-                            state.buffers.push(buf);
-                            state.active_editor_buffer_id = state.buffers.len() - 1;
-                        }
-                        state.select_station_center(StationCenterTab::Editor);
-                        state.mode = Mode::Normal;
-                        state.status = Some(format!("Opened {}", path.display()));
-                    }
-                    Err(err) => {
-                        state.status = Some(format!("Open failed: {err}"));
-                    }
-                }
-            }
-        }
+        Action::OpenFile(path) => cmd_line::open_editor_file(state, path),
         Action::ShowHelp => {
             state.show_help = true;
             state.help_scroll = 0;
@@ -1046,9 +1004,10 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
         Action::ReplaceChar(c) => {
             with_focused_buffer(state, |buf| buf.replace_char(c));
         }
-        Action::FindChar(ch, forward, till) => {
+        Action::FindChar(ch, forward, till) | Action::RepeatFindChar(ch, forward, till) => {
+            let repeat = matches!(action, Action::RepeatFindChar(..));
             with_focused_buffer(state, |buf| {
-                buf.find_char_in_line(ch, forward, till);
+                buf.find_in_line(ch, forward, till, repeat);
             });
         }
         Action::ScrollHalfPageDown => {
