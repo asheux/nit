@@ -36,6 +36,15 @@ pub struct GuardCheck {
     pub assignments: Option<(Option<String>, Option<String>)>,
 }
 
+/// Conditions visited but outside the supported model. Keep only a bounded
+/// sample of one-based lines, never source text or speculative witnesses.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct UnmodeledConditions {
+    pub count: usize,
+    pub lines: Vec<usize>,
+}
+
+pub const MAX_UNMODELED_LOCATIONS: usize = 32;
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_GUARD_NODES: usize = 128;
 const MAX_VARIABLES: usize = 6;
@@ -125,6 +134,25 @@ fn analyze_with_budget(
     limit: usize,
     budget: Duration,
 ) -> Result<Vec<GuardCheck>, AnalysisError> {
+    scan_with_budget(text, path, limit, budget).map(|(guards, _)| guards)
+}
+
+/// Report unsupported candidates encountered before the modeled guard limit.
+/// No counts are inferred for an unvisited suffix or a failed parse.
+pub fn analyze_for_scan(
+    text: &str,
+    path: &Path,
+    limit: usize,
+) -> Result<(Vec<GuardCheck>, UnmodeledConditions), AnalysisError> {
+    scan_with_budget(text, path, limit, BUDGET)
+}
+
+fn scan_with_budget(
+    text: &str,
+    path: &Path,
+    limit: usize,
+    budget: Duration,
+) -> Result<(Vec<GuardCheck>, UnmodeledConditions), AnalysisError> {
     if text.len() > MAX_BYTES {
         return Err("file too large".into());
     }
@@ -163,12 +191,13 @@ fn collect_guards(
     lang: SourceLanguage,
     limit: usize,
     expired: &impl Fn() -> bool,
-) -> Result<Vec<GuardCheck>, AnalysisError> {
+) -> Result<(Vec<GuardCheck>, UnmodeledConditions), AnalysisError> {
     use SourceLanguage::*;
     if root.has_error() {
         return Err(parser_error(root, text, expired));
     }
     let mut results = Vec::new();
+    let mut unmodeled = UnmodeledConditions::default();
     if limit == 0
         || !matches!(
             lang,
@@ -190,7 +219,7 @@ fn collect_guards(
         )
         || !text.contains("if")
     {
-        return Ok(results);
+        return Ok((results, unmodeled));
     }
 
     // Iterative traversal even for arbitrarily deep surrounding syntax.
@@ -213,17 +242,31 @@ fn collect_guards(
                 | "else_if_clause"
                 | "elseif_statement"
         ) {
-            if let Some(result) = check_guard(node, text, lang, names.as_ref()) {
-                results.push(result);
-                if results.len() == limit {
-                    return Ok(results);
+            // Bare keyword tokens and unguarded Rust patterns have no
+            // condition field. Count only an actual candidate expression.
+            if let Some(condition) = node.child_by_field_name("condition") {
+                if let Some(result) = check_guard(node, condition, text, lang, names.as_ref()) {
+                    results.push(result);
+                    if results.len() == limit {
+                        return Ok((results, unmodeled));
+                    }
+                } else {
+                    unmodeled.count += 1;
+                    if unmodeled.lines.len() < MAX_UNMODELED_LOCATIONS {
+                        let site = if node.kind() == "match_pattern" {
+                            condition
+                        } else {
+                            node
+                        };
+                        unmodeled.lines.push(site.start_position().row + 1);
+                    }
                 }
             }
         }
         if !cursor.goto_first_child() {
             while !cursor.goto_next_sibling() {
                 if !cursor.goto_parent() {
-                    return Ok(results);
+                    return Ok((results, unmodeled));
                 }
             }
         }
@@ -253,11 +296,11 @@ fn exact_children<const N: usize>(node: Node<'_>, lang: SourceLanguage) -> Optio
 
 fn check_guard(
     node: Node<'_>,
+    condition: Node<'_>,
     text: &str,
     lang: SourceLanguage,
     names: Option<&c_names::Names<'_>>,
 ) -> Option<GuardCheck> {
-    let condition = node.child_by_field_name("condition")?;
     // Bound recursive depth and evaluation work before skipping comments.
     let mut remaining = MAX_GUARD_NODES.checked_sub(condition.descendant_count())?;
     let mut before = condition.prev_sibling()?;
@@ -1023,6 +1066,38 @@ mod tests {
         for expr in ["x < 0 < x", "0 < f() < 1", "0 < x < y", "0 is x < 1"] {
             assert!(python(expr).is_empty(), "{expr}");
         }
+    }
+
+    #[test]
+    fn scan_counts_only_candidates_with_conditions_and_stops_at_the_limit() {
+        let text = r#"fn classify(x:i32) {
+    // if x is a comment
+    match x {
+        0 => (),
+        _ if predicate(x) => (),
+        _ => ()
+    }
+    if x > 0 && x < 4 {}
+    if x == 0 {}
+}"#;
+        for (limit, expected) in [(0, vec![]), (1, vec![5]), (2, vec![5, 9])] {
+            let (guards, skipped) =
+                scan_with_budget(text, Path::new("f.rs"), limit, Duration::MAX).unwrap();
+            assert_eq!(guards.len(), limit.min(1));
+            assert_eq!(skipped.count, expected.len());
+            assert_eq!(skipped.lines, expected);
+        }
+        let (_, skipped) = scan_with_budget(
+            "if ready(): pass\nelif other(): pass\n",
+            Path::new("f.py"),
+            5,
+            Duration::MAX,
+        )
+        .unwrap();
+        assert_eq!(skipped.lines, [1, 2]);
+        let text = "if [ -f file ]; then echo welcome; fi";
+        let (_, skipped) = scan_with_budget(text, Path::new("f.sh"), 5, Duration::MAX).unwrap();
+        assert_eq!(skipped.count, 0);
     }
 
     #[test]
