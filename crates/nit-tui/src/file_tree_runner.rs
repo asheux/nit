@@ -289,8 +289,72 @@ fn runner_loop(cmd_rx: Receiver<FileTreeCommand>, event_tx: Sender<FileTreeEvent
     }
 }
 
-// Re-checks the workspace jail at write time (TOCTOU): a symlink swapped in
-// after the submit-time check still cannot redirect the write outside the tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Destination {
+    Free,
+    SameEntry,
+}
+
+/// Check the directory entry itself, including a dangling symlink. A spelling
+/// change on a case-insensitive volume resolves to the source without a
+/// second name in the directory. Two hard links have separate names.
+pub(crate) fn check_destination(from: Option<&Path>, target: &Path) -> Result<Destination, String> {
+    let metadata = match fs::symlink_metadata(target) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Destination::Free),
+        Err(err) => return Err(format!("cannot check destination: {err}")),
+    };
+    if let Some(from) = from.filter(|p| *p != target && p.parent() == target.parent()) {
+        if same_entry(from, target, &metadata)
+            .map_err(|err| format!("cannot check source: {err}"))?
+        {
+            return Ok(Destination::SameEntry);
+        }
+    }
+    Err(format!("{} already exists", target.display()))
+}
+
+fn same_entry(from: &Path, target: &Path, metadata: &fs::Metadata) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let source = fs::symlink_metadata(from)?;
+        if (source.dev(), source.ino()) != (metadata.dev(), metadata.ino()) {
+            return Ok(false);
+        }
+    }
+    #[cfg(not(unix))]
+    if metadata.is_symlink() || from.canonicalize()? != target.canonicalize()? {
+        return Ok(false);
+    }
+    let Some(parent) = target.parent() else {
+        return Ok(false);
+    };
+    let mut source_exists = false;
+    for entry in fs::read_dir(parent)? {
+        let path = entry?.path();
+        if path == target {
+            return Ok(false);
+        }
+        source_exists |= path == from;
+    }
+    Ok(source_exists)
+}
+
+fn rename_entry(from: &Path, to: &Path, destination: Destination) -> std::io::Result<()> {
+    // Close the gap between checking a free name and committing the rename.
+    // Case-only changes have an existing destination by definition.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if destination == Destination::Free {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        return Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = destination;
+    fs::rename(from, to)
+}
+
+// Re-check the workspace and the destination in the worker, after submission.
 fn apply_mutation(workspace_root: &Path, op: &FileTreeMutation) -> Result<(), String> {
     let target = op.target();
     if !nit_utils::paths::path_within(workspace_root, target) {
@@ -299,14 +363,21 @@ fn apply_mutation(workspace_root: &Path, op: &FileTreeMutation) -> Result<(), St
             target.display()
         ));
     }
-    if target.exists() {
-        return Err(format!("{} already exists", target.display()));
-    }
+    let source = match op {
+        FileTreeMutation::Rename { from, .. } => {
+            if from.parent() != target.parent() {
+                return Err("rename must stay in the same directory".into());
+            }
+            Some(from.as_path())
+        }
+        _ => None,
+    };
+    let destination = check_destination(source, target)?;
     match op {
         FileTreeMutation::Rename { from, to } => {
-            fs::rename(from, to).map_err(|e| format!("rename failed: {e}"))
+            rename_entry(from, to, destination).map_err(|e| format!("rename failed: {e}"))
         }
-        FileTreeMutation::CreateFile { path } => fs::File::create(path)
+        FileTreeMutation::CreateFile { path } => fs::File::create_new(path)
             .map(drop)
             .map_err(|e| format!("create file failed: {e}")),
         FileTreeMutation::CreateDir { path } => {

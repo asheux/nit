@@ -962,6 +962,7 @@ dependencies = [
  "portable-pty",
  "ratatui",
  "rlimit",
+ "rustix",
  "serde",
  "serde_json",
  "sysinfo",

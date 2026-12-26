@@ -619,21 +619,17 @@ fn handle_file_tree_prompt_key(key: &KeyEvent, state: &mut AppState) -> bool {
 // per-frame tick dispatches it, otherwise reports the refusal and leaves the
 // prompt open for another attempt.
 fn submit_file_tree_prompt(state: &mut AppState) {
-    let Some((name, target)) = state.file_tree.prompt.as_ref().map(|p| {
-        let name = p.input.trim().to_string();
-        let target = p.target_dir.join(&name);
-        (name, target)
-    }) else {
+    let Some(prompt) = state.file_tree.prompt.as_ref() else {
         return;
     };
-    let rejection = if !nit_utils::paths::is_safe_leaf_name(&name) {
+    let name = prompt.input.trim();
+    let target = prompt.target_dir.join(name);
+    let rejection = if !nit_utils::paths::is_safe_leaf_name(name) {
         Some(format!("invalid name '{name}'"))
-    } else if target.exists() {
-        Some(format!("'{name}' already exists"))
     } else if !nit_utils::paths::path_within(&state.file_tree.root, &target) {
         Some(format!("'{name}' escapes the workspace"))
     } else {
-        None
+        crate::file_tree_runner::check_destination(prompt.source.as_deref(), &target).err()
     };
     match rejection {
         Some(message) => state.status = Some(format!("NITTree: {message}")),

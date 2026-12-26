@@ -138,3 +138,19 @@ fn paste_in_name_prompt_only_commits_on_enter_and_rejects_control_characters() {
     assert_eq!(tree.state.editor_buffer().content_as_string(), "");
     assert!(!tree.workspace.path().join("café.txt").exists());
 }
+
+#[test]
+fn case_only_rename_changes_directory_entry_spelling() {
+    let mut tree = Tree::new();
+    fs::write(tree.workspace.path().join("module.rs"), "base").unwrap();
+    tree.wait_for_entry("module.rs");
+    tree.submit('r', "Module.rs");
+    tree.wait_for_entry("Module.rs");
+    assert_eq!(
+        fs::read_to_string(tree.workspace.path().join("Module.rs")).unwrap(),
+        "base"
+    );
+    assert!(!fs::read_dir(tree.workspace.path())
+        .unwrap()
+        .any(|e| e.unwrap().file_name() == "module.rs"));
+}
