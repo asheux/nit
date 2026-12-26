@@ -289,7 +289,10 @@ impl CodexRunner {
                     || (mode == CodexRuntimeMode::Auto
                         && interactive
                         && config.approval_policy.as_deref() != Some("on-failure")
-                        && supports_live_approvals(&config));
+                        && supports_live_approvals(&config, &shutdown_worker));
+                if shutdown_worker.load(Ordering::Relaxed) {
+                    return;
+                }
                 let mut config = config;
                 if interactive && config.approval_policy.is_none() {
                     config.approval_policy = Some(if live { "on-request" } else { "never" }.into());
@@ -401,7 +404,11 @@ fn runner_loop(
         runner_loop_exec(cmd_rx, event_tx, config);
         return;
     }
-    let Some(reason) = mcp_unavailable_reason(&config) else {
+    let reason = mcp_unavailable_reason(&config, &shutdown);
+    if shutdown.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(reason) = reason else {
         runner_loop_mcp(cmd_rx, event_tx, config, shutdown);
         return;
     };
@@ -457,9 +464,43 @@ fn runner_loop(
     }
 }
 
-// Probe in the existing worker, not on the UI thread. Old CLIs and wrappers
-// sometimes print generic help for unknown commands and exit successfully.
-fn supports_live_approvals(config: &CodexRunnerConfig) -> bool {
+// A cold launch can take several seconds under load. The probe runs once
+// on the worker and has no access to the prompt. Poll shutdown so quitting
+// during discovery cannot launch a waiting turn on a fallback transport.
+const HELP_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn probe_help(
+    config: &CodexRunnerConfig,
+    topic: &str,
+    output: Stdio,
+    shutdown: &AtomicBool,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, &'static str> {
+    let mut child = config
+        .command()
+        .args(["help", topic])
+        .stdin(Stdio::null())
+        .stdout(output)
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "could not start")?;
+    let deadline = Instant::now() + timeout;
+    let failure = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Err(_) => break "could not be checked",
+            Ok(None) if shutdown.load(Ordering::Relaxed) => break "was cancelled",
+            Ok(None) if Instant::now() >= deadline => break "timed out",
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(failure)
+}
+
+// Old CLIs and wrappers can print generic help and exit successfully.
+fn supports_live_approvals(config: &CodexRunnerConfig, shutdown: &AtomicBool) -> bool {
     use std::io::Seek;
     let Ok(mut help) = tempfile::tempfile() else {
         return false;
@@ -467,63 +508,31 @@ fn supports_live_approvals(config: &CodexRunnerConfig) -> bool {
     let Ok(output) = help.try_clone() else {
         return false;
     };
-    let Ok(mut child) = config
-        .command()
-        .args(["help", "app-server"])
-        .stdin(Stdio::null())
-        .stdout(output)
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+    if !probe_help(config, "app-server", output.into(), shutdown, HELP_TIMEOUT)
+        .is_ok_and(|status| status.success())
+    {
         return false;
-    };
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let mut text = String::new();
-                return help.rewind().is_ok()
-                    && Read::take(help, 32_768).read_to_string(&mut text).is_ok()
-                    && text.contains("app-server")
-                    && text.contains("--listen")
-                    && text.contains("stdio://");
-            }
-            Ok(Some(_)) => return false,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
     }
+    let mut text = String::new();
+    help.rewind().is_ok()
+        && Read::take(help, 32_768).read_to_string(&mut text).is_ok()
+        && text.contains("app-server")
+        && text.contains("--listen")
+        && text.contains("stdio://")
 }
 
 // `codex mcp-server --help` can print root help and exit successfully
 // when mcp-server is absent. Clap's help subcommand validates its target.
-fn mcp_unavailable_reason(config: &CodexRunnerConfig) -> Option<String> {
-    let mut child = config
-        .command()
-        .args(["help", "mcp-server"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return (status.code() == Some(2))
-                    .then(|| "The installed Codex CLI has no mcp-server subcommand.".into())
-            }
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+// Only a successful probe selects MCP. Auto can fall back to exec before
+// dispatch, while explicitly requested MCP reports the failure.
+fn mcp_unavailable_reason(config: &CodexRunnerConfig, shutdown: &AtomicBool) -> Option<String> {
+    match probe_help(config, "mcp-server", Stdio::null(), shutdown, HELP_TIMEOUT) {
+        Ok(status) if status.success() => None,
+        Ok(status) if status.code() == Some(2) => {
+            Some("The installed Codex CLI has no mcp-server subcommand.".into())
         }
+        Ok(status) => Some(format!("Codex mcp-server check failed ({status}).")),
+        Err(reason) => Some(format!("Codex mcp-server check {reason}.")),
     }
 }
 
@@ -567,7 +576,9 @@ fn runner_loop_process(
             }
         };
 
-        if let Some(cmd) = cmd {
+        // A slow capability probe can leave both the request and its abort
+        // waiting here. Apply them in order before starting any process.
+        for cmd in cmd.into_iter().chain(cmd_rx.try_iter()) {
             match cmd {
                 CodexCommand::RunTurn { .. } if !shutting_down => queue.push_back(cmd),
                 CodexCommand::RunTurn { .. } => {}

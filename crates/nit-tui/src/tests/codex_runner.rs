@@ -1531,3 +1531,94 @@ fn exec_tool_completions_do_not_clear_newer_work_or_update_a_closed_turn() {
         ]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_failed_help_probe_is_never_mcp_support() {
+    use std::{
+        fs, os::unix::fs::PermissionsExt, process::Stdio, sync::atomic::AtomicBool, time::Duration,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("codex");
+    let config = CodexRunnerConfig {
+        executable: Some(executable.clone()),
+        ..custom_config()
+    };
+    let stopping = AtomicBool::new(false);
+    assert!(super::mcp_unavailable_reason(&config, &stopping)
+        .unwrap()
+        .contains("could not start"));
+    for (script, reason) in [
+        ("exit 2", Some("no mcp-server")),
+        ("echo private >&2; exit 1", Some("failed")),
+        ("exit 0", None),
+    ] {
+        fs::write(&executable, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let actual = super::mcp_unavailable_reason(&config, &stopping);
+        if let Some(reason) = reason {
+            let message = actual.unwrap();
+            assert!(
+                message.contains(reason) && !message.contains("private"),
+                "{message}"
+            );
+        } else {
+            assert!(actual.is_none());
+        }
+    }
+    fs::write(&executable, "#!/bin/sh\nexec /bin/sleep 10\n").unwrap();
+    let result = super::probe_help(
+        &config,
+        "mcp-server",
+        Stdio::null(),
+        &stopping,
+        Duration::from_millis(40),
+    );
+    assert_eq!(result.unwrap_err(), "timed out");
+    let result = super::probe_help(
+        &config,
+        "app-server",
+        Stdio::null(),
+        &AtomicBool::new(true),
+        Duration::from_secs(5),
+    );
+    assert_eq!(result.unwrap_err(), "was cancelled");
+}
+
+#[test]
+fn abort_during_discovery_prevents_dispatch_on_the_process_transport() {
+    use super::CodexCommand;
+    let dir = tempfile::tempdir().unwrap();
+    let config = CodexRunnerConfig {
+        executable: Some(dir.path().join("unused")),
+        ..custom_config()
+    };
+    let (tx, commands) = mpsc::channel();
+    let (events, rx) = mpsc::channel();
+    // Simulate the commands already waiting when the help probe returns.
+    tx.send(CodexCommand::RunTurn {
+        model: "writer".into(),
+        cwd: dir.path().to_owned(),
+        mission_id: Some("first".into()),
+        resume_thread_id: None,
+        persist_session: false,
+        reasoning_effort: None,
+        prompt: "cancelled draft".into(),
+        read_only: true,
+        workspace_edits: false,
+        auto: None,
+    })
+    .unwrap();
+    tx.send(CodexCommand::CancelTurn {
+        agent_id: "writer".into(),
+    })
+    .unwrap();
+    tx.send(CodexCommand::Shutdown).unwrap();
+    super::runner_loop_exec(commands, events, config);
+    assert!(
+        matches!(rx.try_recv().unwrap(), AgentBusEvent::TurnFailed { agent_id, message, .. }
+        if agent_id == "writer" && message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE)
+    );
+    assert!(rx.try_recv().is_err());
+}

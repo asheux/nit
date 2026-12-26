@@ -271,3 +271,40 @@ fn ignore_changes_only_relist_the_affected_subtree() {
     });
     assert!(refreshed.eq([folder, nested]));
 }
+
+#[test]
+fn watch_rechecks_names_once_after_directory_timestamp_collisions() {
+    use super::{FileTreeEvent, TreeWatch, LISTING_RECHECK_DELAY};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join(".nit")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watch = TreeWatch::default();
+    watch.sync(0, vec![root.to_owned()], false, true);
+    let mut now = std::time::Instant::now();
+    watch.refresh_at(&tx, now);
+    assert!(matches!(rx.try_recv(), Ok(FileTreeEvent::DirListed {
+        entries, has_hidden: true, ..
+    }) if entries.is_empty()));
+
+    for name in ["selected", "renamed"] {
+        if name == "selected" {
+            fs::write(root.join(name), "").unwrap();
+        } else {
+            fs::rename(root.join("selected"), root.join(name)).unwrap();
+        }
+        // Force the cached stamp to match, even on high-resolution filesystems.
+        let dir = watch.dirs.get_mut(root).unwrap();
+        dir.stamp.as_mut().unwrap().modified = fs::metadata(root).unwrap().modified().ok();
+        watch.refresh_at(&tx, now);
+        assert!(rx.try_recv().is_err());
+        now += LISTING_RECHECK_DELAY;
+        watch.refresh_at(&tx, now);
+        assert!(matches!(rx.try_recv(), Ok(FileTreeEvent::DirListed {
+            entries, has_hidden: true, ..
+        }) if entries.len() == 1 && entries[0].name == name));
+    }
+    watch.refresh_at(&tx, now + LISTING_RECHECK_DELAY);
+    assert!(rx.try_recv().is_err());
+    assert!(watch.dirs[root].recheck.is_none());
+}
