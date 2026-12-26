@@ -528,6 +528,20 @@ pub(super) fn handle_paste_event(
         return changed;
     }
 
+    if state.tree_focused() {
+        if let Some(prompt) = state.file_tree.prompt.as_mut() {
+            if !prompt.submitted {
+                if text.chars().any(char::is_control) {
+                    state.status =
+                        Some("NITTree: paste a single name without control characters".into());
+                } else {
+                    prompt.input.push_str(text);
+                }
+            }
+            return true;
+        }
+    }
+
     if crate::widgets::gate_monitor_view::skills::paste(state, text) {
         return true;
     }

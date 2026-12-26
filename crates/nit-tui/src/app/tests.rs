@@ -174,3 +174,6 @@ pub(super) fn verifying_swarm() -> nit_core::MissionRecord {
         updated_at: String::new(),
     }
 }
+
+#[path = "tests/tree_edits.rs"]
+mod tree_edits;

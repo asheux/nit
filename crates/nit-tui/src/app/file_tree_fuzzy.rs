@@ -502,7 +502,7 @@ pub(super) fn handle_file_tree_key(
                     adjust_file_tree_scroll(state, editor_area);
                     true
                 }
-                nit_core::FileTreeKind::Loading => true,
+                nit_core::FileTreeKind::Root | nit_core::FileTreeKind::Loading => true,
             }
         }
         KeyCode::Up
@@ -593,6 +593,10 @@ fn open_file_tree_prompt(state: &mut AppState, kind: FileTreePromptKind) {
 }
 
 fn handle_file_tree_prompt_key(key: &KeyEvent, state: &mut AppState) -> bool {
+    // Freeze validated input until the worker receives the command.
+    if state.file_tree.prompt.as_ref().is_some_and(|p| p.submitted) {
+        return true;
+    }
     match key.code {
         KeyCode::Esc => state.file_tree.prompt = None,
         KeyCode::Enter => submit_file_tree_prompt(state),

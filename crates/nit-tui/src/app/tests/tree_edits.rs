@@ -1,0 +1,140 @@
+//! Drive the station's real input handlers, asynchronous worker and listings.
+use super::*;
+
+struct Tree {
+    workspace: tempfile::TempDir,
+    state: AppState,
+    runner: FileTreeRunner,
+    syntax: SyntaxRuntime,
+    fuzzy: FuzzySearchRuntime,
+    vitals: VitalsState,
+}
+
+impl Tree {
+    fn new() -> Self {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut state = state_for_test();
+        state.workspace_root = workspace.path().to_path_buf();
+        state.file_tree.root = state.workspace_root.clone();
+        state.center_tab = Some(nit_core::StationCenterTab::Chat);
+        state.focus_file_tree();
+        let config = state.settings.highlight.clone();
+        Self {
+            workspace,
+            state,
+            runner: FileTreeRunner::spawn(),
+            syntax: SyntaxRuntime::new(config.clone()),
+            fuzzy: FuzzySearchRuntime::new(&Theme::default(), config),
+            vitals: VitalsState::default(),
+        }
+    }
+
+    fn wait(&mut self, ready: impl Fn(&AppState) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            file_tree_tick(&mut self.state, &self.runner);
+            drain_tree_events(&mut self.state, &self.runner, &mut self.vitals);
+            if ready(&self.state) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tree did not settle: {:?} {:?}",
+                self.state.status,
+                self.state.file_tree.rows
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_entry(&mut self, name: &str) {
+        let path = self.workspace.path().join(name);
+        self.wait(|state| state.file_tree.rows.iter().any(|row| row.path == path));
+    }
+
+    fn key(&mut self, key: KeyCode) {
+        assert!(handle_file_tree_key(
+            &KeyEvent::new(key, KeyModifiers::NONE),
+            &mut self.state,
+            &mut self.syntax,
+            ratatui::layout::Rect::new(0, 0, 34, 14),
+        ));
+    }
+
+    fn paste(&mut self, text: &str) {
+        assert!(handle_paste_event(
+            text,
+            &mut self.state,
+            &mut self.syntax,
+            &mut self.fuzzy,
+            &mut self.vitals
+        ));
+    }
+
+    fn submit(&mut self, action: char, name: &str) {
+        self.key(KeyCode::Char(action));
+        self.paste(name);
+        assert_eq!(self.state.file_tree.prompt.as_ref().unwrap().input, name);
+        self.key(KeyCode::Enter);
+        assert!(self.state.file_tree.prompt.as_ref().unwrap().submitted);
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        self.runner.shutdown();
+        self.fuzzy.shutdown();
+    }
+}
+
+#[test]
+fn home_selects_root_for_sibling_directories_and_files() {
+    let mut tree = Tree::new();
+    tree.wait(|state| state.file_tree.cache.contains_key(&state.workspace_root));
+    tree.submit('N', "src");
+    tree.wait_for_entry("src");
+    assert_eq!(
+        file_tree::selected_path(&tree.state),
+        tree.workspace.path().join("src")
+    );
+    tree.key(KeyCode::Home);
+    assert_eq!(file_tree::selected_path(&tree.state), tree.workspace.path());
+    tree.key(KeyCode::Char('r'));
+    assert!(tree.state.file_tree.prompt.is_none());
+    tree.submit('N', "tests");
+    tree.wait_for_entry("tests");
+    tree.key(KeyCode::Home);
+    tree.submit('n', "README.md");
+    tree.wait_for_entry("README.md");
+    assert!(tree.workspace.path().join("tests").is_dir());
+    assert!(tree.workspace.path().join("README.md").is_file());
+    assert!(!tree.workspace.path().join("src/tests").exists());
+    tree.key(KeyCode::Down);
+    tree.key(KeyCode::Enter);
+    tree.submit('n', "main.rs");
+    tree.wait_for_entry("src/main.rs");
+}
+
+#[test]
+fn paste_in_name_prompt_only_commits_on_enter_and_rejects_control_characters() {
+    let mut tree = Tree::new();
+    tree.wait(|state| state.file_tree.cache.contains_key(&state.workspace_root));
+    tree.key(KeyCode::Char('n'));
+    tree.key(KeyCode::Char('c'));
+    tree.paste("afé.txt");
+    tree.paste("unsafe\nname");
+    assert_eq!(
+        tree.state.file_tree.prompt.as_ref().unwrap().input,
+        "café.txt"
+    );
+    assert!(!file_tree_tick(&mut tree.state, &tree.runner));
+    assert!(!tree.workspace.path().join("café.txt").exists());
+    tree.key(KeyCode::Esc);
+    assert!(tree.state.file_tree.prompt.is_none());
+    tree.submit('n', "PASTE-NAME.txt");
+    tree.paste("extra");
+    tree.key(KeyCode::Char('x'));
+    tree.wait_for_entry("PASTE-NAME.txt");
+    assert_eq!(tree.state.editor_buffer().content_as_string(), "");
+    assert!(!tree.workspace.path().join("café.txt").exists());
+}
