@@ -1961,6 +1961,7 @@ fn idle_empty_station_tree_lists_once_until_manual_refresh() {
     {
         FileTreeEvent::DirListed { dir, entries, .. } => (dir, entries),
         FileTreeEvent::Error { message, .. } => panic!("{message}"),
+        FileTreeEvent::RenameFinished(_) => panic!("unexpected rename"),
     };
     let (dir, entries) = list();
     assert!(entries.is_empty());

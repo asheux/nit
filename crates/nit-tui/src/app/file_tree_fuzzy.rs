@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use arboard::Clipboard;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use nit_core::state::file_tree::{FileTreePrompt, FileTreePromptKind};
+use nit_core::state::file_tree::{FileTreePrompt, FileTreePromptKind, PendingRename};
 use nit_core::{actions::Action, AppState, FileTreeKind, Mode, PaneId, SearchMode, YankKind};
 
 use crate::{
@@ -81,6 +81,23 @@ pub(super) fn drain_tree_events(
     let mut changed = false;
     for event in events {
         match event {
+            FileTreeEvent::RenameFinished(result) => {
+                let Some(mut rename) = tree.pending_rename.take() else {
+                    continue;
+                };
+                changed = true;
+                if let Err(message) = result {
+                    vitals.record_diag_event(Instant::now(), crate::vitals::DiagSeverity::Error);
+                    state.status = Some(format!("NITTree: {message}"));
+                    continue;
+                }
+                for buffer in &mut state.buffers {
+                    if let Some(path) = rename.documents.remove(&buffer.document_id()) {
+                        buffer.follow_rename(path);
+                    }
+                }
+                state.status = Some(format!("NITTree: renamed to {}", rename.to.display()));
+            }
             FileTreeEvent::DirListed {
                 generation,
                 dir,
@@ -624,7 +641,9 @@ fn submit_file_tree_prompt(state: &mut AppState) {
     };
     let name = prompt.input.trim();
     let target = prompt.target_dir.join(name);
-    let rejection = if !nit_utils::paths::is_safe_leaf_name(name) {
+    let rejection = if state.file_tree.pending_rename.is_some() {
+        Some("rename in progress. Retry when it finishes".into())
+    } else if !nit_utils::paths::is_safe_leaf_name(name) {
         Some(format!("invalid name '{name}'"))
     } else if !nit_utils::paths::path_within(&state.file_tree.root, &target) {
         Some(format!("'{name}' escapes the workspace"))
@@ -653,7 +672,11 @@ fn dispatch_submitted_prompt(state: &mut AppState, runner: &FileTreeRunner) -> b
     let name = prompt.input.trim().to_string();
     let target = prompt.target_dir.join(&name);
     let op = match (prompt.kind, prompt.source) {
-        (FileTreePromptKind::Rename, Some(from)) => FileTreeMutation::Rename { from, to: target },
+        (FileTreePromptKind::Rename, Some(from)) => {
+            state.file_tree.pending_rename =
+                Some(PendingRename::new(&from, &target, &state.buffers));
+            FileTreeMutation::Rename { from, to: target }
+        }
         (FileTreePromptKind::Rename, None) => return true,
         (FileTreePromptKind::NewFile, _) => FileTreeMutation::CreateFile { path: target },
         (FileTreePromptKind::NewDir, _) => FileTreeMutation::CreateDir { path: target },

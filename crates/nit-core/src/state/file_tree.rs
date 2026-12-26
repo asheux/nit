@@ -46,6 +46,50 @@ pub struct FileTreePrompt {
     pub submitted: bool,
 }
 
+/// Bind the worker's pending rename to documents, not mutable buffer slots.
+/// Record aliases before the old names disappear from the filesystem.
+#[derive(Clone, Debug)]
+pub struct PendingRename {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub documents: HashMap<u64, PathBuf>,
+}
+
+impl PendingRename {
+    pub fn new(from: &std::path::Path, to: &std::path::Path, buffers: &[crate::Buffer]) -> Self {
+        // A renamed symlink moves only that entry, not its target.
+        let canonical = if from.is_symlink() {
+            None
+        } else {
+            from.canonicalize().ok()
+        };
+        let documents = buffers
+            .iter()
+            .filter_map(|buffer| {
+                let path = buffer.path()?;
+                let resolved;
+                let suffix = if let Ok(relative) = path.strip_prefix(from) {
+                    relative
+                } else {
+                    resolved = path.canonicalize().ok()?;
+                    resolved.strip_prefix(canonical.as_ref()?).ok()?
+                };
+                let path = if suffix.as_os_str().is_empty() {
+                    to.to_owned()
+                } else {
+                    to.join(suffix)
+                };
+                Some((buffer.document_id(), path))
+            })
+            .collect();
+        Self {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            documents,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FileTreeState {
     pub open: bool,
@@ -74,4 +118,6 @@ pub struct FileTreeState {
     pub cache: HashMap<PathBuf, Vec<DirEntryModel>>,
     #[serde(skip)]
     pub prompt: Option<FileTreePrompt>,
+    #[serde(skip)]
+    pub pending_rename: Option<PendingRename>,
 }

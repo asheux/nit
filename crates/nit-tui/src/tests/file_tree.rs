@@ -268,6 +268,7 @@ fn ignore_changes_only_relist_the_affected_subtree() {
     let refreshed = rx.try_iter().map(|event| match event {
         super::FileTreeEvent::DirListed { dir, .. } => dir,
         super::FileTreeEvent::Error { message, .. } => panic!("{message}"),
+        super::FileTreeEvent::RenameFinished(_) => panic!("unexpected rename"),
     });
     assert!(refreshed.eq([folder, nested]));
 }

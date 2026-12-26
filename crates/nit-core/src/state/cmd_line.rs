@@ -75,11 +75,21 @@ pub(super) fn quit_or_close_buffer(state: &mut AppState) -> bool {
 /// the global editor shortcut. Never fall back if the notes write fails.
 pub(super) fn save_active_buffer(state: &mut AppState) -> bool {
     let notes = state.notes_focused();
-    let buf = if notes {
-        state.notes_buffer_mut()
+    let id = if notes {
+        state.notes_buffer_id
     } else {
-        state.editor_buffer_mut()
+        state.active_editor_buffer_id
     };
+    let buf = &mut state.buffers[id];
+    if state
+        .file_tree
+        .pending_rename
+        .as_ref()
+        .is_some_and(|rename| rename.documents.contains_key(&buf.document_id()))
+    {
+        state.status = Some("Save blocked during rename. Retry when it finishes".into());
+        return false;
+    }
     let Some(path) = buf.path().cloned() else {
         state.status = Some(if notes {
             "No path to save Scratchpad".into()
@@ -190,6 +200,17 @@ pub(super) fn open_editor_file(state: &mut AppState, absolute: PathBuf) {
     } else {
         absolute
     };
+    if state
+        .file_tree
+        .pending_rename
+        .as_ref()
+        .is_some_and(|rename| {
+            absolute.starts_with(&rename.from) || absolute.starts_with(&rename.to)
+        })
+    {
+        state.status = Some("NITTree: rename in progress. Retry when it finishes".into());
+        return;
+    }
     let pre_open = state.current_jump_entry();
     if let Some(buffer_id) = state.find_editor_buffer_by_path(&absolute) {
         if buffer_id != state.active_editor_buffer_id {
@@ -206,9 +227,8 @@ pub(super) fn open_editor_file(state: &mut AppState, absolute: PathBuf) {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "untitled".into());
             let buf = Buffer::from_str(name, &content, Some(absolute.clone()));
-            // Only the never-touched untitled
-            // buffer is safe to overwrite in place; a clean real file
-            // stays in `buffers` so Ctrl-O can return to it.
+            // Preserve clean files for Ctrl-O. Only an initial untitled
+            // buffer may be replaced in place.
             let active_is_initial_blank =
                 state.editor_buffer().path().is_none() && !state.editor_buffer().is_dirty();
             state.jumplist.push(pre_open);

@@ -154,3 +154,95 @@ fn case_only_rename_changes_directory_entry_spelling() {
         .unwrap()
         .any(|e| e.unwrap().file_name() == "module.rs"));
 }
+
+#[test]
+fn dirty_editor_follows_rename_even_if_tree_refreshes_before_acknowledgement() {
+    let mut tree = Tree::new();
+    let old = tree.workspace.path().join("old.txt");
+    let new = tree.workspace.path().join("after.txt");
+    fs::write(&old, "base").unwrap();
+    tree.wait_for_entry("old.txt");
+    tree.key(KeyCode::Enter);
+    let id = tree.state.editor_buffer().document_id();
+    tree.state.editor_buffer_mut().insert_str("edited-");
+    tree.state.focus_file_tree();
+    tree.submit('r', "after.txt");
+    assert!(file_tree_tick(&mut tree.state, &tree.runner));
+    assert!(tree.state.file_tree.pending_rename.is_some());
+    nit_core::apply_action(&mut tree.state, Action::Save);
+    assert!(tree
+        .state
+        .status
+        .as_deref()
+        .unwrap()
+        .contains("during rename"));
+    assert!(tree.state.editor_buffer().is_dirty());
+    tree.key(KeyCode::Char('R'));
+    tree.wait_for_entry("after.txt");
+    assert!(tree.state.file_tree.pending_rename.is_none());
+    assert_eq!(tree.state.editor_buffer().path(), Some(&new));
+    assert_eq!(tree.state.editor_buffer().document_id(), id);
+    assert_eq!(tree.state.editor_buffer().name(), "after.txt");
+    assert!(tree.state.editor_buffer().is_dirty());
+    assert_eq!(fs::read_to_string(&new).unwrap(), "base");
+    tree.key(KeyCode::Esc);
+    nit_core::apply_action(&mut tree.state, Action::Save);
+    assert_eq!(fs::read_to_string(&new).unwrap(), "edited-base");
+    assert!(!old.exists());
+    assert!(tree.state.editor_buffer_mut().undo());
+    assert_eq!(tree.state.editor_buffer().content_as_string(), "base");
+}
+
+#[test]
+fn directory_rename_retargets_active_and_inactive_children_only() {
+    let mut tree = Tree::new();
+    let root = tree.workspace.path().to_path_buf();
+    fs::create_dir_all(root.join("src/nested")).unwrap();
+    let names = ["src-other.txt", "src/a.txt", "src/nested/b.txt"];
+    for name in names {
+        let path = root.join(name);
+        fs::write(&path, "base").unwrap();
+        nit_core::apply_action(&mut tree.state, Action::OpenFile(path));
+        tree.state.editor_buffer_mut().insert_char('!');
+    }
+    tree.state.focus_file_tree();
+    tree.wait_for_entry("src");
+    tree.submit('r', "lib");
+    tree.wait_for_entry("lib");
+    for name in ["lib/nested/b.txt", "lib/a.txt", "src-other.txt"] {
+        let path = root.join(name);
+        nit_core::apply_action(&mut tree.state, Action::OpenFile(path.clone()));
+        assert!(tree.state.editor_buffer().is_dirty(), "{name}");
+        nit_core::apply_action(&mut tree.state, Action::Save);
+        assert_eq!(fs::read_to_string(path).unwrap(), "!base");
+    }
+    assert_eq!(tree.state.buffers.len(), 4);
+    assert!(!root.join("src").exists());
+}
+
+#[test]
+fn failed_worker_rename_leaves_the_editor_on_the_source() {
+    let mut tree = Tree::new();
+    let old = tree.workspace.path().join("old.txt");
+    let other = tree.workspace.path().join("occupied.txt");
+    fs::write(&old, "base").unwrap();
+    tree.wait_for_entry("old.txt");
+    tree.key(KeyCode::Enter);
+    tree.state.editor_buffer_mut().insert_char('!');
+    tree.state.focus_file_tree();
+    tree.submit('r', "occupied.txt");
+    // The destination appears after validation but before worker dispatch.
+    fs::write(&other, "peer").unwrap();
+    tree.wait(|state| state.file_tree.pending_rename.is_none());
+    assert!(tree
+        .state
+        .status
+        .as_deref()
+        .unwrap()
+        .contains("already exists"));
+    assert_eq!(tree.state.editor_buffer().path(), Some(&old));
+    assert!(tree.state.editor_buffer().is_dirty());
+    nit_core::apply_action(&mut tree.state, Action::Save);
+    assert_eq!(fs::read_to_string(old).unwrap(), "!base");
+    assert_eq!(fs::read_to_string(other).unwrap(), "peer");
+}

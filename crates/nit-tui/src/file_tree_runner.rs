@@ -42,6 +42,8 @@ impl FileTreeMutation {
 }
 
 pub enum FileTreeEvent {
+    // Unlike listings, an acknowledged filesystem mutation survives refreshes.
+    RenameFinished(Result<(), String>),
     DirListed {
         generation: u64,
         dir: PathBuf,
@@ -271,7 +273,14 @@ fn runner_loop(cmd_rx: Receiver<FileTreeCommand>, event_tx: Sender<FileTreeEvent
                 parent,
                 op,
             } => {
-                if let Err(message) = apply_mutation(&workspace_root, &op) {
+                let result = apply_mutation(&workspace_root, &op);
+                if matches!(op, FileTreeMutation::Rename { .. }) {
+                    let success = result.is_ok();
+                    let _ = event_tx.send(FileTreeEvent::RenameFinished(result));
+                    if !success {
+                        continue;
+                    }
+                } else if let Err(message) = result {
                     let _ = event_tx.send(FileTreeEvent::Error {
                         generation: watch.generation,
                         dir: parent,
