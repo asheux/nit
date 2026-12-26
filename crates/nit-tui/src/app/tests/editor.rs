@@ -560,3 +560,56 @@ fn repeat_till_skips_the_previous_match_in_both_directions() {
         assert_eq!(state.editor_buffer().cursor.col, expected, "{keys}");
     }
 }
+
+#[test]
+fn content_search_records_one_jump_within_and_across_files() {
+    for same_file in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = state_for_test();
+        state.workspace_root = root.path().to_owned();
+        let source = root.path().join("source.txt");
+        let target = if same_file {
+            source.clone()
+        } else {
+            root.path().join("other.txt")
+        };
+        let body = "one\ntwo\nthree unique";
+        fs::write(&source, body).unwrap();
+        fs::write(&target, body).unwrap();
+        state.buffers[state.active_editor_buffer_id] =
+            nit_core::Buffer::from_str("source.txt", body, Some(source));
+        state.editor_buffer_mut().cursor.col = 1;
+        let origin = state.current_jump_entry();
+        state.fuzzy_search.open = true;
+        state.fuzzy_search.mode = SearchMode::Content;
+        state.fuzzy_search.match_results = vec![nit_core::SearchResultMatch {
+            rel_path: target.file_name().unwrap().to_string_lossy().into_owned(),
+            abs_path: target,
+            line: 3,
+            col: 7,
+            snippet: "three unique".into(),
+            match_start: 6,
+            match_len: 6,
+        }];
+        let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
+        let mut runtime =
+            FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+        assert!(handle_fuzzy_search_key(
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &mut syntax,
+            &mut runtime,
+            ratatui::layout::Rect::new(0, 0, 120, 40)
+        ));
+        let destination = state.current_jump_entry();
+        assert_eq!((destination.line, destination.col), (2, 6));
+        assert_eq!(state.jumplist.len(), 1);
+        for (ch, target) in [('o', origin), ('i', destination)] {
+            assert!(handle_jumplist_shortcut(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
+                &mut state
+            ));
+            assert_eq!(state.current_jump_entry(), target);
+        }
+    }
+}
