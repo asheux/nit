@@ -209,3 +209,123 @@ fn directory_click_selects_visible_result_before_enter() {
     burst(&mut state, &dirs, [key(KeyCode::Enter)]);
     assert_eq!(state.multipane.as_ref().unwrap().panes[0].cwd, paths[4]);
 }
+
+#[test]
+fn fresh_and_restored_rosters_expand_their_own_first_group() {
+    use crate::multipane::setup::{install_filtered, restore_session};
+    let dirs = DirSearchRunner::spawn();
+    for (filter, first) in [
+        (None, AgentLaneKind::Codex),
+        (Some("claude"), AgentLaneKind::Claude),
+    ] {
+        let mut state = fixture_with_efforts();
+        install_filtered(&mut state, filter, 2, "/workspace".into()).unwrap();
+        let prior = state.multipane.clone().unwrap();
+        restore_session(&mut state, prior);
+        assert_eq!(
+            state.multipane.as_ref().unwrap().panes[0].auto_expanded_backend,
+            Some(first)
+        );
+        burst(&mut state, &dirs, [key(KeyCode::Left)]);
+        assert_eq!(
+            state.multipane.as_ref().unwrap().panes[0].auto_expanded_backend,
+            None
+        );
+        burst(&mut state, &dirs, [key(KeyCode::Right)]);
+        let pane = &state.multipane.as_ref().unwrap().panes[0];
+        assert_eq!(pane.roster_cursor, 0);
+        assert_eq!(pane.auto_expanded_backend, Some(first));
+    }
+}
+
+#[test]
+fn effort_keys_stay_on_the_same_model_and_commit_locally() {
+    let dirs = DirSearchRunner::spawn();
+    for choose in [KeyCode::Char(' '), KeyCode::Enter] {
+        let mut state = fixture_with_efforts();
+        state.agents.rebuild_agents_index();
+        crate::multipane::setup::install_filtered(&mut state, None, 2, "/workspace".into())
+            .unwrap();
+        burst(
+            &mut state,
+            &dirs,
+            [
+                key(KeyCode::Right),
+                key(KeyCode::Down),
+                key(KeyCode::Char('j')),
+                key(choose),
+                key(KeyCode::Left),
+                key(KeyCode::Enter),
+            ],
+        );
+        let mp = state.multipane.as_ref().unwrap();
+        assert_eq!(mp.panes[0].selected_effort["gpt-5"], "medium");
+        let agent = mp.panes[0].selected_agent_id.clone().unwrap();
+        assert_eq!(agent, crate::multipane::agent_id::pane_agent_id("gpt-5", 0));
+        assert!(mp.panes[1].selected_effort.is_empty());
+        crate::multipane::dispatch::bridge_pane_effort_to_runner_focused(&mut state, 0);
+        assert_eq!(
+            state.agents.codex_selected_reasoning_effort[&agent],
+            "medium"
+        );
+    }
+}
+
+#[test]
+fn keyboard_keeps_the_highlight_in_the_small_pane_after_rows_move() {
+    let dirs = DirSearchRunner::spawn();
+    let mut state = fixture_with_efforts();
+    for i in 0..30 {
+        let mut lane = state.agents.agents[1].clone();
+        lane.id = format!("model-{i}");
+        state.agents.agents.push(lane);
+    }
+    crate::multipane::setup::install_filtered(&mut state, None, 9, "/workspace".into()).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(112, 36)).unwrap();
+    let mut draw = |state: &mut AppState| {
+        terminal
+            .draw(|frame| {
+                render_grid(
+                    frame,
+                    frame.size(),
+                    state,
+                    &SwarmRuntime::default(),
+                    &crate::theme::Theme::default(),
+                );
+            })
+            .unwrap();
+        let pane = &state.multipane.as_ref().unwrap().panes[0];
+        let rows = roster_view::compute_rows(state, pane, None);
+        let index = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.is_selectable())
+            .nth(pane.roster_cursor)
+            .unwrap()
+            .0;
+        let rect = grid::pane_rect(render::grid_area(terminal.size().unwrap()), 3, 3, 0);
+        let body = pane_inner_after_chrome(rect);
+        let y = body.y + (index - pane.roster_scroll) as u16;
+        assert!(y < body.bottom());
+        assert!(
+            (body.x..body.right()).any(|x| terminal.backend().buffer().get(x, y).symbol() == "➜")
+        );
+        assert_eq!(state.multipane.as_ref().unwrap().panes[1].roster_scroll, 0);
+    };
+    for code in [KeyCode::Char('j'); 7].into_iter().chain([
+        KeyCode::PageDown,
+        KeyCode::PageUp,
+        KeyCode::Down,
+        KeyCode::Up,
+        KeyCode::Char('G'),
+        KeyCode::Char('g'),
+    ]) {
+        burst(&mut state, &dirs, [key(code)]);
+        draw(&mut state);
+        if code == KeyCode::Char('G') {
+            let pane = &state.multipane.as_ref().unwrap().panes[0];
+            assert_eq!(pane.auto_expanded_backend, Some(AgentLaneKind::Claude));
+            assert_eq!(pane.roster_cursor, 1);
+        }
+    }
+}

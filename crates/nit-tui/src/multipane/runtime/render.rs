@@ -331,7 +331,11 @@ fn render_one_pane(
             .multipane
             .as_ref()
             .and_then(|mp| mp.backend_filter.clone());
-        clamp_roster_scroll(state, idx, inner.height as usize);
+        clamp_roster_scroll(
+            state,
+            idx,
+            dir_search_body_rect(inner, &pane).height as usize,
+        );
         let updated_pane = state
             .multipane
             .as_ref()
@@ -583,11 +587,20 @@ pub(super) fn clamp_roster_scroll(state: &mut AppState, pane_idx: usize, height:
         return;
     };
     pane.roster_scroll = pane.roster_scroll.min(max_scroll);
-    pane.roster_cursor = if stops == 0 {
-        0
-    } else {
-        pane.roster_cursor.min(stops - 1)
-    };
+    pane.roster_cursor = pane.roster_cursor.min(stops.saturating_sub(1));
+    if pane.roster_manual_scroll {
+        return;
+    }
+    if let Some((index, _)) = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.is_selectable())
+        .nth(pane.roster_cursor)
+    {
+        pane.roster_scroll = pane
+            .roster_scroll
+            .clamp((index + 1).saturating_sub(height.max(1)), index);
+    }
 }
 
 fn paint_pane_chrome(

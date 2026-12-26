@@ -366,129 +366,90 @@ fn handle_chat_key(
     }
 }
 
-fn focused_pane_rows(state: &AppState) -> (Option<usize>, Vec<roster_view::PaneRosterRow>) {
-    let backend_filter = state
-        .multipane
-        .as_ref()
-        .and_then(|mp| mp.backend_filter.clone());
-    let pane_clone = state
-        .multipane
-        .as_ref()
-        .and_then(|mp| mp.panes.get(mp.focused))
-        .cloned();
-    let pane_idx = state.multipane.as_ref().map(|mp| mp.focused);
-    let Some(pane) = pane_clone else {
-        return (pane_idx, Vec::new());
+fn focused_pane_rows(state: &AppState) -> Vec<roster_view::PaneRosterRow> {
+    let Some(mp) = state.multipane.as_ref() else {
+        return Vec::new();
     };
-    let rows = roster_view::compute_rows(state, &pane, backend_filter.as_deref());
-    (pane_idx, rows)
+    let Some(pane) = mp.panes.get(mp.focused) else {
+        return Vec::new();
+    };
+    roster_view::compute_rows(state, pane, mp.backend_filter.as_deref())
 }
 
 pub(super) fn move_roster_cursor(state: &mut AppState, delta: i32) {
-    let (_, rows) = focused_pane_rows(state);
-    let stops = roster_view::selectable_count(&rows);
-    if stops == 0 {
+    let rows = focused_pane_rows(state);
+    let last = roster_view::selectable_count(&rows).saturating_sub(1);
+    let Some(pane) = focused_pane_mut(state) else {
         return;
-    }
-    let cursor = focused_pane_mut(state)
-        .map(|p| p.roster_cursor as i32)
-        .unwrap_or(0);
-    let next = (cursor + delta).clamp(0, stops as i32 - 1) as usize;
-    let row = roster_view::row_at_cursor(&rows, next).cloned();
-    if let Some(pane) = focused_pane_mut(state) {
-        pane.roster_cursor = next;
-        roster_view::sync_tree_selection(pane, row.as_ref());
-        roster_view::sync_auto_expansion(pane, row.as_ref());
+    };
+    let next = pane
+        .roster_cursor
+        .saturating_add_signed(delta as isize)
+        .min(last);
+    if let Some(row) = roster_view::row_at_cursor(&rows, next) {
+        roster_view::select_row(state, focused_pane_idx(state), row);
     }
 }
 
 pub(super) fn jump_roster_cursor_to_top(state: &mut AppState) {
-    let (_, rows) = focused_pane_rows(state);
-    let row = roster_view::row_at_cursor(&rows, 0).cloned();
     if let Some(pane) = focused_pane_mut(state) {
         pane.roster_cursor = 0;
         pane.roster_scroll = 0;
-        roster_view::sync_tree_selection(pane, row.as_ref());
-        roster_view::sync_auto_expansion(pane, row.as_ref());
     }
+    move_roster_cursor(state, 0);
 }
 
 pub(super) fn jump_roster_cursor_to_bottom(state: &mut AppState) {
-    let (_, rows) = focused_pane_rows(state);
-    let stops = roster_view::selectable_count(&rows);
-    if stops == 0 {
-        return;
-    }
-    let cursor = stops - 1;
-    let row = roster_view::row_at_cursor(&rows, cursor).cloned();
-    if let Some(pane) = focused_pane_mut(state) {
-        pane.roster_cursor = cursor;
-        roster_view::sync_tree_selection(pane, row.as_ref());
-        roster_view::sync_auto_expansion(pane, row.as_ref());
-    }
+    move_roster_cursor(state, i32::MAX);
 }
 
 pub(super) fn collapse_at_cursor(state: &mut AppState) {
-    let Some(row) = row_under_focused_cursor(state) else {
+    let row = row_under_focused_cursor(state);
+    let Some(pane) = focused_pane_mut(state) else {
         return;
     };
+    pane.roster_manual_scroll = false;
     match row {
-        roster_view::PaneRosterRow::Backend { .. } => {
-            // Drilling the cursor up off a Backend row clears
-            // auto_expanded_backend through sync_auto_expansion, which
-            // is the only source of "is this backend visible?".
-            move_roster_cursor(state, -1);
+        Some(roster_view::PaneRosterRow::Backend { .. }) => {
+            pane.auto_expanded_backend = None;
+            pane.auto_expanded_agent = None;
         }
-        roster_view::PaneRosterRow::Agent { agent_id, .. } => {
-            if let Some(pane) = focused_pane_mut(state) {
-                pane.roster_collapsed_agent_ids.insert(agent_id);
-            }
+        Some(roster_view::PaneRosterRow::Agent { agent_id, .. }) => {
+            pane.roster_collapsed_agent_ids.insert(agent_id);
+        }
+        Some(roster_view::PaneRosterRow::SizeLeaf { leaf_idx, .. }) => {
+            move_roster_cursor(state, -(leaf_idx as i32 + 1));
         }
         _ => {}
     }
-    clamp_focused_roster_cursor(state);
 }
 
 pub(super) fn expand_at_cursor(state: &mut AppState) {
-    let Some(row) = row_under_focused_cursor(state) else {
+    let row = row_under_focused_cursor(state);
+    let Some(pane) = focused_pane_mut(state) else {
         return;
     };
+    pane.roster_manual_scroll = false;
     match row {
-        roster_view::PaneRosterRow::Backend { .. } => {
-            // Drilling cursor down to the first child auto-expands the
-            // parent backend through sync_auto_expansion.
-            move_roster_cursor(state, 1);
-        }
-        roster_view::PaneRosterRow::Agent { agent_id, .. } => {
-            if let Some(pane) = focused_pane_mut(state) {
-                pane.roster_collapsed_agent_ids.remove(&agent_id);
+        Some(roster_view::PaneRosterRow::Backend { kind }) => {
+            if pane.auto_expanded_backend == Some(kind) {
+                move_roster_cursor(state, 1);
+            } else {
+                pane.auto_expanded_backend = Some(kind);
+                pane.auto_expanded_agent = None;
             }
         }
-        _ => {}
-    }
-}
-
-fn clamp_focused_roster_cursor(state: &mut AppState) {
-    let (_, rows) = focused_pane_rows(state);
-    let stops = roster_view::selectable_count(&rows);
-    if let Some(pane) = focused_pane_mut(state) {
-        if stops == 0 {
-            pane.roster_cursor = 0;
-        } else if pane.roster_cursor >= stops {
-            pane.roster_cursor = stops - 1;
+        Some(roster_view::PaneRosterRow::Agent { agent_id, .. }) => {
+            pane.roster_collapsed_agent_ids.remove(&agent_id);
         }
+        _ => {}
     }
 }
 
 fn row_under_focused_cursor(state: &AppState) -> Option<roster_view::PaneRosterRow> {
-    let (_, rows) = focused_pane_rows(state);
-    let cursor = state
-        .multipane
-        .as_ref()
-        .and_then(|mp| mp.panes.get(mp.focused))
-        .map(|p| p.roster_cursor)
-        .unwrap_or(0);
-    roster_view::row_at_cursor(&rows, cursor).cloned()
+    let mp = state.multipane.as_ref()?;
+    let cursor = mp.panes.get(mp.focused)?.roster_cursor;
+    roster_view::row_at_cursor(&focused_pane_rows(state), cursor).cloned()
 }
 
 fn toggle_size_at_cursor(state: &mut AppState) {
@@ -509,15 +470,11 @@ fn commit_roster_selection(
     swarm: &mut SwarmRuntime,
 ) {
     let _ = (codex, claude, swarm);
-    let (pane_idx, rows) = focused_pane_rows(state);
-    let cursor = focused_pane_mut(state)
-        .map(|p| p.roster_cursor)
-        .unwrap_or(0);
-    let Some(row) = roster_view::row_at_cursor(&rows, cursor).cloned() else {
+    let Some(row) = row_under_focused_cursor(state) else {
         push_pane_system_message(state, "no agents available to select".into());
         return;
     };
-    let pane_idx = pane_idx.unwrap_or(0);
+    let pane_idx = focused_pane_idx(state);
     super::mouse::dispatch_commit(state, pane_idx, row);
 }
 
@@ -540,6 +497,7 @@ pub(super) fn revert_focused_pane_to_roster(state: &mut AppState) {
         pane.auto_expanded_agent = None;
         pane.dir_search = None;
     }
+    jump_roster_cursor_to_top(state);
 }
 
 pub(in crate::multipane) fn focused_pane_mut(

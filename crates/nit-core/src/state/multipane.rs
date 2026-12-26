@@ -47,6 +47,9 @@ pub struct PaneSession {
     /// pane. Clamped each render to `total_rows.saturating_sub(height)`.
     #[serde(default)]
     pub roster_scroll: usize,
+    /// Allow inspecting other rows with the wheel until the next cursor move.
+    #[serde(skip)]
+    pub roster_manual_scroll: bool,
     /// Per-pane fold set for Size/Role tree branches. Pane-local so panes
     /// can show different folds without bleeding into Agent OPS.
     #[serde(skip)]
@@ -151,6 +154,7 @@ impl Default for PaneSession {
             mission_ids: Vec::new(),
             roster_cursor: 0,
             roster_scroll: 0,
+            roster_manual_scroll: false,
             roster_collapsed_agent_ids: HashSet::new(),
             roster_tree_selected: None,
             chat_thread_scroll: chat_thread_scroll_default(),

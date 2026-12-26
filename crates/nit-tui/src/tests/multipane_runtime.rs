@@ -186,21 +186,18 @@ fn expand_at_cursor_expands_focused_backend() {
 }
 
 #[test]
-fn cursor_walk_skips_size_leaves() {
+fn cursor_walk_includes_size_leaves() {
     let mut state = fixture_with_efforts();
     // Cursor starts on Backend Codex (auto-latches the group);
-    // walking once moves to Agent gpt-5; walking again hops over
-    // every SizeBranch / SizeLeaf row and lands on Backend Claude.
+    // Walking twice moves through gpt-5 to its first effort.
     move_roster_cursor(&mut state, 0);
     assert_eq!(state.multipane.as_ref().unwrap().panes[0].roster_cursor, 0);
     move_roster_cursor(&mut state, 1);
     assert_eq!(state.multipane.as_ref().unwrap().panes[0].roster_cursor, 1);
     move_roster_cursor(&mut state, 1);
     assert_eq!(state.multipane.as_ref().unwrap().panes[0].roster_cursor, 2);
-    // The cursor sits on a Backend, so roster_tree_selected stays None.
-    assert!(state.multipane.as_ref().unwrap().panes[0]
-        .roster_tree_selected
-        .is_none());
+    let pane = &state.multipane.as_ref().unwrap().panes[0];
+    assert_eq!(pane.roster_tree_selected.as_ref().unwrap().leaf_idx, 0);
 }
 
 #[test]
@@ -230,9 +227,8 @@ fn auto_collapse_on_cursor_leave() {
     // and the auto-expanded backend stays set.
     assert_eq!(pane.auto_expanded_backend, Some(AgentLaneKind::Codex));
     assert_eq!(pane.auto_expanded_agent.as_deref(), Some("gpt-5"));
-    // Walk to next selectable — leaves the Codex group entirely
-    // (cursor lands on Backend Claude). Codex auto-fields collapse.
-    move_roster_cursor(&mut state, 1);
+    // Walk through three efforts to the next backend.
+    move_roster_cursor(&mut state, 4);
     let pane = &state.multipane.as_ref().unwrap().panes[0];
     assert_eq!(pane.auto_expanded_backend, Some(AgentLaneKind::Claude));
     assert!(pane.auto_expanded_agent.is_none());
@@ -241,8 +237,7 @@ fn auto_collapse_on_cursor_leave() {
 #[test]
 fn size_leaf_click_writes_codex_selected_effort() {
     let mut state = fixture_with_efforts();
-    // Manually drive size selection via the click path — the cursor
-    // never stops on size rows under the new gating.
+    // Drive size selection via the click path.
     let mut pane_clone = state.multipane.as_ref().unwrap().panes[0].clone();
     pane_clone.auto_expanded_backend = Some(AgentLaneKind::Codex);
     pane_clone.auto_expanded_agent = Some("gpt-5".into());
@@ -374,7 +369,7 @@ fn cursor_clamps_after_h_collapse() {
 }
 
 #[test]
-fn revert_to_roster_clears_auto_fields_and_dir_search() {
+fn revert_to_roster_opens_first_group_and_closes_dir_search() {
     let mut state = fixture_state_no_backend();
     if let Some(pane) = state.multipane.as_mut().unwrap().panes.get_mut(0) {
         pane.selected_agent_id = Some("claude-haiku-4-5#mp-pane-00".into());
@@ -388,7 +383,7 @@ fn revert_to_roster_clears_auto_fields_and_dir_search() {
     }
     revert_focused_pane_to_roster(&mut state);
     let pane = &state.multipane.as_ref().unwrap().panes[0];
-    assert!(pane.auto_expanded_backend.is_none());
+    assert_eq!(pane.auto_expanded_backend, Some(AgentLaneKind::Codex));
     assert!(pane.auto_expanded_agent.is_none());
     assert!(pane.dir_search.is_none());
 }

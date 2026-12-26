@@ -869,14 +869,8 @@ fn seek_pane_cursor_to(
     rows: &[roster_view::PaneRosterRow],
     row_idx: usize,
 ) {
-    let Some(cursor) = roster_view::cursor_for_row_index(rows, row_idx) else {
-        return;
-    };
-    let row = rows.get(row_idx).cloned();
-    if let Some(pane) = pane_at_mut(state, pane_idx) {
-        pane.roster_cursor = cursor;
-        roster_view::sync_tree_selection(pane, row.as_ref());
-        roster_view::sync_auto_expansion(pane, row.as_ref());
+    if let Some(row) = rows.get(row_idx).filter(|row| row.is_selectable()) {
+        roster_view::select_row(state, pane_idx, row);
     }
 }
 
@@ -935,6 +929,7 @@ pub(super) fn handle_mouse_scroll(
         let current = p.roster_scroll as i32;
         let next = (current + delta).max(0) as usize;
         p.roster_scroll = next.min(max_scroll);
+        p.roster_manual_scroll = true;
     } else {
         // Wheel uses the same sentinel-resolution path as the
         // keyboard scroll — see `resolve_chat_scroll_sentinel` and
@@ -1033,7 +1028,7 @@ pub(super) fn dispatch_commit(
             // Enter on a Backend row drills the cursor down into the
             // group's first child, mirroring `l` / Right.
             if pane_idx == super::keys::focused_pane_idx(state) {
-                super::keys::move_roster_cursor(state, 1);
+                super::keys::expand_at_cursor(state);
             }
         }
         roster_view::PaneRosterRow::SizeBranch { agent_id } => {
