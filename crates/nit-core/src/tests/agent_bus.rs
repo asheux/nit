@@ -1250,6 +1250,35 @@ fn model_discovery_keeps_running_turns_clones_and_mission_assignments() {
 }
 
 #[test]
+fn model_discovery_keeps_completed_chat_without_a_session_id() {
+    let mut state = test_state();
+    add_claude_agent(&mut state, "claude");
+    state.agents.selected_agent = Some("claude".into());
+    AgentBusEvent::TurnCompleted {
+        agent_id: "claude".into(),
+        mission_id: None,
+        thread_id: None,
+        token_count: None,
+        message: "Edit complete.".into(),
+    }
+    .apply(&mut state);
+    for _ in 0..2 {
+        discover_claude_models(&mut state, &["sonnet"]);
+        assert_eq!(state.agents.selected_agent.as_deref(), Some("claude"));
+        assert_eq!(
+            state.agents.agents[state.agents.roster_selected].id,
+            "claude"
+        );
+        assert!(state.agents.agents_get("sonnet").is_some());
+        assert_eq!(state.agents.agents.len(), 2);
+    }
+    state.agents.messages.clear();
+    discover_claude_models(&mut state, &["sonnet"]);
+    assert!(state.agents.agents_get("claude").is_none());
+    assert_eq!(state.agents.selected_agent.as_deref(), Some("sonnet"));
+}
+
+#[test]
 fn model_discovery_keeps_selected_backend_when_local_is_first() {
     for (backend, kind, id, first) in [
         (
