@@ -235,6 +235,7 @@ pub fn render_pane(
         super::composer_badges(
             &mut title_spans,
             layout.input_chunk.width.saturating_sub(2),
+            &pane.chat_input,
             &pane.swarm_template,
             &pane.swarm_mission,
             queued_count,

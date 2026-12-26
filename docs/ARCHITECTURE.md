@@ -35,7 +35,7 @@ A swarm can finish with no verification commands configured. Check which command
 
 ## Choose how many conversations to start
 
-- **One agent** suits a question with a clear owner. A prompt sent to a busy agent can queue for its next turn. Use `@queue` to make that intention explicit.
+- **One agent** suits a question with a clear owner. Use `@single MESSAGE` to address only the selected model. A prompt sent to a busy agent can queue for its next turn. Use `@queue` to make that intention explicit.
 - **Multipane** suits independent questions. Give each conversation a working directory and a separate task. [Multipane guide](MULTIPANE.md)
 - **A swarm** suits a single deliverable that needs independent proposals, implementation and a final check. Use `@swarm` in chat and inspect the plan. More agents can increase both provider usage and coordination time. [Swarm guide](SWARM.md)
 - **Shadow review** lets hidden agents propose and critique an answer before the selected agent replies. [Shadow guide](SHADOWS.md)

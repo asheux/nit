@@ -1412,6 +1412,21 @@ pub(crate) fn lane_has_in_flight_turn(state: &AppState, lane_id: &str) -> bool {
             .is_some_and(|lane| matches!(lane.status, AgentStatus::Running))
 }
 
+fn mission_has_pending_turn(state: &AppState, mid: &str) -> bool {
+    let agents = &state.agents;
+    agents.agents.iter().any(|lane| {
+        lane.current_mission.as_deref() == Some(mid)
+            && (agents.active_turns.contains_key(&lane.id) || lane.status == AgentStatus::Running)
+    }) || agents
+        .queued_codex_turns
+        .iter()
+        .any(|turn| turn.mission_id.as_deref() == Some(mid))
+        || agents
+            .queued_claude_turns
+            .iter()
+            .any(|turn| turn.mission_id.as_deref() == Some(mid))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_swarm_followup(
     state: &mut AppState,
@@ -1419,30 +1434,18 @@ fn dispatch_swarm_followup(
     codex: Option<&CodexRunner>,
     claude: Option<&ClaudeRunner>,
     swarm: &mut SwarmRuntime,
-    mission_id: &Option<String>,
+    mid: &str,
+    config: crate::swarm::SwarmSessionConfig,
     prompt: &str,
     prompt_msg_idx: usize,
-) -> bool {
-    if mission_id
-        .as_ref()
-        .is_some_and(|mid| !swarm.mission_is_complete(mid))
-    {
-        return false;
-    }
-    let swarm_config = mission_id
-        .as_deref()
-        .and_then(|mid| swarm.session_config(mid));
-    let Some(config) = swarm_config else {
-        return false;
-    };
-    let mid = mission_id.as_deref().unwrap();
+) {
     crate::swarm::ensure_swarm_agents_for_followup(state, mid, &config);
     swarm.reactivate_for_followup(state, mid, Some(prompt));
     if let Some(mission) = state.agents.missions.iter_mut().find(|m| m.id == mid) {
         mission.status = "PLAN".into();
         mission.phase = MissionPhase::Plan;
     }
-    let planner = config.planner_agent_id.clone();
+    let planner = config.planner_agent_id;
     let plan_prompt = swarm
         .build_followup_planner_prompt(state, mid, prompt)
         .unwrap_or_else(|| prompt.to_string());
@@ -1478,7 +1481,13 @@ fn dispatch_swarm_followup(
     );
     maybe_dispatch_next_queued_codex_turn(state, vitals, codex);
     maybe_dispatch_next_queued_claude_turn(state, vitals, claude);
-    true
+}
+
+/// A one-turn routing choice. Keep the original draft intact through approval.
+pub(crate) fn is_single_command(raw: &str) -> bool {
+    raw.trim_start()
+        .strip_prefix("@single")
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
 }
 
 pub(crate) fn submit_chat_input_and_dispatch(
@@ -1572,9 +1581,18 @@ pub(crate) fn submit_chat_input_and_dispatch(
             return false;
         }
     }
+    let single = is_single_command(&raw);
+    // Never redirect a pinned task draft to another agent or race its writer.
+    if single && super::followup_mission(state, swarm).is_some() {
+        state.status = Some(
+            "Draft kept. Use @task for a swarm follow-up or open a separate agent chat for @single.".into(),
+        );
+        return false;
+    }
     // Multiway cannot run the required local proof. Reject conflicts before
     // an active mission can consume a leading mode token as a follow-up.
-    if state.agents.multiway_enabled
+    if !single
+        && state.agents.multiway_enabled
         && swarm.requires_proof()
         && (parse_multiway_command(&raw).is_some()
             || multiway_dispatch::extract_mode_multiway(&raw).0)
@@ -1603,7 +1621,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
     // byte-identical off-path (the FROZEN non-negotiable). Each branch only
     // records an intent on `state.agents`; the run loop owns the `MultiwayRuntime`,
     // so this signature stays frozen for the shared multipane path.
-    if state.agents.multiway_enabled && !direct_address {
+    if state.agents.multiway_enabled && !direct_address && !single {
         // Phase 6a: render the current DAG to an image on demand.
         if multiway_dispatch::parse_multiway_graph_command(&raw) {
             state.agents.pending_multiway_graph = true;
@@ -1679,7 +1697,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
     let mut swarm_handled = false;
     // When `@shadow` was given explicitly, do NOT also try to interpret the
     // prompt as `@swarm` — the user picked shadows on purpose.
-    let cmd = if shadow_explicit {
+    let cmd = if shadow_explicit || single {
         None
     } else {
         parse_swarm_command(&raw)
@@ -1749,11 +1767,19 @@ pub(crate) fn submit_chat_input_and_dispatch(
             );
             return false;
         }
-        let team = mission_id
+        let reopen = mission_id
             .as_deref()
-            .filter(|mid| swarm.mission_is_complete(mid))
-            .and_then(|mid| swarm.session_config(mid));
-        if team.as_ref().is_some_and(|team| {
+            .filter(|mid| !single && swarm.mission_is_complete(mid));
+        // Reopening while a direct reply is pending could let the planner's
+        // direct answer become the next plan, or a writer's answer finish a task.
+        if reopen.is_some_and(|mid| mission_has_pending_turn(state, mid)) {
+            state.status = Some(
+                "Draft kept. Wait for the direct reply before restarting the swarm, or use @single to follow up.".into(),
+            );
+            return false;
+        }
+        let team = reopen.and_then(|mid| swarm.session_config(mid).map(|config| (mid, config)));
+        if team.as_ref().is_some_and(|(_, team)| {
             !recipient::runner_available(state, &team.planner_agent_id, codex, claude)
         }) {
             state.status = Some("Draft kept. The mission planner is unavailable.".into());
@@ -1782,13 +1808,14 @@ pub(crate) fn submit_chat_input_and_dispatch(
             }
             selected_agent = Some(id.to_owned());
             body = message.trim_start();
-        } else if force_new || legacy_queue || shadow_explicit {
+        } else if single || force_new || legacy_queue || shadow_explicit {
             body = raw
                 .trim_start()
                 .split_once(char::is_whitespace)
                 .map_or("", |(_, tail)| tail.trim_start());
         }
-        let (channel, text) = if direct_address {
+        // A second address inside a direct message is literal prompt text.
+        let (channel, text) = if direct_address || single {
             (AgentChannel::Agent, body.to_owned())
         } else {
             parse_chat_input_channel(body)
@@ -1853,32 +1880,29 @@ pub(crate) fn submit_chat_input_and_dispatch(
         }
         let prompt = text;
         let prompt_msg_idx = state.agents.messages.len();
-        if completed_team {
+        if let Some((mid, config)) = team {
             record_chat_message(state, channel, &prompt, &raw);
+            dispatch_swarm_followup(
+                state,
+                vitals,
+                codex,
+                claude,
+                swarm,
+                mid,
+                config,
+                &prompt,
+                prompt_msg_idx,
+            );
         }
-        // For swarm missions, re-activate the run and dispatch only to
-        // the planner so the swarm pipeline assigns roles to clones.
-        let is_swarm_mission = dispatch_swarm_followup(
-            state,
-            vitals,
-            codex,
-            claude,
-            swarm,
-            &mission_id,
-            &prompt,
-            prompt_msg_idx,
-        );
-        // Shadow pipeline: enabled explicitly (@shadow) or auto for heavy
-        // single-agent prompts. Skipped for swarm followups, broadcasts,
-        // @new clone dispatches, @queue prompts, and when no single agent
-        // is selected. The auto-enable heuristic runs on the *raw*
-        // prompt before any provider-specific instructions are attached.
-        let shadow_eligible = !is_swarm_mission
+        // Both shadow review and intake can add provider calls. An explicit
+        // single-agent turn must reach only the selected model.
+        let pipeline_eligible = !single
+            && !completed_team
             && !force_new
             && !legacy_queue
             && matches!(channel, AgentChannel::Agent);
         let shadow_requested =
-            shadow_eligible && (shadow_explicit || should_auto_enable_shadows(&prompt));
+            pipeline_eligible && (shadow_explicit || should_auto_enable_shadows(&prompt));
         let shadow_handled = shadow_requested
             && try_dispatch_shadow_pipeline(
                 state,
@@ -1894,16 +1918,11 @@ pub(crate) fn submit_chat_input_and_dispatch(
 
         // Intake gate: when enabled, an LLM-based classifier runs
         // before the real dispatch and may append a FILE CHECKLIST.
-        // Skipped for swarm, shadow, broadcast, @new, @queue, and
-        // when no single agent is selected — same eligibility rules
-        // as the shadow pipeline. The deferred dispatch resumes via
+        // The deferred dispatch resumes via
         // `event_drain::drain_intake_outcome` on the intake turn's
         // `TurnCompleted` / `TurnFailed`.
-        let intake_handled = !is_swarm_mission
+        let intake_handled = pipeline_eligible
             && !shadow_handled
-            && !force_new
-            && !legacy_queue
-            && matches!(channel, AgentChannel::Agent)
             && selected_agent.is_some()
             && try_dispatch_intake(
                 state,
@@ -1918,7 +1937,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
                 force_new,
             );
 
-        let targets = if is_swarm_mission || shadow_handled || intake_handled {
+        let targets = if completed_team || shadow_handled || intake_handled {
             Vec::new()
         } else {
             targets

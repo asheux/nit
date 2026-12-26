@@ -62,7 +62,7 @@ fn composer_fits_complete_mission_and_queue_badges_in_terminal_cells() {
     let full = "To 海   Template lab    Mission auto    Queued 2 ";
     for width in prefix.width()..=full.width() + 1 {
         let mut spans = vec![Span::raw(prefix)];
-        super::composer_badges(&mut spans, width as u16, "lab", "auto", 2, &theme);
+        super::composer_badges(&mut spans, width as u16, "", "lab", "auto", 2, &theme);
         let line = Line::from(spans);
         assert!(line.width() <= width);
         let text = line.to_string();

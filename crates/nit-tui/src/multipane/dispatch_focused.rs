@@ -5,7 +5,7 @@
 //! `with_focused_pane_aliased`, then runs the global
 //! `submit_chat_input_and_dispatch` so multipane inherits every chat
 //! parser branch (`/abort`, `@swarm`, `@shadow`, `@all`, `@new`,
-//! `@queue`, queueing, broadcast, swarm-followup re-activation, shadow
+//! `@single`, `@queue`, queueing, broadcast, swarm-followup re-activation, shadow
 //! auto-enable, `push_chat_message`) without duplicating its logic.
 //!
 //! `pin_pane_chat_mission_on_lane` runs INSIDE the alias closure to

@@ -17,7 +17,8 @@ Nit checks the prompt locally before sending it. An English request starting wit
 - Nit uses the selected model and clones of that model. It normally selects three to six agents including the planner, capped by the runner's parallel turn limit and available file descriptors. The planner can assign several tasks to each agent, so a mission can cost more turns than its team size.
 - The team can investigate alternatives concurrently. One integrator owns edits. Use `@swarm 4 template=parallel` followed by your request to allow multiple writers with separate file scopes.
 - Questions and smaller requests keep the existing chat, [shadow](SHADOWS.md) or [intake](INTAKE.md) behavior. Existing direct provider conversations, mission follow-ups, busy agents and multipane chats keep their own routing. The classifier is a heuristic and can miss or misread a request.
-- To bypass automatic routing for one fresh turn, use `@queue MESSAGE`. To turn off task-based team selection for the session, run `NIT_AUTO_SWARM=0 nit .`. Explicit commands and roster choices still apply.
+- Use `@single MESSAGE` to send one request directly to the selected model. This skips automatic team selection, shadow review, intake and the Multiway default. The usual workspace permissions and [checks on reported edits](VERIFICATION.md) still apply. If the model is busy, Nit uses normal follow-up delivery. Use `@queue MESSAGE` to wait for the next turn. In an active swarm or a draft pinned to a task, Nit keeps the draft so you can choose a separate agent chat.
+- To turn off task-based team selection for the session, run `NIT_AUTO_SWARM=0 nit .`. Explicit commands and roster choices still apply.
 
 **Automatically selected teams skip command gates and Nit's background Cargo check**, including on their follow-ups. Workers retain their usual provider permissions for assigned work. Review the commands in a project before using an explicit swarm to run them.
 

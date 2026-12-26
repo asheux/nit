@@ -350,7 +350,10 @@ def conversation(terminal, workspace, home, *, mode):
                 frame = terminal.wait(chat=("Queued for integrate · writer", "Checking a mild dose."))
                 assert frame.index("Use metric units.") < frame.index("Queued for integrate") < frame.index("Checking a mild dose."), frame
                 (home / "proposals-seen").touch()
+        # Only test_recipe.py is eligible for automatic verification. The
+        # recipe and unrelated workspace files must stay out of this scan.
         frame = terminal.wait(
+            "AGENT REPORT", "Reported by gpt-fixture", "1 file scanned",
             chat=("Team summary", ANSWERS[turn - 1], "Mission · Done"), steady=0.3
         )
         assert "Checking a mild dose." not in frame and "Checking a strong dose." not in frame
