@@ -1080,11 +1080,15 @@ fn cancel_mcp_turns(
                     },
                 });
             }
+            // Chat hides shadow traffic even after lane cleanup. Attach the
+            // warning to its visible owner, retaining the pane and mission.
+            let owner = crate::shadow::parse_shadow_lane_id(&turn.agent_id)
+                .map_or(turn.agent_id.as_str(), |(base, _, _)| base);
             let _ = events.send(AgentBusEvent::MessageAppend {
                 message: nit_core::AgentMessage {
                     at: "t+0".into(),
                     channel: nit_core::AgentChannel::Broadcast,
-                    agent_id: Some(turn.agent_id.clone()),
+                    agent_id: Some(owner.to_owned()),
                     mission_id: turn.mission_id.clone(),
                     text: format!("{} · {MCP_STOP_UNDELIVERED}", turn.agent_id),
                     prompt_msg_idx: None,

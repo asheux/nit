@@ -1125,9 +1125,10 @@ fn handle_failed_executing(
         .get(agent_id)
         .is_some_and(|files| !files.is_empty());
 
-    if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
-        // A targeted stop drains this lane only. Neither a queued task nor a
-        // later reviewer or gate failure may implicitly reopen the lane.
+    let lost = message == crate::codex_runner::MCP_STOP_CONNECTION_LOST;
+    if lost || message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
+        // A sibling may still be writing remotely. As with a targeted
+        // stop, don't silently reopen this lane for another task or retry.
         let Some(active) = run.tasks.iter().find(|task| {
             task.agent_id == agent_id
                 && matches!(
@@ -1137,14 +1138,18 @@ fn handle_failed_executing(
         }) else {
             return RunFate::Active;
         };
-        super::push_system_alert_to_mission(
-            state,
-            &run.mission_id,
+        let warning = if lost {
+            format!(
+                "Task '{}' on {agent_id}: {message} No automatic retry.",
+                active.id
+            )
+        } else {
             format!(
                 "Task '{}' cancelled by operator on {agent_id}. No automatic retry.",
                 active.id
-            ),
-        );
+            )
+        };
+        super::push_system_alert_to_mission(state, &run.mission_id, warning);
         for task in &mut run.tasks {
             if task.agent_id == agent_id
                 && matches!(task.state, SwarmTaskState::Pending | SwarmTaskState::Ready)
@@ -1157,12 +1162,6 @@ fn handle_failed_executing(
         }
         if run.verifier_agent_id.as_deref() == Some(agent_id) {
             run.verifier_agent_id = None;
-        }
-    } else if message == crate::codex_runner::MCP_STOP_CONNECTION_LOST {
-        // A sibling may still be writing remotely. Neither an immediate
-        // retry nor a later gate failure should replay its work.
-        if run.integrator_agent_id.as_deref() == Some(agent_id) {
-            run.integrator_agent_id = None;
         }
     } else if try_retry_failed_task(state, run, agent_id, message) {
         refresh_task_readiness(run);
@@ -1200,9 +1199,14 @@ fn handle_failed_executing(
             );
         }
     }
-    // Drain orphaned queued turns for the failed agent so queue_len
-    // doesn't leak.
-    drain_queued_turns_for_agent(state, agent_id);
+    if lost {
+        // This lane was collateral to another stop. Only this run's
+        // queued work is stale. Leave independent, unsent prompts in
+        // order for the normal queue dispatcher.
+        super::drain_matching_turns(state, agent_id, |id| id == Some(run.mission_id.as_str()));
+    } else {
+        drain_queued_turns_for_agent(state, agent_id);
+    }
     refresh_task_readiness(run);
     emit_unresolved_dep_signals(state, run);
     outcome.dispatches.extend(dispatch_ready_tasks(run));

@@ -5506,6 +5506,23 @@ fn mcp_stop_connection_loss_does_not_retry_a_sibling_writer() {
     let mut peer = make_writer_task("peer", "reader", Some("research"), false);
     peer.state = SwarmTaskState::Running;
     run.tasks.push(peer);
+    // Only pending tasks and queued turns for this failed mission are stale.
+    run.tasks
+        .push(make_writer_task("next", "integ", Some("integrate"), true));
+    for mission in [None, Some("mis-retry"), Some("other")] {
+        state
+            .agents
+            .queued_codex_turns
+            .push_back(nit_core::QueuedCodexTurn {
+                session: Default::default(),
+                operator_workspace: None,
+                agent_id: "integ".into(),
+                mission_id: mission.map(str::to_owned),
+                prompt: mission.unwrap_or("direct").into(),
+                prompt_msg_idx: None,
+            });
+    }
+    state.agents.agents_get_mut("integ").unwrap().queue_len = 3;
     runtime.runs.insert("mis-retry".into(), run);
     let output = runtime.handle_event(
         &mut state,
@@ -5516,6 +5533,20 @@ fn mcp_stop_connection_loss_does_not_retry_a_sibling_writer() {
             token_count: None,
             message: crate::codex_runner::MCP_STOP_CONNECTION_LOST.into(),
         },
+    );
+    assert_eq!(
+        state
+            .agents
+            .queued_codex_turns
+            .iter()
+            .map(|t| t.prompt.as_str())
+            .collect::<Vec<_>>(),
+        ["direct", "other"]
+    );
+    assert_eq!(state.agents.agents_get_mut("integ").unwrap().queue_len, 2);
+    assert_eq!(
+        runtime.runs["mis-retry"].tasks[2].state,
+        SwarmTaskState::Skipped
     );
     assert!(output.is_empty());
     let run = &runtime.runs["mis-retry"];
