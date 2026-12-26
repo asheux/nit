@@ -284,10 +284,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     if let Some(file) = review.files.get(review.selected) {
         path_title(frame, r.detail, review, &file.path.to_string_lossy(), theme);
     }
-    let current = review
-        .files
-        .get(review.selected)
-        .is_some_and(|file| Some(&file.path) == review.preview_path.as_ref());
+    let current = interaction::ready(review);
     if let Some(message) = &review.message {
         frame.render_widget(
             Paragraph::new(visible(message)).style(muted.bg(theme.background)),
