@@ -9,7 +9,9 @@ use nit_core::{
     MissionPhase, CONSOLE_SCROLL_BOTTOM,
 };
 use nit_multiway::policy::Mood;
-pub(crate) use recipient::{chat_lane_runnable, chat_recipient};
+pub(crate) use recipient::{
+    chat_lane_runnable, chat_recipient, direct_recipient_available, direct_recipient_eligible,
+};
 
 use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
 use crate::codex_runner::{CodexCommand, CodexRunner, CodexRunnerConfig};
@@ -1805,14 +1807,19 @@ pub(crate) fn submit_chat_input_and_dispatch(
                 state.status = Some("Use @agent MODEL MESSAGE.".into());
                 return false;
             };
-            if let Some(mp) = &state.multipane {
-                if mp.panes.get(mp.focused).is_none_or(|pane| {
-                    pane.agent_id != id && pane.selected_agent_id.as_deref() != Some(id)
-                }) {
-                    state.status =
-                        Some("Draft kept. Open the pane for the addressed agent.".into());
-                    return false;
-                }
+            let pane = state
+                .multipane
+                .as_ref()
+                .and_then(|mp| mp.panes.get(mp.focused));
+            if state.multipane.is_some() && pane.is_none() {
+                state.status = Some("Draft kept. Open the pane for the addressed agent.".into());
+                return false;
+            }
+            if state.agents.agents_get(id).is_some_and(|lane| {
+                !direct_recipient_available(state, lane, pane, mission_id.as_deref())
+            }) {
+                state.status = Some("Draft kept. Choose an available agent in this chat.".into());
+                return false;
             }
             selected_agent = Some(id.to_owned());
             body = message.trim_start();
