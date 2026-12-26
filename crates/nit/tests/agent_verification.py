@@ -27,9 +27,11 @@ COLS, ROWS = 247, 72
 CLAUDE = r'''#!/bin/sh
 set -eu
 case " $* " in
-    *" --bare "*)
-        # Discovery has a separate HOME. Gate it beside this isolated executable.
+    *" --bare "*|*" --help "*)
+        # Discovery has a separate HOME. Gate both probes beside the executable
+        # so a slow first frame can use the CLI fallback after --bare times out.
         while [ -f "$0.hold" ]; do /bin/sleep 0.02; done
+        if [ "$1" = "--help" ]; then echo "--model sonnet"; exit 0; fi
         echo '{"type":"control_response","response":{"request_id":"nit-catalog","subtype":"success","response":{"models":[{"value":"sonnet"}]}}}'
         exit 0 ;;
     *" -p "*) ;;
