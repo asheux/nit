@@ -85,7 +85,7 @@ While that mission is active, Nit keeps direct commands such as `@all`, `@new` a
 
 ## Choose what to verify
 
-Open the workspace with `nit .`. The single-pane editor starts at **Ready**. Opening the editor and saving your own edits leave the verification engine idle. The ring moves during a check. A cyan check mark uses your theme’s accent and applies to the named result.
+Open the workspace with `nit .`. The single-pane editor starts at **Ready**. Opening the editor and saving your own edits leave the verification engine idle. The ring moves during a check. The check mark is reserved for a local checker result. A scan uses a diamond or a warning symbol.
 
 | Trigger | What Nit checks |
 | --- | --- |
@@ -111,15 +111,27 @@ Nit chooses one local proof when available.
 
 Nit reuses parsed results only for identical bytes and revalidates the inputs before displaying results. While evidence is live, Nit audits proof and condition input digests every five seconds and cycles through the other analyzed files in about a minute to catch edits that preserve timestamps. A mismatch invalidates the result without starting another check. Unsaved changes are outside every result.
 
+### Check a property without reopening Nit
+
+In a trusted project, review the harness and its implementation. Type `:prove harness.c src/game.c src/game.h` in the editor command line. Use simple workspace-relative paths without spaces. The first file defines the property. The others supply the implementation and headers. Each filename must be unique. A Rust harness uses Kani, and C or C++ uses CBMC.
+
+Read the input list, scroll to the end if needed, and press **Ctrl+R** to run or **Esc** to cancel. Nit rejects changes made during review. The checker uses an unwind bound of 16 and a 60-second limit. Press **Enter** for individual assertions and **e** for the local certificate. A proof covers the saved inputs, assumptions and bound. Check that the harness actually exercises the intended code.
+
+This command starts a session watch in a single-pane workspace with no existing proof. Reported edits to those inputs request a fresh check. The harness stays pinned. Restart to change the plan. Use `--require-proof` at launch when the proof must block swarm completion.
+
 ### What a branch condition result means
 
-For example, `if x > 0 && x < 1` is always false over integers. Replacing 1 with 2 admits both outcomes. Nit can show `x = 1` for true and `x = 0` for false. **CONSTANT IF** identifies a condition with only one possible outcome. **BOTH OUTCOMES** means each listed expression admits both outcomes. A constant condition may be intentional.
+For example, `if x > 0 && x < 1` is always false over integers. Replacing 1 with 2 admits both outcomes. Nit can show `x = 1` for true and `x = 0` for false. **CONSTANT IF** identifies a condition with only one possible outcome. **BRANCH SCAN** means the isolated expressions admit both outcomes in the model. Example values may be unreachable in the program. A constant condition may be intentional.
 
 Nit models supported conditions in Rust, C, C++, C#, Go, Java, JavaScript, TypeScript, TSX, Python, Ruby, PHP, Swift, Kotlin, Lua and Zig. For each condition, names and simple field paths represent independent, stable mathematical integers or booleans. Repeated references to the same name have the same value. Rust integer range membership assumes standard library semantics. A Python chain such as `0 <= x < 10` is the conjunction of its comparisons. A Rust match-arm guard is checked independently of the pattern and other arms.
 
 For a single integer compared to decimal signed 32-bit literals, testing each boundary and its two integer neighbors covers each nonempty interval and both tails. When ordering comparisons link a group of *n* names, up to *n* distinct values in each interval suffice to represent every order and tie. Nit tries the literal boundaries and their first *n* neighbors on both sides. With no boundaries, it uses ranks from 0 through *n* − 1. Boolean inputs take both values. A pair of witnesses suffices to show both outcomes. A constant result requires exhausting the representative assignments.
 
 Analysis is limited to six names, 1,024 assignments and 128 syntax nodes per condition, with a cooperative 200 ms budget per file. Nit skips unsupported expressions, parser failures and conditions exceeding those limits. It never concludes a condition is constant from a partial search.
+
+For C and C++, the scanner skips known constants and avoids treating unresolved header names such as an enum limit as free inputs. It reads no headers to resolve a condition. Complex declarations can reduce coverage.
+
+The workspace JSON fields `implementation_proof_run` and `observations_compared` are false even for a clean scan. Check a harness or [compare observations](PORTABLE_VERIFICATION.md) separately.
 
 Types, conversions, overloaded operators, macros, input restrictions and prior branches can change what happens in the program. These checks cannot establish path reachability, security or correctness of a whole file. The model is independent of any agent's judgment.
 

@@ -106,3 +106,29 @@ fn hide_substrate_closes_overlay() {
     let _ = apply_action(&mut state, Action::HideSubstrate);
     assert!(!state.show_substrate_overlay);
 }
+
+#[test]
+fn operator_proof_preserves_case_and_requires_relative_input_paths() {
+    let (_root, mut state) = empty_state("session-proof");
+    state.verification.enabled = true;
+    assert!(!handle_command_line(
+        &mut state,
+        ":prove Proof.c src/Tide.c src/Tide.h"
+    ));
+    let preview = state.verification.session_request.as_ref().unwrap();
+    assert_eq!(preview.harness, std::path::Path::new("Proof.c"));
+    assert_eq!(preview.sources[1], std::path::Path::new("src/Tide.h"));
+    assert!(!preview.confirmed && !state.verification.requested);
+    assert_eq!(state.focus, PaneId::GateMonitor);
+    for input in [
+        ":prove",
+        ":prove Proof.c",
+        ":prove ../foo.c x.c",
+        ":prove /foo.c x.c",
+        ":prove Proof.c src/../x.c",
+        ":prove Proof.c x.c;",
+    ] {
+        assert!(!handle_command_line(&mut state, input));
+        assert!(state.verification.session_request.is_none(), "{input}");
+    }
+}

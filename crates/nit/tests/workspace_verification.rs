@@ -11,6 +11,8 @@ fn scan(root: &Path, exit: i32, status: &str) -> Value {
         .unwrap_or_else(|err| panic!("expected a JSON report: {err}: {out:?}"));
     assert_eq!(out.status.code(), Some(exit), "{report}");
     assert_eq!(report["status"], status, "{report}");
+    assert_eq!(report["implementation_proof_run"], false);
+    assert_eq!(report["observations_compared"], false);
     report
 }
 
@@ -517,4 +519,28 @@ fn a_late_but_possible_repair_fails_the_workspace_gate() {
         .as_str()
         .unwrap()
         .contains("1 event from offline"));
+}
+
+#[test]
+fn a_header_constant_is_not_a_free_input_in_a_branch_certificate() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("game.h"), "enum { H, R, D, SITES };\n").unwrap();
+    fs::write(
+        root.path().join("game.c"),
+        r#"#include "game.h"
+int validate(int site) {
+    if (site < 0 || site >= SITES) return -1;
+    if (site >= 0 && site < 2) return 1;
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let report = scan(root.path(), 0, "checked");
+    assert_eq!(report["coverage"]["guards"], 1, "{report}");
+    let branch = report["branch_certificate"].to_string();
+    assert!(
+        branch.contains("site = 0") && !branch.contains("SITES"),
+        "{branch}"
+    );
 }

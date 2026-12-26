@@ -251,6 +251,56 @@ pub(super) fn handle_command_line(state: &mut AppState, input: &str) -> bool {
         .filter(|token| !token.is_empty())
         .collect::<Vec<_>>();
     let tokens: Vec<&str> = normalized;
+    if trimmed.trim_start_matches(':').split_whitespace().next() == Some("prove") {
+        let panel = &mut state.verification;
+        panel.session_request = None;
+        // The command uses workspace-relative names. No shell, expansion or
+        // implicit selection of a harness from the project.
+        let mut paths = trimmed
+            .trim_start_matches(':')
+            .split_whitespace()
+            .skip(1)
+            .map(PathBuf::from);
+        let harness = paths.next();
+        let sources: Vec<_> = paths.take(129).collect();
+        if !panel.enabled || state.multipane.is_some() || panel.harness.is_some() {
+            state.status = Some(
+                "A session proof needs the single-pane editor without an existing proof".into(),
+            );
+        } else if let Some(harness) =
+            harness.filter(|_| !sources.is_empty() && sources.len() <= 128)
+        {
+            if std::iter::once(&harness).chain(&sources).any(|p| {
+                p.components().any(|c| {
+                    !matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                }) || !p
+                    .to_string_lossy()
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c))
+            }) {
+                state.status =
+                    Some("Use simple workspace-relative proof paths without spaces or ..".into());
+                return false;
+            }
+            panel.session_request = Some(crate::verification::ProofRequest {
+                harness,
+                sources,
+                snapshot: None,
+                shown: None,
+                confirmed: false,
+                scroll: 0,
+            });
+            action_apply::set_monitor_view(state, GateMonitorSubView::Verification);
+            state.focus = PaneId::GateMonitor;
+            state.status = Some("Review the proof inputs in Verification".into());
+        } else {
+            state.status = Some("Usage · :prove harness.c src/game.c src/game.h".into());
+        }
+        return false;
+    }
     let monitor = match tokens.as_slice() {
         ["verification"] => Some(GateMonitorSubView::Verification),
         ["skills"] => Some(GateMonitorSubView::Skills),

@@ -57,6 +57,25 @@ pub(crate) fn summarize(
         Ok((id, bytes)) => (Some(id), Some(bytes.into())),
         Err(_) => (None, None),
     };
+    // A successful scan is scoped separately from a checker proof. Never
+    // promote an empty or incomplete checker report to a proof in the UI.
+    let guard = report.checker == nit_verify::certificate::GUARD_CHECKER;
+    let incomplete = report.verdict == Verdict::Verified
+        && !guard
+        && (certificate.is_none()
+            || report.checks.is_empty()
+            || report.checks.iter().any(|c| c.status != "SUCCESS")
+            || match report.checker.split_whitespace().next() {
+                Some("CBMC") => !report.checks.iter().any(|c| c.harness_assertion),
+                // Kani exports one successful row per proof function.
+                Some("Kani") => false,
+                _ => true,
+            });
+    let (digest, certificate) = if incomplete {
+        (None, None)
+    } else {
+        (digest, certificate)
+    };
     // Put failing obligations first, then the harness contract, then the
     // remaining checks. Preserve original checker order inside each group.
     let priority = |c: &nit_verify::Check| {
@@ -68,7 +87,6 @@ pub(crate) fn summarize(
             2
         }
     };
-    let guard = report.checker == nit_verify::certificate::GUARD_CHECKER;
     let properties = (0..=2)
         .flat_map(|rank| report.checks.iter().filter(move |c| priority(c) == rank))
         .take(if guard { 512 } else { 64 })
@@ -93,6 +111,7 @@ pub(crate) fn summarize(
         certificate,
         completed_unix_ms,
         verdict: match report.verdict {
+            Verdict::Verified if incomplete => VerificationVerdict::Inconclusive,
             Verdict::Verified => VerificationVerdict::Verified,
             Verdict::Counterexample => VerificationVerdict::Counterexample,
             Verdict::Inconclusive => VerificationVerdict::Inconclusive,
@@ -107,7 +126,11 @@ pub(crate) fn summarize(
             .iter()
             .map(|(name, hash)| (clean(name, 256), clean(hash, 64)))
             .collect(),
-        reason: clean(&report.reason, 800),
+        reason: if incomplete {
+            "Incomplete local proof evidence. Review the checker and rerun.".into()
+        } else {
+            clean(&report.reason, 800)
+        },
         total_properties: report.checks.len(),
         properties,
     }

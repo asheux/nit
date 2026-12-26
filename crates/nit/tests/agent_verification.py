@@ -232,7 +232,7 @@ def exercise_single(terminal, workspace, home):
     )
     terminal.send("RepairMixed\r")
     terminal.wait(
-        "BOTH OUTCOMES", "2 files scanned", "1 model · 1 passed",
+        "BRANCH SCAN", "2 files scanned", "1 model · 1 passed",
         chat=("Fixture resume complete",),
     )
     assert (home / "turns").read_text().splitlines() == ["stall", "resume"]
@@ -306,22 +306,22 @@ def exercise(terminal, workspace, home):
 
     terminal.send("RepairGuard\r")
     terminal.wait(
-        "BOTH OUTCOMES", "Run 2 ", "Reported by gpt-fixture", "1 file scanned",
+        "BRANCH SCAN", "Run 2 ", "Reported by gpt-fixture", "1 file scanned",
         "change.py:3", "→ true", "→ false", chat=("Fixture repair complete",),
     )
     assert "x < 3" in (workspace / "change.py").read_text()
-    print("Run 2 verified both outcomes for the repaired guard.")
+    print("Run 2 found both outcomes in the isolated condition model.")
 
     # Both turns pass the Python guard. A separate progress failure must
     # still take priority in the live overview until that model is fixed.
     terminal.send("StallMixed\r")
     terminal.wait(
         "REVIEW MODELS", "Run 3 ", "2 files scanned", "1 model · 0 passed",
-        "queue.nit-model.json", "Both outcomes possible", chat=("Fixture stall complete",), steady=0.3,
+        "queue.nit-model.json", "Both outcomes in the model", chat=("Fixture stall complete",), steady=0.3,
     )
     terminal.send("RepairMixed\r")
     terminal.wait(
-        "BOTH OUTCOMES", "Run 4 ", "2 files scanned", "1 model · 1 passed",
+        "BRANCH SCAN", "Run 4 ", "2 files scanned", "1 model · 1 passed",
         chat=("Fixture resume complete",),
     )
     print("A failing model stayed visible alongside a passing guard until repair.")
@@ -490,12 +490,12 @@ def exercise_proof(terminal, home):
 
 def run(
     binary, base, cbmc=None, *, fallback=False, swarm=False,
-    codex=None, scenario=None, auto_swarm=False, second_agent=False, extra_args=(), runtime="exec",
+    codex=None, scenario=None, session=False, auto_swarm=False, second_agent=False, extra_args=(), runtime="exec",
 ):
     workspace, home = base / "workspace", base / "home"
     for directory in ("workspace", "home", "codex-home", "bin", "tmp", "cache", "config", "state", "data"):
         (base / directory).mkdir(parents=True)
-    # This unrelated failure would prevent BOTH OUTCOMES on a workspace-wide scan.
+    # This unrelated failure would prevent BRANCH SCAN on a workspace-wide scan.
     (workspace / "other.js").write_text("function f(y) { if (y > 2 && y < 2) return; }\n")
     (workspace / "other.go").write_text("package demo\nfunc f(z int) { if z > 0 && z < 5 {} }\n")
     model = dict(
@@ -526,6 +526,8 @@ def run(
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         proof = prepare_proof(workspace, base / "bin/cbmc", cbmc) if cbmc else []
+        if session:
+            proof = []
         mode = "auto" if fallback else runtime
         cmd = [binary, "--agents", "codex", "--codex-runtime", mode, *extra_args, *proof, str(workspace)]
         with subprocess.Popen(
@@ -544,6 +546,32 @@ def run(
                     assert (home / "turns").read_text().splitlines() == ["create"]
                     print("Auto probed and launched Codex from outside PATH.")
                     terminal.quit()
+                elif session:
+                    terminal.wait("READY")
+                    command = ":prove proof.c edge.c edge.h\r"
+                    terminal.send(command)
+                    terminal.wait("Review session proof", "proof.c", "edge.c", "edge.h", "Ctrl+R Run")
+                    terminal.send("\x1b")
+                    terminal.wait("READY", steady=0.3)
+                    assert not (home / "proofs").exists()
+                    terminal.send(command)
+                    terminal.wait("Review session proof")
+                    before = (workspace / "proof.c").read_text()
+                    (workspace / "proof.c").write_text(before + "// replacement\n")
+                    terminal.send("\x12")
+                    terminal.wait("inputs changed during review", steady=0.2)
+                    assert not (home / "proofs").exists()
+                    (workspace / "proof.c").write_text(before)
+                    terminal.send(command)
+                    terminal.wait("Ctrl+R Run")
+                    terminal.send("\x12")
+                    terminal.wait("PROOF PASSED", "CBMC", "unwind 16", "proof.c")
+                    assert (home / "proofs").read_text().splitlines() == ["proof"]
+                    terminal.send(":prove proof.c other.js\r")
+                    terminal.wait("PROOF PASSED", steady=0.4)
+                    assert not (workspace / "executed").exists()
+                    terminal.quit()
+                    print("In-session proof waited for approval and ran the actual checker once.")
                 elif cbmc:
                     exercise_proof(terminal, home)
                 elif swarm:
@@ -581,3 +609,5 @@ if __name__ == "__main__":
     if args.cbmc:
         with tempfile.TemporaryDirectory() as temp:
             run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True))
+        with tempfile.TemporaryDirectory() as temp:
+            run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True), session=True)

@@ -169,6 +169,10 @@ impl SourceWatch {
         }
     }
 
+    pub(super) fn watch_proof(&mut self, plan: &nit_verify::Plan) {
+        self.proof_inputs = plan.input_paths().map(Path::to_owned).collect();
+    }
+
     fn reset(state: &mut AppState, coverage: WorkspaceCoverage) {
         let panel = &mut state.verification;
         panel.source_record = None;

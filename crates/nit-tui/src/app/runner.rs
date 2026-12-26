@@ -71,7 +71,7 @@ pub fn run_with_proof(
     let (guard, mut stdout) = TerminalGuard::activate()?;
     install_terminal_panic_hook(guard.weak_state());
     let interrupted = Arc::new(AtomicBool::new(false));
-    let signal = if proof.is_some() {
+    let signal = if proof.is_some() || (state.verification.enabled && state.multipane.is_none()) {
         // Give the checker watchdog a chance to stop and reap its own process group.
         let quit = interrupted.clone();
         ctrlc::set_handler(move || quit.store(true, Ordering::Release))
@@ -380,7 +380,12 @@ pub(super) fn run_loop(
                 }
             }
         };
-        needs_redraw |= approvals.changed();
+        if approvals.changed() {
+            if let Some(r) = state.verification.session_request.as_mut() {
+                r.shown = None;
+            }
+            needs_redraw = true;
+        }
         if let Some(next_event) = next_event.filter(|event| {
             let consumed = approvals.consumes(event);
             needs_redraw |= consumed;
@@ -1146,6 +1151,12 @@ pub(super) fn run_loop(
             &mut workspace_scan,
             startup_source.as_mut(),
         );
+        if let Some(source) = &mut startup_source {
+            if state.verification.session_request.is_some() {
+                needs_redraw |=
+                    super::startup_proof::review_session(state, source, &mut startup_proof);
+            }
+        }
         // Mission proof reports remain independent. A background result
         // never authorizes completion of a swarm or initiates a writer.
         if startup_proof.is_none() {
