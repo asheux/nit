@@ -21,10 +21,10 @@ function Write-Warn($msg)  { Write-Host "warn:  $msg" -ForegroundColor Yellow }
 function Write-Err($msg)   { Write-Host "error: $msg" -ForegroundColor Red; exit 1 }
 
 # Detect architecture.
-$arch = $env:PROCESSOR_ARCHITECTURE
+$arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 switch ($arch) {
   "AMD64" { $archTag = "x86_64" }
-  "ARM64" { Write-Err "Windows ARM64 prebuilt binaries are not yet published." }
+  "ARM64" { $archTag = "aarch64" }
   default { Write-Err "Unsupported architecture: $arch" }
 }
 $target = "$archTag-pc-windows-msvc"
@@ -69,7 +69,7 @@ try {
       Write-Info "Verifying checksum..."
       $actual = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLower()
       if ($actual -ne $expected.ToLower()) {
-        Write-Err "Checksum mismatch for $asset: expected $expected, got $actual"
+        Write-Err "Checksum mismatch for ${asset}: expected $expected, got $actual"
       }
     } else {
       Write-Warn "Asset $asset not listed in SHA256SUMS; skipping verification."

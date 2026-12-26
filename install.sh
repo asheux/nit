@@ -58,10 +58,6 @@ detect_target() {
     *)             err "Unsupported architecture: $arch." ;;
   esac
 
-  if [ "$os" = "Linux" ] && [ "$arch_tag" = "aarch64" ]; then
-    err "Linux aarch64 prebuilt binaries are not yet published. Build from source: cargo build --release."
-  fi
-
   echo "${arch_tag}-${os_tag}"
 }
 

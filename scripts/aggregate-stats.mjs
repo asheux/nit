@@ -57,8 +57,8 @@ function debug(...args) {
 /// dropped — we only count tarball/zip downloads.
 function platformFromUri(uri) {
   if (uri.endsWith("-universal-apple-darwin.tar.gz")) return "macos";
-  if (uri.endsWith("-x86_64-unknown-linux-gnu.tar.gz")) return "linux";
-  if (uri.endsWith("-x86_64-pc-windows-msvc.zip")) return "windows";
+  if (/-(?:x86_64|aarch64)-unknown-linux-gnu\.tar\.gz$/.test(uri)) return "linux";
+  if (/-(?:x86_64|aarch64)-pc-windows-msvc\.zip$/.test(uri)) return "windows";
   return null;
 }
 

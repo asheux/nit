@@ -13,10 +13,18 @@ nit is a terminal editor for coding on your own or with Codex and Claude. Edit f
 | Install with | Command |
 | --- | --- |
 | Homebrew | `brew install asheux/tap/nit` |
-| Shell on macOS, Linux x86-64 or WSL | `curl -fsSL https://download.nit.tools/install.sh \| bash` |
+| Shell on macOS, Linux or WSL | `curl -fsSL https://download.nit.tools/install.sh \| bash` |
 | Windows PowerShell | `irm https://download.nit.tools/install.ps1 \| iex` |
 
-If `nit --version` fails, follow the installer’s instructions and open a new terminal.
+### Supported platforms
+
+| Platform | Prebuilt binaries |
+| --- | --- |
+| macOS | Apple silicon and Intel in one universal download |
+| Linux and WSL | x86-64 and ARM64 (glibc) |
+| Windows | x86-64 and ARM64 |
+
+Linux and Windows ARM64 downloads start with the next release after v0.2.23.
 
 ## Open a project
 
