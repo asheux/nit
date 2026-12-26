@@ -612,7 +612,9 @@ fn activate(state: &mut AppState, action: Action) {
             p.notice = None;
         }
         Action::Export => {
-            let Some(r) = selected(p) else { return };
+            let Some(r) = selected(p).filter(|r| r.certificate.is_some()) else {
+                return;
+            };
             let id = r.id;
             let result = crate::verification::export(r, &state.workspace_root);
             export::save(state, id, result);
@@ -737,32 +739,62 @@ mod tests {
         state
     }
 
+    fn proof_report() -> Report {
+        Report {
+            verdict: Verdict::Verified,
+            checker: "CBMC 6".into(),
+            harness: "proof.c".into(),
+            unwind: 16,
+            inputs_blake3: [
+                ("proof.c".into(), "a".repeat(64)),
+                ("code.c".into(), "b".repeat(64)),
+            ]
+            .into(),
+            reason: "All checks passed.".into(),
+            checks: vec![nit_verify::Check {
+                property: "main.assertion.1".into(),
+                location: "proof.c:4".into(),
+                status: "SUCCESS".into(),
+                description: "Validate site index".into(),
+                witness: vec![],
+                harness_assertion: true,
+            }],
+        }
+    }
+
     fn result(mid: Option<&str>) -> VerificationRecord {
-        crate::verification::summarize(
-            &Report {
-                verdict: Verdict::Verified,
-                checker: "CBMC 6".into(),
-                harness: "proof.c".into(),
-                unwind: 16,
-                inputs_blake3: [
-                    ("proof.c".into(), "a".repeat(64)),
-                    ("code.c".into(), "b".repeat(64)),
-                ]
-                .into(),
-                reason: "All checks passed.".into(),
-                checks: vec![nit_verify::Check {
-                    property: "main.assertion.1".into(),
-                    location: "proof.c:4".into(),
-                    status: "SUCCESS".into(),
-                    description: "Validate site index".into(),
-                    witness: vec![],
-                    harness_assertion: true,
-                }],
-            },
-            mid,
-            Duration::from_millis(55),
-            60,
-        )
+        crate::verification::summarize(&proof_report(), mid, Duration::from_millis(55), 60)
+    }
+
+    #[test]
+    fn oversized_certificate_preserves_only_complete_proofs_and_disables_export() {
+        let mut report = proof_report();
+        report.checks[0].description = "x".repeat(nit_verify::certificate::MAX_BYTES);
+        let summarize =
+            |report: &Report| crate::verification::summarize(report, None, Duration::ZERO, 60);
+        let record = summarize(&report);
+        assert_eq!(record.verdict, VerificationVerdict::Verified);
+        assert!(record.digest.is_none() && record.certificate.is_none());
+        let mut s = state();
+        s.verification.push(record);
+        let summary = draw(&mut s, 100, 28);
+        assert!(summary.contains("PROOF PASSED") && !summary.contains("Export JSON"));
+        activate(&mut s, Action::Detail);
+        let details = draw(&mut s, 100, 28);
+        assert!(details.contains("1 MiB export limit") && details.contains("All checks passed."));
+        activate(&mut s, Action::Export);
+        assert!(s.verification.notice.is_none());
+
+        report.checks[0].harness_assertion = false;
+        assert_eq!(
+            summarize(&report).verdict,
+            VerificationVerdict::Inconclusive
+        );
+        report.checks[0].harness_assertion = true;
+        report.inputs_blake3.clear();
+        let invalid = summarize(&report);
+        assert_eq!(invalid.verdict, VerificationVerdict::Inconclusive);
+        assert!(!invalid.reason.contains("1 MiB"));
     }
 
     fn draw(state: &mut AppState, w: u16, h: u16) -> String {

@@ -56,7 +56,10 @@ struct Limited(Vec<u8>);
 impl Write for Limited {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > MAX_BYTES - self.0.len() {
-            return Err(io::Error::other("certificate exceeds 1 MiB"));
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "certificate exceeds 1 MiB",
+            ));
         }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -148,6 +151,15 @@ fn validate<M>(report: &Report, timeout_secs: u64, origin: &Origin<M>) -> Result
         "invalid input digest"
     );
     Ok(procedure)
+}
+
+/// Only the bounded writer can report this after input validation succeeds.
+/// An oversized export does not invalidate the underlying checker result.
+pub fn is_too_large(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<serde_json::Error>()
+        .and_then(serde_json::Error::io_error_kind)
+        == Some(io::ErrorKind::FileTooLarge)
 }
 
 /// Return the payload's lowercase BLAKE3 ID and the complete certificate.
@@ -423,7 +435,11 @@ mod tests {
         assert_eq!(bytes.len(), MAX_BYTES);
         assert_eq!(inspect(&bytes).unwrap(), id);
         report.checks[0].witness[0].push('x');
-        assert!(encode(&report, None, Duration::ZERO, 1, 60).is_err());
+        let oversized = encode(&report, None, Duration::ZERO, 1, 60).unwrap_err();
+        assert!(is_too_large(&oversized));
         assert!(inspect(&vec![0; MAX_BYTES + 1]).is_err());
+        report.inputs_blake3.clear();
+        let invalid = encode(&report, None, Duration::ZERO, 1, 60).unwrap_err();
+        assert!(!is_too_large(&invalid));
     }
 }

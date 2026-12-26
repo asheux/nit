@@ -47,22 +47,17 @@ pub(crate) fn summarize(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let (digest, certificate) = match nit_verify::certificate::encode(
-        report,
-        mission,
-        elapsed,
-        completed_unix_ms,
-        timeout_secs,
-    ) {
-        Ok((id, bytes)) => (Some(id), Some(bytes.into())),
-        Err(_) => (None, None),
-    };
+    let encoded =
+        nit_verify::certificate::encode(report, mission, elapsed, completed_unix_ms, timeout_secs);
+    let oversized = encoded
+        .as_ref()
+        .is_err_and(nit_verify::certificate::is_too_large);
     // A successful scan is scoped separately from a checker proof. Never
     // promote an empty or incomplete checker report to a proof in the UI.
     let guard = report.checker == nit_verify::certificate::GUARD_CHECKER;
     let incomplete = report.verdict == Verdict::Verified
         && !guard
-        && (certificate.is_none()
+        && ((encoded.is_err() && !oversized)
             || report.checks.is_empty()
             || report.checks.iter().any(|c| c.status != "SUCCESS")
             || match report.checker.split_whitespace().next() {
@@ -71,10 +66,9 @@ pub(crate) fn summarize(
                 Some("Kani") => false,
                 _ => true,
             });
-    let (digest, certificate) = if incomplete {
-        (None, None)
-    } else {
-        (digest, certificate)
+    let (digest, certificate) = match encoded {
+        Ok((id, bytes)) if !incomplete => (Some(id), Some(bytes.into())),
+        _ => (None, None),
     };
     // Put failing obligations first, then the harness contract, then the
     // remaining checks. Preserve original checker order inside each group.
@@ -128,6 +122,11 @@ pub(crate) fn summarize(
             .collect(),
         reason: if incomplete {
             "Incomplete local proof evidence. Review the checker and rerun.".into()
+        } else if oversized {
+            format!(
+                "Certificate exceeds the 1 MiB export limit. {}",
+                clean(&report.reason, 800)
+            )
         } else {
             clean(&report.reason, 800)
         },
