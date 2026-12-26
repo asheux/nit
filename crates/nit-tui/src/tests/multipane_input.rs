@@ -90,15 +90,6 @@ fn global_quit_precedes_help_and_shells_and_shift_enter_only_edits() {
         state.multipane.as_ref().unwrap().panes[0].chat_input,
         "first\n4"
     );
-    burst(
-        &mut state,
-        &dirs,
-        [ctrl('4'), Event::Paste("shell input".into()), ctrl('4')],
-    );
-    assert_eq!(
-        state.multipane.as_ref().unwrap().panes[0].chat_input,
-        "first\n4"
-    );
     for ch in ['4', '\\'] {
         for expected in [true, false] {
             assert!(!burst(&mut state, &dirs, [ctrl(ch)]));
@@ -684,5 +675,32 @@ fn compact_completion_keeps_each_outcome_time_and_exact_reply() {
             })
             .collect::<Vec<_>>();
         assert_eq!(hits, [0, 1, 2]);
+    }
+}
+
+#[test]
+fn paste_before_shell_start_reports_failure_without_touching_the_draft() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dirs = DirSearchRunner::spawn();
+    for toggle in [ctrl('4'), key(KeyCode::F(4))] {
+        let mut state = chat(workspace.path(), 1);
+        burst(
+            &mut state,
+            &dirs,
+            [
+                Event::Paste("draft".into()),
+                toggle,
+                Event::Paste("shell input".into()),
+            ],
+        );
+        assert_eq!(
+            state.multipane.as_ref().unwrap().panes[0].chat_input,
+            "draft"
+        );
+        assert!(state
+            .status
+            .as_deref()
+            .unwrap()
+            .starts_with("Paste not sent"));
     }
 }

@@ -526,16 +526,15 @@ pub(super) fn drain_input_burst(
                 // focused pane's terminal; otherwise the chat input.
                 if help_open(state) {
                     // Read-only modal.
-                } else if state.terminal_popup.visible {
-                    if let Some(session) = terminal_popup.as_ref() {
-                        let _ = session.paste(&text);
-                    }
+                } else if state.terminal_popup.visible || state.terminal_popup.toggle_requested {
+                    let session = terminal_popup
+                        .as_ref()
+                        .filter(|_| !state.terminal_popup.toggle_requested);
+                    paste_to_terminal(state, session, &text);
                 } else if state.agents.artifacts_popup_open {
                     handle_paste(state, swarm, &text);
                 } else if focused_terminal_active(state) {
-                    if let Some(session) = focused_terminal(state, terminals) {
-                        let _ = session.paste(&text);
-                    }
+                    paste_to_terminal(state, focused_terminal(state, terminals), &text);
                 } else if super::keys::focused_pane_dir_search_active(state) {
                     super::keys::insert_directory_query(state, dir_runner, &text);
                 } else {
@@ -595,6 +594,18 @@ pub(super) fn drain_input_burst(
         handle_mouse(state, swarm, theme, clipboard, area, drag);
     }
     Ok(false)
+}
+
+/// Terminal creation runs between input bursts. A paste can arrive
+/// immediately after the toggle, before the terminal is available.
+fn paste_to_terminal(state: &mut AppState, session: Option<&crate::pty::PtySession>, text: &str) {
+    match session.map(|session| session.paste(text)) {
+        None => {
+            state.status = Some("Paste not sent. Wait for the terminal and paste again.".into())
+        }
+        Some(Err(error)) => state.status = Some(format!("Terminal paste failed: {error}")),
+        Some(Ok(())) => {}
+    }
 }
 
 /// Routes a bracketed-paste blob to whichever input is currently
