@@ -82,9 +82,9 @@ jobs:
         include:
           - os: ubuntu-24.04
             install_deps: true
-          - os: macos-26
+          - os: macos-15
             check_name: macOS arm64
-            fallback: macos-15
+            fallback: macos-26
             install_deps: false
           - os: windows-2022
             install_deps: false
@@ -107,7 +107,7 @@ jobs:
           toolchain: "1.88.0"
 
       - name: Verify Apple Silicon and expose the macOS toolchain
-        if: matrix.os == 'macos-26'
+        if: matrix.os == 'macos-15'
         id: apple
         shell: bash
         # The macOS runner image periodically rotates with a broken
