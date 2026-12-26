@@ -47,8 +47,8 @@ fn write(path: &Path, content: &str) {
     std::fs::write(path, content).expect("write file");
 }
 
-fn contains_path(paths: &[String], rel: &str) -> bool {
-    paths.iter().any(|p| p == rel)
+fn contains_path(paths: &[PathBuf], rel: &str) -> bool {
+    paths.iter().any(|p| p == Path::new(rel))
 }
 
 #[test]
@@ -195,4 +195,81 @@ fn fuzzy_query_is_rescored_when_late_index_batches_finish() {
         &mut flags,
     );
     assert!(flags.recompute);
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_backslashes_survive_git_walk_file_search_and_content_search() {
+    if !git_available() {
+        return;
+    }
+    for git_workspace in [false, true] {
+        let tmp = TempDir::new("posix-paths");
+        if git_workspace {
+            git(&["init", "-q"], &tmp.path);
+        }
+        let files = [
+            (r"report\draft.rs", "flat match"),
+            ("report/draft.rs", "nested match"),
+        ];
+        for (name, content) in files {
+            write(&tmp.path.join(name), content);
+        }
+        let generation = 1;
+        let active = Arc::new(AtomicU64::new(generation));
+        let (tx, rx) = unbounded();
+        run_index_worker(
+            generation,
+            tmp.path.clone(),
+            false,
+            false,
+            Arc::clone(&active),
+            tx,
+        );
+        let mut state = FuzzyState {
+            root: tmp.path.clone(),
+            query: "draft.rs".into(),
+            ..Default::default()
+        };
+        for event in rx.try_iter() {
+            if let IndexEvent::Batch { files, .. } = event {
+                state.index.extend(files);
+            }
+        }
+        let (tx, rx) = unbounded();
+        replace_with_fuzzy_matches(&state, &tx, Instant::now());
+        let FuzzyEvent::ResultsReplace { results, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        for rows in [results, build_unmatched_results(&state.index, &tmp.path)] {
+            assert_eq!(rows.len(), files.len());
+            for (name, content) in files {
+                let row = rows.iter().find(|row| row.rel_path == name).unwrap();
+                assert_eq!(row.abs_path, tmp.path.join(name));
+                assert_eq!(fs::read_to_string(&row.abs_path).unwrap(), content);
+            }
+        }
+        let (tx, rx) = unbounded();
+        run_content_worker(
+            generation,
+            tmp.path.clone(),
+            "match".into(),
+            false,
+            false,
+            active,
+            tx,
+        );
+        let mut matches = Vec::new();
+        for event in rx.try_iter() {
+            if let ContentEvent::MatchBatch { results, .. } = event {
+                matches.extend(results);
+            }
+        }
+        assert_eq!(matches.len(), 2);
+        for (name, content) in files {
+            let row = matches.iter().find(|row| row.rel_path == name).unwrap();
+            assert_eq!(row.abs_path, tmp.path.join(name));
+            assert_eq!(row.snippet, content);
+        }
+    }
 }

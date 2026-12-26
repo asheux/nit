@@ -20,7 +20,7 @@ const SNIPPET_MAX_CHARS: usize = 180;
 
 #[derive(Clone, Debug)]
 pub struct IndexedFile {
-    pub rel_path: String,
+    pub rel_path: PathBuf,
     pub rel_lower: String,
 }
 
@@ -161,7 +161,7 @@ fn run_index_worker(
             break;
         }
         batch.push(IndexedFile {
-            rel_lower: rel_path.to_ascii_lowercase(),
+            rel_lower: path_label(&rel_path).to_ascii_lowercase(),
             rel_path,
         });
         total += 1;
@@ -195,7 +195,7 @@ fn list_index_paths(
     root: &Path,
     show_hidden: bool,
     show_ignored: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<PathBuf>, String> {
     if let Some(mut paths) = git_ls_files(root, show_ignored)? {
         if !show_hidden {
             paths.retain(|p| !is_hidden_rel_path(p));
@@ -205,7 +205,7 @@ fn list_index_paths(
     fs_walk_files(root, show_hidden)
 }
 
-fn git_ls_files(root: &Path, show_ignored: bool) -> Result<Option<Vec<String>>, String> {
+fn git_ls_files(root: &Path, show_ignored: bool) -> Result<Option<Vec<PathBuf>>, String> {
     let mut out = Vec::new();
     let Some(mut main) = run_git_ls_files(
         root,
@@ -237,13 +237,12 @@ fn git_ls_files(root: &Path, show_ignored: bool) -> Result<Option<Vec<String>>, 
         };
         out.append(&mut ignored);
     }
-    out.retain(|p| !p.is_empty());
     out.sort();
     out.dedup();
     Ok(Some(out))
 }
 
-fn run_git_ls_files(root: &Path, args: &[&str]) -> Result<Option<Vec<String>>, String> {
+fn run_git_ls_files(root: &Path, args: &[&str]) -> Result<Option<Vec<PathBuf>>, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -263,12 +262,20 @@ fn run_git_ls_files(root: &Path, args: &[&str]) -> Result<Option<Vec<String>>, S
         if part.is_empty() {
             continue;
         }
-        files.push(String::from_utf8_lossy(part).replace('\\', "/"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            files.push(PathBuf::from(std::ffi::OsStr::from_bytes(part)));
+        }
+        #[cfg(not(unix))]
+        files.push(PathBuf::from(
+            std::str::from_utf8(part).map_err(|err| err.to_string())?,
+        ));
     }
     Ok(Some(files))
 }
 
-fn fs_walk_files(root: &Path, show_hidden: bool) -> Result<Vec<String>, String> {
+fn fs_walk_files(root: &Path, show_hidden: bool) -> Result<Vec<PathBuf>, String> {
     let mut stack = vec![root.to_path_buf()];
     let mut out = Vec::new();
     while let Some(dir) = stack.pop() {
@@ -293,25 +300,25 @@ fn fs_walk_files(root: &Path, show_hidden: bool) -> Result<Vec<String>, String> 
                     Ok(rel) => rel,
                     Err(_) => path.as_path(),
                 };
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+                out.push(rel.to_path_buf());
             }
         }
     }
-    out.retain(|p| !p.is_empty());
     out.sort();
     Ok(out)
 }
 
-fn is_hidden_rel_path(rel: &str) -> bool {
-    for part in rel.split('/') {
-        if part == ".git" {
-            return true;
-        }
-        if part.starts_with('.') {
-            return true;
-        }
-    }
-    false
+fn is_hidden_rel_path(rel: &Path) -> bool {
+    rel.iter()
+        .any(|name| name.as_encoded_bytes().starts_with(b"."))
+}
+
+// Never use this lossy display/matching string to reconstruct an open path.
+fn path_label(rel: &Path) -> String {
+    #[cfg(windows)]
+    return rel.to_string_lossy().replace('\\', "/");
+    #[cfg(not(windows))]
+    rel.to_string_lossy().into_owned()
 }
 
 pub enum FuzzyCommand {
@@ -524,7 +531,7 @@ fn replace_with_fuzzy_matches(state: &FuzzyState, event_tx: &Sender<FuzzyEvent>,
     let results = candidates
         .into_iter()
         .map(|cand| SearchResultFile {
-            rel_path: state.index[cand.idx].rel_path.clone(),
+            rel_path: path_label(&state.index[cand.idx].rel_path),
             abs_path: state.root.join(&state.index[cand.idx].rel_path),
             score: cand.score,
             matched_indices: cand.matched_indices,
@@ -543,7 +550,7 @@ fn build_unmatched_results(items: &[IndexedFile], root: &Path) -> Vec<SearchResu
     items
         .iter()
         .map(|item| SearchResultFile {
-            rel_path: item.rel_path.clone(),
+            rel_path: path_label(&item.rel_path),
             abs_path: root.join(&item.rel_path),
             score: 0,
             matched_indices: Vec::new(),
@@ -871,7 +878,7 @@ fn run_content_worker(
         }
         scan_file_for_matches(
             &path,
-            &rel_path,
+            &path_label(&rel_path),
             &needle,
             generation,
             &active_generation,
