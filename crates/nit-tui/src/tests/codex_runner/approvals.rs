@@ -72,9 +72,7 @@ mod wire {
     use crate::codex_runner::{CodexCommand, CodexRunner, CodexRuntimeMode};
     use nit_core::{approval::PendingApproval, AgentBusEvent};
     use std::{
-        fs,
-        os::unix::fs::PermissionsExt,
-        thread,
+        fs, thread,
         time::{Duration, Instant},
     };
 
@@ -88,8 +86,11 @@ mod wire {
     impl Fixture {
         fn start(script: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let cli = dir.path().join("codex");
-            let setup = r#"#!/usr/bin/env python3
+            // Rpc starts the executable with "app-server" as its first
+            // argument in this directory. Let Python read it as data. A
+            // parallel fork can briefly hold a just-written executable
+            // open for writing and cause ETXTBSY on Linux.
+            let setup = r#"
 import json, pathlib, sys, time
 if '--help' in sys.argv or 'help' in sys.argv:
     sys.exit()
@@ -120,11 +121,10 @@ def wait_for(name):
     while not pathlib.Path(name).exists():
         time.sleep(.01)
 "#;
-            fs::write(&cli, format!("{setup}\n{script}")).unwrap();
-            fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(dir.path().join("app-server"), format!("{setup}\n{script}")).unwrap();
             let queue = ApprovalQueue::default();
             let config = CodexRunnerConfig {
-                executable: Some(cli),
+                executable: Some("python3".into()),
                 approvals: Some(queue.clone()),
                 approval_policy: Some("on-request".into()),
                 ..Default::default()
@@ -159,7 +159,15 @@ def wait_for(name):
                     assert_eq!(entry.request.cwd, self.dir.path());
                     return entry;
                 }
-                assert!(Instant::now() < self.deadline, "no approval arrived");
+                if Instant::now() >= self.deadline {
+                    for event in self.runner.events.try_iter() {
+                        if let AgentBusEvent::TurnFailed { message, .. } = event {
+                            assert!(!message.contains("private-marker"));
+                            panic!("turn failed before approval: {message}");
+                        }
+                    }
+                    panic!("no approval arrived before the fixture deadline");
+                }
                 thread::sleep(Duration::from_millis(10));
             }
         }
