@@ -125,14 +125,15 @@ pub(super) struct UndoLog {
     last_char_idx: Option<usize>,
     explicit_depth: u32,
     saved_group_id: Option<u64>,
+    // Revision preceding the oldest retained undo. After eviction, an
+    // empty stack no longer means we returned to the original contents.
+    base_group_id: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
 struct Group {
     id: u64,
     deltas: Vec<EditDelta>,
-    dirty_before: bool,
-    dirty_after: bool,
 }
 
 impl UndoLog {
@@ -141,12 +142,17 @@ impl UndoLog {
     }
 
     pub(super) fn mark_saved(&mut self) {
-        self.saved_group_id = self.undo.last().map(|g| g.id);
+        // Further typing must never coalesce into the saved revision.
+        self.seal_open_group();
+        self.saved_group_id = self.head();
+    }
+
+    fn head(&self) -> Option<u64> {
+        self.undo.last().map(|g| g.id).or(self.base_group_id)
     }
 
     pub(super) fn dirty_relative_to_save(&self) -> bool {
-        let head = self.undo.last().map(|g| g.id);
-        head != self.saved_group_id
+        self.head() != self.saved_group_id
     }
 
     /// Open an explicit transaction. Nested opens are reference-counted so a
@@ -156,7 +162,7 @@ impl UndoLog {
         self.explicit_depth = self.explicit_depth.saturating_add(1);
         if self.explicit_depth == 1 {
             self.seal_open_group();
-            self.start_new_group(true);
+            self.start_new_group();
             self.last_hint = Some(GroupHint::Explicit);
         }
     }
@@ -185,27 +191,23 @@ impl UndoLog {
         self.last_char_idx = None;
     }
 
-    pub(super) fn record(
-        &mut self,
-        delta: EditDelta,
-        hint: GroupHint,
-        dirty_before: bool,
-        dirty_after: bool,
-    ) {
+    pub(super) fn record(&mut self, delta: EditDelta, hint: GroupHint) {
         // Any fresh edit invalidates the redo path — vim's branching rule.
         self.redo.clear();
 
         let should_open_new = self.should_open_new_group(hint, &delta);
         if should_open_new {
             self.seal_open_group();
-            self.start_new_group(dirty_before);
+            self.start_new_group();
         }
         let group = self
             .undo
             .last_mut()
             .expect("start_new_group keeps stack non-empty");
         group.deltas.push(delta.clone());
-        group.dirty_after = dirty_after;
+        if self.undo.len() > UNDO_GROUP_LIMIT {
+            self.base_group_id = Some(self.undo.remove(0).id);
+        }
 
         self.last_hint = Some(hint);
         self.last_char_idx = Some(post_delta_anchor(&delta));
@@ -221,10 +223,8 @@ impl UndoLog {
         let group = self.undo.pop()?;
         let step = UndoStep {
             deltas: group.deltas.clone(),
-            dirty_before: group.dirty_before,
         };
         self.redo.push(group);
-        bound_stack(&mut self.redo);
         self.last_hint = None;
         self.last_char_idx = None;
         Some(step)
@@ -235,10 +235,8 @@ impl UndoLog {
         let group = self.redo.pop()?;
         let step = UndoStep {
             deltas: group.deltas.clone(),
-            dirty_before: group.dirty_after,
         };
         self.undo.push(group);
-        bound_stack(&mut self.undo);
         self.last_hint = None;
         self.last_char_idx = None;
         Some(step)
@@ -256,17 +254,14 @@ impl UndoLog {
         }
     }
 
-    fn start_new_group(&mut self, dirty_before: bool) {
+    fn start_new_group(&mut self) {
         let id = self.next_group_id;
         self.next_group_id = self.next_group_id.wrapping_add(1);
         self.undo.push(Group {
             id,
             deltas: Vec::new(),
-            dirty_before,
-            dirty_after: dirty_before,
         });
         self.open_group_id = Some(id);
-        bound_stack(&mut self.undo);
     }
 
     fn should_open_new_group(&self, hint: GroupHint, delta: &EditDelta) -> bool {
@@ -306,24 +301,23 @@ impl UndoLog {
 /// intact on the redo stack.
 pub(super) struct UndoStep {
     pub(super) deltas: Vec<EditDelta>,
-    pub(super) dirty_before: bool,
 }
 
 impl UndoStep {
-    pub(super) fn apply_undo(self, rope: &mut Rope) -> (Cursor, bool) {
+    pub(super) fn apply_undo(self, rope: &mut Rope) -> Cursor {
         let mut final_cursor = Cursor::default();
         for delta in self.deltas.iter().rev() {
             final_cursor = delta.apply_undo(rope);
         }
-        (final_cursor, self.dirty_before)
+        final_cursor
     }
 
-    pub(super) fn apply_redo(self, rope: &mut Rope) -> (Cursor, bool) {
+    pub(super) fn apply_redo(self, rope: &mut Rope) -> Cursor {
         let mut final_cursor = Cursor::default();
         for delta in self.deltas.iter() {
             final_cursor = delta.apply_redo(rope);
         }
-        (final_cursor, self.dirty_before)
+        final_cursor
     }
 }
 
@@ -376,11 +370,5 @@ fn post_delta_anchor(delta: &EditDelta) -> usize {
     match delta {
         EditDelta::Insert { char_idx, text, .. } => char_idx + text.chars().count(),
         EditDelta::Delete { char_idx, .. } => *char_idx,
-    }
-}
-
-fn bound_stack(stack: &mut Vec<Group>) {
-    while stack.len() > UNDO_GROUP_LIMIT {
-        stack.remove(0);
     }
 }
