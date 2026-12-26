@@ -2466,7 +2466,7 @@ fn progress_tint_reaches_the_chat_edge_without_padding_the_transcript() {
     for width in [80, 97, 98, 132, 240, 40] {
         let rows = thread_rows(&state, None, width, false);
         let updates: Vec<_> = rows
-            .iter()
+            .into_iter()
             .filter(|r| matches!(r.kind, ThreadRowKind::Progress { .. }))
             .collect();
         assert!(updates.len() > 1);
@@ -2475,43 +2475,30 @@ fn progress_tint_reaches_the_chat_edge_without_padding_the_transcript() {
             assert!(!row.text.ends_with(' '));
         }
         let area = Rect::new(0, 0, width as u16, updates.len() as u16);
-        let lines = thread_lines(updates.iter().copied(), &theme);
-        let selected = super::apply_ui_selection(
-            lines.clone(),
-            Some(&nit_core::UiSelection {
-                pane: nit_core::UiSelectionPane::AgentConsole,
-                start_line: 0,
-                start_col: 4,
-                end_line: 0,
-                end_col: 8,
-            }),
-            nit_core::UiSelectionPane::AgentConsole,
-            theme.selection_bg,
-            0,
-        );
-        let split = super::paint_pane_thread_selection(
-            lines.clone(),
-            &updates,
-            &nit_core::PaneSelection {
-                anchor_line: 0,
-                anchor_col: 4,
-                end_line: 0,
-                end_col: 8,
-            },
-            0,
-            theme.selection_bg,
-        );
-        for (view, rows) in [("normal", lines), ("selected", selected), ("split", split)] {
+        let single = nit_core::PaneSelection {
+            anchor_line: 3,
+            anchor_col: 4,
+            end_line: 3,
+            end_col: 8,
+        };
+        let backward = nit_core::PaneSelection {
+            anchor_line: 4,
+            anchor_col: 8,
+            end_line: 3,
+            end_col: 4,
+        };
+        for selection in [None, Some(&single), Some(&backward)] {
+            let rows = super::visible_thread_lines(&updates, &theme, 3, selection);
             let mut buffer = ratatui::buffer::Buffer::empty(area);
             Paragraph::new(rows).render(area, &mut buffer);
-            if view != "normal" {
+            if selection.is_some() {
                 assert_eq!(buffer.get(4, 0).bg, theme.selection_bg);
             }
             for y in 0..area.height {
                 assert_eq!(
                     buffer.get(area.right() - 1, y).bg,
                     user_prompt_bg(&theme),
-                    "{view}, width {width}, row {y}"
+                    "width {width}, row {y}"
                 );
             }
         }
