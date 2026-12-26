@@ -42,8 +42,11 @@ try {
             $sum = -join ($bytes | ForEach-Object { $_.ToString('x2') })
         } finally { $sha.Dispose() }
         Set-Content -LiteralPath (Join-Path $root.FullName 'SHA256SUMS') -Value "$sum  $asset"
-        $log = Invoke-Expression $installer 6>&1 | Out-String
-        if ($log -notmatch "Robin''s nit bin.*nit.exe' --version") { throw "Missing verification command. $log" }
+        # Information records preserve the original text. Out-String wraps
+        # the path to the host's console width on Windows PowerShell.
+        $log = (Invoke-Expression $installer 6>&1 | ForEach-Object { $_.ToString() }) -join "`n"
+        $expected = (Join-Path $env:NIT_INSTALL_DIR 'nit.exe').Replace("'", "''")
+        if (-not $log.Contains("Run & '$expected' --version")) { throw "Missing verification command. $log" }
         if ($ProgressPreference -ne 'Continue') { throw 'Installer changed caller preferences' }
         foreach ($exe in 'nit.exe','nit-mcp-server.exe') {
             $dest = Join-Path $env:NIT_INSTALL_DIR $exe
