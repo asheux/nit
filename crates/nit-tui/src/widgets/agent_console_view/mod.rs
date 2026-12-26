@@ -1721,7 +1721,7 @@ fn input_positions(input: &str, width: usize) -> impl Iterator<Item = (InputPosi
         .map(move |g| {
             let newline = matches!(g, "\r" | "\n" | "\r\n");
             let tab = g == "\t";
-            let cells = if tab {
+            let mut cells = if tab {
                 next_tab_width(pos.cell, width)
             } else {
                 g.width()
@@ -1730,6 +1730,9 @@ fn input_positions(input: &str, width: usize) -> impl Iterator<Item = (InputPosi
                 pos.line += 1;
                 pos.cell = 0;
                 pos.displayed = 0;
+                if tab {
+                    cells = next_tab_width(0, width);
+                }
             }
             let start = pos;
             let chars = g.chars().count();
