@@ -610,18 +610,33 @@ fn lean_proofs_get_syntax_coverage_without_elaboration_or_guard_claims() {
         let file = format!("{name}.lean");
         fs::copy(proofs.join(&file), dir.path().join(file)).unwrap();
     }
-    // A saved-source scan must never run #eval commands or process imports.
+    // Keep these separate so the unresolved import cannot prevent #eval.
+    fs::write(dir.path().join("Import.lean"), "import Missing.Module\n").unwrap();
     fs::write(
         dir.path().join("OnlyParse.lean"),
-        "import Missing.Module\n#eval IO.FS.writeFile \"executed\" \"bad\"\n",
+        "#eval IO.FS.writeFile \"executed\" \"bad\"\n",
     )
     .unwrap();
     let report = scan(dir.path(), 0, "checked");
     let c = &report["coverage"];
-    assert_eq!(c["languages"]["lean"]["parsed"], names.len() + 1);
+    assert_eq!(c["languages"]["lean"]["parsed"], names.len() + 2);
     assert_eq!(c["errors"], 0);
     assert_eq!(c["guards"], 0);
     assert!(report["branch_certificate"].is_null());
+    assert!(!dir.path().join("executed").exists());
+
+    // A broken declaration after any of those proof constructs must still
+    // cause recovery. Keep the two other files clean to check mixed coverage.
+    for name in names {
+        let file = dir.path().join(format!("{name}.lean"));
+        let mut text = fs::read_to_string(&file).unwrap();
+        text.push_str("\ntheorem partialProof : True := by\n");
+        fs::write(file, text).unwrap();
+    }
+    let report = scan(dir.path(), 2, "incomplete");
+    let c = &report["coverage"];
+    assert_eq!(c["errors"], names.len());
+    assert_eq!(c["languages"]["lean"]["parsed"], 2);
     assert!(!dir.path().join("executed").exists());
 }
 
@@ -631,6 +646,9 @@ fn malformed_lean_keeps_parser_locations_and_incomplete_status() {
     for source in [
         "theorem broken (x : Nat : x = x := by rfl\n",
         "theorem bad : ∀ x ∈ , x = x := by rfl\n",
+        "def bad : Bool → Bool\n  | true | => false\n",
+        "theorem bad : True := by\n  rcases h with | x\n",
+        "theorem bad : True := by\n  by_cases h :\n",
         "theorem bad : True := by\n  induction n with\n  | zero =>\n",
         "def bad : IO Unit := do\n  let some (.mk x) := y |\n",
     ] {

@@ -46,7 +46,7 @@ pub(crate) fn tree_sitter_language(language_id: LanguageId) -> Option<tree_sitte
         LanguageId::Sql => Some(tree_sitter_sequel::LANGUAGE.into()),
         LanguageId::Zig => Some(tree_sitter_zig::LANGUAGE.into()),
         LanguageId::Make => Some(tree_sitter_make::LANGUAGE.into()),
-        LanguageId::Lean => Some(tree_sitter_lean4::language()),
+        LanguageId::Lean => Some(tree_sitter_lean4::LANGUAGE.into()),
         LanguageId::Swift => Some(tree_sitter_swift::LANGUAGE.into()),
         LanguageId::Dockerfile => Some(tree_sitter_containerfile::LANGUAGE.into()),
         // Dotenv (`.env`, `.env.local`, …) reuses the bash grammar: the

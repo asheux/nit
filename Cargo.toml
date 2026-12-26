@@ -15,6 +15,7 @@ members = [
     "crates/nit-utils",
     "crates/nit-verify",
     "vendor/tree-sitter-awk",
+    "vendor/tree-sitter-lean4",
     "vendor/tree-sitter-wolfram",
 ]
 default-members = ["crates/nit"]
@@ -28,6 +29,8 @@ authors = ["nit contributors"]
 rust-version = "1.88.0"
 
 [workspace.dependencies]
+# Shared patched grammar for saved-source scans and highlighting.
+tree-sitter-lean4 = { path = "vendor/tree-sitter-lean4" }
 anyhow = "1.0"
 blake3 = "1.5"
 clap = { version = "4.4", features = ["derive"] }

@@ -46,6 +46,8 @@ module.exports = grammar({
     $._layout_semicolon,        // Virtual semicolon between elements at same indent
     $._layout_end,              // End of layout block (indent decreased)
     $._match_body_start,        // Like _layout_start but only for match arm bodies
+    $._before_by,
+    $._before_do,
     $._syntax_quotation_body,   // Inner content of `` `( ... ) `` (balanced)
   ],
 
@@ -62,6 +64,9 @@ module.exports = grammar({
   inline: $ => [],
 
   conflicts: $ => [
+    [$._atom, $.tactic_split],
+    [$._atom, $.tactic_by_cases],
+    [$._atom, $._pattern],
     [$.where_decl],
     [$.subtype, $.field_assignment],
     [$.let, $._pattern],
@@ -523,6 +528,7 @@ module.exports = grammar({
     ),
 
     // Atoms: self-delimiting expressions that can appear as function arguments
+    inaccessible_term: $ => seq('‹', $._expression, '›'),
     _atom: $ => choice(
       $.identifier,
       $.escaped_identifier,
@@ -548,6 +554,7 @@ module.exports = grammar({
       $.sorry,
       $._boolean,
       $.cdot,
+      $.inaccessible_term,
       $.subtype,
     ),
 
@@ -600,25 +607,34 @@ module.exports = grammar({
       field('codomain', $._expression),
     )),
 
+    // Group operators by precedence to keep the generated parse tables small.
+    or_op: _ => token(choice('||', '∨', '<|>', '<$>', '<*>', '*>', '<*')),
+    and_op: _ => token(choice('&&', '∧')),
+    compare_op: _ => token(choice('==', '!=', '=', '<', '>', '<=', '>=', '≤', '≥', '≠',
+                               '∣', '↔', '∈', '∉', '⊆', '▸')),
+    add_op: _ => token(choice('++', '∪', '∩', '×', '\\')),
+    mul_op: _ => token(choice('/', '%')),
+    pipeline_op: _ => token(choice('|>', '|>.')),
+    power_op: _ => token(choice('^', '∘')),
+
     // Binary operators with table-driven precedence
     binary_expression: $ => {
       // 6 levels (reduced from 9) to minimize parser states.
       // Merged: or+$ → low, cons+add+product → add.
       const leftAssoc = [
-        [PREC.low, choice('||', '∨', '<|>', '<$>', '<*>', '*>', '<*')],
-        [PREC.and, choice('&&', '∧')],
-        [PREC.compare, choice('==', '!=', '=', '<', '>', '<=', '>=', '≤', '≥', '≠',
-                               '∣', '↔', '⊢')],
-        [PREC.add, choice('+', '-', '++', '∪', '∩', '×', '\\')],
-        [PREC.mul, choice('*', '/', '%')],
-        [PREC.app + 1, choice('|>', '|>.')],
+        [PREC.low, $.or_op],
+        [PREC.and, $.and_op],
+        [PREC.compare, choice('⊢', $.compare_op)],
+        [PREC.add, choice('+', '-', $.add_op)],
+        [PREC.mul, choice('*', $.mul_op)],
+        [PREC.app + 1, $.pipeline_op],
       ];
 
       // Right-associative: $, <|, ::, ^, ∘
       const rightAssoc = [
         [PREC.low, '$'],
         [PREC.add, '::'],
-        [PREC.mul, choice('^', '∘')],
+        [PREC.mul, $.power_op],
         [PREC.app + 1, '<|'],
       ];
 
@@ -678,6 +694,7 @@ module.exports = grammar({
     // Shared `binders, body` for forall and exists.
     _quantifier_tail: $ => seq(
       field('binders', $._quantifier_binders),
+      optional(seq(choice('∈', '∉', '≤', '<', '≥', '>', '⊆'), $._expression)),
       ',',
       field('body', $._expression),
     ),
@@ -732,6 +749,11 @@ module.exports = grammar({
     _tactic: $ => choice(
       $.tactic_apply,
       $.tactic_focus,
+      $.tactic_split,
+      $.tactic_by_cases,
+      $.tactic_suffices,
+      $.tactic_rcases,
+      $.tactic_if,
       $.tactic_case,
       $.tactic_rewrite,
       $.tactic_have,
@@ -740,18 +762,50 @@ module.exports = grammar({
       $.tactic_calc,
     ),
 
+    // Branch tactics use pipes at the same indent as the header.
+    tactic_split: $ => prec.right(seq(
+      choice('cases', 'induction'),
+      optional(seq($.identifier, ':')),
+      $._expression,
+      optional(seq('generalizing', repeat1($.identifier))),
+      optional(seq('with', repeat1($.tactic_branch))),
+    )),
+
+    tactic_branch: $ => prec.right(seq(
+      '|', $.identifier, repeat(choice($.identifier, $.hole)), '=>',
+      $._layout_start, $._tactic_seq, optional($._layout_end),
+    )),
+
+    tactic_by_cases: $ => prec.right(seq(
+      'by_cases', optional(seq($.identifier, ':')), $._expression,
+    )),
+
+    tactic_suffices: $ => prec.right(seq('suffices', $._expression, $._before_by, $.by)),
+
+    tactic_rcases: $ => prec.right(seq(
+      'rcases', $._expression, 'with',
+      $._pattern, repeat(seq('|', $._pattern)),
+    )),
+
+    tactic_if: $ => prec.right(seq(
+      'if', optional(seq($.identifier, ':')), $._expression,
+      'then', $._layout_start, $._tactic_seq, optional($._layout_end),
+      'else', $._layout_start, $._tactic_seq, optional($._layout_end),
+    )),
+
     // Most tactics: `intro n`, `simp [lemma]`, `apply foo`, `exact bar`, `omega`
     tactic_apply: $ => prec.right(PREC.app, seq(
       field('tactic', $.identifier),
       repeat(field('arg', choice(
         $._expression, $.tactic_config,
       ))),
+      optional(seq('at', repeat1(choice($.identifier, '*', '⊢')))),
     )),
 
     // Configuration list: `[lemma1, ←lemma2, *]`
     // The ← before lemmas is handled by unary_expression.
     tactic_config: $ => prec(1, seq(
-      '[', commaSep($._expression), ']',
+      '[', commaSep(choice($._expression, $.show_term)), ']',
     )),
 
     // Focus: `· tactic1; tactic2`
@@ -801,6 +855,7 @@ module.exports = grammar({
     )),
 
     // `show T`
+    show_term: $ => seq('show', $._expression, seq($._before_by, $.by)),
     tactic_show: $ => seq('show', $._expression),
 
     // `calc` block with steps
@@ -871,6 +926,8 @@ module.exports = grammar({
       $.identifier,
       $.hole,
       $.tuple_pattern,
+      $.anonymous_constructor,
+      seq('(', '.', $.identifier, repeat($._pattern), ')'),
       $.constructor_pattern,
       $.syntax_quotation,
     ),
@@ -909,6 +966,7 @@ module.exports = grammar({
     match_arm: $ => prec.right(seq(
       '|',
       field('patterns', commaSep1($._expression)),
+      repeat(seq('|', commaSep1($._expression))),
       '=>',
       $._match_body_start,
       field('body', $._expression),
@@ -1061,27 +1119,27 @@ module.exports = grammar({
     do_match_arm: $ => prec.right(seq(
       '|',
       field('patterns', commaSep1($._expression)),
+      repeat(seq('|', commaSep1($._expression))),
       '=>',
       $._layout_start,
       field('body', $._do_seq),
       optional($._layout_end),
     )),
 
-    // While loop in do-block: `while cond do body`. The condition's `do`
-    // greediness when followed by a binary expression `x == y do` is a known
-    // limitation; mirrors lean4's `withForbidden "do"` need but tree-sitter
-    // can't enforce that without a full `_term_before_do` clone (state-cost
-    // prohibitive). Workaround: simple conditions parse fine.
+    // The scanner marks the end of a condition so a following block
+    // cannot be consumed as the last argument of an application.
     do_while: $ => prec.right(1, seq(
       'while',
       field('condition', $._expression),
+      $._before_do,
       field('body', $.do),
     )),
 
-    // `unless cond do body` — same caveat as `do_while`.
+    // `unless cond do body`
     do_unless: $ => prec.right(1, seq(
       'unless',
       field('condition', $._expression),
+      $._before_do,
       field('body', $.do),
     )),
 
@@ -1185,9 +1243,9 @@ module.exports = grammar({
       field('name', $.identifier),
     ),
 
-    array: $ => seq('#[', commaSep($._expression), ']'),
+    array: $ => seq('#[', commaSep(choice($._expression, $.show_term)), ']'),
 
-    list: $ => seq('[', commaSep($._expression), ']'),
+    list: $ => seq('[', commaSep(choice($._expression, $.show_term)), ']'),
 
     // Range syntax: `[:n]`, `[start:end]`, `[start:end:step]`
     range: $ => seq('[', $._range_spec, ']'),

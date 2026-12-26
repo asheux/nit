@@ -16,6 +16,8 @@ Press `v` in Verification for saved sources, then `w` for per-language counts, m
 
 A workspace exit of 0 means the scanner finished with no findings in its scope. Exit 1 means review the findings. Exit 2 means incomplete or unavailable. A parser warning alone is incomplete coverage. Its location marks the first point where the parser needed to recover. Code that needs preprocessing can compile even when this happens. Nit never runs the project preprocessor during the scan. If findings and gaps coexist, inspect the counts and partial flag even on exit 1. A clean text-only scan is possible. Read `coverage.languages`, `text_only`, `text_warnings`, `models`, `skipped` and `truncated`. `branch_certificate` covers only recorded conditions. Named models share [the workspace file and byte limits](VERIFICATION.md) with source files. The JSON report includes every model checked. The editor previews up to 32 results, prioritizing problems. Use the dedicated command for a model larger than the workspace per-file limit.
 
+For Lean, the [syntax grammar](../vendor/tree-sitter-lean4/README.md) covers the bundled proof files. A successful parse does not resolve imports, execute `#eval`, or check a proof. A parser warning still means incomplete syntax coverage, even if Lean accepts that file. Only use the separate Lean proof check on trusted sources.
+
 For a byte-exact branch certificate, redirect stdout into a fresh file **outside** the scanned project. The scan still returns 1 for findings or 2 for gaps. Without a certificate, stdout stays empty and the command returns 2. The certificate only covers the modeled conditions. The human report and the JSON report include the rest of the scan.
 
 ```sh

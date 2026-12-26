@@ -31,6 +31,8 @@ enum TokenType {
   LAYOUT_SEMICOLON,
   LAYOUT_END,
   MATCH_BODY_START,
+  BEFORE_BY,
+  BEFORE_DO,
   SYNTAX_QUOTATION_BODY,  // content inside `` `( ... ) `` up to matching `)`
 };
 
@@ -84,11 +86,6 @@ void tree_sitter_lean_external_scanner_deserialize(void *payload, const char *bu
 
 static inline uint32_t top_indent(Scanner *s) {
   return s->depth > 0 ? s->indents[s->depth - 1] : 0;
-}
-
-/* The layout column just below the top — what we'd see after one pop. */
-static inline uint32_t penultimate_indent(Scanner *s) {
-  return s->depth > 1 ? s->indents[s->depth - 2] : 0;
 }
 
 static inline void push(Scanner *s, uint32_t indent) {
@@ -269,6 +266,23 @@ bool tree_sitter_lean_external_scanner_scan(
   /* 3. Skip horizontal whitespace before inspecting the character. */
   skip_spaces(lexer);
 
+  /* A trailing `do` or `by` may also be an application argument.
+     At a loop condition or proof boundary, end the expression here and
+     leave the keyword itself to the grammar. Never split an identifier. */
+  int32_t first = lexer->lookahead;
+  if ((valid_symbols[BEFORE_BY] && first == 'b') ||
+      (valid_symbols[BEFORE_DO] && first == 'd')) {
+    lexer->mark_end(lexer);
+    lexer->advance(lexer, false);
+    if (lexer->lookahead != (first == 'b' ? 'y' : 'o')) return false;
+    lexer->advance(lexer, false);
+    int32_t next = lexer->lookahead;
+    if (next != ' ' && next != '\t' && !is_nl(next) && next != '(' && !lexer->eof(lexer))
+      return false;
+    lexer->result_symbol = first == 'b' ? BEFORE_BY : BEFORE_DO;
+    return true;
+  }
+
   /* 4. Newline — measure indent of next line and start processing. */
   if (is_nl(lexer->lookahead) && s->depth > 0) {
     lexer->mark_end(lexer);
@@ -305,10 +319,12 @@ bool tree_sitter_lean_external_scanner_scan(
     return true;
   }
 
-  /* 6. Closing bracket/paren/brace — force-close one layout level. */
+  /* 6. End a layout nested in a delimited expression. In particular,
+        close a lambda or "by" block before the next tuple element or
+        the end of an anonymous constructor (U+27E9). */
   if (valid_symbols[LAYOUT_END] && s->depth > 0) {
     int32_t c = lexer->lookahead;
-    if (c == ')' || c == ']' || c == '}') {
+    if (c == ')' || c == ']' || c == '}' || c == ',' || c == 0x27E9) {
       pop(s);
       lexer->result_symbol = LAYOUT_END;
       return true;

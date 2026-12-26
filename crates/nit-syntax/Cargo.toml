@@ -65,7 +65,7 @@ tree-sitter-kotlin-ng = "1.1"
 tree-sitter-sequel = "0.3"
 tree-sitter-zig = "1.1"
 tree-sitter-make = "1.1"
-tree-sitter-lean4 = "0.3"
+tree-sitter-lean4.workspace = true
 # Wolfram has no crates.io grammar, so the C parser + C++ scanner are vendored
 # at `vendor/tree-sitter-wolfram` (MIT, from bostick/tree-sitter-wolfram, ABI 13)
 # and exposed via a version-agnostic `LanguageFn` the 0.25 runtime can load.

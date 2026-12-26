@@ -171,8 +171,8 @@ fn every_language_paints_representative_tokens_on_open_edit_and_scroll() {
         ),
         (
             "lean",
-            "def review (item : Nat) : Nat := item + 42\n",
-            &[("review", Function), ("42", Number)],
+            "def review (item : Nat) : Nat := item + 42\nexample : ∀ x ∈ [1], x = x := by\n  intro x hx\n  cases x <;> rfl\n",
+            &[("review", Function), ("42", Number), ("∈", Operator), ("cases", Keyword)],
         ),
         (
             "swift",

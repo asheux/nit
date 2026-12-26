@@ -84,6 +84,11 @@
   "hiding"
   "at"
   "calc"
+  "cases"
+  "induction"
+  "generalizing"
+  "by_cases"
+  "rcases"
   "case"
   "next"
   "obtain"
@@ -141,14 +146,10 @@
 
 ; ── Operators ─────────────────────────────────────────────────────────────
 [
-  "+" "-" "*" "/" "%" "++" "::" "^" "\\"
-  "&&" "||"
-  "==" "!=" "=" "<" ">" "<=" ">="
-  "!"
-  "->"
-  "<-"
-  "$" "<|" "<|>" "<$>" "<*>" "*>" "<*" "|>" "|>."
-  "@"
+  (or_op) (and_op) (compare_op) (add_op) (mul_op) (pipeline_op) (power_op)
+  "+" "-" "*" "::" "⊢"
+  "∈" "∉" "⊆" "≤" "≥" "<" ">"
+  "!" "->" "<-" "$" "<|" "@"
 ] @operator
 
 ; Postfix/anonymous operator-like atoms exposed as named nodes
