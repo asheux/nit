@@ -260,6 +260,9 @@ fn composer_title(
     agent: Option<&str>,
     draft: &str,
 ) -> String {
+    if mission.is_some() && crate::app::is_single_command(draft) {
+        return "Choose a separate agent chat".into();
+    }
     if target.is_some_and(|t| t.needs_choice) {
         return "Choose live task · Alt+→".into();
     }
@@ -304,6 +307,7 @@ fn composer_title(
 fn composer_badges(
     spans: &mut Vec<Span<'_>>,
     width: u16,
+    draft: &str,
     template: &str,
     mission: &str,
     queued: usize,
@@ -328,14 +332,19 @@ fn composer_badges(
         ));
     };
     let room = available.saturating_sub(cost(&queue));
+    let single = crate::app::is_single_command(draft);
     let mission_width = cost(mission) + "Mission ".len();
-    let show_mission = !mission.is_empty() && mission_width <= room;
+    let show_mission = !single && !mission.is_empty() && mission_width <= room;
     let remaining = if show_mission {
         room - mission_width
     } else {
         room
     };
-    if !template.is_empty() && cost(template) <= remaining {
+    if single {
+        if cost("Single") <= remaining {
+            badge("", "Single", theme.accent);
+        }
+    } else if !template.is_empty() && cost(template) <= remaining {
         let prefix = if "Template ".len() + cost(template) <= remaining {
             "Template "
         } else {
@@ -593,7 +602,7 @@ pub fn render(
         } else if any_mission_active {
             "/abort  ·  Ctrl+C  ·  Esc Esc  ·  x in Missions tab"
         } else {
-            "@swarm <N> t=lab|parallel|bulk <prompt>  ·  /abort to cancel"
+            "@single <prompt>  ·  @swarm <N> t=lab|parallel|bulk <prompt>  ·  /abort"
         };
         let hint_style = theme.status_idle_style().add_modifier(Modifier::ITALIC);
         let max_width = layout.hint_chunk.width as usize;
@@ -834,6 +843,7 @@ pub fn render(
         composer_badges(
             &mut title_spans,
             layout.input_chunk.width.saturating_sub(2),
+            &state.agents.chat_input,
             swarm_template,
             swarm_mission,
             if queued_receipt.is_some() {

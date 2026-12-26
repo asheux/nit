@@ -72,6 +72,32 @@ impl Chat {
 }
 
 #[test]
+fn single_command_preserves_the_approval_draft_and_sends_just_the_body() {
+    let draft = "@single Implement a game with tests and documentation";
+    let mut chat = Chat::new(draft);
+    chat.state.agents.swarm_default_template = "parallel".into();
+    let screen = chat.render(90);
+    assert!(
+        screen.contains("To codex-test") && screen.contains(" Single "),
+        "{screen}"
+    );
+    assert!(!screen.contains("Template parallel") && !screen.contains("Mission auto"));
+    chat.enter();
+    assert!(
+        matches!(&chat.state.workspace_access, WorkspaceAccess::Pending { draft: saved, .. } if saved == draft)
+    );
+    assert!(chat.commands.try_recv().is_err());
+    chat.ctrl('y');
+    assert!(
+        matches!(chat.commands.try_recv(), Ok(CodexCommand::RunTurn { model, prompt, workspace_edits: true, mission_id: None, .. })
+        if model == "codex-test" && prompt.contains("Implement a game") && !prompt.contains("@single"))
+    );
+    assert!(chat.commands.try_recv().is_err());
+    assert!(chat.state.agents.chat_input.is_empty());
+    assert_eq!(chat.state.agents.swarm_default_template, "parallel");
+}
+
+#[test]
 fn workspace_choice_sends_exactly_once_with_only_the_selected_access() {
     for (choice, allowed) in [('y', true), ('n', false)] {
         let draft = "@agent codex-test Fix the typo";

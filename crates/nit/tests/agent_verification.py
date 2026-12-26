@@ -36,6 +36,7 @@ esac
 prompt=$(/bin/cat)
 echo '{"type":"thread.started","thread_id":"local-session"}'
 case "$prompt" in
+    *"@single "*) echo leaked-prefix >> "$HOME/turns"; exit 1 ;;
     *"SWARM SYNTHESIZER"*"Private worker notes"*) turn=summary ;;
     *"SWARM PLANNER"*) turn=plan ;;
     *"SWARM TASK:"*) turn=worker ;;
@@ -191,6 +192,30 @@ class Terminal:
             self.pump()
         if self.editor.poll() != 0:
             raise AssertionError(f"Nit did not exit cleanly ({self.editor.returncode})")
+
+
+def exercise_single(terminal, workspace, home):
+    """Auto routing is enabled. A direct turn still checks reported sources and models."""
+    terminal.wait("READY")
+    terminal.send("@single Implement StallMixed with tests and documentation")
+    terminal.wait(chat=(" Single ",))
+    terminal.send("\r")
+    terminal.wait("Allow workspace edits?")
+    assert not (home / "turns").exists()
+    terminal.click("Allow & send")
+    terminal.wait(
+        "REVIEW MODELS", "2 files scanned", "1 model · 0 passed", "queue.nit-model.json",
+        chat=("Fixture stall complete",), tree=("change.py",),
+    )
+    terminal.send("RepairMixed\r")
+    terminal.wait(
+        "BOTH OUTCOMES", "2 files scanned", "1 model · 1 passed",
+        chat=("Fixture resume complete",),
+    )
+    assert (home / "turns").read_text().splitlines() == ["stall", "resume"]
+    assert not (workspace / "executed").exists()
+    terminal.quit()
+    print("Single-agent edit and follow-up each checked the reported source and model.")
 
 
 def exercise(terminal, workspace, home):
@@ -457,6 +482,8 @@ if __name__ == "__main__":
     parser.add_argument("--cbmc", type=Path, help="also run the grid boundary proof with this trusted CBMC")
     args = parser.parse_args()
     nit = args.binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory() as temp:
+        run(nit, Path(temp).resolve(), auto_swarm=True, second_agent=True, scenario=exercise_single)
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve())
     with tempfile.TemporaryDirectory() as temp:

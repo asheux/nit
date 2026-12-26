@@ -5534,6 +5534,45 @@ fn operator_cancel_stops_writer_without_retries_or_cancelling_peers() {
 }
 
 #[test]
+fn single_command_keeps_live_task_drafts_and_never_restarts_a_completed_team() {
+    let mut state = new_state();
+    let mut swarm = build_active_swarm_run(&mut state, "mis-001", &["a-1", "a-2"]);
+    state.agents.codex_cli_available = true;
+    state.agents.selected_agent = Some("a-1".into());
+    state.agents.selected_mission = Some("mis-001".into());
+    let (runner, commands) = crate::codex_runner::CodexRunner::test_channel();
+    let draft = "@single How do I play?";
+    state.agents.chat_input = draft.into();
+    let submit = |state: &mut AppState, swarm: &mut SwarmRuntime| {
+        crate::app::submit_chat_input_and_dispatch(
+            state,
+            &mut crate::vitals::VitalsState::default(),
+            Some(&runner),
+            None,
+            swarm,
+            &mut crate::shadow::ShadowRuntime::default(),
+        )
+    };
+    assert!(!submit(&mut state, &mut swarm));
+    assert!(commands.try_recv().is_err());
+    assert_eq!(state.agents.chat_input, draft);
+    swarm.abort_mission(&mut state, "mis-001");
+    assert!(submit(&mut state, &mut swarm));
+    assert!(swarm.mission_is_complete("mis-001"));
+    assert!(
+        matches!(commands.try_recv(), Ok(crate::codex_runner::CodexCommand::RunTurn { model, prompt, .. })
+        if model == "a-1" && prompt.lines().any(|line| line == "How do I play?") && !prompt.contains("@single"))
+    );
+    assert!(commands.try_recv().is_err());
+    state.agents.chat_input = "Check the replay".into();
+    assert!(!submit(&mut state, &mut swarm));
+    assert_eq!(state.agents.chat_input, "Check the replay");
+    assert!(swarm.mission_is_complete("mis-001"));
+    assert!(commands.try_recv().is_err());
+    remove_chat_workspace(state.workspace_root);
+}
+
+#[test]
 fn abort_mission_returns_agent_ids_and_marks_aborted() {
     let mut state = new_state();
     let mut runtime = build_active_swarm_run(&mut state, "mis-001", &["a-1", "a-2", "a-3"]);

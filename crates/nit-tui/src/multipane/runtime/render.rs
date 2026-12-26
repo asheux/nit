@@ -262,7 +262,7 @@ pub(super) fn render_help_overlay(frame: &mut ratatui::Frame, rect: Rect, theme:
         "  Ctrl+Q         quit multipane",
         "  F1 / ?         toggle this overlay",
         "",
-        "  In chat: @swarm @shadow @all @new @queue @q",
+        "  In chat: @single @swarm @shadow @all @new @queue @q",
         "           /abort  /abort all  /abort <agent-id>",
     ];
     let body: Vec<Line<'static>> = lines
