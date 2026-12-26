@@ -100,7 +100,7 @@ fn idle_turn_state() -> AgentTurnState {
 }
 
 /// Build a state with a single busy `codex-test` lane so the dispatcher takes
-/// the enqueue path and a real (in-memory) runner keeps the queue walker from
+/// the enqueue path and an in-memory command channel keeps the queue walker from
 /// draining as orphaned.
 fn busy_codex_state(cwd: PathBuf, set_selected: bool) -> AppState {
     let editor = Buffer::empty("editor", None);
@@ -118,14 +118,6 @@ fn busy_codex_state(cwd: PathBuf, set_selected: bool) -> AppState {
         .active_turns
         .insert("codex-test".into(), idle_turn_state());
     state
-}
-
-fn spawn_codex_runner() -> crate::codex_runner::CodexRunner {
-    crate::codex_runner::CodexRunner::spawn(
-        crate::codex_runner::CodexRuntimeMode::Exec,
-        crate::codex_runner::CodexRunnerConfig::default(),
-        None,
-    )
 }
 
 fn integrate_task() -> SwarmTask {
@@ -397,7 +389,7 @@ fn chat_dispatch_does_not_augment_with_file_checklist() {
     let mut vitals = crate::vitals::VitalsState::default();
     let mut swarm = SwarmRuntime::default();
     let mut shadow = crate::shadow::ShadowRuntime::default();
-    let codex = spawn_codex_runner();
+    let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
 
     let _ = crate::app::submit_chat_input_and_dispatch(
         &mut state,
@@ -408,6 +400,7 @@ fn chat_dispatch_does_not_augment_with_file_checklist() {
         &mut shadow,
     );
 
+    assert!(commands.try_recv().is_err());
     let queued: Vec<_> = state.agents.queued_codex_turns.iter().collect();
     assert!(
         !queued.is_empty(),
@@ -457,7 +450,7 @@ fn chat_dispatch_attaches_checklist_for_real_work() {
     let mut vitals = crate::vitals::VitalsState::default();
     let mut swarm = SwarmRuntime::default();
     let mut shadow = crate::shadow::ShadowRuntime::default();
-    let codex = spawn_codex_runner();
+    let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
 
     let _ = crate::app::submit_chat_input_and_dispatch(
         &mut state,
@@ -468,6 +461,7 @@ fn chat_dispatch_attaches_checklist_for_real_work() {
         &mut shadow,
     );
 
+    assert!(commands.try_recv().is_err());
     let queued: Vec<_> = state.agents.queued_codex_turns.iter().collect();
     assert_eq!(
         queued.len(),
@@ -525,7 +519,7 @@ fn chat_dispatch_does_not_augment_short_prompt_in_dirty_workspace() {
     let mut vitals = crate::vitals::VitalsState::default();
     let mut swarm = SwarmRuntime::default();
     let mut shadow = crate::shadow::ShadowRuntime::default();
-    let codex = spawn_codex_runner();
+    let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
 
     let _ = crate::app::submit_chat_input_and_dispatch(
         &mut state,
@@ -536,6 +530,7 @@ fn chat_dispatch_does_not_augment_short_prompt_in_dirty_workspace() {
         &mut shadow,
     );
 
+    assert!(commands.try_recv().is_err());
     let queued: Vec<_> = state.agents.queued_codex_turns.iter().collect();
     assert_eq!(
         queued.len(),
@@ -563,7 +558,7 @@ fn chat_dispatch_does_not_augment_for_question_prefix() {
     let mut vitals = crate::vitals::VitalsState::default();
     let mut swarm = SwarmRuntime::default();
     let mut shadow = crate::shadow::ShadowRuntime::default();
-    let codex = spawn_codex_runner();
+    let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
 
     let _ = crate::app::submit_chat_input_and_dispatch(
         &mut state,
@@ -574,6 +569,7 @@ fn chat_dispatch_does_not_augment_for_question_prefix() {
         &mut shadow,
     );
 
+    assert!(commands.try_recv().is_err());
     let queued: Vec<_> = state.agents.queued_codex_turns.iter().collect();
     assert_eq!(
         queued.len(),
@@ -672,7 +668,7 @@ fn assert_chat_dispatch_drops(state_label: &str, raw: &str) {
     let mut vitals = crate::vitals::VitalsState::default();
     let mut swarm = SwarmRuntime::default();
     let mut shadow = crate::shadow::ShadowRuntime::default();
-    let codex = spawn_codex_runner();
+    let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
 
     let result = crate::app::submit_chat_input_and_dispatch(
         &mut state,
@@ -683,6 +679,7 @@ fn assert_chat_dispatch_drops(state_label: &str, raw: &str) {
         &mut shadow,
     );
 
+    assert!(commands.try_recv().is_err());
     assert!(
         !result,
         "submit_chat_input_and_dispatch returned true for empty / blank input `{raw:?}`"
@@ -786,7 +783,7 @@ fn dispatch_agent_prompt_drops_empty_prompt() {
     let mut state = busy_codex_state(cwd.clone(), false);
 
     let mut vitals = crate::vitals::VitalsState::default();
-    let codex = spawn_codex_runner();
+    let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
 
     for prompt in ["", "   ", "\n\t\n"] {
         crate::app::dispatch_agent_prompt(
@@ -798,6 +795,7 @@ fn dispatch_agent_prompt_drops_empty_prompt() {
             None,
             prompt.into(),
         );
+        assert!(commands.try_recv().is_err());
         assert!(
             state.agents.queued_codex_turns.is_empty(),
             "dispatch_agent_prompt enqueued an empty prompt `{prompt:?}`: {:?}",

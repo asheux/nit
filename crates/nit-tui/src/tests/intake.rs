@@ -17,7 +17,7 @@ use nit_core::{
     PaneSession,
 };
 
-use crate::claude_runner::{ClaudeRunner, ClaudeRunnerConfig};
+use crate::claude_runner::ClaudeRunner;
 use crate::intake::{
     self, clear_test_responses, install_test_response, parse_intake_lane_id, IntakeResume,
     IntakeStartContext,
@@ -376,7 +376,7 @@ fn intake_prefix_violation_falls_back_to_raw_prompt_with_warn() {
 fn intake_disabled_skips_intake_turn() {
     clear_test_responses();
     let cwd = cargo_workspace("disabled");
-    let claude = ClaudeRunner::spawn(ClaudeRunnerConfig::default());
+    let (claude, commands) = ClaudeRunner::test_channel();
 
     let mut state = make_state(cwd.clone(), false);
     state.agents.claude_cli_available = true;
@@ -395,6 +395,7 @@ fn intake_disabled_skips_intake_turn() {
 
     assert!(intake_lane_id_in_state(&state).is_none());
     assert!(state.agents.pending_intake.is_none());
+    assert!(commands.try_recv().is_err());
     // Operator's prompt landed in the queue verbatim.
     let queued: Vec<_> = state.agents.queued_claude_turns.iter().collect();
     assert_eq!(queued.len(), 1);
