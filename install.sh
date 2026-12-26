@@ -188,10 +188,29 @@ main() {
     [ -f "$extracted/$bin" ] && [ ! -d "$NIT_INSTALL_DIR/$bin" ] || err "Invalid executable path for $bin."
     install -m 0755 "$extracted/$bin" "$stage/$bin"
   done
-  for bin in nit-mcp-server nit; do
-    mv -f "$stage/$bin" "$NIT_INSTALL_DIR/$bin"
-    info "Installed $NIT_INSTALL_DIR/$bin"
-  done
+  # Keep a copy of the first destination until the second rename succeeds.
+  # Preserve symlinks and permissions when backing up a previous installation.
+  local server="$NIT_INSTALL_DIR/nit-mcp-server"
+  if [ -e "$server" ] || [ -L "$server" ]; then
+    [ -f "$server" ] || [ -L "$server" ] || err "Invalid executable path for nit-mcp-server."
+    cp -pPR "$server" "$stage/server.old"
+  fi
+  mv -f "$stage/nit-mcp-server" "$server"
+  if ! mv -f "$stage/nit" "$NIT_INSTALL_DIR/nit"; then
+    if [ -e "$stage/server.old" ] || [ -L "$stage/server.old" ]; then
+      if ! mv -f "$stage/server.old" "$server"; then
+        # Leave the only backup intact for manual recovery.
+        local backup="$stage/server.old"
+        stage=""
+        err "Could not restore $server. Previous version saved at $backup."
+      fi
+    else
+      rm -f "$server" || err "Could not roll back $server."
+    fi
+    err "Could not install nit. Rolled back $server."
+  fi
+  info "Installed $server"
+  info "Installed $NIT_INSTALL_DIR/nit"
 
   configure_path
   printf 'Done. Run %s --version to verify.\n' "$(quote_path "$NIT_INSTALL_DIR/nit")"

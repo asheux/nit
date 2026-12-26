@@ -91,22 +91,40 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $payload $name) -PathType Leaf)) {
       Write-Err "Missing $name in archive."
     }
-  }
-  foreach ($name in $binaries) {
-    # A running executable cannot be overwritten on Windows. Rename it
-    # first, keeping the old file available for rollback if the copy fails.
     $dest = Join-Path $InstallDir $name
-    $previous = "$dest.$($tmp.Name).old"
-    $existing = Test-Path -LiteralPath $dest -PathType Leaf
     if (Test-Path -LiteralPath $dest -PathType Container) { Write-Err "Invalid executable path $dest." }
-    if ($existing) { Move-Item -LiteralPath $dest -Destination $previous }
-    try {
+  }
+
+  # Windows can rename a running executable but cannot overwrite it.
+  # Keep both backups until the whole pair has been installed.
+  $backups = @{}
+  try {
+    foreach ($name in $binaries) {
+      $dest = Join-Path $InstallDir $name
+      $previous = $null
+      if (Test-Path -LiteralPath $dest -PathType Leaf) {
+        $previous = "$dest.$($tmp.Name).old"
+        Move-Item -LiteralPath $dest -Destination $previous
+      }
+      # Track this destination before copying, including partial writes.
+      $backups[$dest] = $previous
       Copy-Item -LiteralPath (Join-Path $payload $name) -Destination $dest
-    } catch {
-      if ($existing) { Move-Item -LiteralPath $previous -Destination $dest -Force }
-      throw
     }
-    if ($existing) {
+  } catch {
+    foreach ($dest in $backups.Keys) {
+      $previous = $backups[$dest]
+      try {
+        if (Test-Path -LiteralPath $dest -PathType Leaf) { Remove-Item -LiteralPath $dest -Force }
+        if ($previous) { Move-Item -LiteralPath $previous -Destination $dest }
+      } catch {
+        Write-Warning "Could not roll back $dest. $($_.Exception.Message)"
+        if ($previous) { Write-Warning "Previous version saved at $previous." }
+      }
+    }
+    throw
+  }
+  foreach ($previous in $backups.Values) {
+    if ($previous) {
       try { Remove-Item -LiteralPath $previous }
       catch { Write-Info "After the old process exits, you can remove $previous." }
     }

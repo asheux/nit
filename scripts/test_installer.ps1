@@ -44,6 +44,49 @@ try {
             if ((Get-Content -LiteralPath $dest) -ne $cpu) { throw "Wrong binary in $dest" }
         }
     }
+    $cli = Join-Path $env:NIT_INSTALL_DIR 'nit.exe'
+    $server = Join-Path $env:NIT_INSTALL_DIR 'nit-mcp-server.exe'
+    Set-Content -LiteralPath $server -Value 'previous server'
+    Remove-Item -LiteralPath $cli
+    New-Item -ItemType Directory -Path $cli | Out-Null
+    try {
+        Invoke-Expression $installer
+        throw 'Directory accepted as a CLI destination'
+    } catch {
+        if ($_.Exception.Message -notlike '*Invalid executable path*') { throw }
+    }
+    if ((Get-Content -LiteralPath $server) -ne 'previous server') { throw 'Server changed before validation' }
+    Remove-Item -LiteralPath $cli
+
+    # Simulate a failed CLI write after bytes have reached both destinations.
+    function Copy-Item($LiteralPath, $Destination) {
+        Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination
+        if ($Destination -eq $cli) {
+            if ((Get-Content -LiteralPath $server) -ne $cpu) { throw 'Server was not installed first' }
+            throw 'Injected CLI write failure'
+        }
+    }
+    foreach ($existing in $true, $false) {
+        if ($existing) {
+            Set-Content -LiteralPath $cli -Value 'previous CLI'
+        } else {
+            Remove-Item -LiteralPath $cli, $server
+        }
+        try {
+            Invoke-Expression $installer
+            throw 'CLI write failure was ignored'
+        } catch {
+            if ($_.Exception.Message -ne 'Injected CLI write failure') { throw }
+        }
+        if ($existing) {
+            if ((Get-Content -LiteralPath $server) -ne 'previous server') { throw 'Server rollback failed' }
+            if ((Get-Content -LiteralPath $cli) -ne 'previous CLI') { throw 'CLI rollback failed' }
+        } elseif ((Test-Path -LiteralPath $cli) -or (Test-Path -LiteralPath $server)) {
+            throw 'Failed first install left executable files behind'
+        }
+        if (Get-ChildItem -LiteralPath $env:NIT_INSTALL_DIR -Filter '*.old') { throw 'Leaked backups' }
+    }
+    Remove-Item Function:Copy-Item
     Set-Content -LiteralPath $archive -Value 'corrupt'
     try {
         Invoke-Expression $installer
