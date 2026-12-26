@@ -95,6 +95,7 @@ jobs:
           PY
           target/debug/nit verify --trusted-lean crates/nit-verify/proofs/GuardDomain.lean --theorem GuardDomain.representatives
           target/debug/nit verify --trusted-lean crates/nit-verify/proofs/Recovery.lean --theorem Recovery.safeRecovery
+          target/debug/nit verify --trusted-lean crates/nit-verify/proofs/Recovery.lean --theorem Recovery.bounded
           for theorem in Progress.tight Progress.stall Renewal.ofRanks Renewal.characterization; do
             target/debug/nit verify --trusted-lean crates/nit-verify/proofs/Progress.lean --theorem "$theorem"
           done

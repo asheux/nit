@@ -110,6 +110,37 @@ pub struct Recovery {
     pub goal: String,
     pub recoverable_states: usize,
     pub witness: Option<RecoveryWitness>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<RecoveryBudget>,
+}
+
+/// If every reachable state can recover, the longest of their shortest
+/// repairs. Otherwise the ordinary no-route witness takes priority.
+#[derive(Clone, Debug, Serialize)]
+pub struct RecoveryBudget {
+    pub limit: u32,
+    pub worst: Option<Repair>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Repair {
+    pub state: String,
+    pub prefix: Vec<String>,
+    pub events: Vec<String>,
+}
+
+impl RecoveryBudget {
+    pub fn exceeded(&self) -> bool {
+        self.worst
+            .as_ref()
+            .is_none_or(|r| r.events.len() > self.limit as usize)
+    }
+}
+
+impl Recovery {
+    fn failed(&self) -> bool {
+        self.witness.is_some() || self.budget.as_ref().is_some_and(RecoveryBudget::exceeded)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -165,6 +196,22 @@ fn summarize_service(
                 w.state,
                 preview(&w.events)
             ));
+        }
+        if let Some(budget) = &recovery.budget {
+            out.push_str(&format!(
+                "\nRecovery limit {} · {}",
+                event_count(budget.limit as usize),
+                if budget.exceeded() { "exceeded" } else { "met" }
+            ));
+            if let Some(r) = &budget.worst {
+                out.push_str(&format!(
+                    "\nWorst case {:?} after {} · shortest repair {} · {}",
+                    r.state,
+                    preview(&r.prefix),
+                    event_count(r.events.len()),
+                    preview(&r.events)
+                ));
+            }
         }
     }
     if let Some(p) = progress {
@@ -229,7 +276,7 @@ impl Report {
         if self.witness.is_some() {
             findings.push("safety");
         }
-        if self.recovery.as_ref().is_some_and(|r| r.witness.is_some()) {
+        if self.recovery.as_ref().is_some_and(Recovery::failed) {
             findings.push("recovery");
         }
         if self.progress.as_ref().is_some_and(|p| p.witness.is_some()) {
@@ -281,7 +328,7 @@ impl Report {
         if self
             .observed_recovery
             .as_ref()
-            .is_some_and(|p| p.witness.is_some())
+            .is_some_and(Recovery::failed)
         {
             findings.push("observed recovery");
         }
@@ -553,6 +600,8 @@ struct Model {
     #[serde(default, deserialize_with = "present")]
     recover_to: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    recover_within: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
     must_reach: Option<String>,
     #[serde(default, deserialize_with = "present")]
     must_recur: Option<String>,
@@ -717,7 +766,9 @@ fn valid_recovery(
             match distances[s] {
                 0 => s == goal,
                 usize::MAX => edges.iter().all(|&t| distances[t] == usize::MAX),
-                n => n < states && edges.iter().any(|&t| distances[t] == n - 1),
+                // A descending edge proves feasibility. Checking the minimum
+                // also rules out a shorter route via any other edge.
+                n => n < states && edges.iter().map(|&t| distances[t]).min() == Some(n - 1),
             }
         })
 }
@@ -784,10 +835,44 @@ impl Traversal {
             state: model.states[state].clone(),
             events: self.trace(model, state),
         });
+        let budget = if let Some(limit) = model.recover_within {
+            // Prefer the earliest BFS prefix on ties. Only materialize one
+            // repair, so even a long chain costs linear time and space.
+            let worst = if witness.is_none() {
+                let start = *self
+                    .order
+                    .iter()
+                    .rev()
+                    .max_by_key(|&&s| distances[s])
+                    .context("empty recovery traversal")?;
+                let mut s = start;
+                let mut events = Vec::with_capacity(distances[s]);
+                while s != goal {
+                    let (event, &to) = next[s * width..(s + 1) * width]
+                        .iter()
+                        .enumerate()
+                        .find(|&(_, &to)| distances[to] == distances[s] - 1)
+                        .context("invalid recovery route")?;
+                    events.push(model.events[event].clone());
+                    s = to;
+                }
+                Some(Repair {
+                    state: model.states[start].clone(),
+                    prefix: self.trace(model, start),
+                    events,
+                })
+            } else {
+                None
+            };
+            Some(RecoveryBudget { limit, worst })
+        } else {
+            None
+        };
         Ok(Some(Recovery {
             goal: model.states[goal].clone(),
             recoverable_states: self.order.len() - stuck.count(),
             witness,
+            budget,
         }))
     }
 
@@ -816,6 +901,10 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
         .as_deref()
         .map(|key| states.get(key).copied().context("unknown recover_to state"))
         .transpose()?;
+    ensure!(
+        model.recover_within.is_none() || recovery_goal.is_some(),
+        "recover_within requires recover_to"
+    );
     let progress_goal = model
         .must_reach
         .as_deref()
@@ -861,7 +950,7 @@ fn evaluate(report: &mut Report, bytes: &[u8], observations: Option<&[u8]>) -> R
     } else {
         Verdict::Verified
     };
-    if recovery.as_ref().is_some_and(|r| r.witness.is_some()) {
+    if recovery.as_ref().is_some_and(Recovery::failed) {
         report.model_verdict = Verdict::Counterexample;
     }
     report.recovery = recovery;
@@ -1643,8 +1732,10 @@ mod tests {
                     .find(|word| distances[end(0, word)] == usize::MAX);
                 let mut with_goal = m.clone();
                 with_goal["recover_to"] = m["states"][goal].clone();
+                with_goal["recover_within"] = json!(1);
                 let report = run(&with_goal, None);
-                let verdict = if expected.is_some() || lost.is_some() {
+                let bound = reachable.iter().map(|&s| distances[s]).max().unwrap();
+                let verdict = if expected.is_some() || bound > 1 {
                     Counterexample
                 } else {
                     Verified
@@ -1663,6 +1754,32 @@ mod tests {
                         .count()
                 );
                 assert_eq!(recovery.witness.is_some(), lost.is_some());
+                let budget = recovery.budget.unwrap();
+                assert_eq!(budget.exceeded(), bound > 1);
+                assert_eq!(budget.worst.is_none(), lost.is_some());
+                if let Some(worst) = budget.worst {
+                    let convert = |w: &[String]| {
+                        w.iter()
+                            .map(|event| {
+                                m["events"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .position(|x| x == event)
+                                    .unwrap()
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let prefix = words
+                        .iter()
+                        .find(|word| distances[end(0, word)] == bound)
+                        .unwrap();
+                    let state = end(0, prefix);
+                    assert_eq!(&convert(&worst.prefix), prefix);
+                    assert_eq!(worst.state, m["states"][state]);
+                    assert_eq!(worst.events.len(), bound);
+                    assert_eq!(end(state, &convert(&worst.events)), goal);
+                }
                 if let Some(word) = lost {
                     let w = recovery.witness.unwrap();
                     assert_eq!(w.state, m["states"][end(0, word)]);
@@ -1678,6 +1795,15 @@ mod tests {
 
     #[test]
     fn recovery_rejects_corrupted_certificates_and_incomplete_forward_searches() {
+        // A plausible two-event route hides the direct edge from 0 to 2.
+        assert!(!valid_recovery(
+            &[1, 2, 2, 1, 2, 2],
+            2,
+            2,
+            &[2, 1, 0],
+            0,
+            &[0, 1, 2]
+        ));
         // start -> goal or trap. Only the trap has no path to goal.
         let next = [1, 2, 1, 1, 2, 2];
         let valid = [1, 0, usize::MAX];
@@ -1694,6 +1820,41 @@ mod tests {
         }
         for bad in [&[0, 1][..], &[1, 2], &[0, 1, 2, 1], &[0, 1, 3]] {
             assert!(!check(&valid, bad));
+        }
+    }
+
+    #[test]
+    fn recovery_budget_distinguishes_delay_from_unreachable_and_checks_observations() {
+        let mut m = model();
+        m["recover_within"] = json!(0);
+        assert_eq!(run(&m, None).verdict, Inconclusive);
+        m["recover_to"] = json!("locked");
+        let report = run(&m, None);
+        assert_eq!(report.verdict, Counterexample);
+        assert!(report.summary().contains("shortest repair 1 event"));
+        let mut rows = json!({"version":2,"initial":"locked","transitions":m["transitions"]});
+        rows["transitions"][0]["to"] = json!("locked");
+        let report = run(&m, Some(&rows));
+        let b = report.observed_recovery.unwrap().budget.unwrap();
+        assert!(!b.exceeded());
+        assert!(b.worst.unwrap().events.is_empty());
+        m["recover_within"] = json!(1);
+        rows["initial"] = json!("breach");
+        let report = run(&m, Some(&rows));
+        assert_eq!(report.model_verdict, Verified);
+        let r = report.observed_recovery.unwrap();
+        assert!(r.budget.unwrap().worst.is_none());
+        assert_eq!(r.witness.unwrap().state, "breach");
+        for malformed in [
+            Value::Null,
+            json!(-1),
+            json!("1"),
+            json!(true),
+            json!(1.5),
+            json!(4294967296_u64),
+        ] {
+            m["recover_within"] = malformed;
+            assert_eq!(run(&m, None).verdict, Inconclusive);
         }
     }
 
