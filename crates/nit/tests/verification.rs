@@ -100,6 +100,94 @@ fn negative_control_requires_one_c_or_cpp_implementation() {
     }
 }
 
+#[test]
+fn paired_inputs_distinguish_shared_headers_from_translation_units() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in [
+        "proof.cpp",
+        "candidate.cpp",
+        "bad.cpp",
+        "shared.hpp",
+        "extra.h",
+        "second.cpp",
+    ] {
+        fs::write(dir.path().join(file), file).unwrap();
+    }
+    let check = |sources: &[&str]| {
+        expect_report(
+            nit()
+                .current_dir(dir.path())
+                .env("PATH", dir.path())
+                .args(["verify", "proof.cpp"])
+                .args(sources)
+                .args(["--reject", "bad.cpp", "--property", TARGET, "--json"]),
+            2,
+            "inconclusive",
+        )
+    };
+    let report = check(&["shared.hpp", "candidate.cpp", "extra.h"]);
+    let inputs = report["candidate"]["inputs_blake3"].as_object().unwrap();
+    assert_eq!(inputs.len(), 4);
+    assert!(inputs.contains_key("shared.hpp") && inputs.contains_key("extra.h"));
+    assert!(report["control"].is_null());
+    for ambiguous in [
+        &["shared.hpp"][..],
+        &["candidate.cpp", "extra.h", "second.cpp"],
+    ] {
+        assert!(check(ambiguous).get("candidate").is_none());
+    }
+}
+
+#[test]
+#[ignore = "requires CBMC 6.x"]
+fn paired_control_keeps_headers_identical_in_both_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("route.h"),
+        "int open_route(int x);\n#define LIMIT 3\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("proof.c"),
+        r#"#include "route.h"
+int nondet_int(void);
+int main(void) {
+    int x = nondet_int();
+    __CPROVER_assert(open_route(x) == (x < LIMIT), "check boundary");
+    return 0;
+}"#,
+    )
+    .unwrap();
+    for (file, op) in [("route.c", "<"), ("bad.c", "<=")] {
+        fs::write(
+            dir.path().join(file),
+            format!("#include \"route.h\"\nint open_route(int x) {{ return x {op} LIMIT; }}"),
+        )
+        .unwrap();
+    }
+    let report = expect_report(
+        nit().current_dir(dir.path()).args([
+            "verify",
+            "proof.c",
+            "route.c",
+            "route.h",
+            "--reject",
+            "bad.c",
+            "--property",
+            TARGET,
+            "--json",
+        ]),
+        0,
+        "verified",
+    );
+    let good = &report["candidate"]["inputs_blake3"];
+    let bad = &report["control"]["inputs_blake3"];
+    assert_eq!(good["route.h"].as_str().unwrap().len(), 64);
+    assert_eq!(good["route.h"], bad["route.h"]);
+    assert_ne!(good["route.c"], bad["route.c"]);
+    assert!(bad.get("bad.c").is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn negative_control_rejects_malformed_checker_output() {
