@@ -74,7 +74,15 @@ try {
   if ($entries.Count -ne 1) { Write-Err "Expected one checksum for $asset." }
   Write-Info "Verifying checksum..."
   $expected = ($entries[0] -split '\s+')[0]
-  $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash
+  # Windows PowerShell started from pwsh can inherit module paths that
+  # omit Get-FileHash. Stream the archive through the built-in .NET API.
+  $sha256 = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [System.IO.File]::OpenRead($archivePath)
+    try {
+      $actual = [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "")
+    } finally { $stream.Dispose() }
+  } finally { $sha256.Dispose() }
   if ($actual -ne $expected) {
     Write-Err "Checksum mismatch for ${asset}: expected $expected, got $actual"
   }

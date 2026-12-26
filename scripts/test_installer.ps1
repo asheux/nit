@@ -11,6 +11,7 @@ try {
     $env:NIT_INSTALL_DIR = Join-Path $root.FullName "Robin's nit bin"
     $installer = Get-Content -Raw -LiteralPath ./install.ps1
     $tag = 'v99.88.77'
+    function Get-FileHash { throw 'Get-FileHash unavailable in this host' }
     function Invoke-RestMethod($Uri, $Headers) {
         if ($Uri -ne "$env:NIT_DOWNLOAD_BASE/latest.json") { throw "Unexpected manifest $Uri" }
         return @{tag = 'v99.88.77'}
@@ -34,7 +35,11 @@ try {
         }
         $archive = Join-Path $root.FullName $asset
         Compress-Archive -LiteralPath $payloadPath.FullName -DestinationPath $archive
-        $sum = (Get-FileHash -LiteralPath $archive).Hash
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = $sha.ComputeHash([System.IO.File]::ReadAllBytes($archive))
+            $sum = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+        } finally { $sha.Dispose() }
         Set-Content -LiteralPath (Join-Path $root.FullName 'SHA256SUMS') -Value "$sum  $asset"
         $log = Invoke-Expression $installer 6>&1 | Out-String
         if ($log -notmatch "Robin''s nit bin.*nit.exe' --version") { throw "Missing verification command. $log" }
