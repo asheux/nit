@@ -17,10 +17,10 @@ abort "Unexpected runner policy" unless test["runs-on"] == expected
 abort "Unexpected test check name" unless test["name"] == 'Test (${{ matrix.check_name || matrix.os }})'
 fallbacks = matrix.select { |row| row.key?("fallback") }
 abort "Only the Apple Silicon job may change labels" unless fallbacks.size == 1 &&
-  fallbacks.first.values_at("check_name", "os", "fallback") == ["macOS arm64", "macos-26", "macos-15"]
+  fallbacks.first.values_at("check_name", "os", "fallback") == ["macOS arm64", "macos-15", "macos-26"]
 steps = test.fetch("steps")
 apple = steps.find { |step| step["id"] == "apple" }
-abort "Missing architecture check" unless apple && apple["if"] == "matrix.os == 'macos-26'" &&
+abort "Missing architecture check" unless apple && apple["if"] == "matrix.os == 'macos-15'" &&
   apple.fetch("run").include?('[[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]')
 suite = steps.find { |step| step["run"] == "cargo test --workspace --locked --no-fail-fast" }
 abort "Recovery must run the full suite" unless suite && !suite["if"] &&
@@ -58,7 +58,7 @@ check() (
   expected=""
   export jobs_fixture='{"total_count":3,"jobs":[
     {"id":7,"name":"Test (macOS arm64)","status":"completed","conclusion":"cancelled",
-     "labels":["macos-26"],"runner_id":0,"runner_name":"","steps":[]},
+     "labels":["macos-15"],"runner_id":0,"runner_name":"","steps":[]},
     {"name":"Test (ubuntu-24.04)","status":"completed","conclusion":"success"},
     {"name":"CI Pass","status":"completed","conclusion":"failure"}]}'
   export annotations_fixture='[{"annotation_level":"failure","message":"The job was not acquired by Runner of type hosted even after multiple attempts"},
@@ -68,15 +68,17 @@ check() (
   export runs_fixture second_fixture
   runs_fixture=$(jq -n --argjson n "$attempt" \
     '{workflow_runs:[{id:42,run_attempt:$n,status:"completed",conclusion:"failure"}]}')
-  second_fixture=$(jq '.jobs[0].id = 8 | .jobs[0].labels = ["macos-15"]' <<<"$jobs_fixture")
+  second_fixture=$(jq '.jobs[0].id = 8 | .jobs[0].labels = ["macos-26"]' <<<"$jobs_fixture")
   case "$2" in
     retry) expected=7 ;;
     retry-again) expected=8 ;;
     previous-workflow)
-      jobs_fixture=$(jq '.jobs[0].name = "Test (macos-26)"' <<<"$jobs_fixture")
+      jobs_fixture=$(jq '.jobs[0].name = "Test (macos-26)" | .jobs[0].labels = ["macos-26"]' <<<"$jobs_fixture")
       second_fixture=$(jq '.jobs[0].id = 8' <<<"$jobs_fixture")
       expected=8 ;;
-    unexpected-label) jobs_fixture=$(jq '.jobs[0].labels = ["macos-15"]' <<<"$jobs_fixture") ;;
+    unexpected-label) jobs_fixture=$(jq '.jobs[0].labels = ["macos-26"]' <<<"$jobs_fixture") ;;
+    wrong-second-image) second_fixture=$(jq '.jobs[0].labels = ["macos-15"]' <<<"$second_fixture") ;;
+    legacy-wrong-label) jobs_fixture=$(jq '.jobs[0].name = "Test (macos-26)"' <<<"$jobs_fixture") ;;
     intel) second_fixture=$(jq '.jobs[0].labels = ["macos-15-intel"]' <<<"$second_fixture") ;;
     second-failed) second_fixture=$(jq '.jobs[0].conclusion = "failure"' <<<"$second_fixture") ;;
     named-runner) jobs_fixture=$(jq '.jobs[0].runner_name = "hosted"' <<<"$jobs_fixture") ;;
@@ -107,10 +109,10 @@ check() (
 )
 
 for scenario in retry started test-failed peer-failed incomplete cancelled new-commit closed reopened retried \
-    unexpected-label named-runner mixed-failures base-changed run-cancelled; do
+    unexpected-label legacy-wrong-label named-runner mixed-failures base-changed run-cancelled; do
   check pull_request "$scenario"
 done
-for scenario in retry-again test-failed second-started second-failed intel previous-workflow; do
+for scenario in retry-again test-failed second-started second-failed intel previous-workflow wrong-second-image; do
   check pull_request "$scenario" 2
 done
 check pull_request exhausted 3

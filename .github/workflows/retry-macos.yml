@@ -45,8 +45,8 @@ jobs:
             jobs=$(gh api "$repo/actions/runs/$run_id/attempts/$attempt/jobs?per_page=100")
             # Keep accepting the previous check on runs created before the
             # fallback landed. A new run must match the expected arm64 label.
-            image=macos-26
-            if [[ $attempt == 2 ]]; then image=macos-15; fi
+            image=macos-15
+            if [[ $attempt == 2 ]]; then image=macos-26; fi
             job=$(jq -r --arg image "$image" '
               select(.total_count == (.jobs | length)) | .jobs |
               select(all(.[]; .status == "completed")) |
