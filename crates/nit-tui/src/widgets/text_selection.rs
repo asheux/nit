@@ -59,8 +59,8 @@ fn normalize(selection: &UiSelection) -> (usize, usize, usize, usize) {
     }
 }
 
-fn highlight_line(
-    line: Line<'static>,
+pub(super) fn highlight_line(
+    mut line: Line<'static>,
     sel_start: usize,
     sel_end: usize,
     selection_bg: Color,
@@ -71,7 +71,7 @@ fn highlight_line(
     let mut spans = Vec::new();
     let mut index = 0usize;
     for span in line.spans.into_iter() {
-        let content = span.content.to_string();
+        let content = span.content.as_ref();
         let span_len = content.chars().count();
         let span_start = index;
         let span_end = index.saturating_add(span_len);
@@ -83,7 +83,7 @@ fn highlight_line(
                 .min(span_end)
                 .saturating_sub(span_start)
                 .min(span_len);
-            let (left, rest) = split_at_char(&content, start_in_span);
+            let (left, rest) = split_at_char(content, start_in_span);
             let (mid, right) = split_at_char(&rest, end_in_span.saturating_sub(start_in_span));
             if !left.is_empty() {
                 spans.push(Span::styled(left, span.style));
@@ -98,7 +98,9 @@ fn highlight_line(
         }
         index = span_end;
     }
-    Line::from(spans)
+    // Only replace spans. The line owns the tint outside the selection.
+    line.spans = spans;
+    line
 }
 
 fn split_at_char(input: &str, idx: usize) -> (String, String) {

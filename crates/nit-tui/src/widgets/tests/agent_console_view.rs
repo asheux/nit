@@ -2452,6 +2452,73 @@ fn start_followup_turn(state: &mut AppState, agent: &str) {
 }
 
 #[test]
+fn progress_tint_reaches_the_chat_edge_without_padding_the_transcript() {
+    use ratatui::widgets::{Paragraph, Widget};
+    let theme = Theme::default();
+    let mut state = followup_thread("codex");
+    start_followup_turn(&mut state, "codex");
+    AgentBusEvent::TurnProgress {
+        agent_id: "codex".into(),
+        mission_id: None,
+        message: "Testing the 風 replay. ".repeat(8),
+    }
+    .apply(&mut state);
+    for width in [80, 97, 98, 132, 240, 40] {
+        let rows = thread_rows(&state, None, width, false);
+        let updates: Vec<_> = rows
+            .iter()
+            .filter(|r| matches!(r.kind, ThreadRowKind::Progress { .. }))
+            .collect();
+        assert!(updates.len() > 1);
+        for row in &updates {
+            assert!(row.text.width() <= (width - 5).min(92) + 4);
+            assert!(!row.text.ends_with(' '));
+        }
+        let area = Rect::new(0, 0, width as u16, updates.len() as u16);
+        let lines = thread_lines(updates.iter().copied(), &theme);
+        let selected = super::apply_ui_selection(
+            lines.clone(),
+            Some(&nit_core::UiSelection {
+                pane: nit_core::UiSelectionPane::AgentConsole,
+                start_line: 0,
+                start_col: 4,
+                end_line: 0,
+                end_col: 8,
+            }),
+            nit_core::UiSelectionPane::AgentConsole,
+            theme.selection_bg,
+            0,
+        );
+        let split = super::paint_pane_thread_selection(
+            lines.clone(),
+            &updates,
+            &nit_core::PaneSelection {
+                anchor_line: 0,
+                anchor_col: 4,
+                end_line: 0,
+                end_col: 8,
+            },
+            0,
+            theme.selection_bg,
+        );
+        for (view, rows) in [("normal", lines), ("selected", selected), ("split", split)] {
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            Paragraph::new(rows).render(area, &mut buffer);
+            if view != "normal" {
+                assert_eq!(buffer.get(4, 0).bg, theme.selection_bg);
+            }
+            for y in 0..area.height {
+                assert_eq!(
+                    buffer.get(area.right() - 1, y).bg,
+                    user_prompt_bg(&theme),
+                    "{view}, width {width}, row {y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn live_panel_follows_each_acknowledged_instruction_in_cached_chat() {
     let mut state = followup_thread("codex");
     state.center_tab = Some(nit_core::StationCenterTab::Chat);

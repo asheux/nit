@@ -1823,7 +1823,7 @@ pub(super) fn paint_pane_thread_selection(
             if sel_start >= sel_end {
                 return styled_line;
             }
-            highlight_plain_line(&row.text, sel_start, sel_end, selection_bg)
+            super::text_selection::highlight_line(styled_line, sel_start, sel_end, selection_bg)
         })
         .collect()
 }
