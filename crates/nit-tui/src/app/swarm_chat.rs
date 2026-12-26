@@ -21,6 +21,7 @@ pub(crate) fn prepare_swarm_followup_draft(
         suggested_task: source.as_ref().and(task_id).map(str::to_owned),
         task_id: task_id.filter(|_| source.is_none()).map(str::to_owned),
         source,
+        ..Default::default()
     };
     if !state.agents.chat_input.is_empty()
         && state.agents.swarm_draft_target.as_ref().is_some_and(|old| {
@@ -73,9 +74,10 @@ pub(crate) fn followup_mission<'a>(state: &'a AppState, swarm: &SwarmRuntime) ->
 pub(crate) fn pin_composing_mission(state: &mut AppState, swarm: &SwarmRuntime) {
     if state.agents.chat_input.is_empty() {
         state.agents.swarm_draft_target = None;
-    } else if state.agents.swarm_draft_target.is_none()
-        && follows_selection(&state.agents.chat_input)
-    {
+    } else if let Some(target) = state.agents.swarm_draft_target.as_mut() {
+        // An edit, including a bracketed paste, invalidates the previous match.
+        target.task_choices.clear();
+    } else if follows_selection(&state.agents.chat_input) {
         if let Some(mid) = followup_mission(state, swarm) {
             state.agents.swarm_draft_target = Some(SwarmDraftTarget {
                 mission_id: mid.to_owned(),
@@ -85,9 +87,29 @@ pub(crate) fn pin_composing_mission(state: &mut AppState, swarm: &SwarmRuntime) 
                 suggested_task: None,
                 task_id: None,
                 source: None,
+                ..Default::default()
             });
         }
     }
+}
+
+/// A click or keyboard choice only addresses the draft. A separate Enter
+/// goes through the normal permission checks and receipt path.
+pub(crate) fn choose_followup_task(state: &mut AppState, swarm: &SwarmRuntime, index: usize) {
+    let Some(target) = state.agents.swarm_draft_target.as_mut() else {
+        return;
+    };
+    let Some((id, _)) = target.task_choices.get(index) else {
+        return;
+    };
+    if !swarm.is_live_followup_task(&target.mission_id, id) {
+        target.task_choices.clear();
+        state.status = Some("Task closed. Draft kept. Check the DAG before sending.".into());
+        return;
+    }
+    state.status = Some(format!("To {id} · Enter sends"));
+    target.task_id = Some(id.clone());
+    target.task_choices.clear();
 }
 
 pub(crate) fn cycle_followup_target(
@@ -95,6 +117,44 @@ pub(crate) fn cycle_followup_target(
     swarm: &SwarmRuntime,
     key: &KeyEvent,
 ) -> bool {
+    // Holding Enter must not open the picker, bind the first row and send.
+    if key.code == KeyCode::Enter
+        && key.kind == crossterm::event::KeyEventKind::Repeat
+        && state.agents.swarm_draft_target.is_some()
+    {
+        return true;
+    }
+    if let Some(target) = state
+        .agents
+        .swarm_draft_target
+        .as_mut()
+        .filter(|t| !t.task_choices.is_empty())
+    {
+        let count = target.task_choices.len();
+        match (key.modifiers, key.code) {
+            (KeyModifiers::NONE, KeyCode::Up) => {
+                target.choice_cursor = (target.choice_cursor + count - 1) % count;
+                return true;
+            }
+            (KeyModifiers::NONE, KeyCode::Down) => {
+                target.choice_cursor = (target.choice_cursor + 1) % count;
+                return true;
+            }
+            (KeyModifiers::NONE, KeyCode::Enter) => {
+                let index = target.choice_cursor;
+                choose_followup_task(state, swarm, index);
+                return true;
+            }
+            _ => {
+                target.task_choices.clear();
+                if key.code == KeyCode::Esc {
+                    state.status =
+                        Some("Draft kept. Edit the message or prefix it with @task ID.".into());
+                    return true;
+                }
+            }
+        }
+    }
     if key.modifiers != KeyModifiers::ALT || !matches!(key.code, KeyCode::Left | KeyCode::Right) {
         return false;
     }
@@ -134,6 +194,7 @@ pub(crate) fn cycle_followup_target(
             suggested_task: None,
             task_id: None,
             source: None,
+            ..Default::default()
         });
     let current = target
         .task_id
@@ -293,8 +354,18 @@ pub(crate) fn submit_active_followup(
                 reason = Some(why);
             }
             Ok(None) => {}
-            Err(explanation) => {
-                reject_followup(state, swarm, &mission, explanation);
+            Err(choices) => {
+                let prefix = if queued { "@queue @task" } else { "@task" };
+                reject_followup(
+                    state,
+                    swarm,
+                    &mission,
+                    format!("Choose a recipient above the draft or use {prefix} ID MESSAGE."),
+                );
+                if let Some(target) = state.agents.swarm_draft_target.as_mut() {
+                    target.task_choices = choices;
+                    target.choice_cursor = 0;
+                }
                 return Some(false);
             }
         }

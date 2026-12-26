@@ -30,6 +30,12 @@ pub struct SwarmDraftTarget {
     pub saved_draft: Option<String>,
     #[serde(default)]
     pub needs_choice: bool,
+    /// Live task IDs and titles captured when routing was ambiguous. Never
+    /// restore a recipient list from an earlier execution.
+    #[serde(skip)]
+    pub task_choices: Vec<(String, String)>,
+    #[serde(skip)]
+    pub choice_cursor: usize,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

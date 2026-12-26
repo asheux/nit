@@ -280,6 +280,9 @@ pub fn render_pane(
         layout.input_area,
     );
 
+    if super::task_picker::render(frame, &layout, pane.swarm_draft_target.as_ref(), theme) {
+        return None;
+    }
     // The terminal blinks this caret even when the grid is idle.
     if focused {
         let cursor_visible_in_window = layout.cursor_line_all >= layout.input_window_start

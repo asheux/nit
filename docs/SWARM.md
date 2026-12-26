@@ -38,7 +38,7 @@ Press Enter to send the note. When Codex supports steering and Nit can identify 
 
 Type `/followups` in chat to see recent receipts, or run `nit followups` in the workspace to see them all. Use `/followups ID` to read the original note and its status. **Pending** means Nit saved it. **Submitted** means Nit prepared the assigned turn with the note. **Steering** means a live submission has started. **Accepted** means Codex acknowledged the correction for this turn. **Unknown** means the provider may have accepted it. Check the turn before resending. **Delivered** means the provider completed a turn that contained it. Inspect the resulting patch or tests to check the outcome. If the worker fails or the editor closes before confirming delivery, `/followups recover ID` restores the text to an unsent draft. Select a live mission and use Alt+Left or Alt+Right to bind the recovered draft to a task before sending again.
 
-If a send has no clear destination, your text stays in the composer and Nit saves a local draft. After a restart, a single saved draft returns to its empty composer. Use `/drafts` to list saved drafts, `/drafts ID` to restore one, or `/drafts discard ID` to remove it.
+If a plain follow-up has several possible recipients, Nit keeps your text in the composer and saves a local draft. Click a row in **Choose a task** or use ↑/↓ and Enter to select a task. Confirm the name above the draft, then press Enter to send. Esc closes the list for editing. A task that finishes before selection cannot receive that click. After a restart, a single saved draft returns to its empty composer. Use `/drafts` to list saved drafts, `/drafts ID` to restore one, or `/drafts discard ID` to remove it.
 
 ### Ask a question after a mission
 

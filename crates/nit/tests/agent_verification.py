@@ -65,14 +65,34 @@ if [ "$turn" = plan ]; then
         *"Which file should I inspect?"*)
             case "$prompt" in *"The guard always fails."*) ;; *) exit 2 ;; esac ;;
     esac
-    # Use the clone assigned by Nit, whose id can vary between missions.
-    worker=${prompt#*Only assign tasks to these agent ids:}
-    worker=${worker#*  - }
-    worker=${worker%%[[:space:]]*}
+    # Clone ids vary between missions.
+    workers=${prompt#*Only assign tasks to these agent ids:}
+    workers=${workers#*  - }
+    worker=${workers%%[[:space:]]*}
+    inspector=$worker
+    if [ -f "$HOME/hold-inspect" ]; then
+        # The second clone proposes first, then writes alongside the first clone.
+        workers=${workers#*  - }
+        inspector=${workers%%[[:space:]]*}
+    fi
     reply='Private planner notes\n```json\n{\"version\":2,\"template\":\"parallel\",\"tasks\":['
-    reply="$reply"'{\"id\":\"inspect\",\"agent_id\":\"'"$worker"'\",'
-    reply="$reply"'\"role\":\"propose\",\"title\":\"Inspect\",\"prompt\":\"Check the guard\",\"writes\":false}]}\n```'
+    reply="$reply"'{\"id\":\"inspect\",\"agent_id\":\"'"$inspector"'\",'
+    reply="$reply"'\"role\":\"propose\",\"title\":\"Inspect\",\"prompt\":\"Check the guard\",\"writes\":false}'
+    if [ -f "$HOME/hold-inspect" ]; then
+        reply="$reply"',{\"id\":\"integrate-simulation\",\"agent_id\":\"'"$worker"'\",'
+        reply="$reply"'\"role\":\"integrate\",\"title\":\"Simulation\",\"prompt\":\"Write simulation.c\",\"writes\":true,\"deps\":[\"inspect\"]}'
+        reply="$reply"',{\"id\":\"integrate-terminal\",\"agent_id\":\"'"$inspector"'\",'
+        reply="$reply"'\"role\":\"integrate\",\"title\":\"Terminal\",\"prompt\":\"Write terminal.c\",\"writes\":true,\"deps\":[\"inspect\"]}'
+    fi
+    reply="$reply"']}\n```'
 elif [ "$turn" = worker ]; then
+    case "$prompt" in
+        *"SWARM TASK: Inspect (inspect)"*)
+            [ -f "$HOME/hold-inspect" ] && echo '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Checking prerequisites."}}'
+            while [ -f "$HOME/hold-inspect" ]; do /bin/sleep 0.05; done ;;
+        *"SWARM TASK: Simulation (integrate-simulation)"*) printf '%s' "$prompt" > "$HOME/simulation" ;;
+        *"SWARM TASK: Terminal (integrate-terminal)"*) printf '%s' "$prompt" > "$HOME/terminal" ;;
+    esac
     reply='Private worker notes: y cannot be both above and below 2.\n<SWARM_TASK_COMPLETE>'
 elif [ "$turn" = summary ]; then
     while [ -f "$HOME/hold-summary" ]; do /bin/sleep 0.05; done
@@ -137,11 +157,11 @@ class Terminal:
     def send(self, keys):
         os.write(self.master, keys.encode("ascii"))
 
-    def click(self, label):
+    def click(self, label, *, row_contains=""):
         # Resolve the actual painted button instead of hard-coding a screen position.
         self.wait(label)
         for y, line in enumerate(self.screen.display, 1):
-            if label in line:
+            if label in line and row_contains in line:
                 x = line.index(label) + 1 + len(label) // 2
                 self.send(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m")
                 return
@@ -357,6 +377,33 @@ def exercise_swarm(terminal, home):
     terminal.quit()
 
 
+def exercise_task_picker(terminal, workspace, home):
+    """Hold the shared prerequisite until the user has chosen a writer and sent the draft."""
+    terminal.wait("READY")
+    hold = home / "hold-inspect"
+    hold.touch()
+    try:
+        terminal.send("@swarm 3 t=parallel Implement a simulation and terminal.\r")
+        terminal.click("Allow & send")
+        terminal.wait(chat=("Checking prerequisites.",))
+        terminal.send("Use C17\r")
+        terminal.wait("Choose a task", "integrate-simulation", "integrate-terminal", "Simulation", "Terminal")
+        terminal.click("integrate-terminal", row_contains="Terminal")
+        thread = terminal.wait(chat=("To integrate-terminal", "Use C17"), steady=0.1)
+        assert "Queued for" not in thread, thread
+        assert not list(workspace.glob(".nit/swarm/*/followups/*.json"))
+        terminal.send("\r")
+        terminal.wait(chat=("Queued for integrate-terminal",))
+    finally:
+        hold.unlink()
+    terminal.wait(chat=("Delivered to integrate-terminal", "Mission · Done"))
+    assert len(list(workspace.glob(".nit/swarm/*/followups/*.json"))) == 1
+    assert (home / "terminal").read_text().count("Use C17") == 1
+    assert "Use C17" not in (home / "simulation").read_text()
+    terminal.quit()
+    print("The task picker kept the draft until Enter and delivered it only to the selected writer.")
+
+
 def prepare_proof(workspace, checker, cbmc):
     # A one-dimensional check misses a row wrap. Specify the required
     # behavior on every row of this small grid, including the left edge.
@@ -490,6 +537,8 @@ if __name__ == "__main__":
         run(nit, Path(temp).resolve(), fallback=True)
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve(), swarm=True)
+    with tempfile.TemporaryDirectory() as temp:
+        run(nit, Path(temp).resolve(), scenario=exercise_task_picker)
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve(), second_agent=True, scenario=exercise_broadcast)
     if args.cbmc:

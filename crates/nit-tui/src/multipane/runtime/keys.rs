@@ -255,8 +255,19 @@ fn handle_chat_key(
     let is_ctrl = modifiers.contains(KeyModifiers::CONTROL);
     let is_super = modifiers.contains(KeyModifiers::SUPER);
 
-    if key.modifiers == KeyModifiers::ALT
-        && matches!(key.code, KeyCode::Left | KeyCode::Right)
+    let picking = state
+        .multipane
+        .as_ref()
+        .and_then(|mp| mp.panes.get(mp.focused))
+        .and_then(|pane| pane.swarm_draft_target.as_ref())
+        .is_some_and(|target| {
+            !target.task_choices.is_empty()
+                || (key.code == KeyCode::Enter
+                    && key.kind == crossterm::event::KeyEventKind::Repeat)
+        });
+    if (picking
+        || (key.modifiers == KeyModifiers::ALT
+            && matches!(key.code, KeyCode::Left | KeyCode::Right)))
         && with_focused_pane_aliased(state, |state| {
             crate::app::cycle_followup_target(state, swarm, &key)
         })

@@ -515,6 +515,7 @@ pub(super) fn handle_agent_ops_key(
                             agent_id: Some(lane.id.clone()),
                             task_id: None,
                             source: None,
+                            ..Default::default()
                         })
                     });
                     if mid.is_none() {

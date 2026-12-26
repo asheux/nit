@@ -23,6 +23,7 @@ mod finished;
 mod progress;
 mod rendering;
 mod reply;
+pub(crate) mod task_picker;
 mod workspace_access;
 
 pub use breather::{
@@ -596,7 +597,11 @@ pub fn render(
                 .iter()
                 .any(|m| !matches!(m.status.as_str(), "DONE" | "ABORTED" | "FAILED" | ""));
         let hint_text = if crate::app::followup_mission(state, swarm).is_some() {
-            "Enter follow up · Alt+←/→ choose task · @queue next turn · /followups"
+            if cfg!(target_os = "macos") {
+                "Enter follow up · Option+←/→ choose task · @queue next turn · /followups"
+            } else {
+                "Enter follow up · Alt+←/→ choose task · @queue next turn · /followups"
+            }
         } else if agent.is_some_and(|id| crate::swarm::is_agent_busy(state, id)) {
             "Enter follow up · @queue next turn · /followups receipts · /abort"
         } else if any_mission_active {
@@ -921,6 +926,14 @@ pub fn render(
     );
 
     if workspace_access::render(frame, inner, layout.input_chunk, state, theme) {
+        return None;
+    }
+    if task_picker::render(
+        frame,
+        &layout,
+        state.agents.swarm_draft_target.as_ref(),
+        theme,
+    ) {
         return None;
     }
     if focused && cursor_visible(state) {
