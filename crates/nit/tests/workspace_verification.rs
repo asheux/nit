@@ -51,6 +51,8 @@ fn mixed_workspace_reports_each_language_and_rechecks_changed_guards() {
         assert_eq!(c["visited"], cases.len());
         assert_eq!(c["parsed"], cases.len());
         assert_eq!(c["guards"], cases.len());
+        assert_eq!(c["unmodeled_conditions"], 0, "{c}");
+        assert_eq!(c["unmodeled_locations"], json!([]));
         assert_eq!(c["constant"], cases.len() * constant);
         assert_eq!(c["errors"], 0);
         assert_eq!(c["skipped"], 0);
@@ -538,9 +540,56 @@ int validate(int site) {
     .unwrap();
     let report = scan(root.path(), 0, "checked");
     assert_eq!(report["coverage"]["guards"], 1, "{report}");
+    assert_eq!(report["coverage"]["unmodeled_conditions"], 1);
+    assert_eq!(
+        report["coverage"]["unmodeled_locations"],
+        json!(["game.c:3"])
+    );
     let branch = report["branch_certificate"].to_string();
     assert!(
         branch.contains("site = 0") && !branch.contains("SITES"),
         "{branch}"
     );
+}
+
+#[test]
+fn workspace_distinguishes_unmodeled_guards_from_skipped_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("route.c");
+    for mask in ["(occupied | blocked)", "occupied"] {
+        let source = format!("int reserve(int path, int occupied, int blocked) {{\n    if (path < 0 || path >= 4) return 0;\n    if (path & {mask}) return 0;\n    return 1;\n}}");
+        fs::write(&path, source).unwrap();
+        let report = scan(root, 0, "checked");
+        let c = &report["coverage"];
+        assert_eq!(c["parsed"], 1);
+        assert_eq!(c["guards"], 1);
+        assert_eq!(c["skipped"], 0);
+        assert_eq!(c["unmodeled_conditions"], 1);
+        assert_eq!(c["languages"]["c"]["unmodeled_conditions"], 1);
+        assert_eq!(c["unmodeled_locations"], json!(["route.c:3"]));
+        assert_eq!(c["issues"], json!([]));
+        let evidence = &report["branch_certificate"]["payload"]["report"];
+        assert_eq!(evidence["checks"].as_array().unwrap().len(), 1);
+        assert_eq!(evidence["checks"][0]["location"], "route.c:2:5");
+        assert!(!report.to_string().contains("occupied"));
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_nit"))
+        .current_dir(root)
+        .args(["verify", "--workspace"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let summary = String::from_utf8(output.stdout).unwrap();
+    assert!(summary.contains("1 condition · 0 constant"), "{summary}");
+    assert!(!summary.contains("1 conditions"), "{summary}");
+    assert!(summary.contains("Unmodeled conditions · showing 1 of 1"));
+    assert!(summary.contains("route.c:3"));
+
+    // Unmodeled-only files should never produce a branch certificate.
+    fs::write(path, "int f(int x) { if (x & 1) return 0; return 1; }").unwrap();
+    let report = scan(root, 0, "checked");
+    assert_eq!(report["coverage"]["guards"], 0);
+    assert_eq!(report["coverage"]["unmodeled_conditions"], 1);
+    assert!(report["branch_certificate"].is_null());
 }
