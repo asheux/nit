@@ -10,21 +10,24 @@
 #                            Useful for staging buckets or air-gapped mirrors.
 #   $env:NIT_NO_MODIFY_PATH  Set to 1 to skip the PATH update.
 
+# Use a child scope so piping the installer to iex leaves the user's
+# PowerShell preferences and variables untouched.
+& {
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 $Version      = if ($env:NIT_VERSION)       { $env:NIT_VERSION }       else { "latest" }
 $InstallDir   = if ($env:NIT_INSTALL_DIR)   { $env:NIT_INSTALL_DIR }   else { Join-Path $env:USERPROFILE ".nit\bin" }
 $DownloadBase = if ($env:NIT_DOWNLOAD_BASE) { $env:NIT_DOWNLOAD_BASE } else { "https://download.nit.tools" }
 
 function Write-Info($msg)  { Write-Host "info:  $msg" -ForegroundColor Cyan }
-function Write-Warn($msg)  { Write-Host "warn:  $msg" -ForegroundColor Yellow }
-function Write-Err($msg)   { Write-Host "error: $msg" -ForegroundColor Red; exit 1 }
+function Write-Err($msg)   { throw $msg }
 
 # Detect architecture.
-$arch = $env:PROCESSOR_ARCHITECTURE
+$arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 switch ($arch) {
   "AMD64" { $archTag = "x86_64" }
-  "ARM64" { Write-Err "Windows ARM64 prebuilt binaries are not yet published." }
+  "ARM64" { $archTag = "aarch64" }
   default { Write-Err "Unsupported architecture: $arch" }
 }
 $target = "$archTag-pc-windows-msvc"
@@ -45,6 +48,11 @@ if ($Version -eq "latest") {
   $tag = $Version
 }
 
+if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$') {
+  Write-Err "Invalid release tag."
+}
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+
 $asset    = "nit-$tag-$target.zip"
 $assetUrl = "$DownloadBase/$tag/$asset"
 $sumsUrl  = "$DownloadBase/$tag/SHA256SUMS"
@@ -60,33 +68,49 @@ try {
   Write-Info "Downloading $asset..."
   Invoke-WebRequest -Uri $assetUrl -OutFile $archivePath -UseBasicParsing
 
-  # Checksum verification (best effort).
   $sumsPath = Join-Path $tmp.FullName "SHA256SUMS"
-  try {
-    Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -UseBasicParsing
-    $expected = (Get-Content $sumsPath | Where-Object { $_ -match " +$([regex]::Escape($asset))$" } | Select-Object -First 1) -split "\s+" | Select-Object -First 1
-    if ($expected) {
-      Write-Info "Verifying checksum..."
-      $actual = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLower()
-      if ($actual -ne $expected.ToLower()) {
-        Write-Err "Checksum mismatch for $asset: expected $expected, got $actual"
-      }
-    } else {
-      Write-Warn "Asset $asset not listed in SHA256SUMS; skipping verification."
-    }
-  } catch {
-    Write-Warn "SHA256SUMS not available for $tag; skipping verification."
+  Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -UseBasicParsing
+  $entries = @(Get-Content -LiteralPath $sumsPath | Where-Object { $_ -cmatch "^[a-fA-F0-9]{64} +$([regex]::Escape($asset))$" })
+  if ($entries.Count -ne 1) { Write-Err "Expected one checksum for $asset." }
+  Write-Info "Verifying checksum..."
+  $expected = ($entries[0] -split '\s+')[0]
+  $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash
+  if ($actual -ne $expected) {
+    Write-Err "Checksum mismatch for ${asset}: expected $expected, got $actual"
   }
 
   Write-Info "Extracting..."
   $extractRoot = Join-Path $tmp.FullName "extract"
-  Expand-Archive -Path $archivePath -DestinationPath $extractRoot -Force
+  Expand-Archive -LiteralPath $archivePath -DestinationPath $extractRoot -Force
   $payload = Join-Path $extractRoot "nit-$tag-$target"
-  if (-not (Test-Path $payload)) { Write-Err "Unexpected archive layout: $payload not found" }
+  if (-not (Test-Path -LiteralPath $payload)) { Write-Err "Unexpected archive layout: $payload not found" }
 
   New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-  Copy-Item -Force -Path (Join-Path $payload "nit.exe")            -Destination (Join-Path $InstallDir "nit.exe")
-  Copy-Item -Force -Path (Join-Path $payload "nit-mcp-server.exe") -Destination (Join-Path $InstallDir "nit-mcp-server.exe")
+  $binaries = @("nit-mcp-server.exe", "nit.exe")
+  foreach ($name in $binaries) {
+    if (-not (Test-Path -LiteralPath (Join-Path $payload $name) -PathType Leaf)) {
+      Write-Err "Missing $name in archive."
+    }
+  }
+  foreach ($name in $binaries) {
+    # A running executable cannot be overwritten on Windows. Rename it
+    # first, keeping the old file available for rollback if the copy fails.
+    $dest = Join-Path $InstallDir $name
+    $previous = "$dest.$($tmp.Name).old"
+    $existing = Test-Path -LiteralPath $dest -PathType Leaf
+    if (Test-Path -LiteralPath $dest -PathType Container) { Write-Err "Invalid executable path $dest." }
+    if ($existing) { Move-Item -LiteralPath $dest -Destination $previous }
+    try {
+      Copy-Item -LiteralPath (Join-Path $payload $name) -Destination $dest
+    } catch {
+      if ($existing) { Move-Item -LiteralPath $previous -Destination $dest -Force }
+      throw
+    }
+    if ($existing) {
+      try { Remove-Item -LiteralPath $previous }
+      catch { Write-Info "After the old process exits, you can remove $previous." }
+    }
+  }
 
   Write-Info "Installed:"
   Write-Info "  $InstallDir\nit.exe"
@@ -102,8 +126,10 @@ try {
     }
   }
 
-  Write-Host "`nDone. Run ``nit --version`` (in a new shell) to verify." -ForegroundColor Green
+  $verify = (Join-Path $InstallDir "nit.exe").Replace("'", "''")
+  Write-Host "Done. Run & '$verify' --version to verify." -ForegroundColor Green
 }
 finally {
-  Remove-Item -Recurse -Force $tmp.FullName -ErrorAction SilentlyContinue
+  Remove-Item -Recurse -Force -LiteralPath $tmp.FullName -ErrorAction SilentlyContinue
+}
 }

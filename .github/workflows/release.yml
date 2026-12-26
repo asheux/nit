@@ -52,9 +52,11 @@ jobs:
           fi
           IS_PRE="false"
           [[ "$TAG" == *-* ]] && IS_PRE="true"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=$TAG"
+            echo "version=${TAG#v}"
+            echo "is_prerelease=$IS_PRE"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Verify Cargo.toml version matches tag
         run: |
@@ -100,6 +102,10 @@ jobs:
             os: ubuntu-24.04
             archive: tar.gz
             install_deps: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            install_deps: true
           # Universal macOS binary: built on macos-15 (Apple Silicon
           # runner), targets both aarch64 + x86_64, fused with `lipo` into a
           # single fat Mach-O. Runs native on both archs without Rosetta.
@@ -110,6 +116,9 @@ jobs:
             universal: true
           - target: x86_64-pc-windows-msvc
             os: windows-2022
+            archive: zip
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
             archive: zip
     steps:
       - uses: actions/checkout@v7
@@ -222,10 +231,12 @@ jobs:
             shasum -a 256 "${asset}" > "${asset}.sha256"
           fi
 
-          echo "asset=dist/${asset}" >> "$GITHUB_OUTPUT"
-          echo "asset_name=${asset}" >> "$GITHUB_OUTPUT"
-          echo "checksum=dist/${asset}.sha256" >> "$GITHUB_OUTPUT"
-          echo "sha=$(cut -d' ' -f1 "${asset}.sha256")" >> "$GITHUB_OUTPUT"
+          {
+            echo "asset=dist/${asset}"
+            echo "asset_name=${asset}"
+            echo "checksum=dist/${asset}.sha256"
+            echo "sha=$(cut -d' ' -f1 "${asset}.sha256")"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
@@ -282,8 +293,18 @@ jobs:
           # emits on Windows into the text-mode form ("  file") used on
           # macOS/Linux, so install.sh/install.ps1 can grep for ` +<asset>$`
           # consistently across all three.
-          cat *.sha256 | sed 's/ \*/  /' | sort > ../SHA256SUMS
+          cat ./*.sha256 | sed 's/ \*/  /' | sort > ../SHA256SUMS
           cd ..
+          for suffix in universal-apple-darwin.tar.gz \
+              {x86_64,aarch64}-unknown-linux-gnu.tar.gz \
+              {x86_64,aarch64}-pc-windows-msvc.zip; do
+            asset="nit-${{ needs.create-release.outputs.tag }}-$suffix"
+            awk -v asset="$asset" '$2 == asset && length($1) == 64 && $1 ~ /^[[:xdigit:]]+$/ { count++ }
+              END { exit count != 1 }' SHA256SUMS || {
+              echo "::error::Expected one checksum for $asset"
+              exit 1
+            }
+          done
           cat SHA256SUMS
 
       - name: Configure AWS credentials
@@ -378,13 +399,13 @@ jobs:
           #   /install.ps1 — re-uploaded each run; cached for 5 min
           # Conditionally:
           #   /latest.json — only when we actually rewrote it (non-prerelease)
-          paths="/${TAG}/* /install.sh /install.ps1"
+          paths=("/${TAG}/*" /install.sh /install.ps1)
           if [ "${IS_PRE}" = "false" ]; then
-            paths="${paths} /latest.json"
+            paths+=(/latest.json)
           fi
           aws cloudfront create-invalidation \
             --distribution-id "${DIST_ID}" \
-            --paths ${paths}
+            --paths "${paths[@]}"
 
   homebrew:
     name: Update Homebrew tap
@@ -421,8 +442,9 @@ jobs:
           }
           SHA_MAC="$(get_sum universal-apple-darwin)"
           SHA_LINUX="$(get_sum x86_64-unknown-linux-gnu)"
+          SHA_LINUX_ARM="$(get_sum aarch64-unknown-linux-gnu)"
 
-          for v in "$SHA_MAC" "$SHA_LINUX"; do
+          for v in "$SHA_MAC" "$SHA_LINUX" "$SHA_LINUX_ARM"; do
             if [ -z "$v" ]; then
               echo "::error::Missing SHA256 for one of the macOS/Linux assets"
               exit 1
@@ -446,6 +468,10 @@ jobs:
             end
 
             on_linux do
+              on_arm do
+                url "${DOWNLOAD}/${TAG}/nit-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_ARM}"
+              end
               on_intel do
                 url "${DOWNLOAD}/${TAG}/nit-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
                 sha256 "${SHA_LINUX}"

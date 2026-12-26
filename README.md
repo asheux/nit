@@ -13,10 +13,32 @@ nit is a terminal editor for coding on your own or with Codex and Claude. Edit f
 | Install with | Command |
 | --- | --- |
 | Homebrew | `brew install asheux/tap/nit` |
-| Shell on macOS, Linux x86-64 or WSL | `curl -fsSL https://download.nit.tools/install.sh \| bash` |
+| Shell on macOS, Linux or WSL | `curl -fsSL https://download.nit.tools/install.sh \| bash` |
 | Windows PowerShell | `irm https://download.nit.tools/install.ps1 \| iex` |
 
-If `nit --version` fails, follow the installer’s instructions and open a new terminal.
+### Supported platforms
+
+| Platform | Prebuilt binaries |
+| --- | --- |
+| macOS | Apple silicon and Intel in one universal download |
+| Linux and WSL | x86-64 and ARM64 (glibc) |
+| Windows | x86-64 and ARM64 |
+
+Linux and Windows ARM64 downloads start with the next release after v0.2.23.
+
+The scripts install `nit` and `nit-mcp-server` in `~/.nit/bin`. They verify the archive against the release checksums before replacing either executable. To inspect the shell installer first, run these commands in a temporary directory.
+
+```sh
+curl -fsSL https://download.nit.tools/install.sh -o install.sh
+less install.sh
+bash install.sh
+```
+
+The installer adds the directory to PATH for new shells. Set `NIT_NO_MODIFY_PATH=1` before installing to leave PATH alone. Use the absolute verification command printed at the end to check your installation immediately.
+
+Run `nit self-update` to install a newer stable release. Homebrew installations use `brew upgrade`. For a custom install directory, keep [`NIT_INSTALL_DIR`](docs/ENVIRONMENT.md) set when updating.
+
+To uninstall, use `brew uninstall asheux/tap/nit` for Homebrew, or delete the two executables from the install directory. For a script install, also remove the block between `# >>> nit >>>` and `# <<< nit <<<` in your shell configuration, or remove the directory from your Windows user PATH. This keeps your workspace files intact.
 
 ## Open a project
 
