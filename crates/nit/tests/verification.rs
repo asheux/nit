@@ -716,3 +716,59 @@ fn a_read_only_stdout_does_not_silently_accept_verification_reports() {
         assert!(run(Stdio::null()).status.success());
     }
 }
+
+#[test]
+#[ignore = "requires CBMC 6.x"]
+fn paired_cpp_control_keeps_the_header_and_checks_exact_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("slot.hpp"), "bool admit(int, int, bool);\n").unwrap();
+    fs::write(
+        dir.path().join("proof.cpp"),
+        r#"#include "slot.hpp"
+int nondet_int();
+bool nondet_bool();
+int main() {
+    int length = nondet_int();
+    int snow = nondet_int();
+    bool occupied = nondet_bool();
+    bool fits = !occupied && length > 0 && snow >= 0 && snow <= 3
+        && (long long)length + snow <= 6;
+    __CPROVER_assert(admit(length, snow, occupied) == fits, "admit exactly the trains that fit");
+    return 0;
+}"#,
+    )
+    .unwrap();
+    for (file, op) in [("slot.cpp", "<="), ("strict.cpp", "<")] {
+        fs::write(
+            dir.path().join(file),
+            format!(
+                r#"#include "slot.hpp"
+bool admit(int length, int snow, bool occupied) {{
+    return !occupied && length > 0 && snow >= 0 && snow <= 3 && length {op} 6 - snow;
+}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let report = expect_report(
+        nit().current_dir(dir.path()).args([
+            "verify",
+            "proof.cpp",
+            "slot.hpp",
+            "slot.cpp",
+            "--reject",
+            "strict.cpp",
+            "--property",
+            TARGET,
+            "--json",
+        ]),
+        0,
+        "verified",
+    );
+    let good = &report["candidate"]["inputs_blake3"];
+    let bad = &report["control"]["inputs_blake3"];
+    assert_eq!(good["slot.hpp"].as_str().unwrap().len(), 64);
+    assert_eq!(good["slot.hpp"], bad["slot.hpp"]);
+    assert_ne!(good["slot.cpp"], bad["slot.cpp"]);
+    assert_eq!(report["control"]["verdict"], "counterexample");
+}

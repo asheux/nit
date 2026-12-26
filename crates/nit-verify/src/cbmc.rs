@@ -106,7 +106,7 @@ fn simple_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-// CBMC 6 can qualify a helper only in --cover. Accept the observed integer
+// CBMC 6 can qualify a helper only in --cover. Accept the observed scalar
 // signature grammar, never strip an arbitrary suffix or select an overload
 // by matching line numbers. Exact comparisons do not need this fallback.
 fn cpp_names<'a>(
@@ -132,7 +132,7 @@ fn cpp_names<'a>(
                 || !args
                     .strip_suffix(')')?
                     .split(',')
-                    .all(|ty| matches!(ty, "signed_int" | "unsigned_int"))
+                    .all(|ty| matches!(ty, "signed_int" | "unsigned_int" | "bool"))
             {
                 return None;
             }
