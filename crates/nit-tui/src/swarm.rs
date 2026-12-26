@@ -240,8 +240,9 @@ pub(crate) use limits::{
     current_fd_soft_limit, is_light_planner, large_swarm_warn_threshold, BULK_PRACTICAL_MAX,
     LIGHT_PLANNER_SWARM_THRESHOLD,
 };
+pub(crate) use mission::next_mission_id;
 use mission::{
-    abort_swarm_plan_preflight, is_priority_agent, next_mission_id, swarm_mission_title,
+    abort_swarm_plan_preflight, is_priority_agent, swarm_mission_title,
     tag_last_agent_message_kind, timestamp_label, update_mission_final, update_mission_phase,
     update_mission_status,
 };

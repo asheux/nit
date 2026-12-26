@@ -812,6 +812,28 @@ fn alert_body_meta(state: &AppState, width: usize, body_line: usize) -> Option<A
     None
 }
 
+pub(crate) fn position_mission(state: &mut AppState, height: usize) {
+    let agents = &mut state.agents;
+    if agents.dock_tab != AgentOpsTab::Missions
+        || height == 0
+        || agents.mission_selected >= agents.missions.len()
+    {
+        agents.mission_scroll_anchor = None;
+        return;
+    }
+    // The mission ID is on its first agent row, below two headers and a border.
+    let row = 3 + agents.missions[..agents.mission_selected]
+        .iter()
+        .map(|m| mission_visible_agent_lines(m) + 2)
+        .sum::<usize>();
+    let anchor = (height, row);
+    if agents.mission_scroll_anchor.replace(anchor) != Some(anchor) {
+        agents.ops_scroll = agents
+            .ops_scroll
+            .clamp((row + 1).saturating_sub(height), row);
+    }
+}
+
 fn position_compact_roster(state: &mut AppState, rows: &[String], height: usize) {
     if state.agents.dock_tab != AgentOpsTab::Roster {
         state.agents.compact_roster_anchor = None;
@@ -896,6 +918,7 @@ pub fn render(
     let rows = current_lines_for_width_with_swarm(state, Some(swarm), chunks[2].width as usize);
     let height = chunks[2].height as usize;
     position_compact_roster(state, &rows, height);
+    position_mission(state, height);
     let max_scroll = rows.len().saturating_sub(height);
     let scroll = state.agents.ops_scroll.min(max_scroll);
     let visible = rows
