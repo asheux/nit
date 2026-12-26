@@ -677,8 +677,7 @@ pub fn render(
         if let Some(ThreadRowKind::Progress { speaker, .. }) = visible_rows.first().map(|r| &r.kind)
         {
             let free = (chunks[0].width as usize).saturating_sub(context_width + 1);
-            let label = format!("▴ {speaker} · Update");
-            if label.width() <= free {
+            if let Some(label) = progress::speaker_label(speaker, free) {
                 frame.render_widget(
                     Paragraph::new(Span::styled(label, Style::default().fg(theme.accent)))
                         .right_aligned(),

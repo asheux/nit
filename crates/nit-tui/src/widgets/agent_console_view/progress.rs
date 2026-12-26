@@ -91,6 +91,20 @@ fn wrap(text: &str, measure: usize) -> Vec<&str> {
     lines
 }
 
+/// Preserve the distinguishing part of a lane name in compact panes.
+/// Do not truncate two different teammates to the same visible prefix.
+pub(super) fn speaker_label(speaker: &str, free: usize) -> Option<String> {
+    let short = speaker.rsplit_once('/').map_or(speaker, |(_, id)| id);
+    let compact = short.rfind('#').map_or(short, |i| &short[i..]);
+    [
+        format!("▴ {speaker} · Update"),
+        format!("▴ {short}"),
+        format!("▴ {compact}"),
+    ]
+    .into_iter()
+    .find(|label| label.width() <= free)
+}
+
 pub(super) fn line(text: &str, width: usize, theme: &Theme) -> Line<'static> {
     let (rail, body) = text.split_at_checked("  │ ".len()).unwrap_or(("", text));
     Line::from(vec![
@@ -106,6 +120,18 @@ pub(super) fn line(text: &str, width: usize, theme: &Theme) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speaker_label_keeps_the_lane_when_the_role_will_not_fit() {
+        let lane = "Writer/メイン#clone-02";
+        assert_eq!(
+            speaker_label(lane, 48).unwrap(),
+            "▴ Writer/メイン#clone-02 · Update"
+        );
+        assert_eq!(speaker_label(lane, 17).unwrap(), "▴ メイン#clone-02");
+        assert_eq!(speaker_label(lane, 16).unwrap(), "▴ #clone-02");
+        assert!(speaker_label(lane, 10).is_none());
+    }
 
     #[test]
     fn update_panel_fills_every_row_in_the_active_theme() {
