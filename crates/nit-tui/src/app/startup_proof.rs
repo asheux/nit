@@ -219,7 +219,14 @@ impl StartupProof {
                         }
                         Some(_) => Run::Active,
                     };
+                    let source = watch
+                        .expected
+                        .as_ref()
+                        .map(|observation| observation.changed);
                     let action = watch.poll(&plan, run, Instant::now());
+                    if matches!(action, Action::Start | Action::Invalid) {
+                        observed = source;
+                    }
                     let name = plan.harness();
                     let post = |mut update: Update| {
                         if !update.waiting {
@@ -284,16 +291,13 @@ impl StartupProof {
                         recv(rx) -> command => match command {
                             Ok(Command::Stop) | Err(_) => break,
                             Ok(Command::Verify) => {
-                                observed = None;
                                 watch.expected = None;
                                 watch.requested = true;
                             }
                         },
                         recv(audits) -> observation => {
                             let Ok(batch) = observation else { break };
-                            if let Some(changed) = watch.request_observed(&plan, batch) {
-                                observed = Some(changed);
-                            }
+                            watch.request_observed(&plan, batch);
                         },
                         recv(poll) -> _ => {}
                     }
@@ -423,27 +427,26 @@ struct Watch {
 }
 
 impl Watch {
-    fn request_observed(&mut self, plan: &Plan, batch: Vec<ProofObservation>) -> Option<bool> {
+    fn request_observed(&mut self, plan: &Plan, batch: Vec<ProofObservation>) {
         // A manual request already covers the current bytes. A delayed
         // observation must never supersede a valid in-flight result.
         if self.requested && self.expected.is_none() {
-            return None;
+            return;
         }
         let current = plan.input_fingerprint().ok();
         if current.is_some() && current == self.inputs {
-            return None;
+            return;
         }
-        let observation = batch.into_iter().find(|entry| entry.after == current)?;
-        let changed = observation.changed;
-        self.expected = Some(observation);
-        self.requested = true;
-        Some(changed)
+        if let Some(observation) = batch.into_iter().find(|entry| entry.after == current) {
+            self.expected = Some(observation);
+            self.requested = true;
+        }
     }
 
     fn poll(&mut self, plan: &Plan, run: Run, now: Instant) -> Action {
         // One request may wait behind a running check. Discard a superseded
         // result and join the old worker before starting its replacement.
-        if run == Run::Finished && self.requested {
+        if run == Run::Finished && self.requested && self.expected.is_none() {
             return Action::Changed;
         }
         let start = run == Run::Idle && std::mem::take(&mut self.requested);
@@ -461,6 +464,7 @@ impl Watch {
         // preserved timestamps and redirected parents of canonical paths.
         if !start
             && run != Run::Finished
+            && self.expected.is_none()
             && stamps == self.stamps
             && self.audited.is_some_and(|t| now.duration_since(t) < AUDIT)
         {
@@ -469,19 +473,26 @@ impl Watch {
         self.audited = Some(now);
         self.stamps = stamps;
         let inputs = plan.input_fingerprint().ok();
-        if start {
-            // Never launch a checker for an idle save made after the
-            // terminal event, even when the UI or a prior check was busy.
-            if let Some(observation) = self.expected.take() {
-                if observation.after != inputs {
-                    self.inputs = None;
-                    return if inputs.is_none() {
-                        Action::Invalid
-                    } else {
-                        Action::Changed
-                    };
+        // An observed edit can be reverted before this poll. If the
+        // current bytes still match the active proof, preserve its verdict
+        // and provenance instead of replacing it with a stale request.
+        if self.expected.as_ref().is_some_and(|e| e.after != inputs) {
+            self.expected = None;
+            self.requested = false;
+            if start {
+                if self.inputs == inputs {
+                    return Action::Idle;
                 }
+                self.inputs = None;
+                return if inputs.is_none() {
+                    Action::Invalid
+                } else {
+                    Action::Changed
+                };
             }
+        }
+        if start {
+            self.expected = None;
             self.inputs = inputs;
             return if self.inputs.is_some() {
                 Action::Start
@@ -723,10 +734,8 @@ mod tests {
             after: Some(plan.input_fingerprint().unwrap()),
             changed: true,
         };
-        assert_eq!(
-            watch.request_observed(&plan, vec![snapshot.clone()]),
-            Some(true)
-        );
+        watch.request_observed(&plan, vec![snapshot.clone()]);
+        assert!(watch.requested);
         std::fs::write(&input, "idle save").unwrap();
         assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Changed);
         assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Idle);
@@ -735,23 +744,52 @@ mod tests {
             changed: true,
         };
         // An older snapshot from another provider is drained last.
-        assert_eq!(
-            watch.request_observed(&plan, vec![saved.clone(), snapshot.clone()]),
-            Some(true)
-        );
+        watch.request_observed(&plan, vec![saved.clone(), snapshot.clone()]);
         assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Start);
-        assert_eq!(watch.request_observed(&plan, vec![saved]), None);
-        assert_eq!(watch.request_observed(&plan, vec![snapshot]), None);
+        watch.request_observed(&plan, vec![saved]);
+        watch.request_observed(&plan, vec![snapshot]);
+        assert!(!watch.requested);
         assert_eq!(watch.poll(&plan, Run::Finished, now), Action::Finish);
         std::fs::remove_file(input).unwrap();
         let missing = ProofObservation {
             after: None,
             changed: false,
         };
-        assert_eq!(watch.request_observed(&plan, vec![missing]), Some(false));
+        watch.request_observed(&plan, vec![missing]);
+        assert!(watch.requested);
         assert_eq!(watch.poll(&plan, Run::Active, now), Action::Changed);
         assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Invalid);
         assert!(!watch.requested);
+    }
+
+    #[test]
+    fn reverted_automatic_requests_keep_matching_manual_evidence() {
+        let (dir, plan) = fixture();
+        let input = dir.path().join("src.c");
+        let now = Instant::now();
+        let mut watch = Watch {
+            requested: true,
+            ..Watch::default()
+        };
+        assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Start);
+        for (run, outcome) in [
+            (Run::Active, Action::Idle),
+            (Run::Finished, Action::Finish),
+            (Run::Idle, Action::Idle),
+        ] {
+            std::fs::write(&input, "B").unwrap();
+            let edit = ProofObservation {
+                after: plan.input_fingerprint().ok(),
+                changed: true,
+            };
+            watch.request_observed(&plan, vec![edit]);
+            assert!(watch.requested);
+            std::fs::write(&input, "A").unwrap();
+            assert_eq!(watch.poll(&plan, run, now), outcome);
+            assert!(!watch.requested);
+            assert!(watch.expected.is_none());
+            assert_eq!(watch.inputs, plan.input_fingerprint().ok());
+        }
     }
 
     #[test]
