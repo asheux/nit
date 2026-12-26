@@ -257,11 +257,9 @@ fn handle_mouse_left_down(
             return;
         }
         // Outside the popup → close.
-        state.agents.artifacts_popup_open = false;
+        crate::app::dismiss_artifacts_popup(state);
         clear_popup_anchor();
-        if matches!(state.ui_selection, Some(s) if s.pane == UiSelectionPane::ArtifactsPopup) {
-            state.ui_selection = None;
-        }
+        PICKER_CLICK.set(true);
         return;
     }
     // Validate even title and picker clicks against the actual pane count.
@@ -731,10 +729,8 @@ pub(super) fn try_open_chat_pane_artifact(
     )
 }
 
-/// On a successful open `popup_keys` deliberately writes
-/// `selected_mission` to bind the popup to the clicked artifact —
-/// leave those values in place. Restore on miss so other panes don't
-/// see contaminated globals.
+/// The popup pins the original message, so we can restore the global
+/// selection after every lookup, including a successful one.
 fn invoke_pane_artifact_popup(
     state: &mut AppState,
     swarm: &SwarmRuntime,
@@ -773,11 +769,9 @@ fn invoke_pane_artifact_popup(
         text_width,
         line_idx,
     );
-    if !opened {
-        state.agents.selected_agent = saved_agent;
-        state.agents.selected_mission = saved_mission;
-        state.agents.mission_selected = saved_mission_selected;
-    }
+    state.agents.selected_agent = saved_agent;
+    state.agents.selected_mission = saved_mission;
+    state.agents.mission_selected = saved_mission_selected;
     opened
 }
 

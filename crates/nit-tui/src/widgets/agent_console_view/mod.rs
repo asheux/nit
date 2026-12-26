@@ -1072,8 +1072,14 @@ pub fn build_pane_thread_rows_for_pane(
 ) -> Vec<ThreadRow> {
     let ordered = visible_messages_grouped_for_pane(state, pane_idx, mission, agent);
     let mut rows = Vec::new();
-    for (_, msg) in ordered.messages {
-        rows.extend(format_message_rows(state, swarm, msg, width));
+    for (idx, msg) in ordered.messages {
+        rows.extend(format_indexed_message_rows(
+            state,
+            swarm,
+            msg,
+            width,
+            (!suppress_artifacts).then_some(idx),
+        ));
     }
     if suppress_artifacts {
         for row in &mut rows {
@@ -1309,14 +1315,16 @@ pub fn artifact_message_index_for_line_with_pane(
 
     let mut row_cursor = 0usize;
     for (msg_idx, msg) in ordered.messages {
-        let rows = format_message_rows(state, swarm, msg, width);
-        if let Some(artifact_offset) = rows
-            .iter()
-            .position(|row| matches!(row.kind, ThreadRowKind::ArtifactLink))
+        let rows = format_indexed_message_rows(state, swarm, msg, width, Some(msg_idx));
+        if let Some(row) = line_idx
+            .checked_sub(row_cursor)
+            .and_then(|offset| rows.get(offset))
         {
-            if row_cursor + artifact_offset == line_idx {
-                return Some(msg_idx);
-            }
+            return match row.kind {
+                ThreadRowKind::FinishedBand { artifact, .. } => artifact,
+                ThreadRowKind::ArtifactLink => Some(msg_idx),
+                _ => None,
+            };
         }
         row_cursor = row_cursor.saturating_add(rows.len());
 
@@ -2685,6 +2693,7 @@ fn message_matches_pane(msg: &AgentMessage, pane_idx: Option<usize>) -> bool {
     true
 }
 
+#[cfg(test)]
 pub(super) fn format_message_rows(
     state: &AppState,
     swarm: Option<&SwarmRuntime>,
@@ -2802,7 +2811,7 @@ fn format_indexed_message_rows(
 
     // Every remaining agent message has an original Artifacts entry. Keep
     // its index here and resolve the full record only on demand.
-    if state.station_chat_center() {
+    if state.station_chat_center() || (state.multipane.is_some() && msg.turn.is_some()) {
         return finished::rows(state, msg, width, message_idx);
     }
 

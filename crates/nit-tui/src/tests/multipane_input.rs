@@ -333,7 +333,7 @@ fn keyboard_keeps_the_highlight_in_the_small_pane_after_rows_move() {
 fn send(state: &mut AppState, text: &str) -> crate::codex_runner::CodexCommand {
     let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
     let (claude, _) = crate::claude_runner::ClaudeRunner::test_channel();
-    let pane = &mut state.multipane.as_mut().unwrap().panes[0];
+    let pane = focused_pane_mut(state).unwrap();
     pane.chat_input = text.into();
     pane.chat_input_cursor = text.chars().count();
     crate::multipane::dispatch_focused::submit_focused_pane_input(
@@ -516,5 +516,173 @@ fn highlighted_and_copied_transcript_use_the_same_cells() {
         }
         burst(&mut state, &dirs, [ctrl('c')]);
         assert_eq!(state.yank.as_deref(), Some("abc"));
+    }
+}
+
+fn open_reply(state: &mut AppState, dirs: &DirSearchRunner, owner: usize, ordinal: usize) -> usize {
+    let mp = state.multipane.as_ref().unwrap();
+    let pane = &mp.panes[owner];
+    let area = render::grid_area(SCREEN);
+    let thread =
+        crate::multipane::scroll::pane_thread_area_for_pane(state, area, owner, pane).unwrap();
+    let rows = crate::widgets::agent_console_view::build_pane_thread_rows_with_breathers_for_pane(
+        state,
+        None,
+        Some(owner),
+        Some(&pane.agent_id),
+        Some(&pane.chat_mission_id),
+        thread.width as usize,
+        false,
+    );
+    let (row, index) = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| match r.kind {
+            nit_core::AgentConsoleRowKind::FinishedBand {
+                artifact: Some(idx),
+                ..
+            } => Some((i, idx)),
+            _ => None,
+        })
+        .nth(ordinal)
+        .unwrap();
+    assert!(rows[row].text.ends_with("[Artifacts]"));
+    burst(
+        state,
+        dirs,
+        click(thread.right() - 4, thread.y + row as u16),
+    );
+    assert!(state.agents.artifacts_popup_open);
+    assert_eq!(state.agents.artifacts_popup_reply_idx, Some(index));
+    index
+}
+
+#[test]
+fn reply_drafts_follow_the_exact_artifact_across_panes_and_directory_changes() {
+    let original = tempfile::tempdir().unwrap();
+    let next = tempfile::tempdir().unwrap();
+    let mut state = chat(original.path(), 2);
+    let dirs = DirSearchRunner::spawn();
+    let first = send(&mut state, "first");
+    open_dir_search_with_results(&mut state, vec![next.path().to_owned()]);
+    commit_dir_search(&mut state);
+    finish(&mut state, first, "A", None);
+    let second = send(&mut state, "second");
+    finish(&mut state, second, "B", None);
+    burst(&mut state, &dirs, [key(KeyCode::Tab)]);
+    let peer = send(&mut state, "peer");
+    finish(&mut state, peer, "C", None);
+
+    let index = open_reply(&mut state, &dirs, 0, 0);
+    assert_eq!(state.agents.messages[index].text, "reply on A");
+    burst(&mut state, &dirs, [Event::Paste("for A".into())]);
+    burst(&mut state, &dirs, click(1, 1));
+    assert!(!state.agents.artifacts_popup_open);
+    assert!(state.agents.artifacts_popup_chat_input.is_empty());
+    for (owner, ordinal, text) in [(1, 0, "reply on C"), (0, 1, "reply on B")] {
+        let i = open_reply(&mut state, &dirs, owner, ordinal);
+        assert_eq!(state.agents.messages[i].text, text);
+        assert!(state.agents.artifacts_popup_chat_input.is_empty());
+        burst(
+            &mut state,
+            &dirs,
+            [
+                key(KeyCode::Enter),
+                Event::Paste(text.into()),
+                key(KeyCode::Esc),
+            ],
+        );
+    }
+    assert_eq!(open_reply(&mut state, &dirs, 0, 0), index);
+    assert_eq!(state.agents.artifacts_popup_chat_input, "for A");
+    assert_eq!(state.agents.artifacts_popup_chat_cursor, 5);
+    let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
+    crate::app::handle_artifacts_popup_key(
+        &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut state,
+        &mut SwarmRuntime::default(),
+        &mut crate::shadow::ShadowRuntime::default(),
+        &mut VitalsState::default(),
+        Some(&codex),
+        None,
+        &mut None,
+        SCREEN,
+        &crate::theme::Theme::default(),
+    );
+    let command = commands.try_recv().unwrap();
+    let crate::codex_runner::CodexCommand::RunTurn { cwd, prompt, .. } = &command else {
+        panic!()
+    };
+    assert_eq!(cwd, original.path());
+    assert!(prompt.contains("for A"));
+    finish(&mut state, command, "A", Some("A"));
+    assert_eq!(open_reply(&mut state, &dirs, 0, 0), index);
+    assert!(state.agents.artifacts_popup_chat_input.is_empty());
+}
+
+#[test]
+fn compact_completion_keeps_each_outcome_time_and_exact_reply() {
+    use nit_core::state::{AgentTurnReceipt, TurnOutcome};
+    use unicode_width::UnicodeWidthStr;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = chat(dir.path(), 9);
+    let outcomes = [
+        (TurnOutcome::Completed, "Done"),
+        (TurnOutcome::Failed, "Failed"),
+        (TurnOutcome::Aborted, "Aborted"),
+    ];
+    for (outcome, status) in outcomes {
+        state.agents.messages.push(nit_core::AgentMessage {
+            at: "12:00".into(),
+            channel: nit_core::AgentChannel::Agent,
+            agent_id: Some("gpt-5#mp-pane-00".into()),
+            mission_id: Some("mp-pane-00-chat".into()),
+            text: format!("unique {status}"),
+            prompt_msg_idx: None,
+            kind: None,
+            turn: Some(AgentTurnReceipt {
+                outcome,
+                elapsed_ms: Some(3250),
+            }),
+        });
+    }
+    state.agents.selected_mission = Some("mp-pane-00-chat".into());
+    for width in [18, 26, 40, 80] {
+        let rows =
+            crate::widgets::agent_console_view::build_pane_thread_rows_with_breathers_for_pane(
+                &state,
+                None,
+                Some(0),
+                Some("gpt-5#mp-pane-00"),
+                Some("mp-pane-00-chat"),
+                width,
+                false,
+            );
+        assert!(rows.iter().all(|row| row.text.width() <= width));
+        let text = rows
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (_, status) in outcomes {
+            assert!(text.contains(&format!("{status} 3s")), "{text}");
+        }
+        assert_eq!(text.matches("gpt-5").count(), 3);
+        let hits = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.text.contains("[Art"))
+            .map(|(line, _)| {
+                crate::widgets::agent_console_view::artifact_message_index_for_line_with_pane(
+                    &state,
+                    None,
+                    Some(0),
+                    width,
+                    line,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(hits, [0, 1, 2]);
     }
 }

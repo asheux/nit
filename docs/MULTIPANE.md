@@ -27,6 +27,8 @@ Use the arrows or `j`/`k` to select a model and press `Enter` to open its chat. 
 
 Type a prompt and press `Enter`. Use `Shift+Enter` for a newline on terminals that distinguish it. Prefix a prompt with `@new` to start a fresh conversation. Use Up/Down for prompt history and `PageUp`/`PageDown` or the wheel to read replies. Use `Ctrl+R` to pick another agent. This preserves the draft and clears the active mission selection. See [Swarm](SWARM.md) for task distribution and [Shadow](SHADOWS.md) for single-agent review.
 
+When a turn finishes, its header shows the outcome, elapsed time when available, and an **Artifacts** action. Narrow panes abbreviate the action to **Art**. Click it to read the original reply or send a follow-up. If you dismiss the popup, reopening that reply during the same run restores its unsent text.
+
 | While working | Control |
 |---|---|
 | Focus another pane | Click it, or cycle with `Tab` / `Shift+Tab`. While [chat suggestions](KEYBINDINGS.md#work-with-agents) are open, `Tab` inserts the highlighted item. Press `Esc` to dismiss them first. |

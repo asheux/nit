@@ -20,8 +20,8 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     agent_roster_label, append_swarm_meta_footer_rows, ecg_indicator, fit_left, fit_right,
-    format_agent_stage_label, format_duration_compact, format_message_rows, pad_to_width, pulse_on,
-    swarm_exec_label, visible_messages_grouped_for_pane,
+    format_agent_stage_label, format_duration_compact, format_indexed_message_rows, pad_to_width,
+    pulse_on, swarm_exec_label, visible_messages_grouped_for_pane,
 };
 use crate::swarm::{chat_clone_base_id, SwarmRuntime};
 
@@ -97,7 +97,13 @@ pub fn build_pane_thread_rows_with_breathers_for_pane(
     let mut inline_shown = std::collections::HashSet::<String>::new();
     let mut combined: Vec<ThreadRow> = Vec::new();
     for (msg_idx, msg) in ordered.messages {
-        let msg_rows = format_message_rows(state, swarm, msg, width);
+        let msg_rows = format_indexed_message_rows(
+            state,
+            swarm,
+            msg,
+            width,
+            (!suppress_artifacts).then_some(msg_idx),
+        );
         combined.extend(msg_rows);
         let Some(agent_ids) = pending.get(&msg_idx) else {
             continue;

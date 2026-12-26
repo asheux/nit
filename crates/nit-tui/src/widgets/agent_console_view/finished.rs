@@ -104,12 +104,40 @@ pub(super) fn rows(
             artifact,
         )];
     }
-    let label = if msg.kind.as_deref() == Some("synth") {
-        format!("  ◆ Team summary · {agent}")
+    let mut rows = if state.multipane.is_some() {
+        let outcome = match msg.turn.map(|turn| turn.outcome) {
+            Some(TurnOutcome::Failed) => "Failed",
+            Some(TurnOutcome::Aborted) => "Aborted",
+            _ => "Done",
+        };
+        let name =
+            crate::multipane::agent_id::parse_pane_agent_id(agent).map_or(agent, |(base, _)| base);
+        // Keep the original visible even when the grid only affords two
+        // short lines. Reserve room for elapsed time before fitting the name.
+        let status = elapsed
+            .as_ref()
+            .map_or_else(|| outcome.to_owned(), |t| format!("{outcome} {t}"));
+        let label = format!("◆ {name} · {status}");
+        let action = if width >= 25 { 12 } else { 6 };
+        if label.width() + action <= width {
+            vec![header(&label, None, width, artifact)]
+        } else {
+            vec![
+                header(&format!("◆ {name}"), None, width, artifact),
+                notice(&status, width),
+            ]
+        }
     } else {
-        format!("  ◆ {agent}")
+        let label = if msg.kind.as_deref() == Some("synth") {
+            format!("  ◆ Team summary · {agent}")
+        } else {
+            format!("  ◆ {agent}")
+        };
+        vec![header(&label, elapsed.as_deref(), width, artifact)]
     };
-    let mut rows = vec![header(&label, elapsed.as_deref(), width, artifact)];
+    if state.multipane.is_some() && width < 60 {
+        return rows;
+    }
     if let Some(reason) = failed(msg) {
         rows.push(notice(&format!("  ↳ {reason}"), width));
     } else {

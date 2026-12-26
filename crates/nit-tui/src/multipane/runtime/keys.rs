@@ -78,7 +78,7 @@ pub(super) fn handle_key(
 /// - `None`        → key is for the active pane; continue dispatch.
 fn consume_global_chrome_keys(state: &mut AppState, key: &KeyEvent) -> Option<bool> {
     if state.agents.artifacts_popup_open && matches!(key.code, KeyCode::Esc) {
-        state.agents.artifacts_popup_open = false;
+        crate::app::dismiss_artifacts_popup(state);
         clear_chat_esc_state();
         return Some(false);
     }

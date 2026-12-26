@@ -2,6 +2,14 @@ use std::collections::HashMap;
 
 use super::*;
 
+/// Unsubmitted Multipane artifact text, keyed by the pinned reply index.
+#[derive(Clone, Debug)]
+pub struct ReplyDraft {
+    text: String,
+    cursor: usize,
+    saved_draft_id: Option<String>,
+}
+
 const OFFLINE_MCP_ENDPOINT: &str = "mock://offline";
 
 /// Initial MCP status before any connection attempt — the CLI overrides
@@ -166,6 +174,8 @@ pub struct AgentsState {
     pub artifacts_history_selected: usize,
     #[serde(skip)]
     pub artifacts_popup_reply_idx: Option<usize>,
+    #[serde(skip)]
+    pub pane_reply_drafts: HashMap<usize, ReplyDraft>,
     #[serde(skip)]
     pub artifacts_selected_saved_run_path: Option<String>,
     #[serde(skip, default)]
@@ -436,6 +446,29 @@ pub struct AgentsState {
 }
 
 impl AgentsState {
+    pub fn stash_pane_reply_draft(&mut self) {
+        if let Some(idx) = self.artifacts_popup_reply_idx {
+            if !self.artifacts_popup_chat_input.is_empty() {
+                self.pane_reply_drafts.insert(
+                    idx,
+                    ReplyDraft {
+                        text: std::mem::take(&mut self.artifacts_popup_chat_input),
+                        cursor: self.artifacts_popup_chat_cursor,
+                        saved_draft_id: self.artifacts_popup_followup_draft_id.take(),
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn restore_pane_reply_draft(&mut self, idx: usize) {
+        if let Some(draft) = self.pane_reply_drafts.remove(&idx) {
+            self.artifacts_popup_chat_input = draft.text;
+            self.artifacts_popup_chat_cursor = draft.cursor;
+            self.artifacts_popup_followup_draft_id = draft.saved_draft_id;
+        }
+    }
+
     pub fn selected_context_agent(&self) -> Option<&str> {
         self.selected_agent.as_deref().or_else(|| {
             self.agents
@@ -548,6 +581,7 @@ impl Default for AgentsState {
             artifacts_history_popup_scroll: 0,
             artifacts_history_selected: 0,
             artifacts_popup_reply_idx: None,
+            pane_reply_drafts: HashMap::new(),
             artifacts_selected_saved_run_path: None,
             artifacts_history_filter: SavedRunHistoryFilter::All,
             artifacts_history_pending_action: None,
