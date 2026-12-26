@@ -28,6 +28,12 @@ vendor/*
 # Vendored tree-sitter-awk grammar (no crates.io release); same reason.
 !vendor/tree-sitter-awk/
 !vendor/tree-sitter-awk/**
+# Patched Lean grammar. Only the compressed C source is shipped.
+!vendor/tree-sitter-lean4/
+!vendor/tree-sitter-lean4/**
+vendor/tree-sitter-lean4/src/parser.c
+vendor/tree-sitter-lean4/src/*.json
+vendor/tree-sitter-lean4/src/tree_sitter/array.h
 .cargo-local/
 .claude/
 __pycache__/

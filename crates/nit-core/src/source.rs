@@ -122,7 +122,7 @@ impl SourceLanguage {
             Self::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Self::Zig => tree_sitter_zig::LANGUAGE.into(),
             Self::Make => tree_sitter_make::LANGUAGE.into(),
-            Self::Lean => tree_sitter_lean4::language(),
+            Self::Lean => tree_sitter_lean4::LANGUAGE.into(),
             Self::Swift => tree_sitter_swift::LANGUAGE.into(),
             // Dotenv reuses the bash grammar; see the module-level
             // comment for the rationale.
