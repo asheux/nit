@@ -62,6 +62,7 @@ pub(super) fn draw(
         state.terminal_select_regions.clear();
 
         // Update viewports (account for gutters)
+        let tab_width = state.settings.editor.tab_width;
         let editor_total = state.editor_buffer().lines_len().max(1);
         let editor_line_width = editor_total.to_string().len().max(3) as u16;
         let editor_gutter = editor_line_width + 4;
@@ -73,13 +74,9 @@ pub(super) fn draw(
         let editor_height = layout.editor.height.saturating_sub(2) as usize;
         let editor_width = editor_text_width as usize;
         if !layout.editor.is_empty() {
-            let buf = state.editor_buffer_mut();
-            let resized =
-                buf.viewport.height != editor_height || buf.viewport.width != editor_width;
-            buf.set_viewport_size(editor_height, editor_width);
-            if resized {
-                buf.ensure_visible();
-            }
+            state
+                .editor_buffer_mut()
+                .resize_viewport(editor_height, editor_width, tab_width);
         }
         let editor_id = state.active_editor_buffer_id;
         let notes_id = state.notes_buffer_id;
@@ -237,15 +234,9 @@ pub(super) fn draw(
                     .saturating_sub(notes_gutter);
                 let notes_height = scratchpad_area.height.saturating_sub(2) as usize;
                 let notes_width = notes_text_width as usize;
-                {
-                    let buf = state.notes_buffer_mut();
-                    let resized =
-                        buf.viewport.height != notes_height || buf.viewport.width != notes_width;
-                    buf.set_viewport_size(notes_height, notes_width);
-                    if resized {
-                        buf.ensure_visible();
-                    }
-                }
+                state
+                    .notes_buffer_mut()
+                    .resize_viewport(notes_height, notes_width, tab_width);
                 let notes_render = syntax.render_snapshot_for(notes_id, state.notes_buffer());
                 editor_view::render_buffer(
                     f,

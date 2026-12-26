@@ -1,9 +1,40 @@
 use super::Buffer;
 
 impl Buffer {
+    /// Called on draw. Preserve manual scrolling when dimensions have not changed.
+    pub fn resize_viewport(&mut self, height: usize, width: usize, tab_width: u8) {
+        if self.viewport.height != height
+            || self.viewport.width != width
+            || self.tab_width != Some(tab_width)
+        {
+            self.set_viewport_size(height, width);
+            self.tab_width = Some(tab_width);
+            self.ensure_visible();
+        }
+    }
+
     pub fn ensure_visible(&mut self) {
-        self.viewport
-            .ensure_visible(self.cursor.line, self.cursor.col);
+        if self.viewport.width == 0 {
+            self.viewport.ensure_visible(self.cursor.line, 0);
+            return;
+        }
+        let tab_width = self
+            .tab_width
+            .unwrap_or_else(|| crate::EditorConfig::default().tab_width);
+        let line: std::borrow::Cow<'_, str> = self.rope.line(self.clamped_cursor_line()).into();
+        let (col, width) = crate::viewport::cursor_cells(
+            line.trim_end_matches(['\r', '\n']),
+            self.cursor.col,
+            tab_width.into(),
+        );
+        let last_cell = col + width.min(self.viewport.width) - 1;
+        // A jump beyond the right edge should reveal the surrounding text.
+        // Ordinary one-cell motions still scroll by a single cell.
+        if col > self.viewport.offset_col.saturating_add(self.viewport.width) {
+            self.viewport.offset_col = col.saturating_sub(self.viewport.width / 2);
+        }
+        self.viewport.ensure_visible(self.cursor.line, last_cell);
+        self.viewport.offset_col = self.viewport.offset_col.min(col);
     }
 
     /// vim `Ctrl-d`: scroll half a screen down and move the cursor with it.

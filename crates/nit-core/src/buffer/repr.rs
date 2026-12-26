@@ -40,6 +40,8 @@ pub struct Buffer {
     pub(super) selection_anchor: Option<usize>,
     pub cursor: Cursor,
     pub viewport: Viewport,
+    #[serde(skip)]
+    pub(super) tab_width: Option<u8>,
     pub(super) dirty: bool,
     #[serde(skip)]
     pub(super) base_line_hashes: Vec<u64>,
@@ -70,6 +72,7 @@ impl Buffer {
             selection_anchor: None,
             cursor: Cursor::default(),
             viewport: Viewport::default(),
+            tab_width: None,
             dirty: false,
             current_line_hashes: base_line_hashes.clone(),
             changed_lines: None,

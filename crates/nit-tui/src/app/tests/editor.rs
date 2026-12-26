@@ -613,3 +613,75 @@ fn content_search_records_one_jump_within_and_across_files() {
         }
     }
 }
+
+#[test]
+fn editor_search_render_and_mouse_agree_on_cells_after_tabs_and_clusters() {
+    use crate::widgets::editor_view::render_editor;
+    use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+
+    let area = Rect::new(31, 2, 57, 8);
+    for (prefix, tab_width) in [
+        ("cafe\u{301}".to_string(), 4),
+        ("\t".repeat(25), 4),
+        ("\t".repeat(25), 8),
+        ("界👩‍💻\te\u{301}".repeat(10), 3),
+    ] {
+        let mut state = state_for_test();
+        state.focus = PaneId::Editor;
+        state.mode = Mode::Normal;
+        let text = format!("{prefix}TARGET\r\n");
+        *state.editor_buffer_mut() = nit_core::Buffer::from_str("test", &text, None);
+        state.editor_buffer_mut().resize_viewport(6, 48, tab_width);
+        apply_action(&mut state, Action::SearchPromptOpen);
+        for ch in "TARGET".chars() {
+            apply_action(&mut state, Action::SearchPromptInput(ch));
+        }
+        apply_action(&mut state, Action::SearchPromptExecute);
+        assert_eq!(state.editor_buffer().cursor.col, prefix.chars().count());
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 42)).unwrap();
+        let mut cursor = None;
+        terminal
+            .draw(|frame| {
+                cursor = render_editor(
+                    frame,
+                    area,
+                    state.editor_buffer(),
+                    None,
+                    None,
+                    PaneId::Editor,
+                    Mode::Normal,
+                    &Theme::default(),
+                    tab_width.into(),
+                );
+            })
+            .unwrap();
+        let cursor = cursor.expect("cursor in the editor");
+        let screen = terminal.backend().buffer();
+        let x = (area.x + 8..area.right() - 1)
+            .find(|x| screen.get(*x, area.y + 1).symbol() == "T")
+            .expect("visible target");
+        assert_eq!((cursor.x, cursor.y), (x, area.y + 1));
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: x,
+            row: area.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        state.editor_buffer_mut().cursor.col = 0;
+        set_buffer_cursor_from_mouse(
+            &mut state,
+            PaneId::Editor,
+            click,
+            area,
+            tab_width.into(),
+            false,
+        );
+        assert_eq!(state.editor_buffer().cursor.col, prefix.chars().count());
+        editor_keys(&mut state, &mut InputState::new(), "rX");
+        assert_eq!(
+            state.editor_buffer().content_as_string(),
+            format!("{prefix}XARGET\r\n")
+        );
+    }
+}
