@@ -9,7 +9,7 @@
 #   NIT_INSTALL_DIR   Where to put the binaries (default: $HOME/.nit/bin).
 #   NIT_DOWNLOAD_BASE Override the download host (default: https://download.nit.tools).
 #                     Useful for staging buckets or air-gapped mirrors.
-#   NIT_NO_MODIFY_PATH  Set to 1 to skip the PATH-export hint.
+#   NIT_NO_MODIFY_PATH  Set to 1 to leave shell startup files alone.
 
 set -euo pipefail
 
@@ -17,9 +17,16 @@ NIT_VERSION="${NIT_VERSION:-latest}"
 NIT_INSTALL_DIR="${NIT_INSTALL_DIR:-$HOME/.nit/bin}"
 NIT_DOWNLOAD_BASE="${NIT_DOWNLOAD_BASE:-https://download.nit.tools}"
 
-err() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
-info() { printf '\033[1;34minfo:\033[0m  %s\n' "$*" >&2; }
-warn() { printf '\033[1;33mwarn:\033[0m  %s\n' "$*" >&2; }
+log() {
+  if [ -t 1 ] && [ -t 2 ]; then
+    printf '\033[1;%sm%s:\033[0m %s\n' "$1" "$2" "$3" >&2
+  else
+    printf '%s: %s\n' "$2" "$3" >&2
+  fi
+}
+err() { log 31 error "$*"; exit 1; }
+info() { log 34 info "$*"; }
+warn() { log 33 warn "$*"; }
 
 need() { command -v "$1" >/dev/null 2>&1 || err "$1 is required but not installed."; }
 
@@ -35,7 +42,7 @@ else
 fi
 
 detect_target() {
-  local os arch
+  local os arch os_tag arch_tag
   os="$(uname -s)"
   arch="$(uname -m)"
 
@@ -70,12 +77,9 @@ resolve_tag() {
   # non-prerelease ship. Shape: {"tag":"v0.1.0","version":"0.1.0","published_at":"..."}.
   # No GitHub API auth required — works whether the source repo is public or private.
   local manifest_url="${NIT_DOWNLOAD_BASE}/latest.json"
-  local tmp
-  tmp="$(mktemp)"
-  fetch "$manifest_url" "$tmp" || err "Failed to fetch ${manifest_url} (no latest release published yet?)"
-  local tag
-  tag="$(grep -E '"tag":' "$tmp" | head -1 | sed -E 's/.*"tag" *: *"([^"]+)".*/\1/')"
-  rm -f "$tmp"
+  local tmp="$tmp_dir/latest.json" tag
+  fetch "$manifest_url" "$tmp" || err "Failed to fetch $manifest_url"
+  tag="$(sed -nE 's/.*"tag"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$tmp")"
   [ -n "$tag" ] || err "Could not parse 'tag' from ${manifest_url}."
   echo "$tag"
 }
@@ -88,18 +92,70 @@ verify_sha256() {
   elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$file" | awk '{print $1}')"
   else
-    warn "No sha256sum / shasum available; skipping checksum verification."
-    return 0
+    err "Install sha256sum or shasum to verify the download."
   fi
   if [ "$actual" != "$expected" ]; then
     err "Checksum mismatch for $(basename "$file"): expected $expected, got $actual"
   fi
 }
 
+# Shell literals must also work when an install path contains spaces,
+# apostrophes or characters with a meaning to the shell.
+quote_path() {
+  local value="$1"
+  if [ "${SHELL##*/}" = fish ]; then
+    value="${value//\\/\\\\}"
+  fi
+  printf "'%s'" "$(printf '%s' "$value" | sed "s/'/'\\\\''/g")"
+}
+
+configure_path() {
+  [ "${NIT_NO_MODIFY_PATH:-0}" != 1 ] || return 0
+  case ":$PATH:" in *":$NIT_INSTALL_DIR:"*) return 0 ;; esac
+
+  local rc dir
+  case "${SHELL##*/}" in
+    zsh)  rc="${ZDOTDIR:-$HOME}/.zshrc" ;;
+    bash) rc="$HOME/.bashrc" ;;
+    fish) rc="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish" ;;
+    *)    rc="$HOME/.profile" ;;
+  esac
+  if [ -f "$rc" ] && grep -Fqx '# >>> nit >>>' "$rc"; then
+    info "Found an existing nit block in $rc. Check it if you changed install directories."
+    return
+  fi
+  dir="$(quote_path "$NIT_INSTALL_DIR")"
+  if ! mkdir -p "${rc%/*}" || ! {
+    printf '\n# >>> nit >>>\n'
+    # shellcheck disable=SC2016
+    if [ "${SHELL##*/}" = fish ]; then
+      printf 'if not contains -- %s $PATH\n    set -gx PATH %s $PATH\nend\n' "$dir" "$dir"
+    else
+      printf 'case ":$PATH:" in\n  *:%s:*) ;;\n  *) export PATH=%s:"$PATH" ;;\nesac\n' "$dir" "$dir"
+    fi
+    printf '# <<< nit <<<\n'
+  } >> "$rc"; then
+    warn "Could not update $rc. Add $NIT_INSTALL_DIR to PATH manually."
+    return
+  fi
+  info "Added nit to $rc. Open a new shell or run: source $(quote_path "$rc")"
+}
+
 main() {
-  local target tag asset asset_url sums_url tmp_dir
+  local target tag asset asset_url sums_url
+  SHELL="${SHELL:-}"
+  tmp_dir="$(mktemp -d)"
+  # Keep these paths in scope until the process exits, including after main.
+  stage=""
+  trap 'rm -rf "$tmp_dir"; if [ -n "$stage" ]; then rm -rf "$stage"; fi' EXIT
   target="$(detect_target)"
   tag="$(resolve_tag)"
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || err "Invalid release tag."
+  case "$NIT_INSTALL_DIR" in
+    *:*|*$'\n'*|*$'\r'*) err "Install directory cannot contain a colon or newline." ;;
+    /*) ;;
+    *) NIT_INSTALL_DIR="$PWD/$NIT_INSTALL_DIR" ;;
+  esac
   asset="nit-${tag}-${target}.tar.gz"
   asset_url="${NIT_DOWNLOAD_BASE}/${tag}/${asset}"
   sums_url="${NIT_DOWNLOAD_BASE}/${tag}/SHA256SUMS"
@@ -109,27 +165,15 @@ main() {
   info "Download base: ${NIT_DOWNLOAD_BASE}"
   info "Install dir:   ${NIT_INSTALL_DIR}"
 
-  tmp_dir="$(mktemp -d)"
-  # `tmp_dir` is `local` to main(); by the time the EXIT trap fires the
-  # function has returned and the variable is out of scope. With `set -u`
-  # that's a fatal error — `:-` makes the trap a no-op in that window.
-  trap 'rm -rf "${tmp_dir:-}"' EXIT
-
   info "Downloading ${asset}..."
   fetch "$asset_url" "$tmp_dir/$asset" || err "Failed to download $asset_url"
 
   info "Verifying checksum..."
-  if fetch "$sums_url" "$tmp_dir/SHA256SUMS" 2>/dev/null; then
-    local expected
-    expected="$(grep -E " +${asset}$" "$tmp_dir/SHA256SUMS" | awk '{print $1}' | head -1)"
-    if [ -n "$expected" ]; then
-      verify_sha256 "$tmp_dir/$asset" "$expected"
-    else
-      warn "Asset ${asset} not listed in SHA256SUMS; skipping verification."
-    fi
-  else
-    warn "SHA256SUMS not published yet for ${tag}; skipping verification."
-  fi
+  fetch "$sums_url" "$tmp_dir/SHA256SUMS" || err "Failed to download $sums_url"
+  local expected
+  expected="$(awk -v file="$asset" '$2 == file {print $1}' "$tmp_dir/SHA256SUMS")"
+  [ -n "$expected" ] || err "Asset $asset missing from SHA256SUMS."
+  verify_sha256 "$tmp_dir/$asset" "$expected"
 
   info "Extracting..."
   tar -xzf "$tmp_dir/$asset" -C "$tmp_dir"
@@ -137,28 +181,20 @@ main() {
   [ -d "$extracted" ] || err "Unexpected archive layout: $extracted not found"
 
   mkdir -p "$NIT_INSTALL_DIR"
-  install -m 0755 "$extracted/nit" "$NIT_INSTALL_DIR/nit"
-  install -m 0755 "$extracted/nit-mcp-server" "$NIT_INSTALL_DIR/nit-mcp-server"
+  # Stage both executables before replacing either. Renaming in the same
+  # filesystem allows the running nit process to finish on the old inode.
+  stage="$(mktemp -d "$NIT_INSTALL_DIR/.nit-install.XXXXXXXX")"
+  for bin in nit nit-mcp-server; do
+    [ -f "$extracted/$bin" ] && [ ! -d "$NIT_INSTALL_DIR/$bin" ] || err "Invalid executable path for $bin."
+    install -m 0755 "$extracted/$bin" "$stage/$bin"
+  done
+  for bin in nit-mcp-server nit; do
+    mv -f "$stage/$bin" "$NIT_INSTALL_DIR/$bin"
+    info "Installed $NIT_INSTALL_DIR/$bin"
+  done
 
-  info "Installed:"
-  info "  ${NIT_INSTALL_DIR}/nit"
-  info "  ${NIT_INSTALL_DIR}/nit-mcp-server"
-
-  # PATH hint
-  case ":$PATH:" in
-    *":$NIT_INSTALL_DIR:"*) ;;
-    *)
-      if [ "${NIT_NO_MODIFY_PATH:-0}" != "1" ]; then
-        printf '\n'
-        printf '\033[1;33mAdd this to your shell config to make `nit` reachable:\033[0m\n'
-        printf '\n'
-        printf '  export PATH="%s:$PATH"\n' "$NIT_INSTALL_DIR"
-        printf '\n'
-      fi
-      ;;
-  esac
-
-  printf '\033[1;32mDone.\033[0m Run `nit --version` to verify.\n'
+  configure_path
+  printf 'Done. Run %s --version to verify.\n' "$(quote_path "$NIT_INSTALL_DIR/nit")"
 }
 
 main "$@"
