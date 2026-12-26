@@ -2452,6 +2452,61 @@ fn start_followup_turn(state: &mut AppState, agent: &str) {
 }
 
 #[test]
+fn direct_and_team_updates_reflow_to_the_same_insets() {
+    let mut state = test_state();
+    let agents = ["crew-01".to_owned(), "crew-02".to_owned()];
+    state.agents.agents = agents
+        .iter()
+        .map(|id| make_lane(id, "", id, AgentLaneKind::Codex, AgentStatus::Idle))
+        .collect();
+    for mission in [None, Some("mis-001")] {
+        let lanes = if mission.is_some() {
+            &agents[..]
+        } else {
+            &agents[..1]
+        };
+        for id in lanes {
+            AgentBusEvent::TurnStarted {
+                agent_id: id.clone(),
+                mission_id: mission.map(String::from),
+                resume_thread_id: None,
+            }
+            .apply(&mut state);
+            AgentBusEvent::TurnProgress {
+                agent_id: id.clone(),
+                mission_id: mission.map(String::from),
+                message: format!("{} {id}", "風".repeat(60)),
+            }
+            .apply(&mut state);
+        }
+        for width in [126, 86, 156, 7] {
+            let rows = super::breather::inline_breather_rows(&state, lanes, false, width, mission);
+            let updates = rows
+                .iter()
+                .filter(|r| matches!(r.kind, ThreadRowKind::Progress { .. }))
+                .collect::<Vec<_>>();
+            if width == 156 {
+                assert_eq!(updates.len(), lanes.len());
+                assert!(updates.iter().all(|r| r.text.starts_with("  ▸ ")));
+            } else {
+                assert!(updates.len() > lanes.len());
+                let first = &updates[0].text;
+                assert_eq!(first.width(), width - usize::min(2, width - 6));
+            }
+            assert!(updates.iter().all(|r| r.text.width() < width));
+            let text = updates
+                .iter()
+                .map(|r| &r.text["  │ ".len()..])
+                .collect::<String>();
+            assert_eq!(text.matches('風').count(), 60 * lanes.len());
+            for id in lanes {
+                assert!(text.contains(id), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
 fn progress_tint_reaches_the_chat_edge_without_padding_the_transcript() {
     use ratatui::widgets::{Paragraph, Widget};
     let theme = Theme::default();
@@ -2460,7 +2515,7 @@ fn progress_tint_reaches_the_chat_edge_without_padding_the_transcript() {
     AgentBusEvent::TurnProgress {
         agent_id: "codex".into(),
         mission_id: None,
-        message: "Testing the 風 replay. ".repeat(8),
+        message: "Testing the 風 replay. ".repeat(24),
     }
     .apply(&mut state);
     for width in [80, 97, 98, 132, 240, 40] {
@@ -2470,8 +2525,12 @@ fn progress_tint_reaches_the_chat_edge_without_padding_the_transcript() {
             .filter(|r| matches!(r.kind, ThreadRowKind::Progress { .. }))
             .collect();
         assert!(updates.len() > 1);
-        for row in &updates {
-            assert!(row.text.width() <= (width - 5).min(92) + 4);
+        for (i, row) in updates.iter().enumerate() {
+            assert!(row.text.width() <= width - 2);
+            if i + 1 < updates.len() {
+                // The next word needs at most eight cells with its space.
+                assert!(row.text.width() + 8 > width - 2, "{width}: {}", row.text);
+            }
             assert!(!row.text.ends_with(' '));
         }
         let area = Rect::new(0, 0, width as u16, updates.len() as u16);
