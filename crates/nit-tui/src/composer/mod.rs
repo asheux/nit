@@ -43,6 +43,8 @@ pub(crate) struct Choice {
     pub badge: String,
     pub insert: String,
     pub aliases: String,
+    // Identifiers are matched separately from descriptive labels and titles.
+    pub ids: String,
 }
 impl Choice {
     fn new(
@@ -58,10 +60,23 @@ impl Choice {
             insert: insert.into(),
             badge: String::new(),
             aliases: String::new(),
+            ids: String::new(),
         }
     }
     fn badge(mut self, badge: impl Into<String>) -> Self {
         self.badge = badge.into();
+        self
+    }
+    fn live_recipient(&self) -> bool {
+        matches!(self.group, "Task" | "Agent")
+            && matches!(
+                self.badge.as_str(),
+                "Running" | "Queued" | "Waiting" | "Pending"
+            )
+    }
+
+    fn ids(mut self, ids: impl Into<String>) -> Self {
+        self.ids = ids.into();
         self
     }
     fn aliases(mut self, aliases: impl Into<String>) -> Self {
@@ -73,7 +88,7 @@ impl Choice {
 #[derive(Debug, Clone)]
 pub(crate) struct Menu {
     pub choices: Vec<Choice>,
-    pub selected: usize,
+    pub selected: Option<usize>,
     pub kind: Kind,
     pub query: String,
 }
@@ -189,10 +204,16 @@ fn score(choice: &Choice, query: &str) -> Option<i64> {
         .label
         .trim_start_matches(['@', '/'])
         .to_ascii_lowercase();
+    // A decorated label like "review · engine" must never lose an exact
+    // recipient match to a prefix such as "engine-docs".
+    let ids = choice.ids.to_ascii_lowercase();
+    if ids.split_whitespace().any(|id| id == query) {
+        return Some(1100);
+    }
     if label == query {
         return Some(1000);
     }
-    if label.starts_with(query) {
+    if label.starts_with(query) || ids.split_whitespace().any(|id| id.starts_with(query)) {
         return Some(900);
     }
     let aliases = choice.aliases.to_ascii_lowercase();
@@ -208,14 +229,19 @@ fn score(choice: &Choice, query: &str) -> Option<i64> {
     if label.contains(query) {
         return Some(600);
     }
-    if aliases.contains(query) {
+    if aliases.contains(query) || ids.contains(query) {
         return Some(500);
     }
     if !query.is_ascii() {
         return None;
     }
-    crate::fuzzy_search_runner::fuzzy_score_bytes(label.as_bytes(), query.as_bytes())
+    std::iter::once(label.as_str())
+        .chain(ids.split_whitespace())
+        .filter_map(|text| {
+            crate::fuzzy_search_runner::fuzzy_score_bytes(text.as_bytes(), query.as_bytes())
+        })
         .map(|(s, _)| s.min(499))
+        .max()
 }
 
 fn suggestions(state: &AppState, scope: &Scope<'_>, token: &Token<'_>, input: &str) -> Vec<Choice> {
@@ -234,7 +260,12 @@ fn suggestions(state: &AppState, scope: &Scope<'_>, token: &Token<'_>, input: &s
             );
         }
     } else if !inline || !input.trim_start().starts_with(['@', '/']) {
-        let kind = if inline { Kind::At } else { scope.kind };
+        let kind = match token.group {
+            Some("agent") => Kind::Agent,
+            Some("task") => Kind::Task,
+            _ if inline => Kind::At,
+            _ => scope.kind,
+        };
         targets::collect(state, &Scope { kind, ..*scope }, &mut rows);
         if inline || token.queued {
             rows.retain(|row| {
@@ -250,13 +281,20 @@ fn suggestions(state: &AppState, scope: &Scope<'_>, token: &Token<'_>, input: &s
         context::collect(state, scope, &mut rows);
     }
     if let Some(group) = token.group {
-        rows.retain(|row| row.group.eq_ignore_ascii_case(group));
+        // A shared owner needs an explicit task. Keep those disambiguating
+        // rows for @agent: just as we do for @agent followed by a space.
+        rows.retain(|row| {
+            row.group.eq_ignore_ascii_case(group) || (group == "agent" && row.group == "Task")
+        });
     }
     if scope.query.is_empty() {
-        // Surface a mix of sources before the rest of a large model roster.
+        // Keep all working recipients together before offering a sample
+        // of the other sources. The collector orders them by live state.
         let mut groups = std::collections::HashSet::new();
-        let (mut first, rest): (Vec<_>, Vec<_>) =
-            rows.into_iter().partition(|r| groups.insert(r.group));
+        let (mut first, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| {
+            let first = groups.insert(r.group);
+            r.live_recipient() || first
+        });
         first.extend(rest);
         return first;
     }
@@ -265,7 +303,7 @@ fn suggestions(state: &AppState, scope: &Scope<'_>, token: &Token<'_>, input: &s
         .into_iter()
         .filter_map(|row| Some((score(&row, &query)?, row)))
         .collect();
-    matches.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+    matches.sort_by_key(|(s, row)| (std::cmp::Reverse(*s), !row.live_recipient()));
     matches.into_iter().map(|(_, row)| row).collect()
 }
 
@@ -350,7 +388,7 @@ pub(crate) fn menu(
         root,
         swarm,
     };
-    let mut choices = suggestions(state, &scope, &t, input);
+    let choices = suggestions(state, &scope, &t, input);
     // A fully typed slash command already has an Enter action. A path
     // like /tmp/file is ordinary prompt text.
     if (matches!(t.kind, Kind::Slash | Kind::Skills | Kind::Tools)
@@ -359,16 +397,12 @@ pub(crate) fn menu(
     {
         return None;
     }
+    // A disappeared recipient must never silently redirect Enter to a
+    // different worker. Leave the other choices visible and navigable.
     let selected = if let Some(insert) = previous.and_then(|s| s.insert.as_ref()) {
-        choices
-            .iter()
-            .position(|row| &row.insert == insert)
-            .unwrap_or_else(|| {
-                choices.clear();
-                0
-            })
+        choices.iter().position(|row| &row.insert == insert)
     } else {
-        0
+        (!choices.is_empty()).then_some(0)
     };
     Some(Menu {
         choices,
@@ -398,7 +432,9 @@ pub(crate) fn handle_key(state: &mut AppState, swarm: &SwarmRuntime, key: &KeyEv
     app::clear_chat_esc_state();
     if matches!(key.code, KeyCode::Tab | KeyCode::Enter) {
         if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
-            accept(state, swarm, &menu, menu.selected);
+            if let Some(index) = menu.selected {
+                accept(state, swarm, &menu, index);
+            }
         }
         return true;
     }
@@ -413,9 +449,9 @@ pub(crate) fn handle_key(state: &mut AppState, swarm: &SwarmRuntime, key: &KeyEv
         return true;
     } else {
         let next = if key.code == KeyCode::Up {
-            menu.selected + count - 1
+            menu.selected.unwrap_or(0) + count - 1
         } else {
-            menu.selected + 1
+            menu.selected.map_or(0, |i| i + 1)
         };
         Some(menu.choices[next % count].insert.clone())
     };
@@ -442,15 +478,41 @@ pub(crate) fn accept(state: &mut AppState, swarm: &SwarmRuntime, menu: &Menu, in
             return;
         };
         let mut start = t.range.start;
-        let end = t.range.end;
+        let mut end = t.range.end;
+        // Completion can happen in the middle of a sentence or just before
+        // a source location. Only protect text to the right of the caret,
+        // since actual filenames may include the same punctuation.
+        let at = app::chat_input_byte_index(input, a.chat_input_cursor);
+        let suffix = &input[at..end];
+        let prose = |c: char| {
+            matches!(
+                c,
+                ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '，' | '。'
+            )
+        };
+        if matches!(t.kind, Kind::At | Kind::Inline) {
+            let tail = suffix.trim_end_matches(prose);
+            let location = choice.group == "File"
+                && tail.strip_prefix(':').is_some_and(|numbers| {
+                    numbers
+                        .split(':')
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                });
+            end = if location { at } else { at + tail.len() };
+        }
+        let adjacent = end < t.range.end;
         let route = t.kind == Kind::Inline && matches!(choice.group, "Task" | "Agent");
         let mut insert = choice.insert.as_str();
-        if route || menu.kind == Kind::Slash || input[end..].starts_with(char::is_whitespace) {
+        if route
+            || adjacent
+            || menu.kind == Kind::Slash
+            || input[end..].starts_with(char::is_whitespace)
+        {
             insert = insert.trim_end();
         }
         let mut pos = start + insert.len();
         if route {
-            if input[..start].ends_with(' ') && input[end..].starts_with(' ') {
+            if input[..start].ends_with(' ') && (adjacent || input[end..].starts_with(' ')) {
                 start -= 1;
             }
             input.replace_range(start..end, "");
