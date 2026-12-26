@@ -162,18 +162,91 @@ pub(super) fn bound_check(id: &str) -> bool {
 }
 
 fn witness(trace: &[Value]) -> Vec<String> {
-    trace
+    const LIMIT: usize = 16;
+    let assignments = trace
         .iter()
         .filter(|s| s["stepType"] == "assignment" && s["hidden"] == false && s["internal"] == false)
         .filter_map(|s| {
-            Some(format!(
-                "{}={}",
-                s["lhs"].as_str()?,
-                s["value"]["data"].as_str()?
-            ))
+            let name = s["lhs"].as_str()?;
+            let data = s["value"]["data"].as_str()?;
+            // The harness normally binds its inputs directly in main, possibly
+            // after many global initializers, helper calls or aggregate copies.
+            let local = s["sourceLocation"]["function"] == "main"
+                && s["assignmentType"] == "variable"
+                && simple_name(name);
+            Some((local, name, data))
+        });
+
+    // Reserve space for those bindings, then fill any spare slots from the
+    // original trace. Two bounded selections keep the result chronological.
+    let reserved = assignments.clone().filter(|a| a.0).take(LIMIT).count();
+    let mut spare = LIMIT - reserved;
+    assignments
+        .filter(|(local, _, _)| {
+            if *local {
+                return true;
+            }
+            if spare == 0 {
+                return false;
+            }
+            spare -= 1;
+            true
         })
-        .take(16)
+        .take(LIMIT)
+        .map(|(_, name, data)| format!("{name}={data}"))
         .collect()
+}
+
+#[cfg(test)]
+mod witness_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn assignment(name: &str, data: &str) -> Value {
+        json!({
+            "stepType": "assignment", "assignmentType": "variable",
+            "hidden": false, "internal": false, "sourceLocation": {"function": "main"},
+            "lhs": name, "value": {"data": data}
+        })
+    }
+
+    #[test]
+    fn late_bindings_survive_initializers_and_helper_calls_in_trace_order() {
+        let mut global = assignment("counter", "0");
+        global["sourceLocation"] = json!({"file":"data.c","line":"1"});
+        let mut helper = assignment("offset", "1");
+        helper["sourceLocation"]["function"] = json!("setup");
+        let mut parameter = assignment("arg", "2");
+        parameter["assignmentType"] = json!("actual-parameter");
+        let mut trace = vec![global, assignment("length", "7")];
+        trace.extend(vec![helper; 16]);
+        trace.extend(vec![parameter; 16]);
+        trace.extend(vec![assignment("buffer[0]", "3"); 16]);
+        trace.push(assignment("capacity", "5"));
+        let shown = witness(&trace);
+        assert_eq!(shown.len(), 16);
+        assert_eq!(&shown[..3], ["counter=0", "length=7", "offset=1"]);
+        assert_eq!(shown[15], "capacity=5");
+    }
+
+    #[test]
+    fn skip_hidden_internal_and_incomplete_steps_before_reserving_space() {
+        let mut trace = Vec::new();
+        for field in ["hidden", "internal"] {
+            let mut step = assignment("temp", "0");
+            step[field] = json!(true);
+            trace.push(step);
+        }
+        let mut step = assignment("x", "1");
+        step["value"] = json!({"name":"unknown"});
+        trace.push(step);
+        trace.push(assignment("limit", "8"));
+        assert_eq!(witness(&trace), ["limit=8"]);
+        trace.extend((0..24).map(|i| assignment(&format!("field{i}"), "9")));
+        let shown = witness(&trace);
+        assert_eq!(shown.len(), 16);
+        assert_eq!(shown[15], "field14=9");
+    }
 }
 
 #[derive(Default)]
