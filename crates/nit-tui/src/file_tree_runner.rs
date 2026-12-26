@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use nit_core::DirEntryModel;
 
@@ -89,10 +90,13 @@ impl FileTreeRunner {
     }
 }
 
-// Directory metadata covers names of every file type and empty folders.
+// Directory metadata is the fast path for name changes and empty folders.
 // This worker only watches the root and expanded folders. It never walks
 // the workspace or starts a Git process on an unchanged polling tick.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+// Multiple creates/renames can share one directory mtime. Recheck once
+// after a coarse (two-second) timestamp window, then return to metadata only.
+const LISTING_RECHECK_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(PartialEq, Eq)]
 struct Stamp {
@@ -103,6 +107,7 @@ struct Stamp {
 #[derive(Default)]
 struct WatchedDir {
     stamp: Option<Stamp>,
+    recheck: Option<(Instant, u64)>,
     children: HashSet<PathBuf>,
     error: Option<String>,
 }
@@ -134,6 +139,10 @@ impl TreeWatch {
     }
 
     fn refresh(&mut self, tx: &Sender<FileTreeEvent>) {
+        self.refresh_at(tx, Instant::now());
+    }
+
+    fn refresh_at(&mut self, tx: &Sender<FileTreeEvent>, now: Instant) {
         // Parents precede descendants. A replaced or filtered-out directory
         // must not be traversed using an old expansion, even for one tick.
         let mut visited = BTreeMap::<&Path, (&HashSet<PathBuf>, bool)>::new();
@@ -173,26 +182,35 @@ impl TreeWatch {
                     .stamp
                     .as_ref()
                     .is_some_and(|prev| prev.ignore != stamp.ignore);
-            if refresh_filters || watch.stamp.as_ref() != Some(&stamp) {
+            let changed = refresh_filters || watch.stamp.as_ref() != Some(&stamp);
+            if changed || watch.recheck.is_some_and(|(at, _)| now >= at) {
                 // Sample before read_dir so a concurrent write retriggers the next poll.
                 let requested = watch.stamp.is_none();
                 watch.stamp = Some(stamp);
-                match list_dir(dir, self.show_hidden, self.show_ignored) {
-                    Ok(list) => {
-                        watch.children = list
-                            .entries
-                            .iter()
-                            .filter(|entry| entry.is_dir)
-                            .map(|entry| entry.path.clone())
-                            .collect();
-                        let _ = tx.send(FileTreeEvent::DirListed {
-                            generation: self.generation,
-                            dir: dir.clone(),
-                            recovered_error: watch.error.take(),
-                            entries: list.entries,
-                            has_hidden: list.has_hidden,
-                            has_ignored: list.has_ignored,
-                        });
+                let previous = watch.recheck.take().map(|(_, hash)| hash);
+                match collect_dir_entries(dir, self.show_hidden) {
+                    Ok(mut list) => {
+                        let hash = list.signature();
+                        if changed || previous != Some(hash) {
+                            watch.recheck = Some((now + LISTING_RECHECK_DELAY, hash));
+                            if !self.show_ignored {
+                                list.filter_ignored(dir);
+                            }
+                            watch.children = list
+                                .entries
+                                .iter()
+                                .filter(|entry| entry.is_dir)
+                                .map(|entry| entry.path.clone())
+                                .collect();
+                            let _ = tx.send(FileTreeEvent::DirListed {
+                                generation: self.generation,
+                                dir: dir.clone(),
+                                recovered_error: watch.error.take(),
+                                entries: list.entries,
+                                has_hidden: list.has_hidden,
+                                has_ignored: list.has_ignored,
+                            });
+                        }
                     }
                     Err(message) => {
                         watch.children.clear();
@@ -304,19 +322,30 @@ struct Listing {
     has_ignored: bool,
 }
 
-fn list_dir(dir: &Path, show_hidden: bool, show_ignored: bool) -> Result<Listing, String> {
-    let mut list = collect_dir_entries(dir, show_hidden)?;
-    let entries = &mut list.entries;
-    if !show_ignored && !entries.is_empty() {
-        let keys: Vec<Vec<u8>> = entries.iter().map(git_check_key).collect();
+impl Listing {
+    // Include ignored entries so a probe can avoid git check-ignore entirely.
+    // Hash the sorted raw paths (not lossy labels) to keep the cache small.
+    fn signature(&self) -> u64 {
+        let mut hash = DefaultHasher::new();
+        self.has_hidden.hash(&mut hash);
+        for entry in &self.entries {
+            (entry.path.as_os_str(), entry.is_dir, entry.is_symlink).hash(&mut hash);
+        }
+        hash.finish()
+    }
+
+    fn filter_ignored(&mut self, dir: &Path) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let keys: Vec<Vec<u8>> = self.entries.iter().map(git_check_key).collect();
         let ignored = git_check_ignore(dir, &keys).unwrap_or_default();
         if !ignored.is_empty() {
-            list.has_ignored = true;
-            entries.retain(|e| !ignored.contains(&git_check_key(e)));
+            self.has_ignored = true;
+            self.entries
+                .retain(|e| !ignored.contains(&git_check_key(e)));
         }
     }
-    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_ascii_lowercase()));
-    Ok(list)
 }
 
 fn collect_dir_entries(dir: &Path, show_hidden: bool) -> Result<Listing, String> {
@@ -341,6 +370,8 @@ fn collect_dir_entries(dir: &Path, show_hidden: bool) -> Result<Listing, String>
             is_symlink: file_type.is_symlink(),
         });
     }
+    list.entries
+        .sort_by_cached_key(|e| (!e.is_dir, e.name.to_ascii_lowercase()));
     Ok(list)
 }
 
