@@ -128,14 +128,13 @@ pub fn run_loop(
                     .filter(|event| !event.as_ref().is_ok_and(|e| approvals.consumes(e))),
             )?;
             if should_quit {
-                finalize_session(
+                return finalize_session(
                     state,
                     &workspace_root,
                     had_prior_session,
                     &mut terminals,
                     &mut terminal_popup,
                 );
-                return Ok(());
             }
         }
         for log_line in log_rx.try_iter() {
@@ -332,14 +331,13 @@ pub fn run_loop(
                 .filter(|event| !event.as_ref().is_ok_and(|e| approvals.consumes(e))),
         )?;
         if should_quit {
-            finalize_session(
+            return finalize_session(
                 state,
                 &workspace_root,
                 had_prior_session,
                 &mut terminals,
                 &mut terminal_popup,
             );
-            return Ok(());
         }
 
         // Debounced session save: focus change or cwd change is the
@@ -351,7 +349,9 @@ pub fn run_loop(
         }
         if focus_changed && last_save.elapsed() >= save_debounce {
             if let Some(mp) = state.multipane.as_ref() {
-                let _ = persistence::save_session(mp, &workspace_root);
+                if let Err(err) = persistence::save_session(mp, &workspace_root) {
+                    tracing::warn!(%err, "multipane autosave failed");
+                }
             }
             last_save = Instant::now();
         }
@@ -473,11 +473,7 @@ pub(super) fn drain_input_burst(
                 area = Rect::new(0, 0, width, height);
                 *size_warning |= grid_too_small(state, area);
             }
-            Event::Key(key)
-                if *size_warning
-                    && key.kind != KeyEventKind::Release
-                    && is_global_quit_key(&key) =>
-            {
+            Event::Key(key) if key.kind != KeyEventKind::Release && is_global_quit_key(&key) => {
                 return Ok(true)
             }
             _ if *size_warning => {}
@@ -497,9 +493,6 @@ pub(super) fn drain_input_burst(
                 } else if state.terminal_popup.visible {
                     forward_key_to_terminal_popup(state, terminal_popup, key, clipboard);
                 } else if state.agents.artifacts_popup_open {
-                    if is_global_quit_key(&key) {
-                        return Ok(true);
-                    }
                     crate::app::handle_artifacts_popup_key(
                         &key,
                         state,
@@ -539,8 +532,12 @@ pub(super) fn drain_input_burst(
                     }
                 } else if state.agents.artifacts_popup_open {
                     handle_paste(state, swarm, &text);
-                } else if let Some(session) = focused_terminal(state, terminals) {
-                    let _ = session.paste(&text);
+                } else if focused_terminal_active(state) {
+                    if let Some(session) = focused_terminal(state, terminals) {
+                        let _ = session.paste(&text);
+                    }
+                } else if super::keys::focused_pane_dir_search_active(state) {
+                    super::keys::insert_directory_query(state, dir_runner, &text);
                 } else {
                     handle_paste(state, swarm, &text);
                 }
@@ -627,7 +624,7 @@ fn finalize_session(
     had_prior: bool,
     terminals: &mut HashMap<usize, crate::pty::PtySession>,
     terminal_popup: &mut Option<crate::pty::PtySession>,
-) {
+) -> io::Result<()> {
     for (_, mut session) in terminals.drain() {
         session.shutdown();
     }
@@ -635,13 +632,18 @@ fn finalize_session(
         session.shutdown();
     }
     let Some(mp) = state.multipane.as_ref() else {
-        return;
+        return Ok(());
     };
     if persistence::is_fresh(mp) && !had_prior {
         persistence::drop_session(workspace_root);
-        return;
+        return Ok(());
     }
-    let _ = persistence::save_session(mp, workspace_root);
+    persistence::save_session(mp, workspace_root).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Could not save Multipane drafts and history: {error}"),
+        )
+    })
 }
 
 fn terminal_size(terminal: &Terminal<CrosstermBackend<Stdout>>) -> io::Result<Rect> {

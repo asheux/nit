@@ -83,12 +83,11 @@ fn consume_global_chrome_keys(state: &mut AppState, key: &KeyEvent) -> Option<bo
         return Some(false);
     }
 
-    if route_help_key(state, key) {
-        return Some(false);
-    }
-
     if is_global_quit_key(key) {
         return Some(true);
+    }
+    if route_help_key(state, key) {
+        return Some(false);
     }
 
     let chord = key.modifiers;
@@ -830,8 +829,7 @@ fn handle_dir_search_key(
             issue_dir_search_query(state, runner);
         }
         KeyCode::Char(ch) => {
-            with_focused_dir_search(state, |ds| insert_query_char(ds, ch));
-            issue_dir_search_query(state, runner);
+            insert_directory_query(state, runner, ch.encode_utf8(&mut [0; 4]));
         }
         _ => {}
     }
@@ -910,12 +908,21 @@ fn mutate_backspace(ds: &mut nit_core::DirSearchState) {
     ds.query_cursor = drop_at;
 }
 
-fn insert_query_char(ds: &mut nit_core::DirSearchState, ch: char) {
-    let mut chars: Vec<char> = ds.query.chars().collect();
-    let at = ds.query_cursor.min(chars.len());
-    chars.insert(at, ch);
-    ds.query = chars.into_iter().collect();
-    ds.query_cursor = at + 1;
+pub(super) fn insert_directory_query(state: &mut AppState, runner: &DirSearchRunner, text: &str) {
+    let text = text.lines().next().unwrap_or_default();
+    if text.is_empty() {
+        return;
+    }
+    with_focused_dir_search(state, |ds| {
+        let at = ds
+            .query
+            .char_indices()
+            .nth(ds.query_cursor)
+            .map_or(ds.query.len(), |(i, _)| i);
+        ds.query.insert_str(at, text);
+        ds.query_cursor += text.chars().count();
+    });
+    issue_dir_search_query(state, runner);
 }
 
 fn handle_dir_search_esc(

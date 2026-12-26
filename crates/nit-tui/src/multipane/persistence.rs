@@ -7,8 +7,7 @@
 //! prefers any saved per-pane `cwd` / `chat_input` / `chat_prompt_history`
 //! / `selected_agent_id` over the defaults.
 //!
-//! Serialization is best-effort: missing state dir, IO errors, and
-//! mismatched schemas all degrade to a fresh layout with a `tracing::warn!`.
+//! Loading is best-effort. On quit, save failures reach the CLI after terminal restoration.
 //! UI-only fields (`help_open`, ephemeral selection / dir-search /
 //! roster latches) are `#[serde(skip)]` on `MultipaneState` /
 //! `PaneSession` so the round-trip is lossy on purpose.
@@ -27,7 +26,9 @@ const CHAT_INPUT_CAP_BYTES: usize = 4 * 1024;
 /// given workspace. `None` when the host has no usable state directory
 /// (`directories` returns nothing — exotic platforms only).
 pub fn session_path(workspace: &Path) -> Option<PathBuf> {
-    let state = nit_utils::paths::state_dir()?;
+    // macOS and Windows have no XDG state directory. Use Nit’s per-user
+    // application data directory there, preserving existing Linux paths.
+    let state = nit_utils::paths::state_dir().or_else(nit_utils::paths::data_dir)?;
     let hash = workspace_hash(workspace);
     Some(
         state
@@ -56,9 +57,16 @@ fn cap_chat_input(pane: &mut PaneSession) {
 /// per pane at 4 KB to avoid runaway disk use after a paste of binary
 /// content.
 pub fn save_session(state: &MultipaneState, workspace: &Path) -> io::Result<()> {
-    let Some(path) = session_path(workspace) else {
-        return Ok(());
-    };
+    let path = session_path(workspace).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no per-user state or application data directory available",
+        )
+    })?;
+    save_snapshot(state, &path)
+}
+
+fn save_snapshot(state: &MultipaneState, path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -66,7 +74,7 @@ pub fn save_session(state: &MultipaneState, workspace: &Path) -> io::Result<()> 
     for pane in &mut snapshot.panes {
         cap_chat_input(pane);
     }
-    nit_utils::write_atomic(&path, |writer| {
+    nit_utils::write_atomic(path, |writer| {
         serde_json::to_writer_pretty(writer, &snapshot).map_err(io::Error::from)
     })
 }

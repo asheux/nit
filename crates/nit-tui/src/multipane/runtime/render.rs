@@ -443,7 +443,7 @@ pub(super) fn compute_dropdown_rows(inner_height: u16, results_len: usize) -> u1
     clamped.min(results_len.max(1) as u16)
 }
 
-fn compute_dir_search_layout(
+pub(super) fn compute_dir_search_layout(
     inner: Rect,
     pane: &nit_core::PaneSession,
 ) -> Option<(u16, Rect, Rect)> {

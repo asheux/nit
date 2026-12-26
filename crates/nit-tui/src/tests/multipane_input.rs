@@ -1,0 +1,211 @@
+use super::*;
+use crate::multipane::dir_search_runner::DirSearchRunner;
+use crossterm::event::Event;
+
+const SCREEN: Rect = Rect {
+    x: 0,
+    y: 0,
+    width: 160,
+    height: 50,
+};
+
+fn chat(path: &std::path::Path, count: usize) -> AppState {
+    let mut state = fixture_state_no_backend();
+    state.workspace_root = path.to_owned();
+    state.agents.rebuild_agents_index();
+    state.agents.codex_cli_available = true;
+    crate::multipane::setup::install_filtered(&mut state, Some("gpt-5"), count, path.to_owned())
+        .unwrap();
+    state
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn ctrl(ch: char) -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL))
+}
+
+fn click(x: u16, y: u16) -> [Event; 2] {
+    [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ]
+    .map(|kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        })
+    })
+}
+
+// Exercise the actual routing order, including overlays above live shells.
+fn burst(
+    state: &mut AppState,
+    dirs: &DirSearchRunner,
+    events: impl IntoIterator<Item = Event>,
+) -> bool {
+    let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
+    let (claude, other) = crate::claude_runner::ClaudeRunner::test_channel();
+    let quit = event_loop::drain_input_burst(
+        state,
+        &mut VitalsState::default(),
+        &codex,
+        &claude,
+        &mut SwarmRuntime::default(),
+        &mut crate::shadow::ShadowRuntime::default(),
+        dirs,
+        &mut Default::default(),
+        &None,
+        &mut None,
+        &crate::theme::Theme::default(),
+        SCREEN,
+        &mut false,
+        events.into_iter().map(Ok),
+    )
+    .unwrap();
+    assert!(commands.try_recv().is_err() && other.try_recv().is_err());
+    quit
+}
+
+#[test]
+fn global_quit_precedes_help_and_shells_and_shift_enter_only_edits() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut state = chat(workspace.path(), 1);
+    let dirs = DirSearchRunner::spawn();
+    let newline = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    assert!(!burst(
+        &mut state,
+        &dirs,
+        [
+            Event::Paste("first".into()),
+            newline,
+            key(KeyCode::Char('4'))
+        ]
+    ));
+    assert_eq!(
+        state.multipane.as_ref().unwrap().panes[0].chat_input,
+        "first\n4"
+    );
+    burst(
+        &mut state,
+        &dirs,
+        [ctrl('4'), Event::Paste("shell input".into()), ctrl('4')],
+    );
+    assert_eq!(
+        state.multipane.as_ref().unwrap().panes[0].chat_input,
+        "first\n4"
+    );
+    for ch in ['4', '\\'] {
+        for expected in [true, false] {
+            assert!(!burst(&mut state, &dirs, [ctrl(ch)]));
+            assert_eq!(
+                state.multipane.as_ref().unwrap().panes[0].terminal_active,
+                expected
+            );
+        }
+    }
+    assert!(burst(&mut state, &dirs, [ctrl('4'), ctrl('q')]));
+    assert!(burst(&mut state, &dirs, [key(KeyCode::F(1)), ctrl('q')]));
+    state.multipane.as_mut().unwrap().help_open = false;
+    state.terminal_popup.visible = true;
+    assert!(burst(&mut state, &dirs, [ctrl('q')]));
+}
+
+#[test]
+fn picker_paste_filters_the_directory_query_and_leaves_chat_intact() {
+    let workspace = tempfile::tempdir().unwrap();
+    let target = workspace.path().join("paste-target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::create_dir(workspace.path().join("alpha")).unwrap();
+    let mut state = chat(workspace.path(), 2);
+    let dirs = DirSearchRunner::spawn();
+    burst(&mut state, &dirs, [Event::Paste("draft".into())]);
+    for exit in [KeyCode::Esc, KeyCode::Enter] {
+        burst(
+            &mut state,
+            &dirs,
+            [key(KeyCode::F(2)), Event::Paste("paste-target\n".into())],
+        );
+        let generation = state.multipane.as_ref().unwrap().panes[0]
+            .dir_search
+            .as_ref()
+            .unwrap()
+            .generation;
+        loop {
+            let event = dirs
+                .events
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let DirSearchEvent::Results { request_id, .. } = &event;
+            let latest = *request_id == generation;
+            apply_dir_search_event(&mut state, event);
+            if latest {
+                break;
+            }
+        }
+        let ds = state.multipane.as_ref().unwrap().panes[0]
+            .dir_search
+            .as_ref()
+            .unwrap();
+        assert_eq!(ds.query, "paste-target");
+        assert_eq!(ds.results, [target.clone()]);
+        burst(&mut state, &dirs, [key(exit)]);
+        let pane = &state.multipane.as_ref().unwrap().panes[0];
+        assert_eq!(
+            pane.cwd,
+            if exit == KeyCode::Esc {
+                workspace.path()
+            } else {
+                &target
+            }
+        );
+        assert_eq!(pane.chat_input, "draft");
+    }
+}
+
+#[test]
+fn real_pane_focus_closes_search_and_unused_cell_leaves_it_intact() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut state = chat(workspace.path(), 3);
+    let dirs = DirSearchRunner::spawn();
+    burst(&mut state, &dirs, [key(KeyCode::F(2))]);
+    burst(&mut state, &dirs, click(82, 25));
+    assert_eq!(state.multipane.as_ref().unwrap().focused, 0);
+    assert!(focused_pane_dir_search_active(&state));
+    burst(&mut state, &dirs, click(82, 1));
+    burst(&mut state, &dirs, [key(KeyCode::Char('x'))]);
+    let mp = state.multipane.as_ref().unwrap();
+    assert_eq!(mp.focused, 1);
+    assert_eq!(mp.panes[1].chat_input, "x");
+    assert!(mp.panes[0].dir_search.is_none());
+}
+
+#[test]
+fn directory_click_selects_visible_result_before_enter() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut state = chat(workspace.path(), 2);
+    let dirs = DirSearchRunner::spawn();
+    let paths: Vec<_> = (0..24)
+        .map(|i| {
+            let dir = workspace.path().join(i.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        })
+        .collect();
+    open_dir_search_with_results(&mut state, paths.clone());
+    with_focused_dir_search(&mut state, |ds| {
+        ds.view_offset = 3;
+        ds.selected = 3;
+    });
+    let inner = pane_inner_after_chrome(grid::pane_rect(render::grid_area(SCREEN), 2, 1, 0));
+    let (_, _, dropdown) =
+        render::compute_dir_search_layout(inner, &state.multipane.as_ref().unwrap().panes[0])
+            .unwrap();
+    burst(&mut state, &dirs, click(dropdown.x + 2, dropdown.y + 1));
+    burst(&mut state, &dirs, [key(KeyCode::Enter)]);
+    assert_eq!(state.multipane.as_ref().unwrap().panes[0].cwd, paths[4]);
+}

@@ -125,3 +125,25 @@ fn saves_full_hunk_and_requires_fresh_target_after_reload() {
             .needs_choice
     );
 }
+
+#[test]
+fn session_keeps_draft_and_history_in_per_user_storage() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = nit_utils::paths::state_dir()
+        .or_else(nit_utils::paths::data_dir)
+        .unwrap();
+    assert!(session_path(workspace.path())
+        .unwrap()
+        .starts_with(root.join("multipane")));
+    let path = workspace.path().join("multipane/session.json");
+    let mut state = fixture_state();
+    state.panes[0].chat_prompt_history.push("previous".into());
+    save_snapshot(&state, &path).unwrap();
+    let prior = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut restored = fixture_state();
+    restored.panes[0].chat_input.clear();
+    assert!(merge_prior(&mut restored, prior));
+    assert_eq!(restored.panes[0].chat_input, "draft");
+    assert_eq!(restored.panes[0].chat_prompt_history, ["previous"]);
+    assert!(save_snapshot(&state, &path.join("unwritable")).is_err());
+}

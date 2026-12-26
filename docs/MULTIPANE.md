@@ -30,19 +30,19 @@ Type a prompt and press `Enter`. Use Up/Down for prompt history and `PageUp`/`Pa
 | While working | Control |
 |---|---|
 | Focus another pane | Click it, or cycle with `Tab` / `Shift+Tab`. While [chat suggestions](KEYBINDINGS.md#work-with-agents) are open, `Tab` inserts the highlighted item. Press `Esc` to dismiss them first. |
-| Open a shell in this pane | Click **TERM** or press `Ctrl+\`. Click **NIT** to resume chat. See [Terminal](TERMINAL.md). |
+| Open a shell in this pane | Click **TERM** or press `Ctrl+\`. Click **NIT** to resume chat. Traditional terminals encode the shortcut as `Ctrl+4`, which also toggles the shell. See [Terminal](TERMINAL.md). |
 | Cancel work in this pane | Send `/abort`, press `Ctrl+C` with empty input, or press `Esc` twice quickly. |
 | Cancel all work owned by this pane | Send `/abort all`. Other panes continue. Use `/abort AGENT-ID` for one agent in this pane. |
 | See the grid's shortcuts | Press `F1`, or `?` with empty chat input. |
 
 ## Point a pane at another directory
 
-In chat, press **F2** or **Ctrl+/**. An empty query lists the current directory's children. Type part of a name to search descendants. Start with `../` or `../../` to search from a parent, `/` for an absolute path, or `~/` for your home directory.
+In chat, press **F2** or **Ctrl+/**. An empty query lists the current directory's children. Type or paste part of a name to search descendants. Start with `../` or `../../` to search from a parent, `/` for an absolute path, or `~/` for your home directory.
 
 - Use Up/Down or `Ctrl+K`/`Ctrl+J` to highlight a result. Right/Left or `Ctrl+L`/`Ctrl+H` expands or collapses it.
 - Press `Alt+F` to include hidden directories. The search skips common build directories and directories excluded by workspace settings.
-- Press `Enter` to use the highlighted directory for subsequent agent work. Press `Esc` to return with the draft intact. Switching panes also closes the search.
+- Click a result to highlight it. Press `Enter` to use the highlighted directory for subsequent agent work. Press `Esc` to return with the draft intact. Switching panes also closes the search.
 
 ## Leave and resume
 
-`Ctrl+Q` exits the grid immediately and ends its shells. Relaunch in the same workspace with the same pane count to restore a saved layout, including working directories, focus, drafts (up to 4 KiB per pane), prompt histories, and swarm settings. A first session in which no pane has run a mission leaves no saved layout. Use plain `nit` to return to the editor and Git change review.
+`Ctrl+Q` exits the grid and ends its shells, including while Help or the terminal popup is open. If saving fails, nit reports the error after restoring the terminal. On macOS, layouts live in the per-user Application Support directory. Relaunch in the same workspace with the same pane count to restore a saved layout, including working directories, focus, drafts (up to 4 KiB per pane), prompt histories, and swarm settings. A first session in which no pane has run a mission leaves no saved layout. Use plain `nit` to return to the editor and Git change review.

@@ -264,67 +264,79 @@ fn handle_mouse_left_down(
         }
         return;
     }
-    // Pane title tabs: clicking the NIT or TERM pill on the focused
-    // pane's title row flips that pane's `terminal_active` flag (the
-    // same flag Ctrl+\ toggles). Tested BEFORE the input-box / chat-
-    // thread hit-tests so a click on the title row never falls into
-    // the chat surface below.
-    if let Some(mp) = state.multipane.as_ref() {
-        if let Some(pane_idx) = grid::pane_at_point(area, mp.grid_cols, mp.grid_rows, x, y) {
-            let pane_rect = grid::pane_rect(area, mp.grid_cols, mp.grid_rows, pane_idx);
-            if let Some(hit) = mp.panes.get(pane_idx).and_then(|pane| {
-                agent_console_view::task_picker::pane_hit(
-                    pane_inner_after_chrome(pane_rect),
-                    pane,
-                    x,
-                    y,
-                )
-            }) {
+    // Validate even title and picker clicks against the actual pane count.
+    // One focus transition closes the old search before routing the gesture.
+    let Some(mp) = state.multipane.as_mut() else {
+        return;
+    };
+    let previous = mp.focused;
+    let Some(pane_idx) = focus::focus_at_point(mp, area, x, y) else {
+        PICKER_CLICK.set(true);
+        return;
+    };
+    let was_focused = previous == pane_idx;
+    let pane = &mut mp.panes[pane_idx];
+    let pane_rect = grid::pane_rect(area, mp.grid_cols, mp.grid_rows, pane_idx);
+    if !pane.terminal_active {
+        if let Some((_, bar, dropdown)) =
+            super::render::compute_dir_search_layout(pane_inner_after_chrome(pane_rect), pane)
+        {
+            if point_in_rect(x, y, dropdown) || point_in_rect(x, y, bar) {
                 PICKER_CLICK.set(true);
-                if let Some(mp) = state.multipane.as_mut() {
-                    mp.focused = pane_idx;
-                }
-                if let agent_console_view::task_picker::Hit::Task(index) = hit {
-                    with_pane_aliased(state, pane_idx, |state| {
-                        crate::app::choose_followup_task(state, swarm, index);
-                    });
-                }
-                return;
-            }
-            if pane_idx == mp.focused {
-                if let Some(pane) = mp.panes.get(pane_idx) {
-                    if let Some(menu) = crate::composer::menu(state, Some(pane), Some(swarm)) {
-                        if let Some(hit) = agent_console_view::mentions::pane_hit(
-                            pane_inner_after_chrome(pane_rect),
-                            pane,
-                            &menu,
-                            x,
-                            y,
-                        ) {
-                            PICKER_CLICK.set(true);
-                            if let agent_console_view::mentions::Hit::Item(index) = hit {
-                                crate::composer::accept(state, swarm, &menu, index);
-                            }
-                            return;
+                if let Some(ds) = pane.dir_search.as_mut() {
+                    if point_in_rect(x, y, dropdown) {
+                        let index = ds.view_offset + (y - dropdown.y) as usize;
+                        if index < ds.results.len() {
+                            ds.selected = index;
                         }
                     }
                 }
+                return;
             }
-            if y == pane_rect.y {
-                let col_in_rect = x.saturating_sub(pane_rect.x);
-                if let Some(tab) = super::render::pane_tab_at_column(pane_idx, col_in_rect) {
-                    if let Some(mp_mut) = state.multipane.as_mut() {
-                        mp_mut.focused = pane_idx;
-                        if let Some(pane) = mp_mut.panes.get_mut(pane_idx) {
-                            let want_terminal = matches!(tab, super::render::PaneTab::Terminal);
-                            if pane.terminal_active != want_terminal {
-                                pane.terminal_active = want_terminal;
-                            }
-                        }
+        }
+    }
+    if let Some(hit) = mp.panes.get(pane_idx).and_then(|pane| {
+        agent_console_view::task_picker::pane_hit(pane_inner_after_chrome(pane_rect), pane, x, y)
+    }) {
+        PICKER_CLICK.set(true);
+        if let agent_console_view::task_picker::Hit::Task(index) = hit {
+            with_pane_aliased(state, pane_idx, |state| {
+                crate::app::choose_followup_task(state, swarm, index);
+            });
+        }
+        return;
+    }
+    if was_focused {
+        if let Some(pane) = pane_at(state, pane_idx) {
+            if let Some(menu) = crate::composer::menu(state, Some(pane), Some(swarm)) {
+                if let Some(hit) = agent_console_view::mentions::pane_hit(
+                    pane_inner_after_chrome(pane_rect),
+                    pane,
+                    &menu,
+                    x,
+                    y,
+                ) {
+                    PICKER_CLICK.set(true);
+                    if let agent_console_view::mentions::Hit::Item(index) = hit {
+                        crate::composer::accept(state, swarm, &menu, index);
                     }
                     return;
                 }
             }
+        }
+    }
+    if y == pane_rect.y {
+        let col_in_rect = x.saturating_sub(pane_rect.x);
+        if let Some(tab) = super::render::pane_tab_at_column(pane_idx, col_in_rect) {
+            if let Some(mp_mut) = state.multipane.as_mut() {
+                if let Some(pane) = mp_mut.panes.get_mut(pane_idx) {
+                    let want_terminal = matches!(tab, super::render::PaneTab::Terminal);
+                    if pane.terminal_active != want_terminal {
+                        pane.terminal_active = want_terminal;
+                    }
+                }
+            }
+            return;
         }
     }
     // Input-box click: position cursor + seed input selection anchor.
@@ -332,9 +344,6 @@ fn handle_mouse_left_down(
     // Tested BEFORE the chat-thread hit-test so an input-box click
     // never spills into the thread-selection branch.
     if let Some((pane_idx, cursor_char_idx)) = resolve_pane_input_box_hit(state, area, x, y) {
-        if let Some(mp) = state.multipane.as_mut() {
-            mp.focused = pane_idx;
-        }
         with_pane_aliased(state, pane_idx, |state| {
             if let Some(target) = state.agents.swarm_draft_target.as_mut() {
                 target.task_choices.clear();

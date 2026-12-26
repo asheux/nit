@@ -1519,3 +1519,6 @@ fn size_warning_suspends_live_terminal_overlay_and_selection() {
         assert!(state.multipane.as_ref().unwrap().panes[0].terminal_active);
     }
 }
+
+#[path = "multipane_input.rs"]
+mod input;
