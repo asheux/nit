@@ -434,3 +434,21 @@ fn stage_header_shows_the_hunk_count_before_the_first_jump() {
     assert!(jump_hunk(&mut state.change_review, area, 1));
     assert!(screen(&state, 64, 20).contains("[ 1/2 ]"));
 }
+
+#[test]
+fn followup_tracks_the_first_rendered_line_after_expansion_and_resize() {
+    use crate::widgets::change_review_view::{interaction, scroll_patch};
+    for (before, after, expanded) in [(60, 60, true), (30, 76, false), (30, 76, true)] {
+        let mut state = fixture();
+        let r = &mut state.change_review;
+        r.preview = (1..=80).map(|i| format!("+number-{i:03}")).collect();
+        r.line_numbers = (1..=80).map(|i| (0, i)).collect();
+        scroll_patch(r, Rect::new(0, 0, 176, before), 999, false);
+        r.history_patch_open = expanded;
+        let output = screen(&state, 176, after);
+        let (_, visible) = output.split_once("+number-").unwrap();
+        let line = visible[..3].parse::<usize>().unwrap();
+        assert!(line > 1);
+        assert_eq!(interaction::source_line(&state), Some((false, line)));
+    }
+}

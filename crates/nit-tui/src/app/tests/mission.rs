@@ -874,3 +874,67 @@ fn terminal_receipts_are_flushed_after_the_prompt_was_persisted() {
         assert_eq!(reply["prompt_msg_idx"], prompt);
     }
 }
+
+#[test]
+fn mission_drafts_have_no_fabricated_work_and_follow_selection() {
+    let mut s = state_for_test_in_workspace("draft");
+    s.agents.dock_tab = AgentOpsTab::Missions;
+    fs::create_dir_all(s.workspace_root.join(".nit/swarm/mis-001")).unwrap();
+    let messages = s.agents.messages.len();
+    let patches = s.agents.patches.len();
+    let swarm = SwarmRuntime::default();
+    for _ in 0..9 {
+        create_mission_draft(&mut s);
+        agent_ops_view::position_mission(&mut s, 11);
+    }
+    assert_eq!(s.agents.selected_mission.as_deref(), Some("mis-010"));
+    assert_eq!(s.agents.messages.len(), messages);
+    assert_eq!(s.agents.patches.len(), patches);
+    assert!(s.agents.pending_provenance_mission_ids.is_empty());
+    assert!(s
+        .agents
+        .missions
+        .iter()
+        .all(|m| m.assigned_agents.is_empty() && m.status == "DRAFT"));
+    for height in [11usize, 1, 4, 20] {
+        for delta in [-1, 1] {
+            loop {
+                agent_ops_view::position_mission(&mut s, height);
+                let lines =
+                    agent_ops_view::current_lines_for_width_with_swarm(&s, Some(&swarm), 70);
+                let id = s.agents.selected_mission.as_deref().unwrap();
+                assert!(
+                    lines
+                        .iter()
+                        .skip(s.agents.ops_scroll)
+                        .take(height)
+                        .any(|line| line.contains(id)),
+                    "{id}, {height}"
+                );
+                if !move_agent_ops_selection(&mut s, &swarm, delta) {
+                    break;
+                }
+            }
+        }
+    }
+    fs::remove_dir_all(&s.workspace_root).unwrap();
+}
+
+#[test]
+fn mcp_navigation_reaches_the_last_row_and_returns() {
+    let mut s = state_for_test();
+    s.agents.dock_tab = AgentOpsTab::Mcp;
+    s.agents.ops_viewport_width = 48;
+    s.agents.ops_viewport_height = 3;
+    let swarm = SwarmRuntime::default();
+    let count = agent_ops_view::current_lines_for_width_with_swarm(&s, Some(&swarm), 48).len();
+    assert!(count > 3);
+    for _ in 0..=count {
+        move_agent_ops_selection(&mut s, &swarm, 1);
+    }
+    assert_eq!(s.agents.ops_scroll, count - 3);
+    for _ in 0..=count {
+        move_agent_ops_selection(&mut s, &swarm, -1);
+    }
+    assert_eq!(s.agents.ops_scroll, 0);
+}
