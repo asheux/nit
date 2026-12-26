@@ -17,6 +17,12 @@ For a PowerShell session, use `$env:NIT_TUI_FPS = "30"` before launching nit. Re
 | `NIT_ROSTER_NO_TRUNCATE` | Unset | Set to `1` to show all agent rows in large swarms, including per-mission and chat activity rows. |
 | `NIT_LOG_PATH` | Workspace-specific file in nit's state directory under `logs/` | Set a path to collect a session's log in a known location. |
 | `NIT_NO_VERSION_CHECK` | Unset | Set to `1` to disable the launch-time update check. |
+| `NIT_INSTALL_DIR` | `~/.nit/bin` | Choose the destination for the script installers and self-update. |
+| `NIT_VERSION` | `latest` | Pin a version tag for a manual install. Self-update selects the latest stable tag. |
+| `NIT_DOWNLOAD_BASE` | `https://download.nit.tools` | Use a trusted mirror for release checks, archives and checksums. |
+| `NIT_NO_MODIFY_PATH` | Unset | Set to `1` to skip shell startup edits and Windows user PATH changes. Self-update always skips them. |
+
+The shell installer checks `SHELL` and writes a marked block in `~/.bashrc`, `$ZDOTDIR/.zshrc` (default `~/.zshrc`), or `$XDG_CONFIG_HOME/fish/config.fish` (default `~/.config/fish/config.fish`). Other shells use `~/.profile`. If you move the installation, update the existing block. For Windows, the default install directory is `%USERPROFILE%\.nit\bin`.
 
 ## Manage agent resources and timeouts
 

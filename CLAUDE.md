@@ -62,6 +62,10 @@ the quick version; keep the two in sync.
 |----------|---------|---------|
 | `NIT_LOG_PATH` | `<state_dir>/logs/<hash>.log` | Log file path. |
 | `NIT_NO_VERSION_CHECK` | unset | `1` mutes the launch-time update prompt. |
+| `NIT_INSTALL_DIR` | `~/.nit/bin` — Choose the destination for the script installers and self-update. |
+| `NIT_VERSION` | `latest` — Pin a version tag for a manual install. Self-update selects the latest stable tag. |
+| `NIT_DOWNLOAD_BASE` | `https://download.nit.tools` — Use a trusted mirror for release checks, archives and checksums. |
+| `NIT_NO_MODIFY_PATH` | Unset — Set to `1` to skip shell startup edits and Windows user PATH changes. Self-update always skips them. |
 | `NIT_TUI_FPS` | `60` | Redraw cap for both event loops, clamped to `15..=120`. Read once at start. |
 | `NIT_ASCII_FALLBACK` | unset | ASCII glyphs instead of Unicode in the agent ops UI. |
 | `NIT_ROSTER_NO_TRUNCATE` | unset | `1` shows every clone in the roster, missions, and chat breather. |
