@@ -1065,6 +1065,26 @@ fn cancel_mcp_turns(
     });
 }
 
+/// Retire both indexes together when the shared transport is lost. A new
+/// server may reuse request IDs and cannot answer calls on the old pipe.
+fn fail_in_flight_mcp_turns(
+    active: &mut HashMap<u64, InFlightMcpTurn>,
+    by_agent: &mut HashMap<String, u64>,
+    events: &Sender<AgentBusEvent>,
+    error: &str,
+) {
+    by_agent.clear();
+    for (_, turn) in active.drain() {
+        let _ = events.send(AgentBusEvent::TurnFailed {
+            agent_id: turn.agent_id,
+            mission_id: turn.mission_id,
+            thread_id: turn.resume_thread_id,
+            token_count: turn.last_token_count,
+            message: error.into(),
+        });
+    }
+}
+
 fn fail_queued_mcp_turns(
     queue: &mut VecDeque<CodexCommand>,
     event_tx: &Sender<AgentBusEvent>,
@@ -1196,16 +1216,12 @@ fn runner_loop_mcp(
         }
         if let Some((endpoint, err)) = server_exited.take() {
             server = None;
-            for (_id, turn) in in_flight.drain() {
-                let _ = event_tx.send(AgentBusEvent::TurnFailed {
-                    agent_id: turn.agent_id,
-                    mission_id: turn.mission_id,
-                    thread_id: turn.resume_thread_id,
-                    token_count: turn.last_token_count,
-                    message: "MCP server exited".into(),
-                });
-            }
-            in_flight_by_agent.clear();
+            fail_in_flight_mcp_turns(
+                &mut in_flight,
+                &mut in_flight_by_agent,
+                &event_tx,
+                "MCP server exited",
+            );
             let _ = event_tx.send(AgentBusEvent::McpStatus {
                 status: McpStatus {
                     state: McpConnectionState::Error,
@@ -1396,16 +1412,7 @@ fn runner_loop_mcp(
                 if let Some(mut srv) = server.take() {
                     srv.stop();
                 }
-                for (_id, turn) in in_flight.drain() {
-                    let _ = event_tx.send(AgentBusEvent::TurnFailed {
-                        agent_id: turn.agent_id,
-                        mission_id: turn.mission_id,
-                        thread_id: turn.resume_thread_id,
-                        token_count: turn.last_token_count,
-                        message: msg.clone(),
-                    });
-                }
-                in_flight_by_agent.clear();
+                fail_in_flight_mcp_turns(&mut in_flight, &mut in_flight_by_agent, &event_tx, &msg);
                 let _ = event_tx.send(AgentBusEvent::McpStatus {
                     status: McpStatus {
                         state: McpConnectionState::Error,
@@ -1613,16 +1620,12 @@ fn runner_loop_mcp(
                                 last_error: Some(msg.clone()),
                             },
                         });
-                        for (_id, turn) in in_flight.drain() {
-                            let _ = event_tx.send(AgentBusEvent::TurnFailed {
-                                agent_id: turn.agent_id,
-                                mission_id: turn.mission_id,
-                                thread_id: turn.resume_thread_id,
-                                token_count: turn.last_token_count,
-                                message: msg.clone(),
-                            });
-                        }
-                        in_flight_by_agent.clear();
+                        fail_in_flight_mcp_turns(
+                            &mut in_flight,
+                            &mut in_flight_by_agent,
+                            &event_tx,
+                            &msg,
+                        );
                         drop_server_due_to_disconnect = true;
                         break;
                     }
@@ -1737,6 +1740,14 @@ fn runner_loop_mcp(
                         token_count: None,
                         message: err,
                     });
+                    // The failed write has no entry yet. Retire the other calls
+                    // on this connection without replaying possibly delivered work.
+                    fail_in_flight_mcp_turns(
+                        &mut in_flight,
+                        &mut in_flight_by_agent,
+                        &event_tx,
+                        "MCP connection lost while sending another request",
+                    );
                     drop_server = true;
                     break;
                 }
