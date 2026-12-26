@@ -915,12 +915,8 @@ pub(super) fn commit_dir_search(state: &mut AppState) {
         // Keep old thread identifiers attached to the old chat, whether its
         // last event arrived before this keypress or is still in flight.
         if !pane.chat_mission_id.is_empty() {
-            let old = std::mem::take(&mut pane.chat_mission_id);
-            if pane.mission_id.as_ref() == Some(&old) {
-                pane.mission_id = None;
-            }
-            pane.previous_chats.insert(old, pane.cwd.clone());
-            pane.chat_mission_id = crate::multipane::agent_id::current_chat_id(pane);
+            use crate::multipane::agent_id::{advance_chat, next_chat_id};
+            advance_chat(pane, next_chat_id(pane));
         }
         pane.cwd = path.clone();
     }

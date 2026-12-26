@@ -1311,7 +1311,7 @@ fn workspace_edits_never_add_the_shared_skill_cache_as_a_writable_directory() {
 #[test]
 fn queued_revocation_reuses_the_worker_but_a_cold_resume_retires_its_stale_session() {
     use nit_core::state::AutoGrant;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     let dir = tempfile::tempdir().unwrap();
     let cli = dir.path().join("claude");
     fs::write(&cli, r#"#!/usr/bin/env python3
@@ -1336,9 +1336,9 @@ for line in sys.stdin:
     print(json.dumps(dict(type="result", subtype="success", result=history, is_error=False,
         session_id="session", user_message_uuid=msg["uuid"] if msg else None)), flush=True)
 "#).unwrap();
-    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
     let config = ClaudeRunnerConfig {
-        executable: Some(cli),
+        executable: Some("python3".into()),
+        fixture_script: Some(cli),
         max_parallel_turns: 1,
         ..Default::default()
     };

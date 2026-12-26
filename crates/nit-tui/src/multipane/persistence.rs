@@ -42,14 +42,20 @@ fn workspace_hash(workspace: &Path) -> u64 {
 }
 
 fn cap_chat_input(pane: &mut PaneSession) {
-    if pane.swarm_draft_target.is_some() || pane.chat_input.len() <= CHAT_INPUT_CAP_BYTES {
+    if pane.swarm_draft_target.is_some() {
         return;
     }
-    let mut end = CHAT_INPUT_CAP_BYTES;
-    while !pane.chat_input.is_char_boundary(end) {
-        end -= 1;
+    let cap = |text: &mut String| {
+        let mut end = text.len().min(CHAT_INPUT_CAP_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    };
+    cap(&mut pane.chat_input);
+    if let Some(draft) = &mut pane.chat_prompt_history_draft {
+        cap(draft);
     }
-    pane.chat_input.truncate(end);
     pane.chat_input_cursor = pane.chat_input_cursor.min(pane.chat_input.chars().count());
 }
 
@@ -145,6 +151,10 @@ pub fn merge_prior(target: &mut MultipaneState, prior: MultipaneState) -> bool {
         });
         slot.chat_input_cursor = prior.chat_input_cursor;
         slot.chat_prompt_history = prior.chat_prompt_history;
+        slot.chat_prompt_history_pos = prior
+            .chat_prompt_history_pos
+            .filter(|&pos| pos < slot.chat_prompt_history.len());
+        slot.chat_prompt_history_draft = prior.chat_prompt_history_draft;
         slot.swarm_template = prior.swarm_template;
         slot.swarm_mission = prior.swarm_mission;
         slot.has_run_mission = prior.has_run_mission;

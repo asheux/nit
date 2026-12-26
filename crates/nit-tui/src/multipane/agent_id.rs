@@ -24,6 +24,23 @@ pub fn current_chat_id(pane: &nit_core::PaneSession) -> String {
     }
 }
 
+pub(crate) fn next_chat_id(pane: &nit_core::PaneSession) -> String {
+    format!(
+        "mp-pane-{:02}-visit-{}-chat",
+        pane.pane_id,
+        pane.previous_chats.len() + 1
+    )
+}
+
+/// Keep earlier threads reachable from their Artifacts replies.
+pub(crate) fn advance_chat(pane: &mut nit_core::PaneSession, next: String) {
+    let old = std::mem::replace(&mut pane.chat_mission_id, next);
+    if pane.mission_id.as_ref() == Some(&old) {
+        pane.mission_id = None;
+    }
+    pane.previous_chats.insert(old, pane.cwd.clone());
+}
+
 pub fn is_pane_chat_mission_id(id: &str) -> bool {
     id.starts_with("mp-pane-") && id.ends_with("-chat")
 }
