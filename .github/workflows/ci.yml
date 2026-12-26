@@ -140,6 +140,16 @@ jobs:
           NIT_SNAPSHOT_QUEUE: "64"
         run: cargo test --workspace --locked --no-fail-fast
 
+      - name: Check tests left the checkout free of Nit session data
+        shell: bash
+        run: |
+          for dir in .nit crates/*/.nit; do
+            if [[ -e "$dir" ]]; then
+              echo "::error::Tests wrote session data to $dir. Use a temporary workspace."
+              exit 1
+            fi
+          done
+
   msrv:
     name: MSRV (1.88.0 build check)
     runs-on: ubuntu-24.04

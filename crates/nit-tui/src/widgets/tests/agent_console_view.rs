@@ -2695,7 +2695,9 @@ fn pane_artifact_hits_straddle_the_moved_followup_panel() {
 fn live_reply_before_primary_completion_follows_only_at_the_bottom() {
     use ratatui::{backend::TestBackend, Terminal};
     for scroll_back in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
         let mut state = test_state();
+        state.workspace_root = workspace.path().to_path_buf();
         state.center_tab = Some(nit_core::StationCenterTab::Chat);
         let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
         let mut draw = |state: &mut AppState| {

@@ -1,6 +1,5 @@
 use super::test_fixtures::{
-    completed_run_with_synthesis, new_state_with_lanes, push_mission_message,
-    seed_n_mission_messages,
+    completed_run_with_synthesis, push_mission_message, seed_n_mission_messages,
 };
 use super::{SwarmMissionKind, SwarmTemplate};
 
@@ -10,7 +9,7 @@ const MISSION: &str = "test-mission-001";
 fn followup_after_research_threads_synthesis_into_planner_prompt() {
     let synthesis =
         "Strategy 1 (hybrid artifact replay) is the strongest fit for swarm follow-ups.";
-    let (mut runtime, agent_ids) = completed_run_with_synthesis(
+    let (_workspace, mut runtime, mut state) = completed_run_with_synthesis(
         MISSION,
         SwarmMissionKind::Research,
         SwarmTemplate::Lab,
@@ -22,7 +21,6 @@ fn followup_after_research_threads_synthesis_into_planner_prompt() {
         synthesis,
         &["src/lib.rs", "src/main.rs"],
     );
-    let mut state = new_state_with_lanes(&agent_ids);
 
     runtime.reactivate_for_followup(&mut state, MISSION, Some("expand on option B"));
     let prompt = runtime
@@ -50,7 +48,7 @@ fn followup_after_research_threads_synthesis_into_planner_prompt() {
 #[test]
 fn followup_after_general_threads_integrator_diff_and_messages() {
     let synthesis = "Landed the matching-bracket highlight (T13) in editor.rs.";
-    let (mut runtime, agent_ids) = completed_run_with_synthesis(
+    let (_workspace, mut runtime, mut state) = completed_run_with_synthesis(
         MISSION,
         SwarmMissionKind::General,
         SwarmTemplate::Lab,
@@ -62,7 +60,6 @@ fn followup_after_general_threads_integrator_diff_and_messages() {
         synthesis,
         &["crates/nit-core/src/editor.rs"],
     );
-    let mut state = new_state_with_lanes(&agent_ids);
     push_mission_message(
         &mut state,
         MISSION,
@@ -103,7 +100,7 @@ fn followup_after_general_threads_integrator_diff_and_messages() {
 #[test]
 fn followup_after_computational_research_threads_methods_and_commands() {
     let synthesis = "Benchmarked five embeddings strategies; AutoGPT retrieval is cheapest.";
-    let (mut runtime, agent_ids) = completed_run_with_synthesis(
+    let (_workspace, mut runtime, mut state) = completed_run_with_synthesis(
         MISSION,
         SwarmMissionKind::ComputationalResearch,
         SwarmTemplate::Parallel,
@@ -115,7 +112,6 @@ fn followup_after_computational_research_threads_methods_and_commands() {
         synthesis,
         &[],
     );
-    let mut state = new_state_with_lanes(&agent_ids);
 
     runtime.reactivate_for_followup(
         &mut state,
@@ -143,7 +139,7 @@ fn followup_after_computational_research_threads_methods_and_commands() {
 #[test]
 fn followup_can_switch_mission_kind_and_still_attach_prior_context() {
     let synthesis = "Identified option A and option B for caching strategy.";
-    let (mut runtime, agent_ids) = completed_run_with_synthesis(
+    let (_workspace, mut runtime, mut state) = completed_run_with_synthesis(
         MISSION,
         SwarmMissionKind::Research,
         SwarmTemplate::Lab,
@@ -155,7 +151,6 @@ fn followup_can_switch_mission_kind_and_still_attach_prior_context() {
         synthesis,
         &[],
     );
-    let mut state = new_state_with_lanes(&agent_ids);
 
     // The mission-kind override parser expects `mission: <kind>` on a line
     // (see explicit_swarm_mission_kind_from_prompt in types.rs) — using
@@ -192,7 +187,7 @@ fn followup_can_switch_mission_kind_and_still_attach_prior_context() {
 
 #[test]
 fn followup_caps_threaded_messages_at_20_and_drops_oldest_5() {
-    let (mut runtime, agent_ids) = completed_run_with_synthesis(
+    let (_workspace, mut runtime, mut state) = completed_run_with_synthesis(
         MISSION,
         SwarmMissionKind::General,
         SwarmTemplate::Lab,
@@ -200,7 +195,6 @@ fn followup_caps_threaded_messages_at_20_and_drops_oldest_5() {
         "Synthesis paragraph.",
         &[],
     );
-    let mut state = new_state_with_lanes(&agent_ids);
     seed_n_mission_messages(&mut state, MISSION, "msg", 25);
 
     runtime.reactivate_for_followup(&mut state, MISSION, Some("follow-up"));

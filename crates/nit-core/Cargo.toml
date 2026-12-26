@@ -61,4 +61,5 @@ tree-sitter-swift = "0.7"
 tree-sitter-awk = { path = "../../vendor/tree-sitter-awk" }
 
 [dev-dependencies]
+tempfile = { version = "3", default-features = false }
 toml = { workspace = true }
