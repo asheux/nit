@@ -34,7 +34,10 @@ pub(super) fn draft(state: &mut AppState, swarm: &SwarmRuntime, pasted: Option<&
             .to_string_lossy()
             .into_owned()
     };
+    let location = interaction::source_line(state);
     let source = Source {
+        section: interaction::section(state, location.is_some_and(|(old, _)| old))
+            .map(str::to_owned),
         path,
         revision,
         hunk,
@@ -46,12 +49,13 @@ pub(super) fn draft(state: &mut AppState, swarm: &SwarmRuntime, pasted: Option<&
         .revision
         .as_ref()
         .map(|id| format!("Git commit {id}"))
+        .or_else(|| source.section.clone())
         .unwrap_or_else(|| "Working tree".into());
     if !source.path.is_empty() {
         context.push_str(" · ");
         context.push_str(&source.path.escape_debug().to_string());
     }
-    if let Some((old, line)) = interaction::source_line(state) {
+    if let Some((old, line)) = location {
         context.push_str(&format!(
             " · {} line {line}",
             if old { "old" } else { "new" }
@@ -178,6 +182,48 @@ mod tests {
         .map(str::to_owned)
         .collect();
         state
+    }
+
+    #[test]
+    fn staged_and_unstaged_lines_cite_the_version_that_contains_the_excerpt() {
+        for (row, label, text) in [
+            (2, "Staged · HEAD", "first"),
+            (3, "Staged · index", "staged_marker"),
+            (6, "Unstaged · index", "staged_marker"),
+            (7, "Working tree", "actual_worktree"),
+        ] {
+            let mut state = state();
+            let r = &mut state.change_review;
+            r.files[0].index = 'M';
+            r.preview = [
+                "Staged",
+                "@@ -1 +1 @@",
+                "-first",
+                "+staged_marker",
+                "Unstaged",
+                "@@ -1 +1 @@",
+                "-staged_marker",
+                "+actual_worktree",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            crate::change_review::patch::prepare(r);
+            state.ui_selection = Some(UiSelection {
+                pane: UiSelectionPane::ChangesPatch,
+                start_line: row,
+                start_col: 1,
+                end_line: row,
+                end_col: 1 + text.len(),
+            });
+            draft(&mut state, &SwarmRuntime::default(), None);
+            let input = &state.agents.chat_input;
+            assert!(
+                input.starts_with(&format!("{label} · src/lib.rs · ")),
+                "{input}"
+            );
+            assert!(input.contains(text), "{input}");
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub(crate) fn ready(review: &ChangeReview) -> bool {
     if let Some(file) = review.files.get(review.selected) {
         review.preview_path.as_ref() == Some(&file.path)
+            && review.preview_untracked == (file.index == '?')
     } else {
         review
             .commits
@@ -149,6 +150,49 @@ pub(crate) fn selected(state: &AppState) -> Option<UiSelection> {
         .filter(|s| s.pane == UiSelectionPane::ChangesPatch && ready(&state.change_review))
 }
 
+fn anchor(state: &AppState) -> usize {
+    selected(state).map_or_else(
+        || first_patch_row(&state.change_review),
+        |s| s.start_line.min(s.end_line),
+    )
+}
+
+/// Resolve the version at the first selected line. Single-section previews
+/// omit the redundant heading, so use the status when there is no divider.
+pub(crate) fn section(state: &AppState, old: bool) -> Option<&'static str> {
+    let r = &state.change_review;
+    let file = r.files.get(r.selected)?;
+    if file.index == '?' {
+        return Some("Untracked");
+    }
+    if file.conflicted() {
+        return Some("Merge conflict");
+    }
+    let staged = match (file.index != ' ', file.worktree != ' ') {
+        (true, true) => {
+            if !ready(r) {
+                return Some("Staged and unstaged");
+            }
+            r.preview
+                .get(..=anchor(state))?
+                .iter()
+                .rev()
+                .find_map(|row| match row.as_str() {
+                    "Staged" => Some(true),
+                    "Unstaged" => Some(false),
+                    _ => None,
+                })?
+        }
+        (staged, _) => staged,
+    };
+    Some(match (staged, old) {
+        (true, true) => "Staged · HEAD",
+        (true, false) => "Staged · index",
+        (false, true) => "Unstaged · index",
+        (false, false) => "Working tree",
+    })
+}
+
 pub(crate) fn context(state: &AppState) -> Option<(String, Option<String>, Option<String>)> {
     let r = &state.change_review;
     if r.commit_file_count > 0 && !ready(r) {
@@ -165,7 +209,7 @@ pub(crate) fn context(state: &AppState) -> Option<(String, Option<String>, Optio
     };
     let mut hunk = None;
     if ready(r) {
-        let index = selected(state).map_or(r.scroll, |s| s.start_line.min(s.end_line));
+        let index = anchor(state);
         if !r.line_numbers.is_empty() {
             let start = r
                 .preview_files
@@ -221,7 +265,7 @@ pub(crate) fn source_line(state: &AppState) -> Option<(bool, usize)> {
     if !ready(r) {
         return None;
     }
-    let i = selected(state).map_or(r.scroll, |s| s.start_line.min(s.end_line));
+    let i = anchor(state);
     if let Some(&(old, new)) = r.line_numbers.get(i) {
         return match (old, new) {
             (0, 0) => None,
