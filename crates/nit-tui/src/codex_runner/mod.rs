@@ -1077,7 +1077,7 @@ fn cancel_mcp_turns(
 fn fail_in_flight_mcp_turns(
     active: &mut HashMap<u64, InFlightMcpTurn>,
     by_agent: &mut HashMap<String, u64>,
-    events: &Sender<AgentBusEvent>,
+    events: &ProviderEvents,
     error: &str,
 ) {
     by_agent.clear();
