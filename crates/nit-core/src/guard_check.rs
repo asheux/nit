@@ -8,6 +8,8 @@
 //! range membership. Literal bounds must be decimal i32 values. Each if/else-if
 //! condition or Rust match-arm guard stands alone, independent of earlier arms and patterns.
 //! This does not model source types, macro expansion or program reachability.
+//! C/C++ guards skip known constant names and require a visible input declaration
+//! for all-caps names or after an include, since headers are outside this input.
 
 use std::{
     path::Path,
@@ -16,6 +18,8 @@ use std::{
 use tree_sitter::{Node, ParseOptions, Parser};
 
 use crate::source::SourceLanguage;
+
+mod c_names;
 
 /// One independent guard. A missing witness means the outcome is impossible
 /// in this model. Skipped guards never produce a record.
@@ -191,8 +195,12 @@ fn collect_guards(
 
     // Iterative traversal even for arbitrarily deep surrounding syntax.
     let mut cursor = root.walk();
+    let mut names = matches!(lang, C | Cpp).then(c_names::Names::default);
     while !expired() {
         let node = cursor.node();
+        if let Some(names) = &mut names {
+            names.observe(node, text);
+        }
         if matches!(
             node.kind(),
             "if_expression"
@@ -205,7 +213,7 @@ fn collect_guards(
                 | "else_if_clause"
                 | "elseif_statement"
         ) {
-            if let Some(result) = check_guard(node, text, lang) {
+            if let Some(result) = check_guard(node, text, lang, names.as_ref()) {
                 results.push(result);
                 if results.len() == limit {
                     return Ok(results);
@@ -243,7 +251,12 @@ fn exact_children<const N: usize>(node: Node<'_>, lang: SourceLanguage) -> Optio
     tokens.next().is_none().then_some(children)
 }
 
-fn check_guard(node: Node<'_>, text: &str, lang: SourceLanguage) -> Option<GuardCheck> {
+fn check_guard(
+    node: Node<'_>,
+    text: &str,
+    lang: SourceLanguage,
+    names: Option<&c_names::Names<'_>>,
+) -> Option<GuardCheck> {
     let condition = node.child_by_field_name("condition")?;
     // Bound recursive depth and evaluation work before skipping comments.
     let mut remaining = MAX_GUARD_NODES.checked_sub(condition.descendant_count())?;
@@ -287,6 +300,11 @@ fn check_guard(node: Node<'_>, text: &str, lang: SourceLanguage) -> Option<Guard
     let guard = model.parse(condition, text)?;
     if !guard.is_compound() || model.variables.is_empty() {
         return None;
+    }
+    if let Some(names) = names {
+        if !model.variables.iter().all(|v| names.is_input(v.name)) {
+            return None;
+        }
     }
     let [no, yes] = model.witnesses(&guard)?;
     let point = keyword.start_position();
@@ -1004,6 +1022,116 @@ mod tests {
         );
         for expr in ["x < 0 < x", "0 < f() < 1", "0 < x < y", "0 is x < 1"] {
             assert!(python(expr).is_empty(), "{expr}");
+        }
+    }
+
+    #[test]
+    fn c_and_cpp_skip_unknown_header_bindings_without_losing_other_guards() {
+        // game.h contains `enum { H, R, D, SITES, NONE = -1 };`. It is
+        // outside the single-file input and cannot supply a model variable.
+        let code = r#"#include "game.h"
+static const char *validate(const Game *game, Order order, unsigned offline) {
+    if (order.site < 0 || order.site >= SITES) return "bad site";
+    if (order.battery < 0 || order.battery >= SITES) return "bad battery";
+    if (siteCount <= order.site || order.site < 0) return "bad site";
+    if (enabled && order.site < 0) return "disabled";
+    if (order.site < 0 || order.site >= 3) return "bad site";
+    return NULL;
+}"#;
+        for path in [Path::new("game.c"), Path::new("game.cpp")] {
+            let found = fixture(code, path, 1);
+            assert_eq!(found.len(), 1, "{path:?}");
+            assert_eq!(found[0].line, 7);
+            assert_eq!(found[0].variable, "order.site");
+            assert_eq!(
+                found[0].assignments.as_ref().unwrap().0.as_deref(),
+                Some("order.site = -1")
+            );
+        }
+    }
+
+    #[test]
+    fn c_and_cpp_do_not_assign_macros_enumerators_or_constants() {
+        let code = r#"#define maxSites 3
+enum { firstSite, lastSite };
+static const int count = 3;
+void f(int x) {
+    if (x >= 0 && x < maxSites) {}
+    if (x >= firstSite && x < lastSite) {}
+    if (x >= 0 && x < count) {}
+    if (x >= 0 && x < LIMIT) {}
+    if (x >= 0 && x < 3) {}
+}"#;
+        for path in [Path::new("f.c"), Path::new("f.cpp")] {
+            let found = fixture(code, path, 8);
+            assert_eq!(found.len(), 1, "{path:?}: {found:?}");
+            assert_eq!(found[0].line, 9);
+        }
+    }
+
+    #[test]
+    fn c_and_cpp_declared_inputs_are_scoped_and_case_independent() {
+        let code = r#"#include "config.h"
+void f(int x, int WIDTH) {
+    if (x >= 0 && x < WIDTH) {}
+    {
+        int limit = read_limit();
+        if (x >= 0 && x < limit) {}
+    }
+    if (x >= 0 && x < limit) {}
+}
+void g(int y) { if (y >= 0 && y < WIDTH) {} }"#;
+        for path in [Path::new("f.c"), Path::new("f.cpp")] {
+            let found = fixture(code, path, 8);
+            assert_eq!(found.len(), 2, "{path:?}: {found:?}");
+            assert_eq!((found[0].line, found[1].line), (3, 6));
+        }
+    }
+
+    #[test]
+    fn c_and_cpp_restore_shadowed_parameters_and_constants() {
+        let code = r#"#include "config.h"
+static const int limit = 3;
+void f(int limit) {
+    {
+        const int limit = 2;
+        if (limit > 0 && limit < 1) {}
+        { int limit = read_value(); if (limit > 0 && limit < 1) {} }
+        if (limit > 0 && limit < 1) {}
+    }
+    { int limit = read_value(); }
+    { enum { limit = 3 }; if (limit > 0 && limit < 1) {} }
+    if (limit > 0 && limit < 1) {}
+}
+void g(void) { if (limit > 0 && limit < 1) {} }
+void h(void) { const int x = 3; enum { y }; }
+void i(int x, int y) { if (x > 0 && x < 1) {} if (y > 0 && y < 1) {} }"#;
+        for path in [Path::new("f.c"), Path::new("f.cpp")] {
+            let found = fixture(code, path, 10);
+            let lines: Vec<_> = found.iter().map(|g| g.line).collect();
+            assert_eq!(lines, [7, 12, 16, 16], "{path:?}: {found:?}");
+            assert!(found.iter().all(|g| g.when_true.is_none()));
+        }
+    }
+
+    #[test]
+    fn c_and_cpp_only_macros_block_member_tokens() {
+        let code = r#"#include "game.h"
+void f(Order order) {
+    const int site = 2;
+    enum { battery };
+    if (order.site < 0 || order.site >= 3) {}
+    if (order.battery < 0 || order.battery >= 3) {}
+    if (site < 0 || site >= 3) {}
+    if (battery < 0 || battery >= 3) {}
+    #define site other
+    if (order.site < 0 || order.site >= 3) {}
+}
+void g(Order order) { if (order.site < 0 || order.site >= 3) {} }"#;
+        for path in [Path::new("f.c"), Path::new("f.cpp")] {
+            let found = fixture(code, path, 10);
+            let lines: Vec<_> = found.iter().map(|g| g.line).collect();
+            assert_eq!(lines, [5, 6], "{path:?}: {found:?}");
         }
     }
 
