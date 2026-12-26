@@ -500,7 +500,8 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
             with_focused_buffer(state, |buf| buf.backspace());
         }
         Action::Delete => {
-            with_focused_buffer(state, |buf| buf.delete_forward());
+            let mode = state.mode;
+            with_focused_buffer(state, |buf| buf.delete_forward_in_mode(mode));
         }
         Action::DeleteLine => {
             // vim `dd`: yank the line linewise so `p` later pastes it on a
@@ -549,7 +550,14 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
             with_focused_buffer(state, |buf| buf.move_home());
         }
         Action::End => {
-            with_focused_buffer(state, |buf| buf.move_end());
+            let insert = state.mode == Mode::Insert;
+            with_focused_buffer(state, |buf| {
+                buf.move_end();
+                if !insert {
+                    // A motion lands on the final cell, Insert needs the gap after it.
+                    buf.cursor.col = buf.cursor.col.saturating_sub(1);
+                }
+            });
         }
         Action::MoveWordEnd => {
             repeat_motion(state, |buf| buf.move_word_end());

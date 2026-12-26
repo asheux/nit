@@ -492,3 +492,45 @@ fn bracketed_paste_replaces_visual_selection_in_one_undo() {
     assert_eq!(state.editor_buffer().content_as_string(), "alpha beta\r\n");
     assert!(!state.editor_buffer().is_dirty());
 }
+
+fn editor_keys(state: &mut AppState, input: &mut InputState, keys: &str) {
+    for ch in keys.chars() {
+        let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        if let Some(action) = map_key_to_action(key, state, input) {
+            apply_action(state, action);
+        }
+    }
+}
+
+#[test]
+fn normal_dollar_targets_the_last_character_and_x_never_joins_lines() {
+    let mut state = state_for_test();
+    let mut input = InputState::new();
+    state.focus = PaneId::Editor;
+    state.mode = Mode::Normal;
+    state.buffers[state.active_editor_buffer_id] =
+        nit_core::Buffer::from_str("test", "alpha beta\n\nsecond line", None);
+    editor_keys(&mut state, &mut input, "$");
+    assert_eq!(state.editor_buffer().cursor.col, 9);
+    editor_keys(&mut state, &mut input, "rX");
+    assert_eq!(
+        state.editor_buffer().content_as_string(),
+        "alpha betX\n\nsecond line"
+    );
+    editor_keys(&mut state, &mut input, "$x");
+    assert_eq!(state.editor_buffer().cursor.col, 8);
+    editor_keys(&mut state, &mut input, "j$x");
+    assert_eq!(
+        state.editor_buffer().content_as_string(),
+        "alpha bet\n\nsecond line"
+    );
+    state.mode = Mode::Insert;
+    state.editor_buffer_mut().cursor.line = 0;
+    apply_action(&mut state, Action::End);
+    assert_eq!(state.editor_buffer().cursor.col, 9);
+    apply_action(&mut state, Action::InsertChar('!'));
+    assert_eq!(
+        state.editor_buffer().content_as_string(),
+        "alpha bet!\n\nsecond line"
+    );
+}

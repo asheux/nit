@@ -84,11 +84,16 @@ impl Buffer {
     }
 
     pub fn delete_forward(&mut self) {
+        self.delete_forward_in_mode(crate::Mode::Insert);
+    }
+
+    /// Normal-mode x cannot delete a line break, even on an empty line.
+    pub(crate) fn delete_forward_in_mode(&mut self, mode: crate::Mode) {
         let idx = self.char_index();
         let line_len = self.line_char_len(self.cursor.line);
         let on_char = self.cursor.col < line_len;
         let at_newline = self.cursor.line + 1 < self.rope.len_lines();
-        if !(on_char || at_newline) {
+        if !on_char && (mode == crate::Mode::Normal || !at_newline) {
             return;
         }
         let before = self.cursor;
@@ -99,6 +104,9 @@ impl Buffer {
         };
         let text = self.rope.slice(idx..end).to_string();
         self.apply_rope_remove(idx, end);
+        if mode == crate::Mode::Normal && self.cursor.col + 1 == line_len {
+            self.cursor.col = self.cursor.col.saturating_sub(1);
+        }
         self.record_delete_delta(idx, &text, before, GroupHint::DeleteForward);
     }
 
