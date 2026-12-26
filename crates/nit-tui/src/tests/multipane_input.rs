@@ -587,20 +587,7 @@ fn reply_drafts_follow_the_exact_artifact_across_panes_and_directory_changes() {
     assert_eq!(open_reply(&mut state, &dirs, 0, 0), index);
     assert_eq!(state.agents.artifacts_popup_chat_input, "for A");
     assert_eq!(state.agents.artifacts_popup_chat_cursor, 5);
-    let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
-    crate::app::handle_artifacts_popup_key(
-        &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &mut state,
-        &mut SwarmRuntime::default(),
-        &mut crate::shadow::ShadowRuntime::default(),
-        &mut VitalsState::default(),
-        Some(&codex),
-        None,
-        &mut None,
-        SCREEN,
-        &crate::theme::Theme::default(),
-    );
-    let command = commands.try_recv().unwrap();
+    let command = submit_reply(&mut state);
     let crate::codex_runner::CodexCommand::RunTurn { cwd, prompt, .. } = &command else {
         panic!()
     };
@@ -751,4 +738,44 @@ fn directory_search_caret_tracks_home_paste_and_end_in_terminal_cells() {
     );
     burst(&mut state, &dirs, [key(KeyCode::End)]);
     assert_eq!(x(&mut state, &mut terminal), start + 7);
+}
+
+fn submit_reply(state: &mut AppState) -> crate::codex_runner::CodexCommand {
+    let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
+    crate::app::handle_artifacts_popup_key(
+        &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        state,
+        &mut SwarmRuntime::default(),
+        &mut crate::shadow::ShadowRuntime::default(),
+        &mut VitalsState::default(),
+        Some(&codex),
+        None,
+        &mut None,
+        SCREEN,
+        &crate::theme::Theme::default(),
+    );
+    commands.try_recv().unwrap()
+}
+
+#[test]
+fn same_pane_new_chat_preserves_old_artifact_thread_and_active_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let dirs = DirSearchRunner::spawn();
+    let mut state = chat(dir.path(), 1);
+    let first = send(&mut state, "first");
+    finish(&mut state, first, "A", None);
+    let original = open_reply(&mut state, &dirs, 0, 0);
+    burst(
+        &mut state,
+        &dirs,
+        [Event::Paste("for A".into()), key(KeyCode::Esc)],
+    );
+    let second = send(&mut state, "@new fresh");
+    finish(&mut state, second, "B", None);
+    assert_eq!(open_reply(&mut state, &dirs, 0, 0), original);
+    assert_eq!(state.agents.artifacts_popup_chat_input, "for A");
+    let command = submit_reply(&mut state);
+    finish(&mut state, command, "A", Some("A"));
+    let third = send(&mut state, "continue");
+    finish(&mut state, third, "B", Some("B"));
 }

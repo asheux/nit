@@ -45,8 +45,8 @@ In chat, press **F2** or **Ctrl+/**. An empty query lists the current directory'
 - Press `Alt+F` to include hidden directories. The search skips common build directories and directories excluded by workspace settings.
 - Click a result to highlight it. Press `Enter` to use the highlighted directory for subsequent agent work. Press `Esc` to return with the draft intact. Switching panes also closes the search.
 
-Changing directories starts a separate chat. Earlier replies stay in the transcript. Following up on an earlier reply in Artifacts uses its original directory.
+Changing directories starts a separate chat. Earlier replies stay in the transcript. Following up on an earlier reply in Artifacts uses its original directory and conversation, including after you start another chat with `@new`.
 
 ## Leave and resume
 
-`Ctrl+Q` exits the grid and ends its shells, including while Help or the terminal popup is open. If saving fails, nit reports the error after restoring the terminal. On macOS, layouts live in the per-user Application Support directory. Relaunch in the same workspace with the same pane count to restore a saved layout, including working directories, focus, drafts (up to 4 KiB per pane), prompt histories, and swarm settings. A first session in which no pane has run a mission leaves no saved layout. Use plain `nit` to return to the editor and Git change review.
+`Ctrl+Q` exits the grid and ends its shells, including while Help or the terminal popup is open. If saving fails, nit reports the error after restoring the terminal. On macOS, layouts live in the per-user Application Support directory. Relaunch in the same workspace with the same pane count to restore a saved layout, including working directories, focus, drafts (up to 4 KiB per pane), prompt histories, and swarm settings. If you quit while browsing prompt history, press Down through the remaining history to recover the unsent draft. A first session in which no pane has run a mission leaves no saved layout. Use plain `nit` to return to the editor and Git change review.

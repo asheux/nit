@@ -1938,6 +1938,22 @@ pub(crate) fn submit_chat_input_and_dispatch(
         } else {
             targets
         };
+        // An idle @new reuses the lane. Give it a distinct synthetic chat
+        // so replies to older artifacts still resume their original thread.
+        // A busy family already dispatches @new to a separate clone.
+        let next_chat = state
+            .multipane
+            .as_ref()
+            .and_then(|mp| mp.panes.get(mp.focused))
+            .filter(|p| {
+                force_new
+                    && !completed_team
+                    && Some(&p.chat_mission_id) == mission_id.as_ref()
+                    && !targets.is_empty()
+                    && targets.iter().all(|id| !is_agent_family_busy(state, id))
+            })
+            .map(crate::multipane::agent_id::next_chat_id);
+        let dispatch_mission = next_chat.clone().or(mission_id);
         dispatch_to_selected_targets(
             state,
             vitals,
@@ -1945,7 +1961,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
             claude,
             targets,
             &prompt,
-            &mission_id,
+            &dispatch_mission,
             prompt_msg_idx,
             force_new,
         );
@@ -1954,6 +1970,16 @@ pub(crate) fn submit_chat_input_and_dispatch(
                 state.status =
                     Some("Draft kept. The selected agent did not accept this turn.".into());
                 return false;
+            }
+            if let Some(next) = next_chat {
+                if let Some(pane) = state
+                    .multipane
+                    .as_mut()
+                    .and_then(|mp| mp.panes.get_mut(mp.focused))
+                {
+                    crate::multipane::agent_id::advance_chat(pane, next.clone());
+                    state.agents.selected_mission = Some(next);
+                }
             }
             record_chat_message(state, channel, &prompt, &raw);
         }
