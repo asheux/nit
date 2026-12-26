@@ -243,3 +243,87 @@ fn pasted_queue_keeps_its_mission_when_an_ambiguous_draft_is_addressed() {
         assert!(!swarm.followups.contains_key("mis-002"));
     }
 }
+
+#[test]
+fn ambiguity_picker_pins_only_the_selected_writer_and_needs_a_fresh_enter() {
+    let (mut swarm, mut state, _dir) = fixture();
+    state.agents.chat_input = "@queue Use C17".into();
+    assert!(!send(&mut swarm, &mut state));
+    let target = state.agents.swarm_draft_target.as_ref().unwrap();
+    assert_eq!(
+        target.task_choices,
+        [
+            ("task-00".into(), "Simulation".into()),
+            ("task-01".into(), "Terminal".into())
+        ]
+    );
+    let mut key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    key.kind = crossterm::event::KeyEventKind::Repeat;
+    assert!(crate::app::cycle_followup_target(&mut state, &swarm, &key));
+    assert_eq!(
+        state.agents.swarm_draft_target.as_ref().unwrap().task_id,
+        None
+    );
+    for code in [KeyCode::Up, KeyCode::Down, KeyCode::Down, KeyCode::Enter] {
+        assert!(crate::app::cycle_followup_target(
+            &mut state,
+            &swarm,
+            &KeyEvent::new(code, KeyModifiers::NONE)
+        ));
+    }
+    assert!(crate::app::cycle_followup_target(&mut state, &swarm, &key));
+    assert!(swarm.followups.is_empty());
+    assert_eq!(state.agents.chat_input, "@queue Use C17");
+    assert!(send(&mut swarm, &mut state));
+    let entries = &swarm.followups[MID].entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].task_id, "task-01");
+    assert_eq!(entries[0].text, "Use C17");
+}
+
+#[test]
+fn cancel_paste_and_closed_task_never_forward_the_draft() {
+    let (mut swarm, mut state, _dir) = fixture();
+    let note = "Make pump repairs take two full turns. A pump must stay offline until both turns finish. Add a test that catches early credit.";
+    state.agents.chat_input = note.into();
+    assert!(!send(&mut swarm, &mut state));
+    let saved = state
+        .agents
+        .swarm_draft_target
+        .as_ref()
+        .unwrap()
+        .saved_draft
+        .clone();
+    assert!(saved.is_some());
+    assert!(crate::app::cycle_followup_target(
+        &mut state,
+        &swarm,
+        &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+    ));
+    assert!(state
+        .agents
+        .swarm_draft_target
+        .as_ref()
+        .unwrap()
+        .task_choices
+        .is_empty());
+    assert_eq!(state.agents.chat_input, note);
+    assert!(!send(&mut swarm, &mut state));
+    state.agents.chat_input.push_str(" Please.");
+    crate::app::pin_composing_mission(&mut state, &swarm);
+    assert!(state
+        .agents
+        .swarm_draft_target
+        .as_ref()
+        .unwrap()
+        .task_choices
+        .is_empty());
+    assert!(!send(&mut swarm, &mut state));
+    swarm.runs.get_mut(MID).unwrap().tasks[0].state = crate::swarm::SwarmTaskState::Done;
+    crate::app::choose_followup_task(&mut state, &swarm, 0);
+    let target = state.agents.swarm_draft_target.as_ref().unwrap();
+    assert!(target.task_choices.is_empty() && target.task_id.is_none());
+    assert_eq!(target.saved_draft, saved);
+    assert_eq!(state.agents.chat_input, format!("{note} Please."));
+    assert!(swarm.followups.is_empty());
+}

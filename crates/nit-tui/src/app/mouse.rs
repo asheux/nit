@@ -1028,6 +1028,14 @@ pub(super) fn handle_mouse_down_with_swarm(
         ) {
             return true;
         }
+        if let Some(hit) = agent_console_view::task_picker::station_hit(area, state, x, y) {
+            input_state.mouse_select_anchor = None;
+            state.focus = PaneId::Notes;
+            if let agent_console_view::task_picker::Hit::Task(index) = hit {
+                super::choose_followup_task(state, swarm, index);
+            }
+            return true;
+        }
         if agent_console_view::auto_toggle_hit(area, state, x, y) {
             input_state.mouse_select_anchor = None;
             state.focus = PaneId::Notes;
@@ -1056,6 +1064,9 @@ pub(super) fn handle_mouse_down_with_swarm(
         reset_ui_selection(state, input_state);
         state.focus = PaneId::Notes;
         state.mode = Mode::Normal;
+        if let Some(target) = state.agents.swarm_draft_target.as_mut() {
+            target.task_choices.clear();
+        }
         let total_chars = state.agents.chat_input.chars().count();
         let new_cursor = cursor_char_idx.min(total_chars);
         if mouse.modifiers.contains(KeyModifiers::SHIFT) {

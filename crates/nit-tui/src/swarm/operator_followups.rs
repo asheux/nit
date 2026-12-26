@@ -196,6 +196,16 @@ impl SwarmRuntime {
         }
     }
 
+    pub(crate) fn is_live_followup_task(&self, mid: &str, id: &str) -> bool {
+        self.runs.get(mid).is_some_and(|run| {
+            run.stage == SwarmStage::Executing
+                && run
+                    .tasks
+                    .iter()
+                    .any(|task| task.id == id && !task.state.is_terminal())
+        })
+    }
+
     pub(crate) fn operator_followup_tasks(&self, mid: &str) -> Vec<String> {
         let Some(run) = self
             .runs
