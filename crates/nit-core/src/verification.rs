@@ -91,6 +91,13 @@ pub struct ModelEvidence {
     pub progress_bound: Option<usize>,
 }
 
+/// One previous agent batch for display only. Its files are no longer watched.
+#[derive(Clone, Debug)]
+pub struct EarlierAgentModels {
+    pub agent: String,
+    pub models: Vec<ModelEvidence>,
+}
+
 /// File counts describe this batch. Guard counts describe only the
 /// independent conditions that received a model.
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -102,6 +109,9 @@ pub struct WorkspaceCoverage {
     pub text_only: usize,
     pub text_warnings: usize,
     pub models: Vec<ModelEvidence>,
+    /// Pinned views keep this context, but a scan export covers only this batch.
+    #[serde(skip)]
+    pub earlier_models: Option<Arc<EarlierAgentModels>>,
     #[serde(skip)]
     pub running_since: Option<Instant>,
     pub visited: usize,

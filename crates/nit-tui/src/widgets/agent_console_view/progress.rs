@@ -29,12 +29,12 @@ pub(super) fn append(
         return;
     };
 
-    // Leave one cell of breathing room on the right. Avoid stretching
-    // paragraphs across an entire ultra-wide display.
+    // Limit the reading width, but align the tint with the full status row.
+    // Reserve four cells for the rail and one after the text.
     let measure = (width - 5).min(92);
     let kind = ThreadRowKind::Progress {
         speaker: agent_roster_label(agent).into(),
-        panel_width: measure + 5,
+        panel_width: width,
     };
     let lines = wrap(text, measure);
     for (i, body) in lines.iter().enumerate() {

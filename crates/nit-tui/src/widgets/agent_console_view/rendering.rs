@@ -7,7 +7,7 @@
 //! key is shared across panes) and rebuilds rows from
 //! `state.agents.messages` filtered by the pane's lane id every frame.
 
-use nit_core::{AgentConsoleRow as ThreadRow, AppState, PaneSession};
+use nit_core::{AppState, PaneSession};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
@@ -19,8 +19,8 @@ use ratatui::{
 use super::breather::build_pane_thread_rows_with_breathers_for_pane;
 use super::{
     chat_input_display_pos_for_char_idx, compute_pane_layout, dim_bg_towards, format_context_text,
-    highlight_plain_line, paint_pane_thread_selection, resolve_context_pct, resolve_context_used,
-    thread_lines, ChatCursor,
+    highlight_plain_line, resolve_context_pct, resolve_context_used, visible_thread_lines,
+    ChatCursor,
 };
 use crate::swarm::SwarmRuntime;
 use crate::theme::Theme;
@@ -119,22 +119,13 @@ pub fn render_pane(
         p.chat_thread_last_max_scroll = max_scroll;
     }
     let scroll = pane.chat_thread_scroll.min(max_scroll);
-    let visible_row_refs: Vec<&ThreadRow> = thread_rows
-        .iter()
-        .skip(scroll)
-        .take(thread_height)
-        .collect();
-    let visible_styled: Vec<Line<'static>> = thread_lines(visible_row_refs.iter().copied(), theme);
-    let visible = match pane.selection.as_ref() {
-        Some(sel) => paint_pane_thread_selection(
-            visible_styled,
-            &visible_row_refs,
-            sel,
-            scroll,
-            theme.selection_bg,
-        ),
-        None => visible_styled,
-    };
+    let end = total_rows.min(scroll + thread_height);
+    let visible = visible_thread_lines(
+        &thread_rows[scroll..end],
+        theme,
+        scroll,
+        pane.selection.as_ref(),
+    );
     frame.render_widget(
         Paragraph::new(visible).style(Style::default().bg(theme.background)),
         layout.thread_area,

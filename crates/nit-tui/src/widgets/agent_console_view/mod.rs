@@ -16,7 +16,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::swarm::{chat_clone_base_id, SwarmRuntime, SWARM_CLONE_INFIX};
 use crate::theme::Theme;
-use crate::widgets::{agent_ops_view, text_selection::apply_ui_selection};
+use crate::widgets::agent_ops_view;
 
 mod breather;
 mod finished;
@@ -711,14 +711,17 @@ pub fn render(
             );
         }
     }
-    let visible: Vec<Line<'static>> = thread_lines(&visible_rows, theme);
-    let visible = apply_ui_selection(
-        visible,
-        state.ui_selection.as_ref(),
-        UiSelectionPane::AgentConsole,
-        theme.selection_bg,
-        scroll_usize,
-    );
+    let selection = state
+        .ui_selection
+        .as_ref()
+        .filter(|sel| sel.pane == UiSelectionPane::AgentConsole)
+        .map(|sel| PaneSelection {
+            anchor_line: sel.start_line,
+            anchor_col: sel.start_col,
+            end_line: sel.end_line,
+            end_col: sel.end_col,
+        });
+    let visible = visible_thread_lines(&visible_rows, theme, scroll_usize, selection.as_ref());
     frame.render_widget(
         Paragraph::new(visible).style(Style::default().bg(theme.background)),
         layout.thread_area,
@@ -1779,17 +1782,18 @@ pub(crate) fn chat_input_display_pos_for_char_idx(
     (line, char_col)
 }
 
-/// Paint the chat-thread selection highlight on visible rows.
-///
-/// Mirrors `multipane::selection::resolve_text`'s row/column normalization
-/// so the highlight cannot diverge from the text Cmd+C copies.
-pub(super) fn paint_pane_thread_selection(
-    visible: Vec<Line<'static>>,
-    visible_row_refs: &[&ThreadRow],
-    sel: &PaneSelection,
+/// Clamp selection to the copyable text in both chat layouts. A progress
+/// row's trailing tint is display padding, even during a multiline drag.
+fn visible_thread_lines(
+    rows: &[ThreadRow],
+    theme: &Theme,
     scroll: usize,
-    selection_bg: Color,
+    selection: Option<&PaneSelection>,
 ) -> Vec<Line<'static>> {
+    let visible = thread_lines(rows, theme);
+    let Some(sel) = selection else {
+        return visible;
+    };
     let (start_line, start_col, end_line, end_col) =
         if (sel.anchor_line, sel.anchor_col) <= (sel.end_line, sel.end_col) {
             (sel.anchor_line, sel.anchor_col, sel.end_line, sel.end_col)
@@ -1798,16 +1802,13 @@ pub(super) fn paint_pane_thread_selection(
         };
     visible
         .into_iter()
+        .zip(rows)
         .enumerate()
-        .map(|(visible_idx, styled_line)| {
+        .map(|(visible_idx, (styled_line, row))| {
             let line_idx = scroll.saturating_add(visible_idx);
             if line_idx < start_line || line_idx > end_line {
                 return styled_line;
             }
-            let row = match visible_row_refs.get(visible_idx) {
-                Some(r) => *r,
-                None => return styled_line,
-            };
             let line_len = row.text.chars().count();
             let (sel_start, sel_end) = if start_line == end_line {
                 (start_col, end_col)
@@ -1823,7 +1824,12 @@ pub(super) fn paint_pane_thread_selection(
             if sel_start >= sel_end {
                 return styled_line;
             }
-            highlight_plain_line(&row.text, sel_start, sel_end, selection_bg)
+            super::text_selection::highlight_line(
+                styled_line,
+                sel_start,
+                sel_end,
+                theme.selection_bg,
+            )
         })
         .collect()
 }
