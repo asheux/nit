@@ -674,7 +674,8 @@ pub fn render(
     // Long updates can scroll the speaker's row out of view. Reuse the
     // free end of the context strip without consuming a transcript line.
     if state.station_chat_center() && scroll_usize == max_scroll {
-        if let Some(ThreadRowKind::Progress { speaker }) = visible_rows.first().map(|r| &r.kind) {
+        if let Some(ThreadRowKind::Progress { speaker, .. }) = visible_rows.first().map(|r| &r.kind)
+        {
             let free = (chunks[0].width as usize).saturating_sub(context_width + 1);
             let label = format!("▴ {speaker} · Update");
             if label.width() <= free {
@@ -1922,7 +1923,9 @@ pub(super) fn thread_lines<'a>(
                 Line::styled(row.text.clone(), theme.status_idle_style())
             }
             ThreadRowKind::Reply { ref spans } => finished::body_line(&row.text, spans, theme),
-            ThreadRowKind::Progress { .. } => progress::line(&row.text, theme),
+            ThreadRowKind::Progress { panel_width, .. } => {
+                progress::line(&row.text, panel_width, theme)
+            }
             ThreadRowKind::ArtifactLink => artifact_link_line(&row.text, theme),
             ThreadRowKind::Breather => breather_line(&row.text, theme),
             ThreadRowKind::StatusHeader | ThreadRowKind::StatusSubRow => {

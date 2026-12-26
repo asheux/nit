@@ -34,6 +34,7 @@ pub(super) fn append(
     let measure = (width - 5).min(92);
     let kind = ThreadRowKind::Progress {
         speaker: agent_roster_label(agent).into(),
+        panel_width: measure + 5,
     };
     let lines = wrap(text, measure);
     for (i, body) in lines.iter().enumerate() {
@@ -90,11 +91,14 @@ fn wrap(text: &str, measure: usize) -> Vec<&str> {
     lines
 }
 
-pub(super) fn line(text: &str, theme: &Theme) -> Line<'static> {
+pub(super) fn line(text: &str, width: usize, theme: &Theme) -> Line<'static> {
     let (rail, body) = text.split_at_checked("  │ ".len()).unwrap_or(("", text));
     Line::from(vec![
         Span::styled(rail.to_owned(), Style::default().fg(theme.accent)),
         Span::styled(body.to_owned(), Style::default().fg(theme.foreground)),
+        // Fill the panel only for visible rows. Selection still uses the
+        // original text, without trailing spaces.
+        Span::raw(" ".repeat(width.saturating_sub(text.width()))),
     ])
     .style(Style::default().bg(user_prompt_bg(theme)))
 }
@@ -102,6 +106,18 @@ pub(super) fn line(text: &str, theme: &Theme) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_panel_fills_every_row_in_the_active_theme() {
+        let theme = Theme::default();
+        for text in ["  ╭ A longer opening", "  │ 風", "  ╰ Finish", "  ▸ Update"] {
+            let row = line(text, 40, &theme);
+            assert_eq!(row.width(), 40);
+            assert_eq!(row.style.bg, Some(user_prompt_bg(&theme)));
+            assert_eq!(row.spans[0].style.fg, Some(theme.accent));
+            assert_eq!(row.spans[1].style.fg, Some(theme.foreground));
+        }
+    }
 
     #[test]
     fn wrapped_note_preserves_paragraphs_long_tokens_and_joined_emoji() {

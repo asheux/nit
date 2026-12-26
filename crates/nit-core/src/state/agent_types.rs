@@ -438,6 +438,7 @@ pub enum AgentConsoleRowKind {
     /// Live public text. Keep the speaker available when the roster scrolls away.
     Progress {
         speaker: std::sync::Arc<str>,
+        panel_width: usize,
     },
     Breather,
     StatusHeader,

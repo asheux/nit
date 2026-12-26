@@ -1245,7 +1245,10 @@ fn direct_activity_separates_watcher_and_turn_reports_without_moving_the_roster(
     let updated = render(&state, 80);
     assert!(updated[1].text.contains("Agent edits reported in 1 file"));
     assert_eq!(updated.len(), before.len());
-    assert_eq!(render(&state, 25)[1].text, "Disk change · 1 reported");
+    assert_eq!(
+        render(&state, 25)[1].text.trim_end(),
+        "Disk change · 1 reported"
+    );
     for width in 15..80 {
         let rows = render(&state, width);
         assert!(rows[1].text.width() <= width);

@@ -267,7 +267,7 @@ fn activity_row(
         }
     };
     Some(ThreadRow {
-        text,
+        text: pad_to_width(&text, width),
         kind: ThreadRowKind::StatusSubRow,
     })
 }
