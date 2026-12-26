@@ -654,7 +654,7 @@ fn handle_mouse_left_up(state: &mut AppState, swarm: &SwarmRuntime, area: Rect, 
     }
 }
 
-/// Resolve a screen `(x, y)` to `(pane_idx, logical_line, char_col)`
+/// Resolve a screen `(x, y)` to `(pane_idx, logical_line, cell_col)`
 /// inside that pane's chat thread. `logical_line` already includes
 /// `chat_thread_scroll`, so it's directly usable as a row index into
 /// `build_pane_thread_rows`. The `swarm` argument is required when
@@ -971,6 +971,7 @@ fn roster_max_scroll(
 /// wrap boundaries match what the operator saw at drag time.
 pub(super) fn try_copy_focused_pane_selection(
     state: &mut AppState,
+    swarm: &SwarmRuntime,
     clipboard: &mut Option<arboard::Clipboard>,
     area: Rect,
 ) -> bool {
@@ -988,15 +989,14 @@ pub(super) fn try_copy_focused_pane_selection(
     if !in_chat_mode {
         return false;
     }
-    let pane_rect = grid::pane_rect(area, mp.grid_cols, mp.grid_rows, pane_idx);
-    let inner = pane_inner_after_chrome(pane_rect);
-    let Some(thread_area) = agent_console_view::pane_thread_text_area(inner, &pane) else {
+    let area = super::render::grid_area(area);
+    let Some(thread_area) = pane_thread_area_for_pane(state, area, pane_idx, &pane) else {
         return false;
     };
     let width = thread_area.width.max(1) as usize;
-    let rows = agent_console_view::build_pane_thread_rows_for_pane(
+    let rows = agent_console_view::build_pane_thread_rows_with_breathers_for_pane(
         state,
-        None,
+        Some(swarm),
         Some(pane.pane_id),
         Some(pane.agent_id.as_str()),
         pane.mission_id.as_deref().or_else(|| {
@@ -1013,8 +1013,10 @@ pub(super) fn try_copy_focused_pane_selection(
         return false;
     };
     if let Some(cb) = clipboard.as_mut() {
-        let _ = cb.set_text(text);
+        let _ = cb.set_text(text.clone());
     }
+    state.yank_kind = nit_core::YankKind::Char;
+    state.yank = Some(text);
     if let Some(p) = pane_at_mut(state, pane_idx) {
         selection::clear(p);
     }

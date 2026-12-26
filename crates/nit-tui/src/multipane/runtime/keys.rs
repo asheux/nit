@@ -296,7 +296,7 @@ fn handle_chat_key(
             // chat-thread selection was consumed, we're done; otherwise
             // fall through to the canonical input editor so input-box
             // selections still copy.
-            if !super::mouse::try_copy_focused_pane_selection(state, clipboard, area) {
+            if !super::mouse::try_copy_focused_pane_selection(state, swarm, clipboard, area) {
                 with_focused_pane_aliased(state, |state| {
                     if handle_chat_input_editing_key(&key, state, clipboard).changed {
                         crate::app::pin_composing_mission(state, swarm);
@@ -306,7 +306,7 @@ fn handle_chat_key(
             false
         }
         KeyCode::Char('c') if is_ctrl => {
-            if super::mouse::try_copy_focused_pane_selection(state, clipboard, area) {
+            if super::mouse::try_copy_focused_pane_selection(state, swarm, clipboard, area) {
                 return false;
             }
             // Empty input: Ctrl+C is the abort sentinel for the

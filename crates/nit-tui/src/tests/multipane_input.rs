@@ -439,3 +439,82 @@ fn directory_switch_separates_chats_in_both_completion_orders() {
         finish(&mut state, final_turn, "B", Some("B"));
     }
 }
+
+#[test]
+fn composer_click_uses_the_visible_grapheme_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let dirs = DirSearchRunner::spawn();
+    for (prefix, col) in [("code", 4), ("界", 2), ("cafe\u{301}", 4), ("👩‍💻", 2)] {
+        let mut state = chat(dir.path(), 1);
+        burst(&mut state, &dirs, [Event::Paste(format!("{prefix}TARGET"))]);
+        let pane = &state.multipane.as_ref().unwrap().panes[0];
+        let inner = pane_inner_after_chrome(render::grid_area(SCREEN));
+        let input =
+            crate::widgets::agent_console_view::pane_chat_input_text_area(inner, pane).unwrap();
+        burst(&mut state, &dirs, click(input.x + col, input.y));
+        burst(&mut state, &dirs, [key(KeyCode::Char('X'))]);
+        assert_eq!(
+            state.multipane.as_ref().unwrap().panes[0].chat_input,
+            format!("{prefix}XTARGET")
+        );
+    }
+}
+
+#[test]
+fn highlighted_and_copied_transcript_use_the_same_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let dirs = DirSearchRunner::spawn();
+    for prefix in ["abcd", "日本語", "cafe\u{301}"] {
+        let mut state = chat(dir.path(), 1);
+        let turn = send(&mut state, &format!("{prefix} abcdef"));
+        finish(&mut state, turn, "reply", None);
+        let theme = crate::theme::Theme::default();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+            SCREEN.width,
+            SCREEN.height,
+        ))
+        .unwrap();
+        let draw = |terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+                    state: &mut AppState| {
+            terminal
+                .draw(|frame| {
+                    render_grid(frame, SCREEN, state, &SwarmRuntime::default(), &theme);
+                })
+                .unwrap();
+        };
+        draw(&mut terminal, &mut state);
+        let buffer = terminal.backend().buffer();
+        let (x, y) = (0..SCREEN.height)
+            .flat_map(|y| (0..SCREEN.width - 6).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                "abcdef"
+                    .chars()
+                    .enumerate()
+                    .all(|(i, c)| buffer.get(x + i as u16, y).symbol() == c.to_string())
+            })
+            .unwrap();
+        burst(
+            &mut state,
+            &dirs,
+            [
+                click(x, y)[0].clone(),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    column: x + 3,
+                    row: y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                click(x + 3, y)[1].clone(),
+            ],
+        );
+        draw(&mut terminal, &mut state);
+        for i in 0..6 {
+            assert_eq!(
+                terminal.backend().buffer().get(x + i, y).bg == theme.selection_bg,
+                i < 3
+            );
+        }
+        burst(&mut state, &dirs, [ctrl('c')]);
+        assert_eq!(state.yank.as_deref(), Some("abc"));
+    }
+}
