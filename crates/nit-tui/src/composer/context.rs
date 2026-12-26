@@ -26,7 +26,9 @@ pub(super) fn collect(state: &AppState, scope: &Scope<'_>, out: &mut Vec<Choice>
 }
 
 fn relative<'a>(path: &'a Path, root: &Path) -> Option<&'a str> {
-    let path = if path.is_absolute() {
+    // A Windows path can be rooted on the current drive without a drive
+    // prefix. Strip only the matching workspace root in either form.
+    let path = if path.has_root() {
         path.strip_prefix(root).ok()?
     } else {
         path
@@ -369,6 +371,18 @@ mod tests {
             agent: None,
             query: "",
             swarm: None,
+        }
+    }
+
+    #[test]
+    fn rooted_paths_must_share_the_workspace_prefix() {
+        let root = Path::new("/work");
+        assert_eq!(
+            relative(Path::new("/work/src/main.rs"), root),
+            Some("src/main.rs")
+        );
+        for other in ["/workspace/main.rs", "/work/../private", "/elsewhere/file"] {
+            assert_eq!(relative(Path::new(other), root), None);
         }
     }
 
