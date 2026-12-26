@@ -779,3 +779,110 @@ fn same_pane_new_chat_preserves_old_artifact_thread_and_active_conversation() {
     let third = send(&mut state, "continue");
     finish(&mut state, third, "B", Some("B"));
 }
+
+#[test]
+fn inline_shell_owns_mouse_selection_even_over_the_hidden_composer() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut state = chat(workspace.path(), 1);
+    let dirs = DirSearchRunner::spawn();
+    burst(
+        &mut state,
+        &dirs,
+        [Event::Paste("SAVEDTEXT".into()), ctrl('4')],
+    );
+    let grid = render::grid_area(SCREEN);
+    let pane = &state.multipane.as_ref().unwrap().panes[0];
+    let input = crate::widgets::agent_console_view::pane_chat_input_text_area(
+        pane_inner_after_chrome(grid),
+        pane,
+    )
+    .unwrap();
+    // The clicked terminal row overlaps the covered input. Select two
+    // terminal glyphs, accounting for both wide and combining characters.
+    let x = input.x + 1;
+    let y = input.y;
+    state
+        .terminal_select_regions
+        .push(nit_core::TerminalSelectRegion {
+            pane: nit_core::UiSelectionPane::Terminal,
+            x,
+            y,
+            width: 4,
+            height: 1,
+            lines: vec!["日e\u{301}X".into()],
+        });
+    burst(
+        &mut state,
+        &dirs,
+        [
+            click(x, y)[0].clone(),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: x + 3,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            click(x + 3, y)[1].clone(),
+        ],
+    );
+    assert_eq!(state.yank.as_deref(), Some("日e\u{301}"));
+    burst(&mut state, &dirs, [ctrl('4'), key(KeyCode::Char('X'))]);
+    assert_eq!(
+        state.multipane.as_ref().unwrap().panes[0].chat_input,
+        "SAVEDTEXTX"
+    );
+}
+
+#[test]
+fn first_click_on_an_unfocused_shell_only_focuses_it_before_its_snapshot_exists() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut state = chat(workspace.path(), 2);
+    let dirs = DirSearchRunner::spawn();
+    let pane = &mut state.multipane.as_mut().unwrap().panes[1];
+    pane.terminal_active = true;
+    pane.chat_input = "draft".into();
+    pane.chat_input_cursor = 5;
+    let area = grid::pane_rect(render::grid_area(SCREEN), 2, 1, 1);
+    let input = crate::widgets::agent_console_view::pane_chat_input_text_area(
+        pane_inner_after_chrome(area),
+        pane,
+    )
+    .unwrap();
+    burst(&mut state, &dirs, click(input.x, input.y));
+    let mp = state.multipane.as_ref().unwrap();
+    assert_eq!(mp.focused, 1);
+    assert_eq!(mp.panes[1].chat_input_cursor, 5);
+    burst(&mut state, &dirs, click(area.x + 2, area.y));
+    assert!(state.multipane.as_ref().unwrap().panes[1].terminal_active);
+    let nit = area.x + 1 + render::pane_tab_prefix_width(1);
+    burst(&mut state, &dirs, click(nit, area.y));
+    assert!(!state.multipane.as_ref().unwrap().panes[1].terminal_active);
+}
+
+#[test]
+fn inline_shell_without_a_snapshot_cannot_change_hidden_roster_settings() {
+    let mut state = fixture_state_no_backend();
+    let dirs = DirSearchRunner::spawn();
+    let pane = &mut state.multipane.as_mut().unwrap().panes[1];
+    pane.terminal_active = true;
+    let area = grid::pane_rect(render::grid_area(SCREEN), 2, 1, 1);
+    let body = pane_inner_after_chrome(area);
+    let x = (0..body.width)
+        .find(|&col| roster_view::template_word_at_x(col as usize) == Some("parallel"))
+        .unwrap()
+        + body.x;
+    burst(&mut state, &dirs, click(x, body.y));
+    burst(
+        &mut state,
+        &dirs,
+        [Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: x,
+            row: body.y,
+            modifiers: KeyModifiers::NONE,
+        })],
+    );
+    let pane = &state.multipane.as_ref().unwrap().panes[1];
+    assert_eq!(pane.swarm_template, "lab");
+    assert!(!pane.roster_manual_scroll);
+}

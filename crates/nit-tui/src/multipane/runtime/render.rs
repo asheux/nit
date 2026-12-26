@@ -94,12 +94,7 @@ pub(super) fn pane_tab_prefix_width(idx: usize) -> u16 {
 /// corner; the prefix `" pane N "` is skipped; the two pills sit
 /// side by side separated by one space.
 pub(super) fn pane_tab_at_column(idx: usize, col_in_rect: u16) -> Option<PaneTab> {
-    if col_in_rect == 0 {
-        return None;
-    }
-    let after_prefix = col_in_rect
-        .saturating_sub(1)
-        .saturating_sub(pane_tab_prefix_width(idx));
+    let after_prefix = col_in_rect.checked_sub(1 + pane_tab_prefix_width(idx))?;
     let nit_end = PANE_TAB_NIT_LABEL.len() as u16;
     let term_start = nit_end + PANE_TAB_SEP_WIDTH;
     let term_end = term_start + PANE_TAB_TERM_LABEL.len() as u16;

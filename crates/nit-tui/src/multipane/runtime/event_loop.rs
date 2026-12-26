@@ -414,10 +414,10 @@ fn scroll_terminal_mp(
     if !mp.panes.get(pane_idx).is_some_and(|p| p.terminal_active) {
         return false;
     }
-    let Some(session) = terminals.get(&pane_idx) else {
-        return false;
-    };
-    scroll(session);
+    // The chat or roster is covered even before the first shell frame.
+    if let Some(session) = terminals.get(&pane_idx) {
+        scroll(session);
+    }
     true
 }
 
