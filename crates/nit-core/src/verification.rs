@@ -169,7 +169,7 @@ pub struct VerificationPanel {
     /// Only trusted runner threads may report a change in reviewed inputs.
     pub turn_observations: std::collections::HashMap<String, ProofObservation>,
     pub watched_paths: std::collections::HashSet<PathBuf>,
-    pub pending_observation: Option<ProofObservation>,
+    pub pending_observations: Vec<ProofObservation>,
     pub observed_change: bool,
     pub proof_waiting: bool,
     pub agent_proof_requested: bool,

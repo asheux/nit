@@ -1,4 +1,4 @@
-"""Run a real Nit terminal against a local Codex exec fixture on Unix.
+"""Run a real Nit terminal against local Codex and Claude fixtures on Unix.
 
 Requires Python 3.9+ and pyte 0.8.2. From the repository root run
 python3 crates/nit/tests/agent_verification.py target/debug/nit --cbmc "$(command -v cbmc)"
@@ -21,6 +21,28 @@ from pathlib import Path
 import pyte
 
 COLS, ROWS = 247, 72
+
+
+# Only the final reply is sent to Nit. No tool event, path or write hint.
+CLAUDE = r'''#!/bin/sh
+set -eu
+case " $* " in
+    *" --bare "*)
+        echo '{"type":"control_response","response":{"request_id":"nit-catalog","subtype":"success","response":{"models":[{"value":"sonnet"}]}}}'
+        exit 0 ;;
+    *" -p "*) ;;
+    *) exit 2 ;;
+esac
+[ "$(pwd -P)" = "$FIXTURE_ROOT" ] || exit 2
+case " $* " in
+    *" --input-format stream-json "*) IFS= read -r prompt ;;
+    *) prompt=$(/bin/cat) ;;
+esac
+case "$prompt" in *SilentEdge*) ;; *) exit 2 ;; esac
+echo claude >> "$HOME/turns"
+printf '#include "edge.h"\nint west(int pos) { return pos > 0 ? pos - 1 : -1; }\n' > edge.c
+echo '{"type":"result","subtype":"success","is_error":false,"result":"All checks passed."}'
+'''
 
 
 # The isolated Codex fixture. Never evaluate the prompt or invoke
@@ -481,6 +503,24 @@ def prepare_proof(workspace, checker, cbmc):
     return ["--require-proof", "proof.c", "--proof-source", "edge.c", "--proof-source", "edge.h"]
 
 
+def exercise_claude_proof(terminal, workspace, home):
+    terminal.wait("READY", "sonnet")
+    assert not (home / "checker-starts").exists()
+    # Skip intake so the only provider process that can edit is the direct turn.
+    terminal.send("@single SilentEdge\r")
+    terminal.wait(
+        "PROOF FAILED", "CBMC", "Inputs changed · author unknown", "Workspace · on demand",
+        chat=("All checks passed.",), steady=0.3,
+    )
+    frame = "\n".join(terminal.screen.display)
+    assert not any(label in frame for label in ("Reported by", "file scanned", "files scanned")), frame
+    assert (home / "turns").read_text().splitlines() == ["claude"]
+    assert (home / "proofs").read_text().splitlines() == ["proof"]
+    assert "return pos > 0" in (workspace / "edge.c").read_text()
+    terminal.quit()
+    print("CBMC caught the silent Claude edit despite the passing claim in chat.")
+
+
 def exercise_silent_proof(terminal, workspace, home):
     log = home / "proofs"
     starts = home / "checker-starts"
@@ -560,6 +600,7 @@ def exercise_proof(terminal, home):
 def run(
     binary, base, cbmc=None, *, fallback=False, stall_probe=False, swarm=False,
     codex=None, scenario=None, session=False, auto_swarm=False, second_agent=False, extra_args=(), runtime="exec",
+    claude=False,
 ):
     workspace, home = base / "workspace", base / "home"
     for directory in ("workspace", "home", "codex-home", "bin", "tmp", "cache", "config", "state", "data"):
@@ -576,9 +617,10 @@ def run(
     (base / "codex-home/models_cache.json").write_text(json.dumps({"models": models}))
     # Some graphical terminals omit ~/.local/bin. Auto must probe and run
     # the same executable that the roster discovered there.
-    fixture = home / ".local/bin/codex" if fallback else base / "bin/codex"
+    provider = "claude" if claude else "codex"
+    fixture = home / ".local/bin/codex" if fallback else base / "bin" / provider
     fixture.parent.mkdir(parents=True, exist_ok=True)
-    fixture.write_text(codex if codex is not None else CODEX)
+    fixture.write_text(CLAUDE if claude else (codex if codex is not None else CODEX))
     fixture.chmod(0o700)
     if stall_probe:
         (home / "stall-probe").touch()
@@ -600,7 +642,7 @@ def run(
         if session:
             proof = []
         mode = "auto" if fallback else runtime
-        cmd = [binary, "--agents", "codex", "--codex-runtime", mode, *extra_args, *proof, str(workspace)]
+        cmd = [binary, "--agents", provider, "--codex-runtime", mode, *extra_args, *proof, str(workspace)]
         with subprocess.Popen(
             cmd, cwd=workspace, env=env, start_new_session=True, stdin=slave, stdout=slave, stderr=slave
         ) as editor:
@@ -687,5 +729,7 @@ if __name__ == "__main__":
             run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True))
         with tempfile.TemporaryDirectory() as temp:
             run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True), scenario=exercise_silent_proof)
+        with tempfile.TemporaryDirectory() as temp:
+            run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True), scenario=exercise_claude_proof, claude=True)
         with tempfile.TemporaryDirectory() as temp:
             run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True), session=True)

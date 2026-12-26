@@ -91,7 +91,7 @@ pub(super) fn review_session(
 pub(super) struct StartupProof {
     status: Arc<Mutex<Mailbox>>,
     command: Sender<Command>,
-    observations: Sender<ProofObservation>,
+    observations: Sender<Vec<ProofObservation>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -196,7 +196,7 @@ impl StartupProof {
         let status = Arc::new(Mutex::new(Mailbox::default()));
         let output = Arc::clone(&status);
         let (command, rx) = bounded(1);
-        let (observations, audits) = bounded::<ProofObservation>(1);
+        let (observations, audits) = bounded::<Vec<ProofObservation>>(1);
         let worker = Builder::new()
             .name("nit-proof-watch".into())
             .spawn(move || {
@@ -236,7 +236,13 @@ impl StartupProof {
                             drop(active.take());
                         }
                         Action::Start => {
-                            active = Check::start(plan.clone());
+                            active = Check::start(
+                                plan.clone(),
+                                watch
+                                    .inputs
+                                    .clone()
+                                    .expect("start requires a validated snapshot"),
+                            );
                             post(if active.is_some() {
                                 Update::running(name)
                             } else {
@@ -284,9 +290,9 @@ impl StartupProof {
                             }
                         },
                         recv(audits) -> observation => {
-                            let Ok(observation) = observation else { break };
-                            if watch.request_observed(&observation) {
-                                observed = Some(observation.changed);
+                            let Ok(batch) = observation else { break };
+                            if let Some(changed) = watch.request_observed(&plan, batch) {
+                                observed = Some(changed);
                             }
                         },
                         recv(poll) -> _ => {}
@@ -314,13 +320,13 @@ impl StartupProof {
         let agent = std::mem::take(&mut state.verification.agent_proof_requested);
         let queued = (manual || agent).then(|| self.command.try_send(Command::Verify));
         drop(status);
-        let pending = &mut state.verification.pending_observation;
+        let pending = &mut state.verification.pending_observations;
         if manual || agent {
-            *pending = None;
-        } else if let Some(snapshot) = pending.take() {
-            match self.observations.try_send(snapshot) {
+            pending.clear();
+        } else if !pending.is_empty() {
+            match self.observations.try_send(std::mem::take(pending)) {
                 Ok(()) => {}
-                Err(TrySendError::Full(snapshot)) => *pending = Some(snapshot),
+                Err(TrySendError::Full(batch)) => *pending = batch,
                 Err(TrySendError::Disconnected(_)) => {
                     state.verification.agent_only = false;
                     return Some(
@@ -361,14 +367,14 @@ struct Check {
 }
 
 impl Check {
-    fn start(plan: Plan) -> Option<Self> {
+    fn start(plan: Plan, expected: BTreeMap<String, String>) -> Option<Self> {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
         let worker = Builder::new()
             .name("nit-startup-proof".into())
             .spawn(move || {
                 let started = Instant::now();
-                (plan.verify(&stop), started.elapsed())
+                (plan.verify_snapshot(&stop, &expected), started.elapsed())
             })
             .ok()?;
         Some(Self {
@@ -417,18 +423,21 @@ struct Watch {
 }
 
 impl Watch {
-    fn request_observed(&mut self, observation: &ProofObservation) -> bool {
-        // A manual request already covers the current bytes. Overlapping
-        // turns can also report the same snapshot while its check runs.
+    fn request_observed(&mut self, plan: &Plan, batch: Vec<ProofObservation>) -> Option<bool> {
+        // A manual request already covers the current bytes. A delayed
+        // observation must never supersede a valid in-flight result.
         if self.requested && self.expected.is_none() {
-            return false;
+            return None;
         }
-        if !self.requested && observation.after.is_some() && observation.after == self.inputs {
-            return false;
+        let current = plan.input_fingerprint().ok();
+        if current.is_some() && current == self.inputs {
+            return None;
         }
-        self.expected = Some(observation.clone());
+        let observation = batch.into_iter().find(|entry| entry.after == current)?;
+        let changed = observation.changed;
+        self.expected = Some(observation);
         self.requested = true;
-        true
+        Some(changed)
     }
 
     fn poll(&mut self, plan: &Plan, run: Run, now: Instant) -> Action {
@@ -714,7 +723,10 @@ mod tests {
             after: Some(plan.input_fingerprint().unwrap()),
             changed: true,
         };
-        assert!(watch.request_observed(&snapshot));
+        assert_eq!(
+            watch.request_observed(&plan, vec![snapshot.clone()]),
+            Some(true)
+        );
         std::fs::write(&input, "idle save").unwrap();
         assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Changed);
         assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Idle);
@@ -722,15 +734,21 @@ mod tests {
             after: plan.input_fingerprint().ok(),
             changed: true,
         };
-        assert!(watch.request_observed(&saved));
+        // An older snapshot from another provider is drained last.
+        assert_eq!(
+            watch.request_observed(&plan, vec![saved.clone(), snapshot.clone()]),
+            Some(true)
+        );
         assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Start);
-        assert!(!watch.request_observed(&saved));
+        assert_eq!(watch.request_observed(&plan, vec![saved]), None);
+        assert_eq!(watch.request_observed(&plan, vec![snapshot]), None);
+        assert_eq!(watch.poll(&plan, Run::Finished, now), Action::Finish);
         std::fs::remove_file(input).unwrap();
         let missing = ProofObservation {
             after: None,
             changed: false,
         };
-        assert!(watch.request_observed(&missing));
+        assert_eq!(watch.request_observed(&plan, vec![missing]), Some(false));
         assert_eq!(watch.poll(&plan, Run::Active, now), Action::Changed);
         assert_eq!(watch.poll(&plan, Run::Idle, now), Action::Invalid);
         assert!(!watch.requested);

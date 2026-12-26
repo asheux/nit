@@ -323,10 +323,26 @@ impl Plan {
     }
 
     pub fn verify(&self, cancel: &AtomicBool) -> Report {
-        self.verify_until(cancel, Instant::now() + self.timeout)
+        self.verify_until(cancel, Instant::now() + self.timeout, None)
     }
 
-    fn verify_until(&self, cancel: &AtomicBool, deadline: Instant) -> Report {
+    /// Launch the checker only if the staged files match an earlier
+    /// [`Self::input_fingerprint`]. A mismatch returns an inconclusive
+    /// report with the actual staged digests and no checker results.
+    pub fn verify_snapshot(
+        &self,
+        cancel: &AtomicBool,
+        expected: &BTreeMap<String, String>,
+    ) -> Report {
+        self.verify_until(cancel, Instant::now() + self.timeout, Some(expected))
+    }
+
+    fn verify_until(
+        &self,
+        cancel: &AtomicBool,
+        deadline: Instant,
+        expected: Option<&BTreeMap<String, String>>,
+    ) -> Report {
         let mut report = Report {
             verdict: Verdict::Inconclusive,
             checker: if self.rust { "Kani" } else { "CBMC" }.into(),
@@ -336,19 +352,31 @@ impl Plan {
             checks: vec![],
             reason: String::new(),
         };
-        match self.run(cancel, deadline, &mut report) {
+        match self.run(cancel, deadline, expected, &mut report) {
             Ok(verdict) => report.verdict = verdict,
             Err(error) => report.reason = visible(&format!("{error:#}"), 1200),
         }
         report
     }
 
-    fn run(&self, cancel: &AtomicBool, deadline: Instant, report: &mut Report) -> Result<Verdict> {
+    fn run(
+        &self,
+        cancel: &AtomicBool,
+        deadline: Instant,
+        expected: Option<&BTreeMap<String, String>>,
+        report: &mut Report,
+    ) -> Result<Verdict> {
         let dir = match &self.builtin {
             Some(builtin) => builtin.scratch()?,
             None => tempfile::tempdir()?,
         };
         report.inputs_blake3 = self.snapshot(Some(dir.path()))?;
+        if let Some(expected) = expected {
+            ensure!(
+                &report.inputs_blake3 == expected,
+                "proof inputs changed before checker launch"
+            );
+        }
         let runner = process::Runner {
             dir: dir.path(),
             builtin: self.builtin.as_ref(),

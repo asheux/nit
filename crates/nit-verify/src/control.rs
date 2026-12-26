@@ -69,10 +69,10 @@ impl Plan {
         let rejected = other.snapshot(None)?;
         check_inputs(&source.name, &before, &rejected)?;
 
-        let mut candidate = self.verify_until(cancel, deadline);
+        let mut candidate = self.verify_until(cancel, deadline, None);
         let mut control = (candidate.verdict == Verdict::Verified
             && candidate.inputs_blake3 == before)
-            .then(|| other.verify_until(cancel, deadline));
+            .then(|| other.verify_until(cancel, deadline, None));
         self.revalidate(&mut candidate);
         if let Some(check) = control.as_mut() {
             other.revalidate(check);

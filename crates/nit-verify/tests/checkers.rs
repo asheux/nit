@@ -186,6 +186,68 @@ fn refuses_replaced_harness_without_running_the_checker() {
     assert!(report.reason.contains("harness changed"));
 }
 
+#[cfg(unix)]
+#[test]
+fn only_matching_snapshots_launch_cbmc_and_kani() {
+    use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
+
+    // Isolate PATH from the rest of the parallel test suite.
+    let Some(root) = env::var_os("NIT_VERIFY_SNAPSHOT_FIXTURE") else {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for tool in ["cbmc", "kani"] {
+            let path = root.join(tool);
+            fs::write(
+                &path,
+                format!("#!/bin/sh\necho launch >> \"$HOME/{tool}.log\"\nexit 2\n"),
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "only_matching_snapshots_launch_cbmc_and_kani"])
+            .env("NIT_VERIFY_SNAPSHOT_FIXTURE", root)
+            .env("HOME", root)
+            .env("PATH", root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for tool in ["cbmc", "kani"] {
+            assert_eq!(
+                fs::read_to_string(root.join(format!("{tool}.log"))).unwrap(),
+                "launch\n"
+            );
+        }
+        return;
+    };
+
+    let root = PathBuf::from(root);
+    let cancel = AtomicBool::new(false);
+    for (tool, ext) in [("cbmc", "c"), ("kani", "rs")] {
+        let harness = root.join(format!("proof.{ext}"));
+        let source = root.join(format!("input.{ext}"));
+        fs::write(&harness, "reviewed").unwrap();
+        fs::write(&source, "A").unwrap();
+        let plan = Plan::new(&harness, std::slice::from_ref(&source), 16, 5).unwrap();
+        let expected = plan.input_fingerprint().unwrap();
+        fs::write(&source, "B").unwrap();
+        let report = plan.verify_snapshot(&cancel, &expected);
+        assert_eq!(report.verdict, Verdict::Inconclusive);
+        assert_eq!(report.reason, "proof inputs changed before checker launch");
+        assert_eq!(report.inputs_blake3, plan.input_fingerprint().unwrap());
+        assert!(report.checks.is_empty());
+        assert!(!root.join(format!("{tool}.log")).exists());
+
+        // Restoring the expected bytes must reach the fake checker.
+        fs::write(&source, "A").unwrap();
+        let report = plan.verify_snapshot(&cancel, &expected);
+        assert!(
+            report.reason.contains(&format!("{tool} exited 2")),
+            "{report:?}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires CBMC 6.x"]
 fn late_change_invalidates_a_finished_proof() {

@@ -90,11 +90,11 @@ fn proof_observations_only_survive_the_corresponding_terminal() {
     start(&mut state, "second");
     observe(&mut state, "second", second.clone());
     finish(&mut state, "second", Some("turn limit"));
-    assert_eq!(state.verification.pending_observation.take(), Some(second));
+    assert_eq!(state.verification.pending_observations.pop(), Some(second));
     finish(&mut state, "second", None);
-    assert!(state.verification.pending_observation.is_none());
+    assert!(state.verification.pending_observations.is_empty());
     finish(&mut state, "first", None);
-    assert_eq!(state.verification.pending_observation.take(), Some(first));
+    assert_eq!(state.verification.pending_observations.pop(), Some(first));
     assert!(state.verification.turn_observations.is_empty());
     assert!(state.verification.pending_turns.is_empty());
 
@@ -114,7 +114,7 @@ fn proof_observations_only_survive_the_corresponding_terminal() {
         write(&mut state, "writer", "partial.c");
         finish(&mut state, "writer", Some(message));
         assert!(state.verification.turn_observations.is_empty());
-        assert!(state.verification.pending_observation.is_none());
+        assert!(state.verification.pending_observations.is_empty());
         assert!(state.verification.pending_turns.is_empty());
     }
 }

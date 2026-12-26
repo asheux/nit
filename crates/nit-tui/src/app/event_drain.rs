@@ -243,10 +243,18 @@ fn capture_verification_turn(state: &mut AppState, agent: &str) {
     // Queue proofs independently. Dropping a scan under load must never
     // lose a proof request, and draining the scan later must not repeat it.
     let panel = &mut state.verification;
-    panel.agent_proof_requested |= paths.iter().any(|p| panel.watched_paths.contains(p));
     if let Some(observation) = panel.turn_observations.remove(agent) {
-        // Only the latest saved contents can supply live evidence.
-        panel.pending_observation = Some(observation);
+        // Provider queues drain independently. The last message read can
+        // describe an older edit. Let the watcher match the actual bytes.
+        let pending = &mut panel.pending_observations;
+        if !pending.contains(&observation) {
+            if pending.len() == MAX_VERIFICATION_TURNS {
+                pending.remove(0);
+            }
+            pending.push(observation);
+        }
+    } else {
+        panel.agent_proof_requested |= paths.iter().any(|p| panel.watched_paths.contains(p));
     }
     if paths.is_empty() {
         return;
