@@ -195,14 +195,22 @@ fn paired(file: &str, proof: &[Value], goals: &[Value]) -> Result<()> {
 }
 
 #[test]
-fn cpp_qualification_requires_a_unique_integer_signature() {
+fn cpp_qualification_requires_a_unique_scalar_signature() {
+    const MIXED: &str = "occupied(unsigned_int,signed_int,bool)";
     for file in ["board.cc", "board.cpp", "board.cxx"] {
-        let (proof, goals) = cpp_pair(file, &[SIGNED, SIGNED]);
-        paired(file, &proof, &goals).unwrap();
+        for signature in [SIGNED, MIXED] {
+            let (proof, goals) = cpp_pair(file, &[signature, signature]);
+            paired(file, &proof, &goals).unwrap();
+        }
     }
     let (proof, goals) = cpp_pair("board.c", &[SIGNED]);
     assert!(paired("board.c", &proof, &goals).is_err());
-    for other in ["occupied", "occupied(unsigned_int)", "occupied(signed_int)"] {
+    for other in [
+        MIXED,
+        "occupied",
+        "occupied(unsigned_int)",
+        "occupied(signed_int)",
+    ] {
         let (proof, goals) = cpp_pair("board.cpp", &[SIGNED, other]);
         assert!(paired("board.cpp", &proof, &goals).is_err(), "{other}");
     }
@@ -215,6 +223,8 @@ fn cpp_qualification_requires_a_unique_integer_signature() {
         "occupied(signed_int",
         "occupied((signed_int))",
         "occupied(bogus)",
+        "occupied(boolean)",
+        "occupied(bool*)",
         "occupied( signed_int)",
         "scope::occupied(signed_int)",
         "occupied(signed_int).coverage.1",

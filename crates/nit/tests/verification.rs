@@ -100,6 +100,94 @@ fn negative_control_requires_one_c_or_cpp_implementation() {
     }
 }
 
+#[test]
+fn paired_inputs_distinguish_shared_headers_from_translation_units() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in [
+        "proof.cpp",
+        "candidate.cpp",
+        "bad.cpp",
+        "shared.hpp",
+        "extra.h",
+        "second.cpp",
+    ] {
+        fs::write(dir.path().join(file), file).unwrap();
+    }
+    let check = |sources: &[&str]| {
+        expect_report(
+            nit()
+                .current_dir(dir.path())
+                .env("PATH", dir.path())
+                .args(["verify", "proof.cpp"])
+                .args(sources)
+                .args(["--reject", "bad.cpp", "--property", TARGET, "--json"]),
+            2,
+            "inconclusive",
+        )
+    };
+    let report = check(&["shared.hpp", "candidate.cpp", "extra.h"]);
+    let inputs = report["candidate"]["inputs_blake3"].as_object().unwrap();
+    assert_eq!(inputs.len(), 4);
+    assert!(inputs.contains_key("shared.hpp") && inputs.contains_key("extra.h"));
+    assert!(report["control"].is_null());
+    for ambiguous in [
+        &["shared.hpp"][..],
+        &["candidate.cpp", "extra.h", "second.cpp"],
+    ] {
+        assert!(check(ambiguous).get("candidate").is_none());
+    }
+}
+
+#[test]
+#[ignore = "requires CBMC 6.x"]
+fn paired_control_keeps_headers_identical_in_both_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("route.h"),
+        "int open_route(int x);\n#define LIMIT 3\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("proof.c"),
+        r#"#include "route.h"
+int nondet_int(void);
+int main(void) {
+    int x = nondet_int();
+    __CPROVER_assert(open_route(x) == (x < LIMIT), "check boundary");
+    return 0;
+}"#,
+    )
+    .unwrap();
+    for (file, op) in [("route.c", "<"), ("bad.c", "<=")] {
+        fs::write(
+            dir.path().join(file),
+            format!("#include \"route.h\"\nint open_route(int x) {{ return x {op} LIMIT; }}"),
+        )
+        .unwrap();
+    }
+    let report = expect_report(
+        nit().current_dir(dir.path()).args([
+            "verify",
+            "proof.c",
+            "route.c",
+            "route.h",
+            "--reject",
+            "bad.c",
+            "--property",
+            TARGET,
+            "--json",
+        ]),
+        0,
+        "verified",
+    );
+    let good = &report["candidate"]["inputs_blake3"];
+    let bad = &report["control"]["inputs_blake3"];
+    assert_eq!(good["route.h"].as_str().unwrap().len(), 64);
+    assert_eq!(good["route.h"], bad["route.h"]);
+    assert_ne!(good["route.c"], bad["route.c"]);
+    assert!(bad.get("bad.c").is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn negative_control_rejects_malformed_checker_output() {
@@ -627,4 +715,60 @@ fn a_read_only_stdout_does_not_silently_accept_verification_reports() {
         assert!(String::from_utf8_lossy(&failed.stderr).contains("Incomplete"));
         assert!(run(Stdio::null()).status.success());
     }
+}
+
+#[test]
+#[ignore = "requires CBMC 6.x"]
+fn paired_cpp_control_keeps_the_header_and_checks_exact_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("slot.hpp"), "bool admit(int, int, bool);\n").unwrap();
+    fs::write(
+        dir.path().join("proof.cpp"),
+        r#"#include "slot.hpp"
+int nondet_int();
+bool nondet_bool();
+int main() {
+    int length = nondet_int();
+    int snow = nondet_int();
+    bool occupied = nondet_bool();
+    bool fits = !occupied && length > 0 && snow >= 0 && snow <= 3
+        && (long long)length + snow <= 6;
+    __CPROVER_assert(admit(length, snow, occupied) == fits, "admit exactly the trains that fit");
+    return 0;
+}"#,
+    )
+    .unwrap();
+    for (file, op) in [("slot.cpp", "<="), ("strict.cpp", "<")] {
+        fs::write(
+            dir.path().join(file),
+            format!(
+                r#"#include "slot.hpp"
+bool admit(int length, int snow, bool occupied) {{
+    return !occupied && length > 0 && snow >= 0 && snow <= 3 && length {op} 6 - snow;
+}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let report = expect_report(
+        nit().current_dir(dir.path()).args([
+            "verify",
+            "proof.cpp",
+            "slot.hpp",
+            "slot.cpp",
+            "--reject",
+            "strict.cpp",
+            "--property",
+            TARGET,
+            "--json",
+        ]),
+        0,
+        "verified",
+    );
+    let good = &report["candidate"]["inputs_blake3"];
+    let bad = &report["control"]["inputs_blake3"];
+    assert_eq!(good["slot.hpp"].as_str().unwrap().len(), 64);
+    assert_eq!(good["slot.hpp"], bad["slot.hpp"]);
+    assert_ne!(good["slot.cpp"], bad["slot.cpp"]);
+    assert_eq!(report["control"]["verdict"], "counterexample");
 }

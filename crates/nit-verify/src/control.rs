@@ -3,6 +3,7 @@
 use crate::{Plan, Report, Verdict};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -27,28 +28,35 @@ impl Plan {
         cancel: &AtomicBool,
     ) -> Result<ControlReport> {
         let deadline = Instant::now() + self.timeout;
-        ensure!(
-            !self.rust && self.files.len() == 2,
-            "a control requires a C/C++ harness and exactly one implementation"
-        );
+        // The other declared inputs may be shared headers, in any order.
+        let mut units = self.files.iter().enumerate().skip(1).filter(|(_, f)| {
+            matches!(
+                f.requested.extension().and_then(|e| e.to_str()),
+                Some("c" | "cpp" | "cc" | "cxx")
+            )
+        });
+        let (index, source) = units
+            .next()
+            .filter(|_| !self.rust && units.next().is_none())
+            .context("a control requires a C/C++ harness and exactly one implementation")?;
         ensure!(
             !property.trim().is_empty()
                 && property.len() <= 512
                 && !property.chars().any(char::is_control),
             "invalid assertion ID"
         );
-        let source = &self.files[1];
-        let extension = source.requested.extension();
         ensure!(
-            matches!(
-                extension.and_then(|s| s.to_str()),
-                Some("c" | "cpp" | "cc" | "cxx")
-            ) && reject.extension() == extension,
+            reject.extension() == source.requested.extension(),
             "candidate and control must have the same C/C++ source extension"
         );
+        let mut sources: Vec<_> = self.files[1..]
+            .iter()
+            .map(|f| f.requested.clone())
+            .collect();
+        sources[index - 1] = reject.to_owned();
         let mut other = Self::new(
             &self.files[0].requested,
-            &[reject.to_owned()],
+            &sources,
             self.unwind,
             self.timeout.as_secs(),
         )?;
@@ -56,13 +64,10 @@ impl Plan {
             self.pinned == other.pinned && self.files[0].resolved == other.files[0].resolved,
             "harness changed before control check"
         );
-        other.files[1].name.clone_from(&source.name);
+        other.files[index].name.clone_from(&source.name);
         let before = self.snapshot(None)?;
         let rejected = other.snapshot(None)?;
-        ensure!(
-            before != rejected,
-            "the control must differ from the candidate"
-        );
+        check_inputs(&source.name, &before, &rejected)?;
 
         let mut candidate = self.verify_until(cancel, deadline);
         let mut control = (candidate.verdict == Verdict::Verified
@@ -99,6 +104,27 @@ impl Plan {
         }
         Ok(report)
     }
+}
+
+// Hash each pass independently so a change between snapshots can never
+// count as a successful challenge to the selected implementation.
+fn check_inputs(
+    implementation: &str,
+    candidate: &BTreeMap<String, String>,
+    control: &BTreeMap<String, String>,
+) -> Result<()> {
+    ensure!(
+        candidate.keys().eq(control.keys())
+            && candidate.iter().all(|(name, digest)| {
+                name == implementation || control.get(name) == Some(digest)
+            }),
+        "a shared input changed before the control check"
+    );
+    ensure!(
+        candidate.get(implementation) != control.get(implementation),
+        "the control must differ from the candidate"
+    );
+    Ok(())
 }
 
 impl ControlReport {
@@ -141,5 +167,27 @@ impl ControlReport {
             Verdict::Verified,
             "The candidate passed and the control failed the selected assertion.",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_paired_snapshot_can_only_replace_the_implementation() {
+        let good = BTreeMap::from([
+            ("proof.c".into(), "harness".into()),
+            ("route.c".into(), "intact".into()),
+            ("route.h".into(), "definitions".into()),
+        ]);
+        let mut control = good.clone();
+        assert!(check_inputs("route.c", &good, &control).is_err());
+        control.insert("route.c".into(), "broken".into());
+        check_inputs("route.c", &good, &control).unwrap();
+        control.insert("route.h".into(), "changed".into());
+        assert!(check_inputs("route.c", &good, &control).is_err());
+        control.remove("route.h");
+        assert!(check_inputs("route.c", &good, &control).is_err());
     }
 }
