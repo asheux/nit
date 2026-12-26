@@ -124,7 +124,7 @@ pub fn render_pane(
         &thread_rows[scroll..end],
         theme,
         scroll,
-        pane.selection.as_ref(),
+        crate::multipane::selection::character_selection(pane, &thread_rows).as_ref(),
     );
     frame.render_widget(
         Paragraph::new(visible).style(Style::default().bg(theme.background)),

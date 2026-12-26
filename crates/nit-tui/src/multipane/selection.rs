@@ -4,6 +4,8 @@
 //! so the highlight survives viewport scroll.
 
 use nit_core::{AgentConsoleRow as ThreadRow, PaneSelection, PaneSession};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub fn extend_to(pane: &mut PaneSession, line: usize, col: usize) {
     let sel = pane.selection.get_or_insert(PaneSelection {
@@ -20,11 +22,35 @@ pub fn clear(pane: &mut PaneSession) {
     pane.selection = None;
 }
 
+/// Mouse coordinates count display cells. Convert both endpoints against
+/// the same rows used for painting, without splitting a grapheme cluster.
+pub(crate) fn character_selection(pane: &PaneSession, rows: &[ThreadRow]) -> Option<PaneSelection> {
+    let mut selection = pane.selection.clone()?;
+    let column = |line: usize, cell: usize| {
+        let Some(row) = rows.get(line) else {
+            return cell;
+        };
+        let mut cells = 0;
+        let mut chars = 0;
+        for g in row.text.graphemes(true) {
+            cells += g.width();
+            if cells > cell {
+                break;
+            }
+            chars += g.chars().count();
+        }
+        chars
+    };
+    selection.anchor_col = column(selection.anchor_line, selection.anchor_col);
+    selection.end_col = column(selection.end_line, selection.end_col);
+    Some(selection)
+}
+
 /// Resolve the text covered by `pane.selection` against the rendered
 /// thread rows. Returns `None` when no selection is active or the
 /// selection collapses to zero characters.
 pub fn resolve_text(pane: &PaneSession, rendered_rows: &[ThreadRow]) -> Option<String> {
-    let sel = pane.selection.as_ref()?;
+    let sel = character_selection(pane, rendered_rows)?;
     if rendered_rows.is_empty() {
         return None;
     }

@@ -85,15 +85,13 @@ pub enum PaneRosterRow {
 }
 
 impl PaneRosterRow {
-    /// Cursor stops only on Backend and Agent rows. Size / Role leaves
-    /// remain rendered (and click-toggleable) but the j/k cursor walker
-    /// skips them — auto-expand under the cursor reveals them, and a
-    /// click on an Agent row commits the selection. Template / Mission
-    /// stay click-only by design.
+    /// Size is a heading. Its effort choices are keyboard stops.
     pub fn is_selectable(&self) -> bool {
         matches!(
             self,
-            PaneRosterRow::Backend { .. } | PaneRosterRow::Agent { .. }
+            PaneRosterRow::Backend { .. }
+                | PaneRosterRow::Agent { .. }
+                | PaneRosterRow::SizeLeaf { .. }
         )
     }
 }
@@ -645,13 +643,29 @@ pub fn sync_tree_selection(pane: &mut PaneSession, row: Option<&PaneRosterRow>) 
     };
 }
 
-/// Drive cursor-driven auto-expansion. Cleared and re-set on every
-/// cursor move: a Backend row auto-expands its own group; an Agent row
-/// auto-expands both its parent backend and its own Size branch.
-/// Anything else (or a None cursor) collapses both auto-fields back to
-/// `None`. This is the per-pane single-element latch that gives the
-/// "every pass through the roster auto-expandable, leaving collapses"
-/// behavior the operator asked for.
+/// Recompute the ordinal after expansion or collapse. The same model or
+/// header can move several positions as the previous branch disappears.
+pub(super) fn select_row(state: &mut AppState, idx: usize, row: &PaneRosterRow) {
+    let Some(mp) = state.multipane.as_mut() else {
+        return;
+    };
+    let Some(pane) = mp.panes.get_mut(idx) else {
+        return;
+    };
+    sync_tree_selection(pane, Some(row));
+    sync_auto_expansion(pane, Some(row));
+    pane.roster_manual_scroll = false;
+    let mp = state.multipane.as_ref().unwrap();
+    let rows = compute_rows(state, &mp.panes[idx], mp.backend_filter.as_deref());
+    let cursor = rows
+        .iter()
+        .filter(|r| r.is_selectable())
+        .position(|r| r == row);
+    if let Some(cursor) = cursor {
+        state.multipane.as_mut().unwrap().panes[idx].roster_cursor = cursor;
+    }
+}
+
 pub fn sync_auto_expansion(pane: &mut PaneSession, row: Option<&PaneRosterRow>) {
     match row {
         Some(PaneRosterRow::Backend { kind }) => {
@@ -662,6 +676,8 @@ pub fn sync_auto_expansion(pane: &mut PaneSession, row: Option<&PaneRosterRow>) 
             pane.auto_expanded_backend = Some(*kind);
             pane.auto_expanded_agent = Some(agent_id.clone());
         }
+        // Moving among effort choices keeps both parent rows expanded.
+        Some(PaneRosterRow::SizeLeaf { .. }) => {}
         _ => {
             pane.auto_expanded_backend = None;
             pane.auto_expanded_agent = None;

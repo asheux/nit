@@ -12,6 +12,7 @@ use ratatui::{
     Frame,
 };
 use std::time::Duration;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::swarm::{chat_clone_base_id, SwarmRuntime, SWARM_CLONE_INFIX};
@@ -1071,8 +1072,14 @@ pub fn build_pane_thread_rows_for_pane(
 ) -> Vec<ThreadRow> {
     let ordered = visible_messages_grouped_for_pane(state, pane_idx, mission, agent);
     let mut rows = Vec::new();
-    for (_, msg) in ordered.messages {
-        rows.extend(format_message_rows(state, swarm, msg, width));
+    for (idx, msg) in ordered.messages {
+        rows.extend(format_indexed_message_rows(
+            state,
+            swarm,
+            msg,
+            width,
+            (!suppress_artifacts).then_some(idx),
+        ));
     }
     if suppress_artifacts {
         for row in &mut rows {
@@ -1308,14 +1315,16 @@ pub fn artifact_message_index_for_line_with_pane(
 
     let mut row_cursor = 0usize;
     for (msg_idx, msg) in ordered.messages {
-        let rows = format_message_rows(state, swarm, msg, width);
-        if let Some(artifact_offset) = rows
-            .iter()
-            .position(|row| matches!(row.kind, ThreadRowKind::ArtifactLink))
+        let rows = format_indexed_message_rows(state, swarm, msg, width, Some(msg_idx));
+        if let Some(row) = line_idx
+            .checked_sub(row_cursor)
+            .and_then(|offset| rows.get(offset))
         {
-            if row_cursor + artifact_offset == line_idx {
-                return Some(msg_idx);
-            }
+            return match row.kind {
+                ThreadRowKind::FinishedBand { artifact, .. } => artifact,
+                ThreadRowKind::ArtifactLink => Some(msg_idx),
+                _ => None,
+            };
         }
         row_cursor = row_cursor.saturating_add(rows.len());
 
@@ -1693,50 +1702,59 @@ fn point_in_rect(x: u16, y: u16, rect: Rect) -> bool {
         && y < rect.y.saturating_add(rect.height)
 }
 
+/// A grapheme starts at a terminal cell and spans one or more source
+/// characters. The highlight code counts characters after expanding tabs.
+#[derive(Default, Clone, Copy)]
+struct InputPosition {
+    line: usize,
+    cell: usize,
+    source: usize,
+    displayed: usize,
+}
+
+fn input_positions(input: &str, width: usize) -> impl Iterator<Item = (InputPosition, &str)> {
+    let width = width.max(1);
+    let mut pos = InputPosition::default();
+    input
+        .graphemes(true)
+        .chain(std::iter::once(""))
+        .map(move |g| {
+            let newline = matches!(g, "\r" | "\n" | "\r\n");
+            let tab = g == "\t";
+            let cells = if tab {
+                next_tab_width(pos.cell, width)
+            } else {
+                g.width()
+            };
+            if !newline && pos.cell > 0 && pos.cell + cells > width {
+                pos.line += 1;
+                pos.cell = 0;
+                pos.displayed = 0;
+            }
+            let start = pos;
+            let chars = g.chars().count();
+            pos.source += chars;
+            if newline {
+                pos.line += 1;
+                pos.cell = 0;
+                pos.displayed = 0;
+            } else {
+                pos.cell += cells;
+                pos.displayed += if tab { cells } else { chars };
+            }
+            (start, g)
+        })
+}
+
 pub fn chat_input_char_index_for_display_pos(
     input: &str,
     width: usize,
     target_line: usize,
     target_col: usize,
 ) -> usize {
-    let width = width.max(1);
-    let mut boundaries = Vec::with_capacity(input.chars().count().saturating_add(1));
-    let mut line = 0usize;
-    let mut col = 0usize;
-    let mut char_idx = 0usize;
-    boundaries.push((line, col, char_idx));
-    for ch in input.chars() {
-        match ch {
-            '\n' | '\r' => {
-                line = line.saturating_add(1);
-                col = 0;
-            }
-            '\t' => {
-                let tab_width = next_tab_width(col, width);
-                if col + tab_width > width {
-                    line = line.saturating_add(1);
-                    col = 0;
-                }
-                col += tab_width;
-            }
-            _ => {
-                let ch_width = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
-                if col + ch_width > width {
-                    line = line.saturating_add(1);
-                    col = 0;
-                }
-                col += ch_width;
-            }
-        }
-        char_idx += 1;
-        boundaries.push((line, col, char_idx));
-    }
-    for (line, col, idx) in boundaries {
-        if line > target_line || (line == target_line && col >= target_col) {
-            return idx;
-        }
-    }
-    input.chars().count()
+    input_positions(input, width)
+        .find(|(pos, _)| (pos.line, pos.cell) >= (target_line, target_col))
+        .map_or_else(|| input.chars().count(), |(pos, _)| pos.source)
 }
 
 pub(crate) fn chat_input_display_pos_for_char_idx(
@@ -1744,47 +1762,14 @@ pub(crate) fn chat_input_display_pos_for_char_idx(
     width: usize,
     target_char_idx: usize,
 ) -> (usize, usize) {
-    let width = width.max(1);
-    let total_chars = input.chars().count();
-    let target = target_char_idx.min(total_chars);
-
-    let mut line = 0usize;
-    let mut cell_col = 0usize;
-    let mut char_col = 0usize;
-
-    for (idx, ch) in input.chars().enumerate() {
-        if idx == target {
-            return (line, char_col);
-        }
-        match ch {
-            '\n' | '\r' => {
-                line = line.saturating_add(1);
-                cell_col = 0;
-                char_col = 0;
-            }
-            '\t' => {
-                let tab_width = next_tab_width(cell_col, width);
-                if cell_col + tab_width > width {
-                    line = line.saturating_add(1);
-                    cell_col = 0;
-                    char_col = 0;
-                }
-                cell_col += tab_width;
-                char_col += tab_width;
-            }
-            _ => {
-                let ch_width = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
-                if cell_col + ch_width > width {
-                    line = line.saturating_add(1);
-                    cell_col = 0;
-                    char_col = 0;
-                }
-                cell_col += ch_width;
-                char_col += 1;
-            }
+    let mut last = (0, 0);
+    for (pos, _) in input_positions(input, width) {
+        last = (pos.line, pos.displayed);
+        if pos.source >= target_char_idx {
+            break;
         }
     }
-    (line, char_col)
+    last
 }
 
 /// Clamp selection to the copyable text in both chat layouts. A progress
@@ -1881,57 +1866,33 @@ pub(crate) fn wrap_input_with_cursor(
     cursor_char_idx: usize,
     width: usize,
 ) -> (Vec<String>, usize, usize) {
-    let width = width.max(1);
-    let prefix_chars = prefix.chars().count();
-    let cursor_abs_idx = prefix_chars.saturating_add(cursor_char_idx);
-    let mut chars = Vec::with_capacity(prefix_chars + input.chars().count());
-    chars.extend(prefix.chars());
-    chars.extend(input.chars());
-
+    let cursor = prefix.chars().count().saturating_add(cursor_char_idx);
+    let joined;
+    let text = if prefix.is_empty() {
+        input
+    } else {
+        joined = format!("{prefix}{input}");
+        &joined
+    };
     let mut lines = vec![String::new()];
-    let mut line_idx = 0usize;
-    let mut col = 0usize;
-    let mut cursor_line = 0usize;
-    let mut cursor_col = 0usize;
-
-    for (idx, ch) in chars.iter().enumerate() {
-        if idx == cursor_abs_idx {
-            cursor_line = line_idx;
-            cursor_col = col;
+    let mut caret = None;
+    let mut end = (0, 0);
+    for (pos, g) in input_positions(text, width) {
+        if lines.len() <= pos.line {
+            lines.push(String::new());
         }
-        match *ch {
-            '\n' | '\r' => {
-                lines.push(String::new());
-                line_idx += 1;
-                col = 0;
-            }
-            '\t' => {
-                let tab_width = next_tab_width(col, width);
-                if col + tab_width > width {
-                    lines.push(String::new());
-                    line_idx += 1;
-                    col = 0;
-                }
-                lines[line_idx].push_str(&" ".repeat(tab_width));
-                col += tab_width;
-            }
-            _ => {
-                let ch_width = UnicodeWidthChar::width(*ch).unwrap_or(1).max(1);
-                if col + ch_width > width {
-                    lines.push(String::new());
-                    line_idx += 1;
-                    col = 0;
-                }
-                lines[line_idx].push(*ch);
-                col += ch_width;
-            }
+        end = (pos.line, pos.cell);
+        if caret.is_none() && pos.source >= cursor {
+            caret = Some(end);
+        }
+        match g {
+            "\n" | "\r" | "\r\n" => {}
+            "\t" => lines[pos.line].push_str(&" ".repeat(next_tab_width(pos.cell, width))),
+            _ => lines[pos.line].push_str(g),
         }
     }
-    if cursor_abs_idx >= chars.len() {
-        cursor_line = line_idx;
-        cursor_col = col;
-    }
-    (lines, cursor_line, cursor_col)
+    let (line, col) = caret.unwrap_or(end);
+    (lines, line, col)
 }
 
 fn next_tab_width(col: usize, width: usize) -> usize {
@@ -2573,6 +2534,10 @@ fn visible_messages_grouped_for_pane<'a>(
     agent: Option<&str>,
 ) -> GroupedThread<'a> {
     let multipane_active = state.multipane.is_some();
+    let previous_chats = pane_idx
+        .and_then(|idx| state.multipane.as_ref()?.panes.get(idx))
+        .filter(|pane| mission == Some(pane.chat_mission_id.as_str()))
+        .map(|pane| &pane.previous_chats);
     let visible: Vec<(usize, &AgentMessage)> = state
         .agents
         .messages
@@ -2594,7 +2559,12 @@ fn visible_messages_grouped_for_pane<'a>(
                     return false;
                 }
             }
-            message_matches_context(msg, mission, agent, multipane_active)
+            let historical = previous_chats.is_some_and(|chats| {
+                msg.mission_id
+                    .as_ref()
+                    .is_some_and(|mid| chats.contains_key(mid))
+            });
+            (historical || message_matches_context(msg, mission, agent, multipane_active))
                 && message_matches_pane(msg, pane_idx)
         })
         .collect();
@@ -2723,6 +2693,7 @@ fn message_matches_pane(msg: &AgentMessage, pane_idx: Option<usize>) -> bool {
     true
 }
 
+#[cfg(test)]
 pub(super) fn format_message_rows(
     state: &AppState,
     swarm: Option<&SwarmRuntime>,
@@ -2840,7 +2811,7 @@ fn format_indexed_message_rows(
 
     // Every remaining agent message has an original Artifacts entry. Keep
     // its index here and resolve the full record only on demand.
-    if state.station_chat_center() {
+    if state.station_chat_center() || (state.multipane.is_some() && msg.turn.is_some()) {
         return finished::rows(state, msg, width, message_idx);
     }
 

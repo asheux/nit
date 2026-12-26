@@ -73,7 +73,7 @@ pub(super) fn submit(
     raw: &str,
     force_queue: bool,
 ) -> bool {
-    let root = dispatch::resolve_dispatch_cwd(state, agent);
+    let root = dispatch::turn_workspace(state, agent, mission);
     let parent = active_prompt(state, agent);
     let turn = if force_queue
         || queued(state, agent, None)
@@ -303,7 +303,12 @@ impl Followup {
                 let can_queue = !self.fallback_blocked
                     && !matches!(self.parent_result, Some((false, _)))
                     && state.agents.agents_get(&self.note.agent_id).is_some()
-                    && self.root == dispatch::resolve_dispatch_cwd(state, &self.note.agent_id)
+                    && self.root
+                        == dispatch::turn_workspace(
+                            state,
+                            &self.note.agent_id,
+                            self.mission().as_deref(),
+                        )
                     && state
                         .agents
                         .messages

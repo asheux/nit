@@ -32,9 +32,11 @@ pub fn focus_at_point(mp: &mut MultipaneState, area: Rect, x: u16, y: u16) -> Op
     if idx >= mp.panes.len() {
         return None;
     }
-    let prev = mp.focused;
-    mp.focused = idx;
-    if prev != idx {
+    if mp.focused != idx {
+        if let Some(previous) = mp.panes.get_mut(mp.focused) {
+            previous.dir_search = None;
+        }
+        mp.focused = idx;
         clear_chat_esc_state();
     }
     Some(idx)

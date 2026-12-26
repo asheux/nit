@@ -79,7 +79,7 @@ pub fn maybe_open_artifact_popup_from_console_line_for_pane(
     ) else {
         return false;
     };
-    if state.station_chat_center() {
+    if state.station_chat_center() || pane_idx.is_some() {
         return open_station_reply_artifact(state, message_idx);
     }
     let Some(message) = state.agents.messages.get(message_idx).cloned() else {
@@ -136,6 +136,10 @@ pub(super) fn open_station_reply_artifact(state: &mut AppState, message_idx: usi
         .is_none_or(|msg| msg.agent_id.is_none())
     {
         return false;
+    }
+    if state.multipane.is_some() {
+        close_artifacts_popup(state);
+        state.agents.restore_pane_reply_draft(message_idx);
     }
     state.agents.global_archive_opened_entry = None;
     state.agents.artifacts_popup_reply_idx = Some(message_idx);

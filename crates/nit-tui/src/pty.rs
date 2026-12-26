@@ -369,12 +369,12 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     out
 }
 
-/// `Ctrl+\` toggles the chat pane to/from the terminal. Crossterm maps the
-/// `0x1C` byte to `'\'` + CONTROL on legacy terminals; the raw C0 form is
-/// matched too for terminals that deliver it directly.
+/// `Ctrl+\` toggles the chat pane to/from the terminal. Crossterm decodes
+/// legacy 0x1C as Ctrl+4, indistinguishable from that chord on a legacy terminal.
 pub fn is_terminal_toggle_key(key: &KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    matches!(key.code, KeyCode::Char('\\') if ctrl) || matches!(key.code, KeyCode::Char('\u{1c}'))
+    matches!(key.code, KeyCode::Char('\\' | '4') if ctrl)
+        || matches!(key.code, KeyCode::Char('\u{1c}'))
 }
 
 /// The single crossterm-key → PTY-bytes encoder shared by T6 and T7. Returns

@@ -85,15 +85,19 @@ pub fn install_filtered(
             copy_claude_runtime_metadata(state, &base_lane.id, &pane.agent_id);
         }
     } else {
+        let initial = super::roster_view::compute_rows(state, &PaneSession::default(), backend);
+        let first = super::roster_view::row_at_cursor(&initial, 0);
         for k in 0..panes {
-            pane_sessions.push(PaneSession {
+            let mut pane = PaneSession {
                 pane_id: k,
                 cwd: cwd.clone(),
                 swarm_template: seed_template.clone(),
                 swarm_mission: seed_mission.clone(),
                 chat_mission_id: pane_chat_mission_id(k),
                 ..PaneSession::default()
-            });
+            };
+            super::roster_view::sync_auto_expansion(&mut pane, first);
+            pane_sessions.push(pane);
         }
     }
 

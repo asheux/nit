@@ -636,6 +636,14 @@ pub(super) fn artifacts_popup_scroll_metrics(
     )
 }
 
+/// Only a dismissal saves a draft. Sending a reply closes the popup directly.
+pub(crate) fn dismiss_artifacts_popup(state: &mut AppState) {
+    if state.multipane.is_some() {
+        state.agents.stash_pane_reply_draft();
+    }
+    close_artifacts_popup(state);
+}
+
 pub(super) fn close_artifacts_popup(state: &mut AppState) {
     state.agents.artifacts_popup_followup_draft_id = None;
     state.agents.artifacts_popup_reply_idx = None;
@@ -705,7 +713,7 @@ pub(crate) fn handle_artifacts_popup_key(
 
     // Esc: close popup.
     if matches!(key.code, KeyCode::Esc) {
-        close_artifacts_popup(state);
+        dismiss_artifacts_popup(state);
         return true;
     }
 
