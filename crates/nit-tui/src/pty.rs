@@ -23,10 +23,38 @@ const MAX_PARSE_BATCH_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 pub struct TerminalMetadata {
+    // A terminal reply must not keep the writer alive during shutdown.
+    replies: std::sync::Weak<Sender<Vec<u8>>>,
     title: String,
 }
 
 impl vt100::Callbacks for TerminalMetadata {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        first: Option<u8>,
+        second: Option<u8>,
+        params: &[&[u16]],
+        command: char,
+    ) {
+        if command != 'n'
+            || second.is_some()
+            || params != [&[6u16][..]]
+            || !matches!(first, None | Some(b'?'))
+        {
+            return;
+        }
+        if let Some(tx) = self.replies.upgrade() {
+            let (row, col) = screen.cursor_position();
+            let (height, width) = screen.size();
+            let marker = if first.is_some() { "?" } else { "" };
+            // At the right margin vt100 may have a pending wrap.
+            let row = row.saturating_add(1).min(height);
+            let col = col.saturating_add(1).min(width);
+            let _ = tx.send(format!("\x1b[{marker}{row};{col}R").into_bytes());
+        }
+    }
+
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         self.title = String::from_utf8_lossy(title)
             .chars()
@@ -52,7 +80,7 @@ pub struct PtySession {
     child: Box<dyn Child + Send + Sync>,
     // PTY writes are handed to a dedicated thread (never written on the UI
     // thread) so a shell that stops draining its stdin can't stall nit's loop.
-    writer_tx: Option<Sender<Vec<u8>>>,
+    writer_tx: Option<Arc<Sender<Vec<u8>>>>,
     writer_thread: Option<JoinHandle<()>>,
     parser: Arc<Mutex<TerminalParser>>,
     reader: Option<JoinHandle<()>>,
@@ -113,11 +141,16 @@ impl PtySession {
         let reader = pair.master.try_clone_reader().map_err(to_io)?;
         let writer = pair.master.take_writer().map_err(to_io)?;
 
+        let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>();
+        let writer_tx = Arc::new(writer_tx);
         let parser = Arc::new(Mutex::new(TerminalParser::new_with_callbacks(
             size.rows,
             size.cols,
             SCROLLBACK_LINES,
-            TerminalMetadata::default(),
+            TerminalMetadata {
+                replies: Arc::downgrade(&writer_tx),
+                ..Default::default()
+            },
         )));
         let exited = Arc::new(AtomicBool::new(false));
         let (parser_tx, parser_rx) = mpsc::channel::<Vec<u8>>();
@@ -129,7 +162,6 @@ impl PtySession {
             exited.clone(),
             output_changed.clone(),
         );
-        let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>();
         let writer_thread = spawn_writer(writer, writer_rx);
 
         Ok(Self {
@@ -348,6 +380,22 @@ pub fn is_terminal_toggle_key(key: &KeyEvent) -> bool {
 /// The single crossterm-key → PTY-bytes encoder shared by T6 and T7. Returns
 /// `None` for keys with no terminal byte sequence (the caller drops them).
 pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
+    encode_key_with_mode(key, false)
+}
+
+pub(crate) fn encode_session_key(key: KeyEvent, session: Option<&PtySession>) -> Option<Vec<u8>> {
+    let application = matches!(
+        key.code,
+        KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+    ) && session.is_some_and(|s| s.screen().screen().application_cursor());
+    if application {
+        encode_key_with_mode(key, true)
+    } else {
+        encode_key(key)
+    }
+}
+
+fn encode_key_with_mode(key: KeyEvent, application: bool) -> Option<Vec<u8>> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let base = match key.code {
@@ -357,10 +405,23 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::BackTab => b"\x1b[Z".to_vec(),
         KeyCode::Backspace => vec![0x7f],
         KeyCode::Esc => vec![0x1b],
-        KeyCode::Left => b"\x1b[D".to_vec(),
-        KeyCode::Right => b"\x1b[C".to_vec(),
-        KeyCode::Up => b"\x1b[A".to_vec(),
-        KeyCode::Down => b"\x1b[B".to_vec(),
+        KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => {
+            let suffix = match key.code {
+                KeyCode::Left => b'D',
+                KeyCode::Right => b'C',
+                KeyCode::Up => b'A',
+                _ => b'B',
+            };
+            let modifier = 1
+                + u8::from(key.modifiers.contains(KeyModifiers::SHIFT))
+                + 2 * u8::from(alt)
+                + 4 * u8::from(ctrl);
+            return Some(if modifier == 1 {
+                vec![0x1b, if application { b'O' } else { b'[' }, suffix]
+            } else {
+                vec![0x1b, b'[', b'1', b';', b'0' + modifier, suffix]
+            });
+        }
         KeyCode::Home => b"\x1b[H".to_vec(),
         KeyCode::End => b"\x1b[F".to_vec(),
         KeyCode::PageUp => b"\x1b[5~".to_vec(),
