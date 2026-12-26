@@ -420,7 +420,7 @@ pub(super) fn run_loop(
                             needs_redraw = true;
                             continue;
                         }
-                        match terminal_popup_key(&key) {
+                        match terminal_popup_session_key(&key, terminal_popup_session.as_ref()) {
                             TerminalPopupKey::Close => {
                                 state.terminal_popup.toggle_requested = true;
                             }

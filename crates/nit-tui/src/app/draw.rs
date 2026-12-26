@@ -51,7 +51,13 @@ pub(super) fn draw(
     approvals: &mut crate::approval_ui::ApprovalUi,
 ) -> io::Result<()> {
     let start = Instant::now();
-    terminal.draw(|f| {
+    // Keep the resize clear, border changes and text in one terminal frame.
+    // Always release the synchronized update, including on a failed draw.
+    use crossterm::{ExecutableCommand, QueueableCommand};
+    terminal
+        .backend_mut()
+        .queue(crossterm::terminal::BeginSynchronizedUpdate)?;
+    let frame_result = terminal.draw(|f| {
         let screen = f.size();
         let layout = layout::split_for_state(screen, state);
         let station = state.station_chat_center();
@@ -436,7 +442,13 @@ pub(super) fn draw(
         if let Some((x, y)) = cursor {
             f.set_cursor(x, y);
         }
-    })?;
+    });
+    let frame_result = frame_result.map(|_| ());
+    let finish = terminal
+        .backend_mut()
+        .execute(crossterm::terminal::EndSynchronizedUpdate);
+    frame_result?;
+    finish?;
     // Apply cursor style after draw so ratatui's cursor-show/hide logic has run,
     // but inside the same flush window (no visible frame gap).
     let bar_caret = state.agents.artifacts_popup_open

@@ -873,7 +873,7 @@ fn forward_key_to_terminal_popup(
     ) {
         return;
     }
-    match crate::app::popup_keys::terminal_popup_key(&key) {
+    match crate::app::popup_keys::terminal_popup_session_key(&key, popup.as_ref()) {
         crate::app::popup_keys::TerminalPopupKey::Close => {
             state.terminal_popup.toggle_requested = true;
         }

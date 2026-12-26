@@ -40,6 +40,7 @@ pub fn render_screen(
         let mut spans: Vec<Span<'static>> = Vec::with_capacity(visible_cols as usize);
         for col in 0..visible_cols {
             match screen.cell(row, col) {
+                Some(cell) if cell.is_wide_continuation() => continue,
                 Some(cell) if cell.has_contents() => {
                     spans.push(Span::styled(
                         cell.contents().to_string(),
@@ -82,6 +83,7 @@ pub fn visible_text_lines(area: Rect, session: &PtySession) -> Vec<String> {
         let mut text = String::with_capacity(visible_cols as usize);
         for col in 0..visible_cols {
             match screen.cell(row, col) {
+                Some(cell) if cell.is_wide_continuation() => continue,
                 Some(cell) if cell.has_contents() => text.push_str(cell.contents()),
                 _ => text.push(' '),
             }

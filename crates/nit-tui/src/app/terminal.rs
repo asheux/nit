@@ -33,6 +33,7 @@ impl TerminalState {
             return;
         }
         let mut stdout = io::stdout();
+        let _ = execute!(stdout, crossterm::terminal::EndSynchronizedUpdate);
         if self.keyboard_flags_pushed {
             let _ = execute!(stdout, PopKeyboardEnhancementFlags);
         }
@@ -63,7 +64,11 @@ impl TerminalState {
             // (iTerm2, Kitty, WezTerm) restore main correctly and ignore
             // both clears, so this is safe to always emit.
             let _ = execute!(stdout, MoveTo(0, 0), TerminalClear(ClearType::All));
-            let _ = execute!(stdout, LeaveAlternateScreen);
+            let _ = execute!(
+                stdout,
+                crossterm::terminal::EnableLineWrap,
+                LeaveAlternateScreen
+            );
             let _ = execute!(stdout, TerminalClear(ClearType::Purge), MoveTo(0, 0));
         }
         self.active = false;
@@ -81,6 +86,16 @@ impl TerminalGuard {
         if let Err(err) = execute!(stdout, EnterAlternateScreen) {
             let _ = disable_raw_mode();
             return Err(err);
+        }
+        // A narrower host can otherwise reflow stale columns into the next row.
+        if let Err(error) = execute!(stdout, crossterm::terminal::DisableLineWrap) {
+            let _ = execute!(
+                stdout,
+                crossterm::terminal::EnableLineWrap,
+                LeaveAlternateScreen
+            );
+            let _ = disable_raw_mode();
+            return Err(error);
         }
         let state = TerminalState {
             active: true,
