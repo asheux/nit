@@ -154,15 +154,16 @@ fn coverage(c: &WorkspaceCoverage, theme: &Theme) -> Vec<(String, Style)> {
         } else {
             lines.push(summary);
         }
+        lines.push(("Model only · no code comparison".into(), muted));
     }
     if c.guards > 0 {
         let guards = count(c.guards, "condition", "conditions");
         let files = count(c.guard_files, "file", "files");
         lines.push((format!("{guards} in {files}"), muted));
         if c.constant > 0 {
-            lines.push((format!("{} always true or false", c.constant), warn));
+            lines.push((format!("{} constant in the model", c.constant), warn));
         } else {
-            lines.push(("Both outcomes possible".into(), body.fg(theme.accent)));
+            lines.push(("Both outcomes in the model".into(), body.fg(theme.accent)));
         }
     } else if c.parsed > 0 {
         lines.push((format!("{} parsed · syntax only", c.parsed), muted));
@@ -258,12 +259,15 @@ pub(super) fn lines(
     }
     if let Some(r) = record {
         if r.checker == nit_verify::certificate::GUARD_CHECKER {
+            lines.push(("Program reachability unchecked".into(), muted));
             if let Some(first) = r.properties.first() {
                 lines.push((first.location.clone(), heading));
                 if first.status == "FAILURE" || historical {
                     lines.push((first.description.clone(), strong));
                 }
-                lines.push((first.witness.join("  ·  "), muted));
+                for example in &first.witness {
+                    lines.push((example.clone(), muted));
+                }
             }
         } else if nit_verify::is_capacity_proof(&r.inputs)
             && r.harness == "swarm_size.rs"
@@ -279,9 +283,12 @@ pub(super) fn lines(
             let subject = match r.verdict {
                 VerificationVerdict::Counterexample => "Found a failing case",
                 VerificationVerdict::Inconclusive => "Could not finish the proof",
-                VerificationVerdict::Verified => "All modeled checks passed",
+                VerificationVerdict::Verified => "Harness passed",
             };
-            lines.push((format!("{subject} · {engine}"), strong));
+            lines.push((
+                format!("{engine} · unwind {} · {subject}", r.unwind),
+                strong,
+            ));
             if let Some(c) = r
                 .properties
                 .first()

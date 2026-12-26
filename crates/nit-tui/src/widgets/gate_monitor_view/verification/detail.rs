@@ -104,6 +104,9 @@ pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Ve
         VerificationVerdict::Counterexample if !guards => theme.error,
         _ => theme.warning,
     };
+    if guards {
+        view.push("Model examples · Each condition is checked in isolation. The program may never reach these values.", heading);
+    }
     if !run.reason.is_empty() {
         view.push(&run.reason, if guards { body } else { heading.fg(tone) });
     }
@@ -161,6 +164,7 @@ pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Ve
     for p in properties {
         let (mark, color) = match p.status.as_str() {
             "FAILURE" => ("×", if guards { theme.warning } else { theme.error }),
+            "SUCCESS" if guards => ("◇", theme.accent),
             "SUCCESS" => ("✓", theme.accent),
             "SATISFIED" => ("✓ Cover", theme.accent),
             status => (status, theme.warning),
@@ -181,7 +185,13 @@ pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Ve
             view.push(&p.description, body);
         }
         if !p.witness.is_empty() {
-            view.field("Witness", &p.witness.join(" · "), body);
+            if guards {
+                for example in &p.witness {
+                    view.field("Example", example, body);
+                }
+            } else {
+                view.field("Witness", &p.witness.join(" · "), body);
+            }
         }
     }
     let omitted = run.total_properties.saturating_sub(run.properties.len());

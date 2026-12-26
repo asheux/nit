@@ -72,6 +72,7 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
                 ("F4 / Ctrl+Shift+T", " open / close terminal popup"),
                 ("F1 / ?", " toggle help"),
                 (":changes", " review working changes or recent commits"),
+                (":prove HARNESS SOURCE …", " review a session proof on saved code"),
                 (":verification", " open the verification panel"),
                 (":skills", " browse agent playbooks"),
                 (":quality [stats|files|live]", " review source and workspace scans"),
