@@ -1222,14 +1222,14 @@ pub(super) fn map_key_to_action(
             ..
         } if is_motion_mode(state) => input
             .last_find
-            .map(|(ch, forward, till)| Action::FindChar(ch, forward, till)),
+            .map(|(ch, forward, till)| Action::RepeatFindChar(ch, forward, till)),
         KeyEvent {
             code: KeyCode::Char(','),
             modifiers: KeyModifiers::NONE,
             ..
         } if is_motion_mode(state) => input
             .last_find
-            .map(|(ch, forward, till)| Action::FindChar(ch, !forward, till)),
+            .map(|(ch, forward, till)| Action::RepeatFindChar(ch, !forward, till)),
         // --- Vim scroll: Ctrl-d / Ctrl-u ---
         KeyEvent {
             code: KeyCode::Char('d'),

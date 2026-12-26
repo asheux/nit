@@ -1054,9 +1054,10 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
         Action::ReplaceChar(c) => {
             with_focused_buffer(state, |buf| buf.replace_char(c));
         }
-        Action::FindChar(ch, forward, till) => {
+        Action::FindChar(ch, forward, till) | Action::RepeatFindChar(ch, forward, till) => {
+            let repeat = matches!(action, Action::RepeatFindChar(..));
             with_focused_buffer(state, |buf| {
-                buf.find_char_in_line(ch, forward, till);
+                buf.find_in_line(ch, forward, till, repeat);
             });
         }
         Action::ScrollHalfPageDown => {

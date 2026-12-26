@@ -534,3 +534,29 @@ fn normal_dollar_targets_the_last_character_and_x_never_joins_lines() {
         "alpha bet!\n\nsecond line"
     );
 }
+
+#[test]
+fn repeat_till_skips_the_previous_match_in_both_directions() {
+    let mut state = state_for_test();
+    state.focus = PaneId::Editor;
+    state.mode = Mode::Normal;
+    state.buffers[state.active_editor_buffer_id] =
+        nit_core::Buffer::from_str("test", "alpha beta", None);
+    let mut input = InputState::new();
+    for (keys, expected) in [
+        ("ta", 3),
+        (";", 8),
+        (";", 8),
+        (",", 5),
+        (",", 1),
+        (";", 3),
+        ("$Ta", 5),
+        (";", 1),
+        (",", 3),
+        ("0fa;", 9),
+        (",", 4),
+    ] {
+        editor_keys(&mut state, &mut input, keys);
+        assert_eq!(state.editor_buffer().cursor.col, expected, "{keys}");
+    }
+}
