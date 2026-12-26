@@ -65,6 +65,7 @@ pub use observers::{ObservedEmission, Observer, OBSERVER_INITIAL_STRENGTH, REGIS
 pub use pane::{PaneId, StationCenterTab};
 pub use prompt::Prompt;
 pub use search::{FuzzySearchState, SearchMode, SearchResultFile, SearchResultMatch};
+pub use source::is_comment_only_source;
 pub use state::jumplist::{
     apply_step as jumplist_apply_step, step_back as jumplist_step_back,
     step_forward as jumplist_step_forward, JumpDirection, JumpStepOutcome,

@@ -5769,6 +5769,7 @@ fn structural_continuation_preamble_lists_missing_files() {
     assert!(out.contains("STRUCTURAL COMPLIANCE FAILURE"));
     assert!(out.contains("crates/nit-core/src/state.rs"));
     assert!(out.contains("crates/nit-core/src/buffer.rs"));
+    assert!(!out.contains("did NOT modify"));
     assert!(out.contains("Deferring any of these files as out-of-scope is a TASK FAILURE"));
     // Should not fall through to the generic continuation text.
     assert!(!out.contains("Pick up where you left off and finish the ENTIRE scope"));
@@ -6399,8 +6400,10 @@ fn integrate_role_contract_calls_out_stub_files_as_failure() {
     let lines = role_contract_lines("integrate");
     let joined = lines.join(" || ");
     assert!(joined.contains("STUB FILES = TASK FAILURE"));
-    assert!(joined.contains("snapshots every declared file's line count"));
-    assert!(joined.contains("performative splits"));
+    assert!(joined.contains("comment-only source files"));
+    assert!(joined.contains("incomplete splits"));
+    assert!(joined.contains("Never pad files"));
+    assert!(!joined.contains("under 20 lines"));
 }
 
 // Context-budget compaction: when a judge with parsed_artifacts is in the
@@ -6927,7 +6930,71 @@ fn make_temp_workspace(label: &str) -> std::path::PathBuf {
     ws
 }
 
-// Stub detection: a newly-created declared file with < 20 lines is a stub.
+#[test]
+fn structural_split_gaps_accepts_compact_deliverables_and_detects_real_stubs() {
+    let workspace = make_temp_workspace("compact");
+    std::fs::create_dir_all(workspace.join("replays")).unwrap();
+    let files = [
+        (".gitignore", "/build/\n"),
+        ("replays/win.txt", "h -\n- h\n"),
+        ("replays/loss.txt", "- -\n"),
+        ("Makefile", "test:\n\t./test\n"),
+        (
+            "pump.c",
+            "/* no early credit */\nint ready(int turns) { return turns == 0; }\n",
+        ),
+        (
+            "pump.py",
+            "# no early credit\ndef ready(turns): return turns == 0\n",
+        ),
+        ("empty.c", "  \n\t"),
+        ("stub.c", "/* Implementation deferred. */\n"),
+    ];
+    for (name, content) in files {
+        std::fs::write(workspace.join(name), content).unwrap();
+    }
+    let paths = files.map(|(name, _)| name);
+    let propose = propose_with_files("design", &paths);
+    let mut writer = make_task("sim", "w1", Some("integrate"), vec!["design"]);
+    writer.writes = true;
+    writer.state = SwarmTaskState::Done;
+    writer.pre_dispatch_file_state = paths
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_owned(),
+                super::FilePreState {
+                    existed: false,
+                    line_count: 0,
+                },
+            )
+        })
+        .collect();
+    let run = make_run_with_tasks(SwarmTemplate::Parallel, vec![propose, writer]);
+    let mut state = new_state();
+    state.workspace_root = workspace.clone();
+
+    let gaps = super::structural_split_gaps(&run, "sim", &state);
+    assert_eq!(
+        gaps,
+        [
+            "empty.c (stub: empty file)",
+            "stub.c (stub: source contains only comments)"
+        ]
+    );
+
+    // Padding a placeholder cannot clear it. A one-line implementation can.
+    std::fs::write(workspace.join("empty.c"), "void reset(void) {}\n").unwrap();
+    std::fs::write(workspace.join("stub.c"), "// TODO\n".repeat(24)).unwrap();
+    let gaps = super::structural_split_gaps(&run, "sim", &state);
+    assert_eq!(gaps, ["stub.c (stub: source contains only comments)"]);
+    std::fs::write(workspace.join("stub.c"), "int turns(void) { return 2; }\n").unwrap();
+    let gaps = super::structural_split_gaps(&run, "sim", &state);
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+    assert!(gaps.is_empty(), "{gaps:?}");
+}
+
+// Stub detection: comments alone do not implement a declared module.
 #[test]
 fn structural_split_gaps_flags_newly_created_stub_file() {
     use super::structural_split_gaps;
@@ -7124,7 +7191,7 @@ fn structural_split_gaps_accepts_thin_shell_with_substantive_siblings() {
         "pub use crate::state::agents::*;\npub use crate::state::changes::*;\n",
     )
     .unwrap();
-    // New sibling: 30 lines of real content (above MIN_NON_STUB_LINES).
+    // New sibling: 30 lines of real content.
     let real = (0..30)
         .map(|i| format!("pub fn f{i}() {{}}"))
         .collect::<Vec<_>>()

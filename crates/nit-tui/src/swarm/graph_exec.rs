@@ -123,8 +123,8 @@ pub(super) fn structural_compliance_missing_files(
 // Detects performative compliance: declared files were "touched" so
 // `structural_compliance_missing_files` is silent, but the actual structural
 // work didn't happen. Two patterns:
-//   1. STUB — a newly-created declared file has < MIN_NON_STUB_LINES; the
-//      agent satisfied the existence check by writing a doc-comment shell.
+//   1. STUB — a new file is empty or a comment-only source shell.
+//      A working program or a replay can legitimately be a single line.
 //   2. INCOMPLETE_SPLIT — a declared "huge" source file (>HUGE_FILE_THRESHOLD
 //      lines pre-edit) didn't shrink by ≥SHRINK_RATIO_REQUIRED, AND new
 //      same-stem-directory siblings were created. Classic split-into-
@@ -137,7 +137,8 @@ pub(super) fn structural_split_gaps(
     integrator_task_id: &str,
     state: &AppState,
 ) -> Vec<String> {
-    const MIN_NON_STUB_LINES: usize = 20;
+    // This runs during event handling. Bound parser work even for minified files.
+    const MAX_SHELL_BYTES: usize = 8 * 1024;
     const HUGE_FILE_THRESHOLD: usize = 1500;
     const SHRINK_RATIO_REQUIRED: f64 = 0.30;
 
@@ -155,48 +156,44 @@ pub(super) fn structural_split_gaps(
     }
     let workspace = state.workspace_root.as_path();
 
-    // Snapshot post-edit state for every declared file in scope.
-    let mut current: HashMap<String, (bool, usize)> = HashMap::new();
-    for rel in scope.iter() {
+    // Inspect new files during the existing read. A short file alone is
+    // never evidence of a stub. Keep all new paths for split detection.
+    let mut current = HashMap::new();
+    let mut new_files = Vec::new();
+    let mut gaps = Vec::new();
+    for rel in &scope {
         let abs = abs_path(rel, workspace);
-        let entry = match std::fs::read_to_string(&abs) {
-            Ok(content) => (true, content.lines().count()),
-            Err(_) => (false, 0),
+        let Ok(content) = std::fs::read_to_string(&abs) else {
+            continue;
         };
-        current.insert(rel.clone(), entry);
-    }
-
-    // Compute new-files set first so the stub check can ask "did this
-    // shrink coincide with a legitimate split into siblings?"
-    let new_files: Vec<&String> = scope
-        .iter()
-        .filter(|rel| {
-            let pre_existed = task
-                .pre_dispatch_file_state
-                .get(*rel)
-                .map(|p| p.existed)
-                .unwrap_or(false);
-            let post_existed = current.get(*rel).map(|(e, _)| *e).unwrap_or(false);
-            !pre_existed && post_existed
-        })
-        .collect();
-
-    let mut gaps: Vec<String> = Vec::new();
-
-    // (1) Stub detection — newly created files that ended up trivial.
-    for rel in scope.iter() {
-        let pre = task.pre_dispatch_file_state.get(rel);
-        let pre_existed = pre.map(|p| p.existed).unwrap_or(false);
-        let pre_lines = pre.map(|p| p.line_count).unwrap_or(0);
-        let &(post_existed, post_lines) = current.get(rel).expect("just inserted");
-        if !post_existed || post_lines >= MIN_NON_STUB_LINES {
+        current.insert(rel.clone(), content.lines().count());
+        if task
+            .pre_dispatch_file_state
+            .get(rel)
+            .is_some_and(|pre| pre.existed)
+        {
             continue;
         }
-        if !pre_existed {
-            gaps.push(format!(
-                "{rel} (stub: only {post_lines} lines on a newly-created file; expected ≥{MIN_NON_STUB_LINES})"
-            ));
-        } else if pre_lines >= MIN_NON_STUB_LINES {
+        new_files.push(rel);
+        if content.trim().is_empty() {
+            gaps.push(format!("{rel} (stub: empty file)"));
+        } else if content.len() <= MAX_SHELL_BYTES
+            && nit_core::is_comment_only_source(&content, &abs)
+        {
+            gaps.push(format!("{rel} (stub: source contains only comments)"));
+        }
+    }
+
+    // Check large reductions independently of the new-file check.
+    for rel in &scope {
+        let Some(pre) = task.pre_dispatch_file_state.get(rel).filter(|p| p.existed) else {
+            continue;
+        };
+        let Some(&post_lines) = current.get(rel) else {
+            continue;
+        };
+        let pre_lines = pre.line_count;
+        if post_lines < THIN_SHELL_LINES && pre_lines >= THIN_SHELL_LINES {
             // Pre file was substantive, post is tiny. Two possibilities:
             //   (a) legitimate split: content moved into new same-stem-dir
             //       siblings, the original is now a thin re-export shell.
@@ -224,7 +221,9 @@ pub(super) fn structural_split_gaps(
             if !pre.existed || pre.line_count <= HUGE_FILE_THRESHOLD {
                 continue;
             }
-            let &(_, post_lines) = current.get(rel).expect("just inserted");
+            let Some(&post_lines) = current.get(rel) else {
+                continue;
+            };
             let pre_lines = pre.line_count;
             #[allow(clippy::cast_precision_loss)]
             let max_ok_post = (pre_lines as f64 * (1.0 - SHRINK_RATIO_REQUIRED)) as usize;
@@ -269,15 +268,18 @@ pub(super) fn structural_split_gaps(
     gaps
 }
 
+// Only used when evaluating a previously substantive source that shrank.
+const THIN_SHELL_LINES: usize = 20;
+
 // True when at least one new declared file lives under <parent>/<stem>/ and
-// has substantive content (≥ stub threshold). Used to suppress the
+// has substantive content. Used to suppress the
 // "suspicious shrink" flag on legitimate split-into-shell patterns where
 // the source file becomes a thin re-export wrapper and the actual content
 // moves into newly-created submodule files.
 fn has_substantive_split_siblings(
     source_rel: &str,
     new_files: &[&String],
-    current: &HashMap<String, (bool, usize)>,
+    current: &HashMap<String, usize>,
 ) -> bool {
     let p = std::path::Path::new(source_rel);
     let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
@@ -297,8 +299,7 @@ fn has_substantive_split_siblings(
         }
         current
             .get(nf.as_str())
-            .map(|&(_, lines)| lines >= 20)
-            .unwrap_or(false)
+            .is_some_and(|&lines| lines >= THIN_SHELL_LINES)
     })
 }
 

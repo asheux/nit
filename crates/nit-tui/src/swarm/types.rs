@@ -764,7 +764,7 @@ pub struct SwarmTask {
     /// moment this write-role task is first dispatched. Empty for read-only
     /// tasks. Populated by `dispatch_ready_tasks`. Compared post-turn to
     /// detect stub-only file creations and incomplete splits — the runtime
-    /// expects new declared files to be substantive (≥20 lines) and
+    /// checks new files for empty or comment-only shells and expects
     /// declared "huge" source files (>1500 lines) to shrink meaningfully
     /// when same-stem-dir siblings get created.
     pub(super) pre_dispatch_file_state: HashMap<String, FilePreState>,
