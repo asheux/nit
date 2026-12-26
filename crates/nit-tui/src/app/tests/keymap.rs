@@ -1699,7 +1699,7 @@ fn artifact_popup_context_overrides_agent_and_mission() {
 fn artifact_popup_dispatches_idle_agent_even_when_other_agents_busy() {
     let mut state = state_for_test();
     let mut vitals = VitalsState::default();
-    let codex = CodexRunner::spawn(CodexRuntimeMode::Exec, CodexRunnerConfig::default(), None);
+    let (codex, commands) = CodexRunner::test_channel();
 
     // Agent A is busy (running a turn).
     state.agents.agents.push(nit_core::AgentLane {
@@ -1764,6 +1764,10 @@ fn artifact_popup_dispatches_idle_agent_even_when_other_agents_busy() {
         true,
     );
 
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        CodexCommand::RunTurn { model, .. } if model == "agent-b"
+    ));
     // Agent B should now have an active turn (dispatched, not queued).
     assert!(
         state.agents.active_turns.contains_key("agent-b"),
