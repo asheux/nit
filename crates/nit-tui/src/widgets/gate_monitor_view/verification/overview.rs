@@ -326,10 +326,117 @@ pub(super) fn lines(
         && !panel.coverage.unavailable
         && panel.coverage.parsed > 0
         && panel.coverage.models.is_empty()
+        && panel.coverage.earlier_models.is_none()
     {
-        lines.push(("No matching property".into(), muted));
+        let hint = if matches!(panel.coverage.scope, ScanScope::Agent(_)) {
+            "No property in this scan"
+        } else {
+            "No matching property"
+        };
+        lines.push((hint.into(), muted));
     }
     lines
+}
+
+// The current file, any warnings and proof details have priority on small terminals.
+pub(super) fn append_earlier_models(
+    lines: &mut Vec<(String, Style)>,
+    earlier: &nit_core::verification::EarlierAgentModels,
+    width: usize,
+    theme: &Theme,
+) {
+    let body = Style::default().fg(theme.foreground);
+    let muted = body.fg(theme.muted);
+    let heading = body.add_modifier(Modifier::BOLD);
+    use VerificationVerdict::{Counterexample, Inconclusive, Verified};
+    // Keep a failure visible even if another model in the same batch passed.
+    if let Some(m) = earlier.models.iter().min_by_key(|m| match m.verdict {
+        Counterexample => 0,
+        Inconclusive => 1,
+        Verified => 2,
+    }) {
+        let (result, color) = match m.verdict {
+            Counterexample => ("Counterexample", theme.error),
+            Inconclusive => ("Inconclusive", theme.warning),
+            Verified => ("Passed", theme.accent),
+        };
+        let path = m.path.rsplit(['/', '\\']).next().unwrap_or(&m.path);
+        let more = match earlier.models.len() {
+            1 => String::new(),
+            n => format!(" +{}", n - 1),
+        };
+        lines.push((format!("Earlier model · {result}"), heading.fg(color)));
+        lines.push((format!("{path}{more}"), body));
+        // Never truncate a bound or a counterexample in the middle of a value.
+        if m.detail.width() <= width {
+            lines.push((m.detail.clone(), body));
+        }
+        lines.push(("Saved definition only · w for details".into(), muted));
+    }
+}
+
+fn model_rows(
+    models: &[nit_core::verification::ModelEvidence],
+    workspace: bool,
+    mut add: impl FnMut(&str, Style),
+    theme: &Theme,
+) {
+    let body = Style::default().fg(theme.foreground);
+    use VerificationVerdict::{Counterexample, Inconclusive, Verified};
+    // Bound per-frame wrapping while preserving the entire scan for JSON.
+    const DISPLAY_LIMIT: usize = 32;
+    let total = models.len();
+    let problems = models.iter().filter(|m| m.verdict != Verified).count();
+    let failures = models
+        .iter()
+        .filter(|m| m.verdict == Counterexample)
+        .count();
+    add(
+        &format!(
+            "{} · {} passed · {} · {} inconclusive",
+            count(total, "model", "models"),
+            total - problems,
+            count(failures, "counterexample", "counterexamples"),
+            problems - failures
+        ),
+        if problems > 0 {
+            body.fg(theme.warning)
+        } else {
+            body
+        },
+    );
+    if total > DISPLAY_LIMIT {
+        let muted = body.fg(theme.muted);
+        add(
+            &format!(
+                "Showing {DISPLAY_LIMIT} · {} omitted from view",
+                total - DISPLAY_LIMIT
+            ),
+            muted,
+        );
+        if workspace {
+            add(
+                "List all results from a new scan with nit verify --workspace --json",
+                muted,
+            );
+        }
+    }
+    let shown = [Counterexample, Inconclusive, Verified]
+        .into_iter()
+        .flat_map(|verdict| models.iter().filter(move |m| m.verdict == verdict))
+        .take(DISPLAY_LIMIT);
+    for m in shown {
+        let style = if m.verdict == Verified {
+            body
+        } else {
+            body.fg(theme.warning)
+        };
+        add(&m.path, style);
+        add(&m.detail, style);
+        for detail in &m.additional_details {
+            add(detail, style);
+        }
+    }
 }
 
 pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<Line<'static>> {
@@ -389,63 +496,8 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
         );
     }
     if !c.models.is_empty() {
-        use VerificationVerdict::{Counterexample, Inconclusive, Verified};
-        // Bound per-frame wrapping while preserving the entire scan for JSON.
-        const DISPLAY_LIMIT: usize = 32;
-        let total = c.models.len();
-        let problems = c.model_problems();
-        let failures = c
-            .models
-            .iter()
-            .filter(|m| m.verdict == Counterexample)
-            .count();
         add("State models · saved definitions only", title);
-        add(
-            &format!(
-                "{} · {} passed · {} · {} inconclusive",
-                count(total, "model", "models"),
-                total - problems,
-                count(failures, "counterexample", "counterexamples"),
-                problems - failures
-            ),
-            if problems > 0 {
-                body.fg(theme.warning)
-            } else {
-                body
-            },
-        );
-        if total > DISPLAY_LIMIT {
-            let muted = body.fg(theme.muted);
-            add(
-                &format!(
-                    "Showing {DISPLAY_LIMIT} · {} omitted from view",
-                    total - DISPLAY_LIMIT
-                ),
-                muted,
-            );
-            if c.scope == ScanScope::Workspace {
-                add(
-                    "List all results from a new scan with nit verify --workspace --json",
-                    muted,
-                );
-            }
-        }
-        let shown = [Counterexample, Inconclusive, Verified]
-            .into_iter()
-            .flat_map(|verdict| c.models.iter().filter(move |m| m.verdict == verdict))
-            .take(DISPLAY_LIMIT);
-        for m in shown {
-            let style = if m.verdict == Verified {
-                body
-            } else {
-                body.fg(theme.warning)
-            };
-            add(&m.path, style);
-            add(&m.detail, style);
-            for detail in &m.additional_details {
-                add(detail, style);
-            }
-        }
+        model_rows(&c.models, c.scope == ScanScope::Workspace, &mut add, theme);
     }
     if !c.languages.is_empty() {
         add("Language · files parsed · conditions · constant", title);
@@ -490,7 +542,14 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
     if c.parsed > 0 && c.guards == 0 {
         add("No supported conditions found.", body);
     }
-    add("Parsing checks syntax. Nit checks each listed condition separately. A proof covers its named property.", body.fg(theme.muted));
+    if matches!(c.scope, ScanScope::Agent(_)) {
+        add(
+            "This scan covers reported files. See chat or the terminal for separate CLI checks.",
+            body.fg(theme.muted),
+        );
+    } else {
+        add("Parsing checks syntax. Nit checks each listed condition separately. A proof covers its named property.", body.fg(theme.muted));
+    }
     if !c.issues.is_empty() {
         add("", body);
         add("Files to review", title);
@@ -507,6 +566,15 @@ pub(super) fn report(c: &WorkspaceCoverage, width: usize, theme: &Theme) -> Vec<
         if more > 0 {
             add(&format!("{more} more files omitted"), body.fg(theme.muted));
         }
+    }
+    if let Some(earlier) = &c.earlier_models {
+        add("", body);
+        add("Earlier model check · saved definitions only", title);
+        add(
+            &format!("Reported by {} · not rechecked in this scan", earlier.agent),
+            body.fg(theme.muted),
+        );
+        model_rows(&earlier.models, false, &mut add, theme);
     }
     add("", body);
     rows

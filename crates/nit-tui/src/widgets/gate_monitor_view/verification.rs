@@ -248,6 +248,8 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
     let scan = panel.workspace_snapshot.as_ref().unwrap_or(&panel.coverage);
     let scope = match scan.scope {
         ScanScope::Watching => "",
+        ScanScope::Agent(_) if panel.workspace_snapshot.is_some() => "SAVED AGENT SCAN",
+        ScanScope::Agent(_) if scan.earlier_models.is_some() => "LATEST AGENT SCAN",
         ScanScope::Agent(_) => "AGENT REPORT",
         ScanScope::Workspace => "WORKSPACE",
     };
@@ -502,6 +504,14 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             {
                 let after_reporter = 1 + usize::from(short_proof);
                 info.insert(after_reporter.min(info.len()), (path, muted));
+            }
+            if let Some(earlier) = &scan.earlier_models {
+                overview::append_earlier_models(
+                    &mut info,
+                    earlier,
+                    usize::from(info_area.width),
+                    theme,
+                );
             }
         }
         let spacing = if body.height >= 11
@@ -933,6 +943,73 @@ mod tests {
         assert!(!report.contains("PROOF PASSED") && !report.contains("Export JSON"));
         activate(&mut s, Action::Live);
         assert!(!draw(&mut s, 80, 24).contains("Reported by Codex"));
+    }
+
+    #[test]
+    fn prior_model_problems_are_distinct_from_the_current_file_and_its_warnings() {
+        use nit_core::verification::{EarlierAgentModels, ModelEvidence};
+        let mut s = state();
+        s.verification.harness = None;
+        s.verification.agent_only = true;
+        let c = &mut s.verification.coverage;
+        c.scope = ScanScope::Agent("Observer".into());
+        c.paths = vec!["watch.c".into()];
+        c.visited = 1;
+        c.parsed = 1;
+        let mut earlier = EarlierAgentModels {
+            agent: "Modeler".into(),
+            models: vec![],
+        };
+        for (path, verdict) in [
+            ("ok.nit-model.json", VerificationVerdict::Verified),
+            ("late.nit-model.json", VerificationVerdict::Counterexample),
+        ] {
+            earlier.models.push(ModelEvidence {
+                path: format!("verification/{path}"),
+                digest: String::new(),
+                verdict,
+                detail: "Deadline exceeded · shortest repair takes 15 events".into(),
+                additional_details: vec![],
+                failed_properties: vec![],
+                progress_bound: None,
+            });
+        }
+        c.earlier_models = Some(earlier.into());
+        let short = draw(&mut s, 60, 7);
+        assert!(short.contains("Last scan · watch.c"), "{short}");
+        let narrow = draw(&mut s, 36, 22);
+        assert!(
+            narrow.contains("Earlier model") && !narrow.contains("Deadline exceeded"),
+            "{narrow}"
+        );
+        let overview = draw(&mut s, 100, 22);
+        for label in [
+            "SYNTAX",
+            "LATEST AGENT SCAN",
+            "Earlier model · Counterexample",
+            "late.nit-model.json +1",
+            "Deadline exceeded · shortest repair takes 15 events",
+        ] {
+            assert!(overview.contains(label), "{overview}");
+        }
+        assert!(!overview.contains("PROOF PASSED") && !overview.contains("No matching property"));
+        s.verification
+            .coverage
+            .issues
+            .push("Current warning".into());
+        activate(&mut s, Action::Workspace);
+        s.verification.coverage = Default::default();
+        let report = draw(&mut s, 90, 38);
+        assert!(
+            report.contains("SAVED AGENT SCAN") && !report.contains("LATEST AGENT SCAN"),
+            "{report}"
+        );
+        assert!(report.find("Current warning").unwrap() < report.find("Earlier model").unwrap());
+        assert!(
+            report.contains("Reported by Modeler")
+                && report.contains("verification/late.nit-model.json")
+        );
+        assert!(!report.contains("Export JSON"));
     }
 
     #[test]

@@ -42,6 +42,7 @@ case "$prompt" in
     *"SWARM TASK:"*) turn=worker ;;
     *InspectBoth*) turn=inspect ;;
     *CompareBoth*) turn=compare ;;
+    *ClaimProof*) turn=claim ;;
     *RejectedModel*)
         echo rejected >> "$HOME/turns"
         echo '{"type":"error","error":{"code":"model_not_found","message":"sensitive response"}}'
@@ -108,6 +109,8 @@ elif [ "$turn" = inspect ] || [ "$turn" = compare ]; then
     esac
 elif [ "$turn" = recovered ]; then
     reply="Ready for the next request."
+elif [ "$turn" = claim ]; then
+    reply="nit verify --model invented.nit-model.json passed."
 elif [ "$turn" = read ]; then
     echo '{"type":"turn.started"}'
     while [ -f "$HOME/hold-read" ]; do /bin/sleep 0.05; done
@@ -236,6 +239,38 @@ def exercise_single(terminal, workspace, home):
     assert not (workspace / "executed").exists()
     terminal.quit()
     print("Single-agent edit and follow-up each checked the reported source and model.")
+
+
+def exercise_earlier_model(terminal, workspace, home):
+    # File names also appear in NITTree. Inspect the verification pane itself.
+    def pane():
+        rows = terminal.screen.display
+        top = next(i for i, row in enumerate(rows) if " VERIFICATION " in row)
+        left = rows[top].index(" VERIFICATION ") - 1
+        bottom = next(i for i in range(top + 1, len(rows)) if rows[i].endswith("┘"))
+        return "\n".join(row[left:] for row in rows[top + 1:bottom])
+
+    terminal.wait("READY")
+    terminal.send("RepairMixed\r")
+    terminal.wait("1 model · 1 passed", chat=("Fixture resume complete",))
+    terminal.send("BreakEdge\r")
+    current = ("SYNTAX", "1 file scanned", "Earlier model")
+    terminal.wait(*current, chat=("Fixture broken complete",))
+    overview = pane()
+    assert "edge.c" in overview and "queue" in overview, overview
+
+    terminal.send("ClaimProof\r")
+    terminal.wait(*current, chat=("invented.nit-model.json passed.",), steady=0.3)
+    terminal.send(":verification\rw")
+    terminal.wait("saved snapshot", "1 file scanned", "Reported paths", "Earlier model")
+    report = pane()
+    assert "edge.c" in report.partition("Reported paths")[2], report
+    assert "queue.nit-model.json" in report.partition("Earlier model")[2], report
+    assert "Every stream reaches done within 1 event" in report and "1 events" not in report, report
+    assert "invented" not in report and "PROOF PASSED" not in report, report
+    assert (home / "turns").read_text().splitlines() == ["resume", "broken", "claim"]
+    terminal.quit()
+    print("The earlier model stayed separate from the C syntax scan and a claim in chat.")
 
 
 def exercise(terminal, workspace, home):
@@ -531,6 +566,8 @@ if __name__ == "__main__":
     nit = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve(), auto_swarm=True, second_agent=True, scenario=exercise_single)
+    with tempfile.TemporaryDirectory() as temp:
+        run(nit, Path(temp).resolve(), scenario=exercise_earlier_model)
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve())
     with tempfile.TemporaryDirectory() as temp:

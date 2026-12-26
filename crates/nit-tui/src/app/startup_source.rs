@@ -4,7 +4,8 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use nit_core::genome_report::delta::is_generated;
 use nit_core::guard_check::{self, AnalysisError, GuardCheck};
 use nit_core::verification::{
-    ModelEvidence, ScanScope, VerificationTurn, VerificationVerdict, WorkspaceCoverage,
+    EarlierAgentModels, ModelEvidence, ScanScope, VerificationTurn, VerificationVerdict,
+    WorkspaceCoverage,
 };
 use nit_core::{AppState, VerificationRecord};
 use nit_verify::{certificate::GUARD_CHECKER, Check, Report, Verdict};
@@ -124,6 +125,7 @@ impl Request {
 
 struct Active {
     turn: Option<Arc<VerificationTurn>>,
+    earlier_models: Option<Arc<EarlierAgentModels>>,
     updates: Receiver<Update>,
     _cancel: Sender<()>,
     changes: Sender<PathBuf>,
@@ -183,8 +185,34 @@ impl SourceWatch {
         let (stop, quit) = crossbeam_channel::bounded(0);
         let (changes, events) = crossbeam_channel::bounded(128);
         let turn = turn.map(Arc::new);
+        // Retain one model batch across unrelated agent edits, separately from
+        // the live scan. A new model attempt supersedes it even if reading fails.
+        // Inspect the full request, not just the paths previewed by the report.
+        let previous = &mut state.verification.coverage;
+        let earlier_models = turn.as_ref().and_then(|next| {
+            let ScanScope::Agent(agent) = &previous.scope else {
+                return None;
+            };
+            if previous.truncated
+                || next.truncated
+                || next
+                    .paths
+                    .iter()
+                    .any(|p| crate::file_watcher::is_model_file(p))
+            {
+                return None;
+            }
+            if previous.models.is_empty() {
+                return previous.earlier_models.take();
+            }
+            Some(Arc::new(EarlierAgentModels {
+                agent: agent.clone(),
+                models: std::mem::take(&mut previous.models),
+            }))
+        });
         self.active = Some(Active {
             turn: turn.clone(),
+            earlier_models,
             updates: rx,
             _cancel: stop,
             changes,
@@ -274,7 +302,8 @@ impl SourceWatch {
                 return Some(self.run(state, Some(turn)));
             }
         }
-        let rx = &self.active.as_ref()?.updates;
+        let active = self.active.as_mut()?;
+        let rx = &active.updates;
         let panel = &mut state.verification;
         // An invalidation queued behind Done must supersede it.
         match rx.try_iter().last().map_or_else(|| rx.try_recv(), Ok) {
@@ -286,6 +315,9 @@ impl SourceWatch {
             }
             Ok(Update::Done(result)) => {
                 panel.coverage = result.coverage;
+                if panel.coverage.models.is_empty() {
+                    panel.coverage.earlier_models = active.earlier_models.take();
+                }
                 if panel.harness.is_none() {
                     panel.running_since = None;
                 }
@@ -688,6 +720,7 @@ fn model_trace(events: &[String]) -> String {
 }
 
 fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
+    use nit_verify::model::event_count;
     let mut failed_properties = Vec::new();
     let mut details = Vec::new();
     let mut progress_bound = None;
@@ -718,11 +751,10 @@ fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
                 ));
             } else if let Some(budget) = recovery.budget {
                 if let Some(route) = &budget.worst {
-                    let count = route.events.len();
-                    let unit = if count == 1 { "event" } else { "events" };
                     let line = format!(
-                        "Recovery to {} · worst case {count} {unit} from {} · limit {}",
+                        "Recovery to {} · worst case {} from {} · limit {}",
                         model_label(&recovery.goal),
+                        event_count(route.events.len()),
                         model_label(&route.state),
                         budget.limit
                     );
@@ -754,8 +786,9 @@ fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
             } else if let Some(bound) = progress.max_steps {
                 progress_bound = Some(bound);
                 passed.push(format!(
-                    "Every stream reaches {} within {bound} events",
-                    model_label(&progress.goal)
+                    "Every stream reaches {} within {}",
+                    model_label(&progress.goal),
+                    event_count(bound)
                 ));
             }
         }
@@ -770,8 +803,10 @@ fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
                 ));
             } else if let (Some(first), Some(gap)) = (r.first_max_steps, r.return_max_steps) {
                 passed.push(format!(
-                    "Every stream visits {} within {first} events and returns within {gap} after each visit",
-                    model_label(&r.goal)
+                    "Every stream visits {} within {} and returns within {} after each visit",
+                    model_label(&r.goal),
+                    event_count(first),
+                    event_count(gap)
                 ));
             }
         }
@@ -1019,6 +1054,7 @@ mod tests {
             requests: crossbeam_channel::unbounded().0,
             active: Some(Active {
                 turn: None,
+                earlier_models: None,
                 updates: rx,
                 _cancel: crossbeam_channel::bounded(0).0,
                 changes: crossbeam_channel::bounded(1).0,
@@ -1095,6 +1131,69 @@ mod tests {
         let label = watch.retire(&mut state);
         assert_eq!(state.verification_status, Some(label));
         assert!(!state.verification.agent_only);
+    }
+
+    #[test]
+    fn agent_model_snapshot_stays_separate_and_expires_on_a_failed_replacement() {
+        use nit_core::Buffer;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let model = root.join("pump.nit-model.json");
+        let source = root.join("observer.c");
+        let safe = r#"{"version":1,"initial":"a","states":["a","b"],"events":["go"],
+            "forbidden":["b"],"transitions":[{"from":"a","event":"go","to":"a"},
+            {"from":"b","event":"go","to":"b"}]}"#;
+        std::fs::write(&model, safe).unwrap();
+        std::fs::write(&source, "int observe(void) { return 1; }").unwrap();
+        let mut state = AppState::new(
+            root.clone(),
+            Buffer::empty("editor", None),
+            Buffer::empty("notes", None),
+        );
+        let mut watch = SourceWatch::start(None);
+        let mut check = |s: &mut AppState, agent: &str, path: &Path| {
+            watch.run(
+                s,
+                Some(VerificationTurn {
+                    agent: agent.into(),
+                    paths: vec![path.to_owned()],
+                    truncated: false,
+                }),
+            );
+            wait_for(&mut watch, s, |s| {
+                s.verification.coverage.running_since.is_none()
+            });
+        };
+        check(&mut state, "model", &model);
+        assert_eq!(
+            state.verification.coverage.models[0].verdict,
+            VerificationVerdict::Verified
+        );
+        check(&mut state, "observer", &source);
+        let c = &state.verification.coverage;
+        assert_eq!(c.paths, ["observer.c"]);
+        assert_eq!((c.visited, c.parsed, c.model_problems()), (1, 1, 0));
+        assert!(c.models.is_empty() && state.verification.live_id().is_none());
+        assert!(!serde_json::to_string(c)
+            .unwrap()
+            .contains("pump.nit-model.json"));
+        let earlier = c.earlier_models.as_ref().unwrap().clone();
+        assert_eq!(earlier.agent, "model");
+        assert_eq!(earlier.models[0].path, "pump.nit-model.json");
+        state.verification.workspace_snapshot = Some(c.clone());
+        check(&mut state, "next", &source);
+        assert!(Arc::ptr_eq(
+            &earlier,
+            state.verification.coverage.earlier_models.as_ref().unwrap()
+        ));
+
+        std::fs::remove_file(&model).unwrap();
+        check(&mut state, "model", &model);
+        assert!(state.verification.coverage.earlier_models.is_none());
+        check(&mut state, "next", &source);
+        assert!(state.verification.coverage.earlier_models.is_none());
+        let pin = state.verification.workspace_snapshot.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&earlier, pin.earlier_models.as_ref().unwrap()));
     }
 
     #[test]

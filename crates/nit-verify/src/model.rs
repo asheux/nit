@@ -174,7 +174,8 @@ fn preview(events: &[String]) -> String {
     text
 }
 
-fn event_count(n: usize) -> String {
+/// Display a model bound in the same units in CLI and editor reports.
+pub fn event_count(n: usize) -> String {
     format!("{n} event{}", if n == 1 { "" } else { "s" })
 }
 
