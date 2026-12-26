@@ -739,6 +739,12 @@ fn at_new_alone_does_not_dispatch() {
 }
 
 #[test]
+fn at_single_alone_does_not_dispatch() {
+    assert_chat_dispatch_drops("empty_input_at_single", "@single");
+    assert_chat_dispatch_drops("empty_input_at_single_ws", "  @single \t");
+}
+
+#[test]
 fn at_queue_alone_does_not_dispatch() {
     assert_chat_dispatch_drops("empty_input_at_queue", "@queue");
     assert_chat_dispatch_drops("empty_input_at_q", "@q");

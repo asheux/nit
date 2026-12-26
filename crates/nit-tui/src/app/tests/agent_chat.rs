@@ -783,6 +783,7 @@ fn missing_chat_targets_keep_the_exact_draft_and_never_emit_a_prompt() {
     for raw in [
         "  first\nsecond λ",
         "@q  first\nsecond λ",
+        "@single first",
         "@new first",
         "@shadow first",
         "@all first",
@@ -811,6 +812,68 @@ fn missing_chat_targets_keep_the_exact_draft_and_never_emit_a_prompt() {
         assert!(state.agents.chat_needs_recipient);
         assert!(commands.try_recv().is_err());
     }
+}
+
+#[test]
+fn single_command_only_strips_the_first_exact_token() {
+    for (draft, expected) in [
+        (" \t@single\n @all stays literal λ", "@all stays literal λ"),
+        ("@singleton hello", "@singleton hello"),
+    ] {
+        let mut state = state_for_test();
+        let (runner, commands) = select_test_recipient(&mut state);
+        state.agents.chat_input = draft.into();
+        assert!(submit_chat_input_and_dispatch(
+            &mut state,
+            &mut VitalsState::default(),
+            Some(&runner),
+            None,
+            &mut SwarmRuntime::default(),
+            &mut crate::shadow::ShadowRuntime::default(),
+        ));
+        assert_eq!(state.agents.messages[0].channel, AgentChannel::Agent);
+        assert_eq!(state.agents.messages[0].text, expected);
+        assert_eq!(state.agents.chat_prompt_history, [draft]);
+        assert!(
+            matches!(commands.try_recv(), Ok(crate::codex_runner::CodexCommand::RunTurn { prompt, .. }) if prompt.lines().any(|line| line == expected) && !prompt.split_whitespace().any(|token| token == "@single"))
+        );
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn single_command_bypasses_multiway_and_intake_on_claude() {
+    use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
+    let mut state = state_for_test();
+    let (codex, other) = select_test_recipient(&mut state);
+    let mut lane = state.agents.agents_get("codex-test").unwrap().clone();
+    lane.kind = nit_core::AgentLaneKind::Claude;
+    lane.id = "claude-test".into();
+    state.agents.selected_agent = Some(lane.id.clone());
+    state.agents.agents.push(lane);
+    state.agents.claude_cli_available = true;
+    state.agents.multiway_enabled = true;
+    state.agents.multiway_default_mode_on = true;
+    state.settings.intake_enabled = true;
+    state.agents.swarm_default_template = "bulk".into();
+    state.agents.chat_input = "@single Implement a game with tests and documentation".into();
+    let (claude, commands) = ClaudeRunner::test_channel();
+    assert!(submit_chat_input_and_dispatch(
+        &mut state,
+        &mut VitalsState::default(),
+        Some(&codex),
+        Some(&claude),
+        &mut SwarmRuntime::default(),
+        &mut crate::shadow::ShadowRuntime::default(),
+    ));
+    assert!(state.agents.pending_multiway.is_none());
+    assert!(state.agents.pending_intake.is_none());
+    assert!(
+        matches!(commands.try_recv(), Ok(ClaudeCommand::RunTurn { model, prompt, .. })
+        if model == "claude-test" && prompt.contains("Implement a game") && !prompt.contains("@single"))
+    );
+    assert!(commands.try_recv().is_err());
+    assert!(other.try_recv().is_err());
 }
 
 #[test]
