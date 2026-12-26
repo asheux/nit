@@ -245,19 +245,8 @@ fn graphviz_absent_degrades_to_saved_dot_path() {
 #[test]
 fn opener_is_spawned_on_the_rendered_image() {
     let base = scratch_dir("nit_mw_render_open");
-    std::fs::create_dir_all(&base).expect("create scratch dir");
-    let marker = base.join("opened.txt");
-
-    // Fake `dot`: read DOT from stdin and write it to the `-o` target, so the
-    // image path is a real, finished file when the opener fires.
-    let fake_dot = base.join("fake-dot");
-    write_script(&fake_dot, "#!/bin/sh\nout=\"$3\"\ncat > \"$out\"\n");
-    // Fake opener: record the path it was launched with.
-    let fake_open = base.join("fake-open");
-    write_script(
-        &fake_open,
-        &format!("#!/bin/sh\nprintf '%s' \"$1\" > '{}'\n", marker.display()),
-    );
+    let fake_dot = fixture("fake-dot.sh");
+    let fake_open = fixture("fake-open.sh");
 
     let outcome = render_with(
         &sample_dag(),
@@ -276,6 +265,7 @@ fn opener_is_spawned_on_the_rendered_image() {
     );
 
     // The opener runs detached; wait briefly for its marker to appear.
+    let marker = image.with_extension("png.opened");
     let recorded = wait_for_file(&marker).expect("opener marker never appeared");
     assert_eq!(
         recorded.trim(),
@@ -290,22 +280,7 @@ fn opener_is_spawned_on_the_rendered_image() {
 #[test]
 fn placeholder_is_written_then_overwritten_by_the_final_render() {
     let base = scratch_dir("nit_mw_render_overwrite");
-    std::fs::create_dir_all(&base).expect("create scratch dir");
-    let captured = base.join("captured.bin");
-
-    // Fake `dot`: snapshot whatever is already at the `-o` target (the placeholder
-    // the renderer wrote before spawning us) into `captured`, then overwrite it
-    // with our stdin — the real DOT. `render_png` blocks on us, so both files are
-    // settled by the time `render_with` returns: no timing race to observe.
-    let fake_dot = base.join("fake-dot");
-    write_script(
-        &fake_dot,
-        &format!(
-            "#!/bin/sh\nout=\"$3\"\ncp \"$out\" '{}'\ncat > \"$out\"\n",
-            captured.display()
-        ),
-    );
-
+    let fake_dot = fixture("fake-dot.sh");
     let graph = sample_dag();
     let outcome =
         render_with(&graph, &base, Some(fake_dot.as_path()), None).expect("render with fake dot");
@@ -315,6 +290,7 @@ fn placeholder_is_written_then_overwritten_by_the_final_render() {
 
     // What `dot` saw on entry was a real PNG placeholder, not the final graph — the
     // viewer therefore has a valid image to open before the render finishes.
+    let captured = image.with_extension("png.placeholder");
     let placeholder = std::fs::read(&captured).expect("read captured placeholder");
     assert!(
         placeholder.starts_with(b"\x89PNG\r\n\x1a\n"),
@@ -338,13 +314,12 @@ fn placeholder_is_written_then_overwritten_by_the_final_render() {
 }
 
 #[cfg(unix)]
-fn write_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::write(path, body).expect("write fixture script");
-    let mut perms = std::fs::metadata(path).expect("stat script").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms).expect("chmod script");
+fn fixture(name: &str) -> PathBuf {
+    // Executing freshly written scripts can race with parallel forks that
+    // inherit a writable descriptor, causing ETXTBSY on Linux.
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
 }
 
 #[cfg(unix)]
