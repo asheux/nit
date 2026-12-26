@@ -55,7 +55,7 @@ pub(crate) enum Hit {
 }
 
 fn hit(layout: ConsoleLayout, menu: &Menu, x: u16, y: u16) -> Option<Hit> {
-    let Window { area, first } = window(&layout, menu.choices.len(), menu.selected);
+    let Window { area, first } = window(&layout, menu.choices.len(), menu.selected.unwrap_or(0));
     area.contains((x, y).into()).then(|| {
         if y == area.y || menu.choices.is_empty() {
             Hit::Header
@@ -95,10 +95,17 @@ fn header(menu: &Menu, width: usize, theme: &Theme) -> Line<'static> {
         Kind::Skills => "/ Skills",
     };
     let count = menu.choices.len();
+    let working = menu.choices.iter().filter(|c| c.badge == "Running").count();
     let pos = if count == 0 {
         String::new()
+    } else if let Some(index) = menu.selected {
+        let mut position = format!("  {}/{}", index + 1, count);
+        if working > 0 && width >= 75 {
+            position.push_str(&format!("  ·  {working} working"));
+        }
+        position
     } else {
-        format!("  {}/{}", menu.selected + 1, count)
+        "  Choose again".to_string()
     };
     let title = if title.width() + pos.width() + 2 + 13 <= width {
         title
@@ -109,6 +116,8 @@ fn header(menu: &Menu, width: usize, theme: &Theme) -> Line<'static> {
     let remaining = width.saturating_sub(left.width() + pos.width());
     let hints: &[&str] = if count == 0 {
         &["Esc dismiss", "Esc"]
+    } else if menu.selected.is_none() {
+        &["↑↓ choose   Esc dismiss", "↑↓ choose", "↑↓"]
     } else {
         &[
             "↑↓ move   Tab/Enter insert   Esc dismiss",
@@ -135,7 +144,7 @@ fn header(menu: &Menu, width: usize, theme: &Theme) -> Line<'static> {
         let mut gap = remaining - keys.width() - 1;
         // Preview exactly what Tab will insert, especially when the visible
         // label is a friendly name or a task has multiple possible owners.
-        if let Some(choice) = menu.choices.get(menu.selected) {
+        if let Some(choice) = menu.selected.and_then(|i| menu.choices.get(i)) {
             let insert = choice.insert.trim();
             if insert != choice.label && insert.width() + 7 <= gap {
                 let preview = format!("   → {insert}");
@@ -201,7 +210,38 @@ fn highlight(row: &mut Vec<Span<'static>>, text: String, query: &str, base: Styl
     row.push(Span::styled(text, base));
 }
 
+// Prefer the recipient over its role when both cannot fit. Reserve the
+// clone number before truncating the model, otherwise siblings look alike.
+fn fit_agent(label: &str, width: usize) -> String {
+    if label.width() <= width {
+        return fit(label, width);
+    }
+    let owner = label.rsplit_once(" · ").map_or(label, |(_, name)| name);
+    if owner.width() <= width {
+        return fit(owner, width);
+    }
+    let (base, kind, number) = if let Some((base, n)) = owner.rsplit_once("#chat-clone-") {
+        (base, "c", n)
+    } else if let Some((base, n)) = owner.rsplit_once("#clone-") {
+        (base, "s", n)
+    } else {
+        return fit(owner, width);
+    };
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return fit(owner, width);
+    }
+    let suffix = format!("#{kind}{number}");
+    if width <= suffix.len() {
+        // This suffix is entirely ASCII, including the validated digits.
+        return suffix[suffix.len() - width..].to_owned();
+    }
+    format!("{}{suffix}", fit(base, width - suffix.len()))
+}
+
 fn label_for(choice: &Choice, width: usize) -> String {
+    if choice.group == "Agent" {
+        return fit_agent(&choice.label, width);
+    }
     if choice.group != "File" || choice.label.width() <= width {
         return fit(&choice.label, width);
     }
@@ -219,7 +259,7 @@ fn label_for(choice: &Choice, width: usize) -> String {
 }
 
 pub(super) fn render(frame: &mut Frame, layout: &ConsoleLayout, menu: &Menu, theme: &Theme) {
-    let Window { area, first } = window(layout, menu.choices.len(), menu.selected);
+    let Window { area, first } = window(layout, menu.choices.len(), menu.selected.unwrap_or(0));
     let width = usize::from(area.width);
     let mut lines = vec![header(menu, width, theme)];
     if menu.choices.is_empty() {
@@ -251,7 +291,7 @@ pub(super) fn render(frame: &mut Frame, layout: &ConsoleLayout, menu: &Menu, the
         body
     };
     for (i, choice) in visible.iter().enumerate() {
-        let selected = first + i == menu.selected;
+        let selected = Some(first + i) == menu.selected;
         let base = Style::default().fg(theme.foreground);
         let accent = Style::default()
             .fg(theme.accent)
@@ -288,7 +328,11 @@ pub(super) fn render(frame: &mut Frame, layout: &ConsoleLayout, menu: &Menu, the
             row.push(Span::raw(" ".repeat(gap + 2)));
             highlight(
                 &mut row,
-                fit(&choice.detail, body - name - 2),
+                if choice.group == "Task" {
+                    fit_agent(&choice.detail, body - name - 2)
+                } else {
+                    fit(&choice.detail, body - name - 2)
+                },
                 &menu.query,
                 muted,
                 theme,
@@ -300,9 +344,10 @@ pub(super) fn render(frame: &mut Frame, layout: &ConsoleLayout, menu: &Menu, the
                 .saturating_sub(row.iter().map(Span::width).sum::<usize>() + status.width() + 1);
             row.push(Span::raw(" ".repeat(gap)));
             let color = match choice.badge.as_str() {
-                "ERROR" | "Failed" => theme.error,
-                "WAITING" | "Queued" | "Pending" => theme.warning,
-                "RUNNING" | "Running" | "Done" => theme.success,
+                "Error" | "Failed" => theme.error,
+                "Waiting" | "Queued" | "Pending" | "Busy elsewhere" => theme.warning,
+                "Running" | "Done" => theme.success,
+                "Idle" => theme.muted,
                 _ => theme.accent,
             };
             row.push(Span::styled(status, accent.fg(color)));
@@ -341,12 +386,41 @@ mod tests {
     }
 
     #[test]
+    fn narrow_agent_labels_preserve_clone_identity() {
+        for (prefix, compact) in [
+            ("writer#chat-clone-", "writer#c"),
+            ("integrate · writer#clone-", "writer#s"),
+        ] {
+            let first = format!("{prefix}01");
+            let second = format!("{prefix}02");
+            assert_eq!(fit_agent(&first, 12), format!("{compact}01"));
+            for width in 0..=first.width() + 2 {
+                let shown = fit_agent(&first, width);
+                assert!(shown.width() <= width, "{shown} at {width}");
+                if width > 0 {
+                    assert_ne!(shown, fit_agent(&second, width));
+                }
+                if width >= first.width() {
+                    assert_eq!(shown, first);
+                }
+            }
+        }
+        assert_ne!(
+            fit_agent("writer#chat-clone-01", 12),
+            fit_agent("writer#clone-01", 12)
+        );
+        assert_eq!(fit_agent("review · writer", 8), "writer");
+        assert_eq!(fit_agent("review · 海海海#clone-02", 7), "海…#s02");
+        assert_eq!(fit_agent("e\u{301}ditor#chat-clone-10", 6), "e\u{301}…#c10");
+    }
+
+    #[test]
     fn narrow_panes_keep_highlights_and_hits_inside_the_picker() {
         use ratatui::{backend::TestBackend, Terminal};
 
         let theme = Theme::default();
         let mut menu = Menu {
-            selected: 8,
+            selected: Some(8),
             kind: Kind::Inline,
             query: "海".into(),
             choices: vec![
@@ -357,6 +431,7 @@ mod tests {
                     badge: "Bus disconnected".into(),
                     insert: "`src/海/another/path/to/海.rs` ".into(),
                     aliases: String::new(),
+                    ids: String::new(),
                 };
                 9
             ],

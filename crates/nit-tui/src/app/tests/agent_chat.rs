@@ -931,6 +931,154 @@ fn direct_address_queues_only_the_named_model_and_keeps_failed_submits_unsent() 
 }
 
 #[test]
+fn direct_address_rechecks_clone_ownership_before_approval_or_dispatch() {
+    let mut state = state_for_test();
+    let (runner, commands) = select_test_recipient(&mut state);
+    state.workspace_access = nit_core::state::WorkspaceAccess::Ask;
+    let base = state.agents.agents_get("codex-test").unwrap().clone();
+    for (id, status, mission) in [
+        ("codex-test#chat-clone-01", AgentStatus::Idle, None),
+        (
+            "codex-test#chat-clone-02",
+            AgentStatus::Running,
+            Some("other"),
+        ),
+        ("codex-test#mp-pane-00", AgentStatus::Running, None),
+        ("codex-test#mp-pane-bad", AgentStatus::Running, None),
+        ("codex-test#unknown", AgentStatus::Running, None),
+        ("codex-test#chat-clone-", AgentStatus::Running, None),
+        ("codex-test#chat-clone-00", AgentStatus::Running, None),
+        ("codex-test#chat-clone-xx", AgentStatus::Running, None),
+        ("codex-test#chat-clone-100", AgentStatus::Running, None),
+        (
+            "codex-test#swarm-mis-000-clone-01",
+            AgentStatus::Running,
+            None,
+        ),
+        ("codex-test#shadow-123-judge", AgentStatus::Running, None),
+        ("codex-test#intake-123", AgentStatus::Running, None),
+        (
+            "codex-test#chat-clone-03#intake-123",
+            AgentStatus::Running,
+            None,
+        ),
+    ] {
+        state.agents.agents.push(nit_core::AgentLane {
+            id: id.into(),
+            status,
+            current_mission: mission.map(str::to_owned),
+            ..base.clone()
+        });
+        let draft = format!("@agent {id} Edit the README");
+        state.agents.chat_input = draft.clone();
+        assert!(
+            !submit_chat_input_and_dispatch(
+                &mut state,
+                &mut VitalsState::default(),
+                Some(&runner),
+                None,
+                &mut SwarmRuntime::default(),
+                &mut crate::shadow::ShadowRuntime::default(),
+            ),
+            "{id}"
+        );
+        assert_eq!(state.agents.chat_input, draft);
+        assert_eq!(state.agents.selected_agent.as_deref(), Some("codex-test"));
+        assert_eq!(
+            state.workspace_access,
+            nit_core::state::WorkspaceAccess::Ask
+        );
+        assert!(state.agents.messages.is_empty());
+        assert!(state.agents.queued_codex_turns.is_empty());
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn direct_recipient_accepts_canonical_clones_and_checks_shadow_scope() {
+    let mut state = state_for_test();
+    let _runner = select_test_recipient(&mut state);
+    let mut base = state.agents.agents_get("codex-test").unwrap().clone();
+    base.id = "vendor/model-2.1:latest".into();
+    assert!(direct_recipient_available(&state, &base, None, None));
+    let mut clone = base.clone();
+    clone.id = format!("{}#chat-clone-99", base.id);
+    clone.status = AgentStatus::Idle;
+    clone.current_mission = None;
+    state.agents.agents.push(clone.clone());
+    let mut worker = clone.clone();
+    worker.id = crate::shadow::shadow_lane_id(&clone.id, "01", "judge");
+    worker.status = AgentStatus::Running;
+    worker.shadow = true;
+    worker.current_mission = Some("foreign".into());
+    state.agents.agents.push(worker);
+    assert!(!direct_recipient_available(&state, &clone, None, None));
+    state.agents.agents.last_mut().unwrap().current_mission = None;
+    assert!(direct_recipient_available(&state, &clone, None, None));
+}
+
+#[test]
+fn pane_chat_clone_followup_stays_on_its_lane_and_workspace() {
+    let mut state = state_for_test();
+    let (runner, commands) = select_test_recipient(&mut state);
+    let workspace = tempfile::tempdir().unwrap();
+    let id = "codex-test#mp-pane-00";
+    let mid = "mp-pane-00-chat";
+    let base = state.agents.agents_get("codex-test").unwrap().clone();
+    state.agents.agents.push(nit_core::AgentLane {
+        id: id.into(),
+        ..base
+    });
+    let clone = crate::swarm::create_chat_clone(&mut state, id).unwrap();
+    let lane = state.agents.agents_get_mut(&clone).unwrap();
+    lane.status = AgentStatus::Running;
+    lane.current_mission = Some(mid.into());
+    let pane = nit_core::PaneSession {
+        agent_id: id.into(),
+        selected_agent_id: Some(id.into()),
+        chat_mission_id: mid.into(),
+        cwd: workspace.path().to_owned(),
+        chat_input: format!("@agent {clone} Check the change"),
+        ..nit_core::PaneSession::for_pane(0)
+    };
+    let lane = state.agents.agents_get(&clone).unwrap();
+    assert!(direct_recipient_available(&state, lane, Some(&pane), None));
+    assert!(!direct_recipient_available(
+        &state,
+        lane,
+        Some(&pane),
+        Some("mp-pane-01-chat")
+    ));
+    assert!(!direct_recipient_available(&state, lane, None, None));
+    state.multipane = Some(nit_core::MultipaneState {
+        panes: vec![pane],
+        ..Default::default()
+    });
+    let sent = crate::multipane::dispatch::with_pane_aliased(&mut state, 0, |state| {
+        submit_chat_input_and_dispatch(
+            state,
+            &mut VitalsState::default(),
+            Some(&runner),
+            None,
+            &mut SwarmRuntime::default(),
+            &mut crate::shadow::ShadowRuntime::default(),
+        )
+    });
+    assert!(sent);
+    assert!(commands.try_recv().is_err());
+    assert_eq!(state.agents.queued_codex_turns.len(), 1);
+    let turn = &state.agents.queued_codex_turns[0];
+    assert_eq!(turn.agent_id, clone);
+    assert_eq!(turn.mission_id.as_deref(), Some(mid));
+    assert_eq!(turn.prompt, "Check the change");
+    assert_eq!(turn.operator_workspace.as_deref(), Some(workspace.path()));
+    assert_eq!(state.agents.selected_agent.as_deref(), Some("codex-test"));
+    assert!(state.multipane.as_ref().unwrap().panes[0]
+        .chat_input
+        .is_empty());
+}
+
+#[test]
 fn offline_or_disconnected_runner_leaves_first_send_editable() {
     let mut state = state_for_test();
     let (runner, commands) = select_test_recipient(&mut state);

@@ -135,9 +135,16 @@ fn keyboard_navigation_tracks_the_recipient_across_roster_changes() {
     assert!(press(&mut s, &swarm, KeyCode::Up));
     let reordered = test_runtime_with_running_tasks("alpha", &[("two", "test"), ("one", "review")]);
     let m = menu(&s, None, Some(&reordered)).unwrap();
-    assert_eq!(m.choices[m.selected].insert, "@agent two ");
+    assert_eq!(m.choices[m.selected.unwrap()].insert, "@agent two ");
     let gone = test_runtime_with_running_tasks("alpha", &[("one", "review")]);
+    let m = menu(&s, None, Some(&gone)).unwrap();
+    assert_eq!(m.selected, None);
+    assert_eq!(m.choices.len(), 1);
     assert!(press(&mut s, &gone, KeyCode::Enter));
+    let previous = s.agents.composer_selection.clone();
+    assert!(press(&mut s, &gone, KeyCode::Down));
+    assert_eq!(menu(&s, None, Some(&gone)).unwrap().selected, Some(0));
+    s.agents.composer_selection = previous;
     assert_eq!(s.agents.chat_input, "@agent ");
     assert!(press(&mut s, &reordered, KeyCode::Enter));
     assert_eq!(s.agents.chat_input, "@agent two ");
@@ -218,5 +225,84 @@ fn source_filter_excludes_similarly_named_recipients() {
         let m = menu(&s, None, Some(&runtime)).unwrap();
         assert!(!m.choices.is_empty(), "{query}");
         assert!(m.choices.iter().all(|c| c.group == group), "{query}");
+    }
+}
+
+#[test]
+fn live_team_shows_each_task_once_and_keeps_shared_owner_choices() {
+    let swarm = crate::swarm::test_runtime_with_running_and_queued_tasks(
+        "alpha",
+        &[("engine", "review"), ("screen", "test")],
+        &[("engine", "integrate")],
+    );
+    let mut s = draft("@");
+    s.agents.selected_mission = Some("alpha".into());
+    let m = menu(&s, None, Some(&swarm)).unwrap();
+    let routes: Vec<_> = m
+        .choices
+        .iter()
+        .take(3)
+        .map(|c| c.insert.as_str())
+        .collect();
+    assert_eq!(
+        routes,
+        ["@task task-00 ", "@task task-01 ", "@task queued-02 "]
+    );
+    assert!(m.choices[3..]
+        .iter()
+        .all(|c| !matches!(c.group, "Agent" | "Task")));
+    for input in [
+        "@agent:engine",
+        "Please check @agent:engine",
+        "@agent engine",
+    ] {
+        s.agents.chat_input = input.into();
+        s.agents.chat_input_cursor = input.chars().count();
+        let m = menu(&s, None, Some(&swarm)).unwrap();
+        let selected: Vec<_> = m.choices.iter().map(|c| c.insert.as_str()).collect();
+        assert_eq!(selected, ["@task task-00 ", "@task queued-02 "]);
+    }
+}
+
+#[test]
+fn context_completion_preserves_punctuation_and_line_references() {
+    let swarm = SwarmRuntime::default();
+    let head = "文 Review @file:control.rs";
+    for suffix in [", then retry", ":42", ":42:7.", "。", ");"] {
+        let mut s = draft(&format!("{head}{suffix}"));
+        s.agents.chat_input_cursor = head.chars().count();
+        assert!(press(&mut s, &swarm, KeyCode::Tab));
+        assert_eq!(
+            s.agents.chat_input,
+            format!("文 Review `src/control.rs`{suffix}")
+        );
+        assert!(s.agents.messages.is_empty());
+    }
+}
+
+#[test]
+fn exact_recipient_beats_a_prefix_and_scoped_ids_win_collisions() {
+    let swarm = crate::swarm::test_runtime_with_running_and_queued_tasks(
+        "alpha",
+        &[
+            ("task-01", "review"),
+            ("task-00", "test"),
+            ("engine-docs", "integrate"),
+        ],
+        &[("engine", "review")],
+    );
+    for (input, expected) in [
+        ("@task:task-01", "@task task-01 "),
+        ("@task task-00", "@task task-00 "),
+        ("@agent:task-01", "@agent task-01 "),
+        ("@agent task-00", "@agent task-00 "),
+        ("@engine", "@task queued-03 "),
+        ("@agent:engine", "@agent engine "),
+        ("@tsk02", "@task task-02 "),
+    ] {
+        let mut s = draft(input);
+        s.agents.selected_mission = Some("alpha".into());
+        assert!(press(&mut s, &swarm, KeyCode::Tab));
+        assert_eq!(s.agents.chat_input, expected, "{input}");
     }
 }

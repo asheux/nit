@@ -41,35 +41,97 @@ fn token(id: &str) -> bool {
 }
 
 fn models(state: &AppState, scope: &Scope<'_>, out: &mut Vec<Choice>) {
-    let mut lanes: Vec<_> = state
-        .agents
+    use nit_core::AgentStatus;
+    let mission = scope.mission.or_else(|| {
+        scope
+            .pane
+            .map(|pane| pane.chat_mission_id.as_str())
+            .filter(|id| !id.is_empty())
+    });
+    let agents = &state.agents;
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Activity {
+        Running,
+        Queued,
+        Elsewhere,
+    }
+    use Activity::*;
+    // The parent may still record a previous mission while its shadows
+    // work. Index each turn under its visible recipient using the actual
+    // worker's mission and stage. A running sibling beats a queued one.
+    let mut activity = std::collections::HashMap::new();
+    let mut record = |id, rank: Activity| {
+        let parent = crate::shadow::parse_shadow_lane_id(id).map_or(id, |(base, _, _)| base);
+        let current = activity.entry(parent).or_insert(rank);
+        *current = (*current).min(rank);
+    };
+    for worker in &agents.agents {
+        let turn = agents.active_turns.get(&worker.id);
+        if turn.is_none() && worker.status != AgentStatus::Running {
+            continue;
+        }
+        let rank = if worker.current_mission.as_deref() != mission {
+            Elsewhere
+        } else if turn.and_then(|t| t.stage.as_deref()) == Some("queued") {
+            Queued
+        } else {
+            Running
+        };
+        record(worker.id.as_str(), rank);
+    }
+    for (id, mid) in agents
+        .queued_codex_turns
+        .iter()
+        .map(|turn| (turn.agent_id.as_str(), turn.mission_id.as_deref()))
+        .chain(
+            agents
+                .queued_claude_turns
+                .iter()
+                .map(|turn| (turn.agent_id.as_str(), turn.mission_id.as_deref())),
+        )
+    {
+        if mid == mission {
+            record(id, Queued);
+        }
+    }
+    let mut lanes: Vec<_> = agents
         .agents
         .iter()
-        .filter(|lane| {
+        .filter_map(|lane| {
             let id = lane.id.as_str();
-            token(id)
-                && chat_lane_runnable(state, lane)
-                && (swarm::resolve_base_agent_id(id) == id
-                    || (swarm::is_chat_clone_agent_id(id)
-                        && lane.current_mission.as_deref() == scope.mission
-                        && swarm::is_agent_busy(state, id)))
-                && match scope.pane {
-                    Some(pane) => {
-                        pane.agent_id == id || pane.selected_agent_id.as_deref() == Some(id)
-                    }
-                    None => !agent_id::is_multipane_pane_id(id),
+            let work = activity.get(id).copied();
+            if !crate::app::direct_recipient_eligible(state, lane, scope.pane, mission, |_| {
+                matches!(work, Some(Running | Queued))
+            }) {
+                return None;
+            }
+            let (priority, badge) = match work {
+                Some(Running) => (0, "Running"),
+                Some(Queued) => (1, "Queued"),
+                _ if lane.status == AgentStatus::Waiting
+                    && lane.current_mission.as_deref() == mission =>
+                {
+                    (2, "Waiting")
                 }
+                Some(Elsewhere) => (4, "Busy elsewhere"),
+                None if lane.status == AgentStatus::Waiting => (4, "Busy elsewhere"),
+                None if lane.status == AgentStatus::Error => (5, "Error"),
+                None => (3, "Idle"),
+            };
+            let selected = !agents.chat_needs_recipient && scope.agent == Some(id);
+            Some(((priority, !selected), lane, badge))
         })
         .collect();
-    lanes.sort_by_key(|lane| {
-        (
-            scope.agent != Some(lane.id.as_str()),
-            lane.status != nit_core::AgentStatus::Running,
-        )
-    });
-    for lane in lanes {
+    lanes.sort_by_key(|(key, _, _)| *key);
+    for (_, lane, badge) in lanes {
         let id = lane.id.as_str();
-        let label = agent_id::parse_pane_agent_id(id).map_or(id, |(base, _)| base);
+        let label = match agent_id::parse_pane_agent_id(id) {
+            Some((base, _)) => {
+                let suffix = swarm::chat_clone_base_id(id).map_or("", |parent| &id[parent.len()..]);
+                format!("{base}{suffix}")
+            }
+            None => id.to_owned(),
+        };
         let provider = if lane.is_codex() { "Codex" } else { "Claude" };
         let role = state
             .agents
@@ -83,8 +145,9 @@ fn models(state: &AppState, scope: &Scope<'_>, out: &mut Vec<Choice>) {
         };
         out.push(
             Choice::new("Agent", label, detail, format!("@agent {id} "))
-                .aliases(format!("agent model {provider} {id} {role}"))
-                .badge(lane.status.label()),
+                .ids(id)
+                .aliases(format!("agent model {provider} {role}"))
+                .badge(badge),
         );
     }
 }
@@ -123,42 +186,42 @@ fn tasks(runtime: &swarm::SwarmRuntime, mid: &str, kind: Kind, out: &mut Vec<Cho
             .filter(|c| !c.is_control())
             .take(120)
             .collect();
-        let aliases = format!("{id} {owner} {role} {synonyms} {title} {mid}");
+        let aliases = format!("{role} {synonyms} {title} {mid}");
         let unique = live && token(owner) && owners.get(owner.as_str()) == Some(&1);
-        if token(id) && (!matches!(kind, Kind::Agent) || !unique) {
-            let detail = if role.is_empty() {
-                name.clone()
+        // One row per task. In the general picker show its owner first,
+        // but bind to the task so a reassignment cannot redirect the note.
+        // Explicit @agent keeps its owner semantics when unambiguous.
+        let task_label = format!("{id} · {title}");
+        let owner_label = if role.is_empty() {
+            name
+        } else {
+            format!("{role} · {name}")
+        };
+        let choice = if unique && kind != Kind::Task && (kind == Kind::Agent || !token(id)) {
+            Choice::new("Agent", owner_label, task_label, format!("@agent {owner} "))
+        } else if token(id) {
+            let insert = format!("@task {id} ");
+            if unique && kind == Kind::At {
+                Choice::new("Agent", owner_label, task_label, insert)
             } else {
-                format!("{role} · {name}")
-            };
-            out.push(
-                Choice::new(
-                    "Task",
-                    format!("{id} · {title}"),
-                    detail,
-                    format!("@task {id} "),
-                )
-                .aliases(format!("task {aliases}"))
+                Choice::new("Task", task_label, owner_label, insert)
+            }
+        } else {
+            continue;
+        };
+        // An owner ID can also be another worker's task ID. Exact matches
+        // in a scoped query must honor the requested namespace.
+        let (ids, secondary) = match kind {
+            Kind::Task => (id.to_owned(), owner.as_str()),
+            Kind::Agent => (owner.to_owned(), id.as_str()),
+            _ => (format!("{id} {owner}"), ""),
+        };
+        out.push(
+            choice
+                .ids(ids)
+                .aliases(format!("task agent {aliases} {secondary}"))
                 .badge(status),
-            );
-        }
-        if unique && !matches!(kind, Kind::Task) {
-            let label = if role.is_empty() {
-                name
-            } else {
-                format!("{role} · {name}")
-            };
-            out.push(
-                Choice::new(
-                    "Agent",
-                    label,
-                    format!("{id} · {title}"),
-                    format!("@agent {owner} "),
-                )
-                .aliases(format!("agent {aliases}"))
-                .badge(status),
-            );
-        }
+        );
     }
 }
 
@@ -426,5 +489,187 @@ mod tests {
         );
         assert!(rows.iter().any(|row| row.insert == "/skills "));
         assert!(!rows.iter().any(|row| row.insert == "/auto "));
+    }
+    #[test]
+    fn live_work_beats_idle_selection_and_unrelated_sources() {
+        use nit_core::state::{AgentTurnState, QueuedClaudeTurn, QueuedCodexTurn};
+        let mut s = fixture();
+        let a = &mut s.agents;
+        a.chat_needs_recipient = false;
+        a.selected_agent = Some("idle".into());
+        a.codex_cli_available = true;
+        a.claude_cli_available = true;
+        a.agents = vec![
+            lane("idle"),
+            AgentLane {
+                status: AgentStatus::Running,
+                current_mission: Some("other".into()),
+                ..lane("foreign")
+            },
+            AgentLane {
+                status: AgentStatus::Error,
+                ..lane("errored")
+            },
+            AgentLane {
+                status: AgentStatus::Waiting,
+                ..lane("wait")
+            },
+            lane("queued"),
+            lane("dispatched"),
+            AgentLane {
+                kind: AgentLaneKind::Claude,
+                ..lane("claude")
+            },
+            AgentLane {
+                status: AgentStatus::Running,
+                ..lane("runner")
+            },
+            lane("busy"),
+        ];
+        let now = std::time::Instant::now();
+        for (id, stage) in [("busy", "working"), ("dispatched", "queued")] {
+            a.active_turns.insert(
+                id.to_owned(),
+                AgentTurnState {
+                    started_at: now,
+                    last_heartbeat_at: now,
+                    last_output_at: now,
+                    stage: Some(stage.into()),
+                    progress: None,
+                },
+            );
+        }
+        a.queued_codex_turns.push_back(QueuedCodexTurn {
+            session: Default::default(),
+            agent_id: "queued".into(),
+            mission_id: None,
+            prompt: "".into(),
+            prompt_msg_idx: None,
+            operator_workspace: None,
+        });
+        a.queued_claude_turns.push_back(QueuedClaudeTurn {
+            session: Default::default(),
+            agent_id: "claude".into(),
+            mission_id: None,
+            prompt: "".into(),
+            prompt_msg_idx: None,
+            operator_workspace: None,
+        });
+        a.chat_input = "@".into();
+        a.chat_input_cursor = 1;
+        let menu = super::super::menu(&s, None, None).unwrap();
+        let first: Vec<_> = menu
+            .choices
+            .iter()
+            .take(6)
+            .map(|c| (c.label.as_str(), c.badge.as_str()))
+            .collect();
+        assert_eq!(
+            first,
+            [
+                ("runner", "Running"),
+                ("busy", "Running"),
+                ("queued", "Queued"),
+                ("dispatched", "Queued"),
+                ("claude", "Queued"),
+                ("wait", "Waiting")
+            ]
+        );
+        let choices: Vec<_> = menu
+            .choices
+            .iter()
+            .filter(|c| c.group == "Agent")
+            .map(|c| c.label.as_str())
+            .collect();
+        assert_eq!(&choices[6..], ["idle", "foreign", "errored"]);
+        assert_eq!(s.agents.selected_agent.as_deref(), Some("idle"));
+        s.agents.chat_input = "@idle".into();
+        s.agents.chat_input_cursor = 5;
+        assert_eq!(
+            super::super::menu(&s, None, None).unwrap().choices[0].label,
+            "idle"
+        );
+    }
+
+    #[test]
+    fn pane_clone_names_do_not_collapse_to_the_base_label() {
+        let mut state = fixture();
+        state.agents.codex_cli_available = true;
+        let id = "writer#mp-pane-01";
+        let mut pane = PaneSession::for_pane(1);
+        pane.agent_id = id.into();
+        pane.chat_mission_id = "mp-pane-01-chat".into();
+        pane.chat_input = "@".into();
+        pane.chat_input_cursor = 1;
+        state.agents.agents = vec![
+            lane(id),
+            AgentLane {
+                status: AgentStatus::Running,
+                current_mission: Some(pane.chat_mission_id.clone()),
+                ..lane("writer#mp-pane-01#chat-clone-02")
+            },
+        ];
+        let menu = super::super::menu(&state, Some(&pane), None).unwrap();
+        assert_eq!(menu.choices[0].label, "writer#chat-clone-02");
+        assert_eq!(
+            menu.choices[0].insert,
+            "@agent writer#mp-pane-01#chat-clone-02 "
+        );
+    }
+
+    #[test]
+    fn shadows_rank_the_parent_by_worker_mission_and_stage() {
+        use nit_core::state::AgentTurnState;
+        let mut s = fixture();
+        let a = &mut s.agents;
+        a.codex_cli_available = true;
+        a.agents = vec![
+            lane("idle"),
+            lane("foreign"),
+            lane("queued"),
+            AgentLane {
+                current_mission: Some("previous".into()),
+                ..lane("busy")
+            },
+        ];
+        let now = std::time::Instant::now();
+        for (parent, role, stage, mission) in [
+            ("foreign", "judge", "working", Some("other")),
+            ("busy", "propose-a", "working", None),
+            ("busy", "propose-b", "queued", None),
+            ("queued", "judge", "queued", None),
+        ] {
+            let id = crate::shadow::shadow_lane_id(parent, "01", role);
+            a.agents.push(AgentLane {
+                shadow: true,
+                current_mission: mission.map(str::to_owned),
+                ..lane(&id)
+            });
+            a.active_turns.insert(
+                id,
+                AgentTurnState {
+                    started_at: now,
+                    last_heartbeat_at: now,
+                    last_output_at: now,
+                    stage: Some(stage.into()),
+                    progress: None,
+                },
+            );
+        }
+        let mut rows = vec![];
+        models(&s, &scope(Kind::Agent), &mut rows);
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|r| (r.label.as_str(), r.badge.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("busy", "Running"),
+                ("queued", "Queued"),
+                ("idle", "Idle"),
+                ("foreign", "Busy elsewhere")
+            ]
+        );
     }
 }
