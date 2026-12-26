@@ -467,6 +467,7 @@ fn roster_enter_toggles_selected_backend() {
         None,
         None,
         &mut swarm,
+        &mut crate::shadow::ShadowRuntime::default(),
     ));
     assert!(state
         .agents
@@ -484,6 +485,7 @@ fn roster_enter_toggles_selected_backend() {
         None,
         None,
         &mut swarm,
+        &mut crate::shadow::ShadowRuntime::default(),
     ));
     assert!(!state
         .agents
@@ -1715,6 +1717,7 @@ fn artifact_popup_dispatches_idle_agent_even_when_other_agents_busy() {
     state.agents.active_turns.insert(
         "agent-a".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: Instant::now(),
             last_heartbeat_at: Instant::now(),
             last_output_at: Instant::now(),
@@ -1791,6 +1794,7 @@ fn artifact_popup_queues_when_artifact_agent_is_busy() {
     state.agents.active_turns.insert(
         "agent-b".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: Instant::now(),
             last_heartbeat_at: Instant::now(),
             last_output_at: Instant::now(),

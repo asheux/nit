@@ -70,7 +70,7 @@ pub(super) fn handle_agent_station_key_with_clipboard(
     }
 
     match state.focus {
-        PaneId::JobOutput => handle_agent_ops_key(key, state, vitals, codex, claude, swarm),
+        PaneId::JobOutput => handle_agent_ops_key(key, state, vitals, codex, claude, swarm, shadow),
         PaneId::Notes => {
             handle_agent_console_key(key, state, vitals, codex, claude, swarm, shadow, clipboard)
         }
@@ -85,6 +85,7 @@ pub(super) fn handle_agent_ops_key(
     codex: Option<&CodexRunner>,
     claude: Option<&ClaudeRunner>,
     swarm: &mut SwarmRuntime,
+    shadow: &mut crate::shadow::ShadowRuntime,
 ) -> bool {
     if state.agents.dock_tab == AgentOpsTab::Scratchpad {
         match key {
@@ -232,7 +233,15 @@ pub(super) fn handle_agent_ops_key(
             modifiers: KeyModifiers::NONE,
             ..
         } if state.agents.dock_tab == AgentOpsTab::Roster => {
-            changed = reset_roster_context(state, swarm);
+            let intake = state
+                .agents
+                .pending_intake
+                .as_ref()
+                .map(|p| p.intake_agent_id.clone());
+            changed = reset_roster_context(state, swarm, shadow);
+            if let Some(lane) = intake.filter(|_| state.agents.pending_intake.is_none()) {
+                chat_input::cancel_targets(codex, claude, swarm, &[lane]);
+            }
         }
         // Missions tab: `x` aborts the highlighted mission. Targeted
         // counterpart to `/abort` and Ctrl+C — kills only the selected
@@ -1256,31 +1265,110 @@ pub(super) fn toggle_roster_priority(state: &mut AppState) -> bool {
         .insert(agent.id.clone())
 }
 
-pub(super) fn reset_roster_context(state: &mut AppState, swarm: &SwarmRuntime) -> bool {
+// All chats share a single message vector. Compact once, then move every
+// surviving reference by its original index, even for identical prompts.
+fn clear_context_messages(
+    state: &mut AppState,
+    swarm: &mut SwarmRuntime,
+    shadow: &mut crate::shadow::ShadowRuntime,
+    mission: Option<&str>,
+) {
+    let agents = &mut state.agents;
+    let mut positions = Vec::with_capacity(agents.messages.len());
+    let mut next = 0;
+    agents.messages.retain(|msg| {
+        let keep = msg.mission_id.as_deref() != mission;
+        positions.push(keep.then_some(next));
+        next += usize::from(keep);
+        keep
+    });
+    let remap = |old: usize| positions.get(old).copied().flatten();
+    for msg in &mut agents.messages {
+        msg.prompt_msg_idx = msg.prompt_msg_idx.and_then(remap);
+    }
+    for turns in [
+        &mut agents.codex_turn_prompt_idx,
+        &mut agents.claude_turn_prompt_idx,
+    ] {
+        turns.retain(|_, index| {
+            let Some(new) = remap(*index) else {
+                return false;
+            };
+            *index = new;
+            true
+        });
+    }
+    for prompt in agents
+        .queued_codex_turns
+        .iter_mut()
+        .map(|q| &mut q.prompt_msg_idx)
+        .chain(
+            agents
+                .queued_claude_turns
+                .iter_mut()
+                .map(|q| &mut q.prompt_msg_idx),
+        )
+    {
+        *prompt = prompt.and_then(remap);
+    }
+    agents.artifacts_collapsed_prompts = agents
+        .artifacts_collapsed_prompts
+        .drain()
+        .filter_map(remap)
+        .collect();
+    agents.console_rows_cache.key = None;
+    if let Some(pending) = &mut agents.pending_intake {
+        if let Some(new) = remap(pending.prompt_msg_idx) {
+            pending.prompt_msg_idx = new;
+        } else {
+            crate::intake::cancel_pending_intake(state);
+        }
+    }
+    shadow.remap_prompts(remap);
+    swarm.remap_followup_notices(remap);
+    swarm.chat_steers.remap_prompts(state, remap);
+}
+
+pub(super) fn reset_roster_context(
+    state: &mut AppState,
+    swarm: &mut SwarmRuntime,
+    shadow: &mut crate::shadow::ShadowRuntime,
+) -> bool {
     let Some(agent) = state.agents.agents.get(state.agents.roster_selected) else {
         return false;
     };
     let agent_id = agent.id.clone();
     let agent_label = agent.role.trim().to_string();
-    let is_codex = agent.is_codex();
     let mission_ctx = state
         .agents
         .selected_context_mission()
         .map(ToString::to_string);
 
-    state.agents.roster_tree_selected = None;
-    // Clear any in-flight liveness tracking for this agent context.
-    state.agents.active_turns.remove(&agent_id);
-    if is_codex {
-        // Reset back to "full context" for display purposes.
-        state
-            .agents
-            .codex_context_remaining_pct
-            .insert(agent_id.clone(), 100);
-    } else {
-        state.agents.codex_context_remaining_pct.remove(&agent_id);
+    // A team can be between turns or waiting behind another mission on a
+    // shared lane. Its queued tasks still belong to the running scheduler.
+    if mission_ctx
+        .as_deref()
+        .is_some_and(|mid| swarm.is_active_mission(mid))
+    {
+        state.status = Some(
+            "Abort this mission before resetting its context, or wait for it to finish.".into(),
+        );
+        return true;
     }
-
+    // Reset clears every lane in this transcript. Even a turn waiting for a
+    // runner slot can still send back the old session ID and a late answer.
+    if let Some(lane) = state.agents.agents.iter().find(|lane| {
+        lane.current_mission == mission_ctx
+            && (state.agents.active_turns.contains_key(&lane.id)
+                || lane.status == AgentStatus::Running)
+    }) {
+        state.status = Some(format!(
+            "Abort this turn before resetting context, or wait for it to finish. /abort {}",
+            lane.id
+        ));
+        return true;
+    }
+    state.agents.roster_tree_selected = None;
     let before = state.agents.messages.len();
     if let Some(mission_id) = mission_ctx.as_deref() {
         if let Err(err) = write_agent_run_provenance(state, swarm, mission_id) {
@@ -1312,8 +1400,8 @@ pub(super) fn reset_roster_context(state: &mut AppState, swarm: &SwarmRuntime) -
                 .pending_provenance_mission_ids
                 .retain(|id| id != mission_id);
         }
-        // In mission context, the Codex session is shared by mission id. Resetting context should
-        // clear the mission transcript and forget the session id so the next prompt starts fresh.
+        // Both providers resume by mission and lane. Leave the ad-hoc
+        // session and all other missions on these same lanes untouched.
         state.agents.codex_mission_thread_ids.remove(mission_id);
         state
             .agents
@@ -1324,10 +1412,16 @@ pub(super) fn reset_roster_context(state: &mut AppState, swarm: &SwarmRuntime) -
             .agents
             .codex_estimated_tokens_used_by_mission
             .remove(mission_id);
+        state.agents.claude_mission_session_ids.remove(mission_id);
         state
             .agents
-            .messages
-            .retain(|msg| msg.mission_id.as_deref() != Some(mission_id));
+            .claude_mission_context_remaining_pct
+            .remove(mission_id);
+        state.agents.claude_mission_used_tokens.remove(mission_id);
+        state
+            .agents
+            .claude_estimated_tokens_used_by_mission
+            .remove(mission_id);
     } else {
         if let Err(err) = write_ad_hoc_run_provenance(state, &agent_id) {
             state.agents.diag_events.push(AgentDiagnosticEvent {
@@ -1361,32 +1455,32 @@ pub(super) fn reset_roster_context(state: &mut AppState, swarm: &SwarmRuntime) -
         // In non-mission chat, the thread isn't partitioned by agent; reset the whole local thread.
         state.agents.codex_thread_ids.clear();
         state.agents.codex_used_tokens.clear();
-        state.agents.messages.retain(|msg| msg.mission_id.is_some());
+        state.agents.codex_context_remaining_pct.clear();
+        state.agents.claude_session_ids.clear();
+        state.agents.claude_used_tokens.clear();
+        state.agents.claude_context_remaining_pct.clear();
     }
+    clear_context_messages(state, swarm, shadow, mission_ctx.as_deref());
 
-    // If there are queued Codex turns for the context we're resetting, drop them (they would run
-    // against a now-forgotten thread id). Keep each agent's `queue_len` consistent with removals.
+    // Drop queued work for the cleared context on both providers.
     let mut removed_by_agent: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
-    if let Some(mission_id) = mission_ctx.as_deref() {
-        state.agents.queued_codex_turns.retain(|turn| {
-            if turn.mission_id.as_deref() == Some(mission_id) {
-                *removed_by_agent.entry(turn.agent_id.clone()).or_insert(0) += 1;
-                false
-            } else {
-                true
-            }
-        });
-    } else {
-        state.agents.queued_codex_turns.retain(|turn| {
-            if turn.mission_id.is_none() {
-                *removed_by_agent.entry(turn.agent_id.clone()).or_insert(0) += 1;
-                false
-            } else {
-                true
-            }
-        });
-    }
+    let mut keep = |agent: &str, mission: &Option<String>| {
+        if mission == &mission_ctx {
+            *removed_by_agent.entry(agent.to_owned()).or_insert(0) += 1;
+            false
+        } else {
+            true
+        }
+    };
+    state
+        .agents
+        .queued_codex_turns
+        .retain(|turn| keep(&turn.agent_id, &turn.mission_id));
+    state
+        .agents
+        .queued_claude_turns
+        .retain(|turn| keep(&turn.agent_id, &turn.mission_id));
     if !removed_by_agent.is_empty() {
         for agent in state.agents.agents.iter_mut() {
             let Some(removed) = removed_by_agent.get(&agent.id).copied() else {

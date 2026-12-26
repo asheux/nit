@@ -194,6 +194,18 @@ impl Followup {
                 && message.prompt_msg_idx == Some(self.prompt)
             {
                 message.text = format!("{detail} · {}", self.note.agent_id);
+                // Preserve the provider's dispatch index for subsequent steering and
+                // delivery. Only an explicit same-turn acknowledgment joins prompts.
+                if status == Status::Accepted {
+                    if let Some(prompt) = state.agents.messages.get_mut(self.prompt) {
+                        if prompt.agent_id.is_none()
+                            && prompt.mission_id == self.mission()
+                            && prompt.text == self.note.text
+                        {
+                            prompt.prompt_msg_idx = self.parent;
+                        }
+                    }
+                }
                 state.agents.console_rows_cache.key = None;
                 self.mark_provenance_dirty(state);
             }
@@ -357,6 +369,39 @@ fn prioritize_fallback<T>(
 }
 
 impl PendingSteers {
+    pub(super) fn remap_prompts(
+        &mut self,
+        state: &mut AppState,
+        remap: impl Fn(usize) -> Option<usize>,
+    ) {
+        for entry in &mut self.0 {
+            entry.parent = entry.parent.and_then(&remap);
+            entry.notice = entry.notice.and_then(&remap);
+            if let Some(prompt) = remap(entry.prompt) {
+                entry.prompt = prompt;
+                continue;
+            }
+            // The operator cleared this very prompt. Its slot may be reused
+            // immediately. Never replay a late rejection against the new chat.
+            entry.reply = None;
+            entry.notice = None;
+            entry.fallback_blocked = true;
+            match entry.note.status {
+                Status::Pending => {
+                    entry.transition(state, Status::Failed, "Queue cleared by context reset")
+                }
+                Status::Submitted | Status::Steering | Status::Accepted | Status::Received => entry
+                    .transition(
+                        state,
+                        Status::Unknown,
+                        "Context reset before delivery was confirmed",
+                    ),
+                _ => {}
+            }
+            entry.persist(state);
+        }
+    }
+
     pub(super) fn cancel(&mut self, target: &str) {
         for note in &mut self.0 {
             if note.note.agent_id == target {

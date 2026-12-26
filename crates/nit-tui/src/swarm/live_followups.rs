@@ -1,7 +1,7 @@
 //! Bind a live correction to one execution of one task. A receipt written
 //! before transport submission survives an interruption without automatic replay.
-use super::operator_followups::{save, transition};
-use super::{push_system_alert_to_mission, SwarmRuntime, SwarmTaskState};
+use super::operator_followups::{notice_text, save, transition};
+use super::{SwarmRuntime, SwarmTaskState};
 use crate::steering::{live_turn, SteerOutcome};
 use crate::{claude_runner::ClaudeRunner, codex_runner::CodexRunner};
 use nit_core::{
@@ -149,10 +149,7 @@ impl SwarmRuntime {
             ack: turn.send(codex, claude, receipt.id.clone(), outbound),
             since: Instant::now(),
         });
-        Ok(format!(
-            "Steering {} ({}) · awaiting acknowledgment · receipt {}",
-            receipt.task_id, receipt.agent_id, receipt.id
-        ))
+        Ok(notice_text(receipt, None))
     }
 
     pub(crate) fn defer_terminal_for_live_followup(&mut self, event: &AgentBusEvent) -> bool {
@@ -196,15 +193,7 @@ impl SwarmRuntime {
                 return false;
             };
             let (status, detail) = acknowledge(outcome);
-            transition(&inbox.root, r, status, &detail, state);
-            push_system_alert_to_mission(
-                state,
-                &w.mission,
-                format!(
-                    "{} ({}) · {detail} · receipt {}",
-                    r.task_id, r.agent_id, r.id
-                ),
-            );
+            transition(&inbox.root, &inbox.notices, r, status, &detail, state);
             false
         });
         changed
@@ -254,7 +243,7 @@ mod tests {
         let mut rt =
             test_runtime_with_running_tasks(MID, &[("coder", "review"), ("tester", "test")]);
         rt.set_test_workspace(MID, dir.path());
-        let state = AppState::new(
+        let mut state = AppState::new(
             dir.path().into(),
             Buffer::empty("editor", None),
             Buffer::empty("notes", None),
@@ -273,6 +262,21 @@ mod tests {
             since: Instant::now(),
             ack,
         });
+        state.agents.messages.push(nit_core::AgentMessage {
+            at: "t+0".into(),
+            channel: nit_core::AgentChannel::Agent,
+            agent_id: None,
+            mission_id: Some(MID.into()),
+            text: "Keep this proof".into(),
+            prompt_msg_idx: None,
+            turn: None,
+            kind: None,
+        });
+        rt.link_followup_notice(&mut state, MID, 0, Some("file owner"));
+        assert_eq!(
+            state.agents.messages[1].text,
+            "Steering task-00 · file owner"
+        );
         (rt, state, dir, tx)
     }
 
@@ -295,11 +299,28 @@ mod tests {
         tx.send(SteerOutcome::Accepted).unwrap();
         assert!(rt.poll_live_followups(&mut state));
         assert_eq!(rt.followups[MID].entries[0].status, Status::Accepted);
+        assert_eq!(state.agents.messages.len(), 2);
+        assert_eq!(
+            state.agents.messages[1].text,
+            "Accepted by task-00 · file owner"
+        );
         let ready = rt.take_ready_live_terminals();
         assert_eq!(ready.len(), 1);
         assert!(rt.take_ready_live_terminals().is_empty());
         assert!(rt.handle_event(&mut state, &ready[0]).is_empty());
-        assert_eq!(rt.followups[MID].entries[0].status, Status::Delivered);
+        let receipt = &rt.followups[MID].entries[0];
+        assert_eq!(receipt.status, Status::Delivered);
+        let detail = receipt.detail.as_deref().unwrap();
+        assert!(detail.contains("Provider accepted") && detail.contains("Provider completed"));
+        assert_eq!(
+            state.agents.messages[1].text,
+            "Delivered to task-00 · file owner"
+        );
+        assert!(state
+            .agents
+            .messages
+            .iter()
+            .all(|m| !m.text.contains(&receipt.id)));
     }
 
     #[test]
@@ -307,12 +328,28 @@ mod tests {
         let (mut rt, mut state, _dir, tx) = setup();
         rt.queue_operator_followup(&state, MID, Some("task-00"), "Second note", None)
             .unwrap();
+        let mut second = state.agents.messages[0].clone();
+        second.text = "Second note".into();
+        state.agents.messages.push(second);
+        rt.link_followup_notice(&mut state, MID, 2, None);
         assert!(rt.defer_terminal_for_live_followup(&done("coder")));
         tx.send(SteerOutcome::Stale).unwrap();
         rt.poll_live_followups(&mut state);
+        assert_eq!(state.agents.messages.len(), 4);
+        assert_eq!(state.agents.messages[3].text, "Queued for task-00");
+        assert_eq!(
+            state.agents.messages[1].text,
+            "Queued for task-00 · file owner"
+        );
         let event = rt.take_ready_live_terminals().pop().unwrap();
         let out = rt.handle_event(&mut state, &event);
         assert_eq!(out.len(), 1);
+        assert_eq!(
+            state.agents.messages[1].text,
+            "Submitted to task-00 · file owner"
+        );
+        assert_eq!(state.agents.messages[3].text, "Submitted to task-00");
+        assert_eq!(state.agents.messages[3].prompt_msg_idx, Some(2));
         let prompt = &out[0].prompt;
         assert!(prompt.find("Keep this proof").unwrap() < prompt.find("Second note").unwrap());
         assert!(prompt.contains("[nit-task-turn "));
@@ -325,6 +362,10 @@ mod tests {
         assert!(rt.defer_terminal_for_live_followup(&done("coder")));
         let id = rt.followups[MID].entries[0].id.clone();
         rt.abort_mission(&mut state, MID);
+        assert_eq!(
+            state.agents.messages[1].text,
+            "Unconfirmed on task-00 · /followups"
+        );
         assert!(tx.send(SteerOutcome::Accepted).is_err());
         let event = rt.take_ready_live_terminals().pop().unwrap();
         assert!(rt.handle_event(&mut state, &event).is_empty());
@@ -339,11 +380,31 @@ mod tests {
     }
 
     #[test]
+    fn late_ack_cannot_overwrite_a_replaced_prompt_or_notice() {
+        for index in [0, 1] {
+            let (mut rt, mut state, _dir, tx) = setup();
+            state.agents.messages[index].mission_id = Some("another".into());
+            tx.send(SteerOutcome::Accepted).unwrap();
+            rt.poll_live_followups(&mut state);
+            assert_eq!(rt.followups[MID].entries[0].status, Status::Accepted);
+            assert_eq!(
+                state.agents.messages[1].text,
+                "Steering task-00 · file owner"
+            );
+        }
+    }
+
+    #[test]
     fn missing_ack_does_not_replay_even_if_provider_later_accepted() {
         let (mut rt, mut state, dir, tx) = setup();
         assert!(rt.defer_terminal_for_live_followup(&done("coder")));
         rt.live_followups.waiting[0].since = Instant::now() - Duration::from_secs(60);
         rt.poll_live_followups(&mut state);
+        assert_eq!(state.agents.messages.len(), 2);
+        assert_eq!(
+            state.agents.messages[1].text,
+            "Unconfirmed on task-00 · /followups"
+        );
         assert!(tx.send(SteerOutcome::Accepted).is_err());
         let event = rt.take_ready_live_terminals().pop().unwrap();
         assert!(rt.handle_event(&mut state, &event).is_empty());

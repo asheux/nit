@@ -58,6 +58,7 @@ fn add_lane(state: &mut AppState, id: &str, kind: AgentLaneKind, lane_label: &st
     state.agents.active_turns.insert(
         id.into(),
         AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,

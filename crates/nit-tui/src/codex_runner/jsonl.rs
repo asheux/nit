@@ -11,6 +11,21 @@ pub(super) struct ExecReply {
 }
 
 impl ExecReply {
+    pub(super) fn live_item<'a>(
+        &self,
+        value: &'a serde_json::Value,
+    ) -> Option<(&'a str, &'a serde_json::Value)> {
+        let kind = value["type"].as_str()?;
+        if self.unusable {
+            return None;
+        }
+        match kind {
+            "turn.started" => Some((kind, &serde_json::Value::Null)),
+            "item.started" | "item.completed" => Some((kind, value.get("item")?)),
+            _ => None,
+        }
+    }
+
     pub(super) fn observe(
         &mut self,
         value: &serde_json::Value,

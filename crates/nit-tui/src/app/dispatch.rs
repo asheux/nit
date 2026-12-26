@@ -526,6 +526,7 @@ pub(super) fn maybe_dispatch_codex_turn(
     state.agents.active_turns.insert(
         model.clone(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,
@@ -970,6 +971,7 @@ pub(super) fn maybe_dispatch_claude_turn(
     state.agents.active_turns.insert(
         model.clone(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,

@@ -91,6 +91,7 @@ fn codex_test_lane() -> AgentLane {
 fn idle_turn_state() -> AgentTurnState {
     let now = Instant::now();
     AgentTurnState {
+        progress: None,
         started_at: now,
         last_heartbeat_at: now,
         last_output_at: now,

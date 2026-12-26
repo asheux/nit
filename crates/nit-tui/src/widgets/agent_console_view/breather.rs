@@ -93,46 +93,22 @@ pub fn build_pane_thread_rows_with_breathers_for_pane(
     let ordered = visible_messages_grouped_for_pane(state, pane_idx, mission, agent);
     let pulse_on = pulse_on(state);
 
-    let mut pending_by_prompt: std::collections::HashMap<usize, Vec<String>> =
-        std::collections::HashMap::new();
-    for (agent_id, &prompt_idx) in state
-        .agents
-        .codex_turn_prompt_idx
-        .iter()
-        .chain(state.agents.claude_turn_prompt_idx.iter())
-    {
-        let is_active = state.agents.active_turns.contains_key(agent_id)
-            || state
-                .agents
-                .queued_codex_turns
-                .iter()
-                .any(|t| t.agent_id == *agent_id)
-            || state
-                .agents
-                .queued_claude_turns
-                .iter()
-                .any(|t| t.agent_id == *agent_id);
-        if is_active {
-            pending_by_prompt
-                .entry(prompt_idx)
-                .or_default()
-                .push(agent_id.clone());
-        }
-    }
-
+    let pending = super::pending_by_message(state, &ordered.anchors);
     let mut inline_shown = std::collections::HashSet::<String>::new();
     let mut combined: Vec<ThreadRow> = Vec::new();
-    for (msg_idx, msg) in ordered {
+    for (msg_idx, msg) in ordered.messages {
         let msg_rows = format_message_rows(state, swarm, msg, width);
         combined.extend(msg_rows);
-        let is_user_prompt = msg.agent_id.is_none();
-        if !is_user_prompt {
-            continue;
-        }
-        let Some(agent_ids) = pending_by_prompt.get(&msg_idx) else {
+        let Some(agent_ids) = pending.get(&msg_idx) else {
             continue;
         };
-        combined.extend(inline_breather_rows(state, agent_ids, pulse_on, width));
+        combined.extend(inline_breather_rows(
+            state,
+            agent_ids,
+            pulse_on,
+            width,
+            msg.mission_id.as_deref(),
+        ));
         for id in agent_ids {
             inline_shown.insert(id.clone());
         }
@@ -211,11 +187,97 @@ pub(super) fn panel_row(
     }
 }
 
+// A watcher observation is workspace-wide and can come from another editor.
+// File counts come only from provider reports. Neither is a runner heartbeat.
+fn activity_row(
+    state: &AppState,
+    ids: &[String],
+    mission: Option<&str>,
+    width: usize,
+    now: Instant,
+) -> Option<ThreadRow> {
+    if width < 15 {
+        return None;
+    }
+    let mut active = ids.iter().filter_map(|id| {
+        let turn = state.agents.active_turns.get(id)?;
+        if turn.stage.as_deref() == Some("queued") {
+            return None;
+        }
+        let lane = state.agents.agents_get(id)?;
+        if mission.is_some() && lane.current_mission.as_deref() != mission {
+            return None;
+        }
+        Some((lane, turn.started_at))
+    });
+    let (lane, mut start) = active.next()?;
+    let (scope, reported) = if let Some(mid) = mission {
+        for (_, other) in active {
+            start = start.min(other);
+        }
+        ("Mission", state.genome_mission_modified.get(mid))
+    } else {
+        // A shared header cannot assign one lane's reports to a whole group.
+        if active.next().is_some() {
+            return None;
+        }
+        ("Agent", state.genome_turn_modified.get(&lane.id))
+    };
+    // Pane working directories may have no relation to the watched root.
+    let watched = state.multipane.is_none()
+        && lane
+            .current_mission
+            .as_ref()
+            .and_then(|mid| state.agents.followup_workspaces.get(mid))
+            .is_none_or(|root| root == &state.workspace_root);
+    let seen = state
+        .last_source_change_seen
+        .filter(|at| watched && *at >= start);
+    let files = reported.map_or(0, |paths| paths.len());
+    let noun = if files == 1 { "file" } else { "files" };
+    let report = match files {
+        0 if seen.is_none() => "No edits reported".to_owned(),
+        0 => format!("{scope} reported 0 files"),
+        n => format!("{scope} edits reported in {n} {noun}"),
+    };
+    // Keep exactly one row even when the age or the count gains digits.
+    let text = if let Some(at) = seen {
+        let age = format_duration_compact(now.saturating_duration_since(at));
+        let full = format!("Workspace source change seen {age} ago · {report}");
+        if full.width() <= width {
+            full
+        } else {
+            let short = format!("Disk change · {files} reported");
+            if short.width() <= width {
+                short
+            } else {
+                "Disk change".into()
+            }
+        }
+    } else if watched && width >= "Watching workspace sources · ".width() + report.width() {
+        format!("Watching workspace sources · {report}")
+    } else if report.width() <= width {
+        report
+    } else {
+        let compact = format!("Edit reports · {files} {noun}");
+        if compact.width() <= width {
+            compact
+        } else {
+            format!("{files} reported")
+        }
+    };
+    Some(ThreadRow {
+        text: pad_to_width(&text, width),
+        kind: ThreadRowKind::StatusSubRow,
+    })
+}
+
 pub(super) fn inline_breather_rows(
     state: &AppState,
     agent_ids: &[String],
     pulse_on: bool,
     width: usize,
+    mission: Option<&str>,
 ) -> Vec<ThreadRow> {
     let now = Instant::now();
     let width = width.max(1);
@@ -227,6 +289,7 @@ pub(super) fn inline_breather_rows(
         text: format!("{ecg} Working ..."),
         kind: ThreadRowKind::Breather,
     });
+    rows.extend(activity_row(state, agent_ids, mission, width, now));
     rows.push(panel_row(
         width,
         "AGENT",
@@ -280,6 +343,7 @@ pub(super) fn inline_breather_rows(
             text: pad_to_width(&format!("↳ {stage}"), width),
             kind: ThreadRowKind::StatusSubRow,
         });
+        super::progress::append(&mut rows, state, id, mission, width);
     }
     rows
 }
@@ -546,36 +610,14 @@ pub(super) fn breather_rows_for_user_prompt(
         text: format!("{ecg} {label}"),
         kind: ThreadRowKind::Breather,
     }];
-    if let Some(mid) =
-        swarm_mission_id.filter(|mid| swarm.is_some_and(|s| s.has_running_writer(mid)))
-    {
-        // FileWrite events are mission-wide provider reports. A runner pulse
-        // says nothing about edits, and some tools never report file paths.
-        let reported = state
-            .genome_mission_modified
-            .get(mid)
-            .map_or(0, |files| files.len());
-        let activity = match reported {
-            0 => "No edits reported".to_owned(),
-            1 => "Mission edits reported in 1 file".to_owned(),
-            n => format!("Mission edits reported in {n} files"),
-        };
-        if rows[0].text.width() + 3 + activity.width() <= width {
-            rows[0].text.push_str(" · ");
-            rows[0].text.push_str(&activity);
-        } else {
-            let compact = match reported {
-                0 => activity,
-                1 => "Edit reports · 1 file".to_owned(),
-                n => format!("Edit reports · {n} files"),
-            };
-            if compact.width() <= width {
-                rows.push(ThreadRow {
-                    text: compact,
-                    kind: ThreadRowKind::StatusSubRow,
-                });
-            }
-        }
+    if swarm_mission_id.is_none_or(|mid| swarm.is_some_and(|s| s.has_running_writer(mid))) {
+        rows.extend(activity_row(
+            state,
+            &ordered_ids,
+            swarm_mission_id,
+            width,
+            now,
+        ));
     }
 
     let elap_w = 6usize;
@@ -677,6 +719,7 @@ pub(super) fn breather_rows_for_user_prompt(
                 text: pad_to_width(&format!("{indent_str}\u{21b3} {stage}"), width),
                 kind: ThreadRowKind::StatusSubRow,
             });
+            super::progress::append(&mut rows, state, id, mission_ctx, width);
         }
         if hidden_agent_count > 0 {
             rows.push(ThreadRow {
@@ -772,6 +815,20 @@ pub(super) fn breather_rows_for_user_prompt(
             .map(|agent| format_agent_stage_label(state, agent, stage_raw))
             .unwrap_or_else(|| stage_raw.to_string());
 
+        let task = swarm_mission_id
+            .filter(|_| turn.is_some())
+            .and_then(|mid| swarm?.running_task_title(mid, id));
+        let stage = if let Some(title) = task {
+            let title = title
+                .chars()
+                .take(width)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>();
+            format!("{stage}  ·  {title}")
+        } else {
+            stage
+        };
+
         let (elapsed_s, hb_s, out_s) = if suppress_times {
             ("--".into(), "--".into(), "--".into())
         } else {
@@ -821,6 +878,7 @@ pub(super) fn breather_rows_for_user_prompt(
             ),
             kind: ThreadRowKind::StatusSubRow,
         });
+        super::progress::append(&mut rows, state, id, mission_ctx, width);
     }
     if hidden_agent_count > 0 {
         rows.push(ThreadRow {

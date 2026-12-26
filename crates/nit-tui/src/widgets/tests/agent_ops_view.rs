@@ -1484,6 +1484,7 @@ fn roster_grouped_agent_indices_keeps_selected_agent_visible() {
 fn fake_active_turn() -> nit_core::AgentTurnState {
     let now = std::time::Instant::now();
     nit_core::AgentTurnState {
+        progress: None,
         started_at: now,
         last_heartbeat_at: now,
         last_output_at: now,

@@ -29,6 +29,89 @@ use jsonl::{
 
 pub use evaluate_genome::handle_evaluate_genome_request;
 
+/// Only completed, explicitly public messages belong in the live feed.
+fn publish_commentary(
+    events: &Sender<AgentBusEvent>,
+    agent: &str,
+    mission: Option<&str>,
+    item: &serde_json::Value,
+    message_type: &str,
+) {
+    if item["type"] != message_type || item["phase"] != "commentary" {
+        return;
+    }
+    if let Some(text) = item["text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = events.send(AgentBusEvent::TurnProgress {
+            agent_id: agent.to_owned(),
+            mission_id: mission.map(str::to_owned),
+            message: nit_core::agent_bus::bounded_progress(text).into_owned(),
+        });
+    }
+}
+
+// Keep commands, paths, queries, tool names and outputs out of the feed.
+fn started_item_stage(item: &serde_json::Value) -> Option<&'static str> {
+    match item["type"].as_str()? {
+        "commandExecution" | "command_execution" => {
+            let action =
+                item["commandActions"]
+                    .as_array()
+                    .and_then(|actions| match actions.as_slice() {
+                        [action] => action["type"].as_str(),
+                        _ => None,
+                    });
+            Some(match action {
+                Some("read") => "Reading a file",
+                Some("listFiles") => "Listing files",
+                Some("search") => "Searching files",
+                _ => "Running a command",
+            })
+        }
+        "fileChange" | "file_change" => Some("Editing files"),
+        "mcpToolCall" | "mcp_tool_call" | "dynamicToolCall" => Some("Using a tool"),
+        "webSearch" | "web_search" => Some("Searching the web"),
+        "collabAgentToolCall" | "collab_tool_call" => Some("Coordinating agents"),
+        _ => None,
+    }
+}
+
+// A turn can run several tools concurrently. Show the newest active tool,
+// restoring the previous one when it finishes, regardless of exit status.
+#[derive(Default)]
+struct ToolStages {
+    seen_activity: bool,
+    active: Vec<(String, &'static str)>,
+}
+
+impl ToolStages {
+    fn observe(&mut self, method: &str, item: &serde_json::Value) -> Option<&'static str> {
+        let started = match method {
+            "turn.started" | "turn/started" if !self.seen_activity => {
+                self.seen_activity = true;
+                return Some("Turn started");
+            }
+            "item/started" | "item.started" => true,
+            "item/completed" | "item.completed" => false,
+            _ => return None,
+        };
+        self.seen_activity = true;
+        let label = started_item_stage(item)?;
+        // Older streams can omit the ID. Keep one entry per kind in that case.
+        let key = item["id"].as_str().unwrap_or(item["type"].as_str()?);
+        let previous = self.active.last().map(|(_, stage)| *stage);
+        self.active.retain(|(id, _)| id != key);
+        if started {
+            self.active.push((key.to_owned(), label));
+        }
+        let current = self.active.last().map(|(_, stage)| *stage);
+        (previous != current).then_some(current.unwrap_or("Working"))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CodexRunnerConfig {
     /// Absolute launcher selected at startup, before any pane changes directory.
@@ -2354,8 +2437,7 @@ fn run_exec_command(
                 let mut buf = Vec::new();
                 let mut json_errors = Vec::new();
                 let mut failed = false;
-                let mut last_stage: Option<String> = None;
-                let mut last_stage_sent_at = Instant::now();
+                let mut stages = ToolStages::default();
                 let mut reader = BufReader::new(stdout);
                 let mut line = String::new();
                 loop {
@@ -2404,6 +2486,24 @@ fn run_exec_command(
                                 terminal = true;
                                 continue;
                             }
+                            if let Some((kind, item)) = reply.live_item(&value) {
+                                if let Some(stage) = stages.observe(kind, item) {
+                                    let _ = event_tx.send(AgentBusEvent::TurnStage {
+                                        agent_id: model.clone(),
+                                        mission_id: mission_id.clone(),
+                                        stage: stage.into(),
+                                    });
+                                }
+                                if kind == "item.completed" {
+                                    publish_commentary(
+                                        &event_tx,
+                                        &model,
+                                        mission_id.as_deref(),
+                                        item,
+                                        "agent_message",
+                                    );
+                                }
+                            }
                             if let Some(cwd) = cwd.as_deref() {
                                 changes.observe(cwd, &value);
                             }
@@ -2417,39 +2517,6 @@ fn run_exec_command(
 
                             let payload = value.get("payload").unwrap_or(&value);
                             let kind = payload.get("type").and_then(|v| v.as_str());
-                            if let Some(kind) = kind {
-                                // Emit a compact "stage" update so the UI can
-                                // show progress even when Codex doesn't stream
-                                // intermediate messages.
-                                let stage = if matches!(kind, "item.started" | "item.completed") {
-                                    payload
-                                        .get("item")
-                                        .and_then(|item| item.get("type"))
-                                        .and_then(|v| v.as_str())
-                                        .map(|item_kind| format!("{kind}({item_kind})"))
-                                        .unwrap_or_else(|| kind.to_string())
-                                } else {
-                                    kind.to_string()
-                                };
-                                let is_interesting = kind.starts_with("thread.")
-                                    || kind.starts_with("turn.")
-                                    || kind.starts_with("item.")
-                                    || kind.starts_with("tool.")
-                                    || kind == "token_count"
-                                    || kind == "error";
-                                if is_interesting
-                                    && (last_stage.as_deref() != Some(stage.as_str())
-                                        || last_stage_sent_at.elapsed() >= Duration::from_secs(1))
-                                {
-                                    last_stage = Some(stage.clone());
-                                    last_stage_sent_at = Instant::now();
-                                    let _ = event_tx.send(AgentBusEvent::TurnStage {
-                                        agent_id: model.clone(),
-                                        mission_id: mission_id.clone(),
-                                        stage,
-                                    });
-                                }
-                            }
                             if matches!(
                                 kind,
                                 Some("turn.failed" | "turn.cancelled" | "turn.aborted")

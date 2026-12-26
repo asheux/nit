@@ -252,7 +252,11 @@ fn reset_context_in_mission_forgets_codex_thread_id_and_clears_mission_thread() 
         kind: None,
     });
 
-    assert!(reset_roster_context(&mut state, &SwarmRuntime::default()));
+    assert!(reset_roster_context(
+        &mut state,
+        &mut SwarmRuntime::default(),
+        &mut crate::shadow::ShadowRuntime::default()
+    ));
     assert!(!state
         .agents
         .codex_mission_thread_ids
@@ -308,7 +312,11 @@ fn reset_context_persists_mission_artifacts_before_clearing_live_thread() {
         kind: None,
     });
 
-    assert!(reset_roster_context(&mut state, &SwarmRuntime::default()));
+    assert!(reset_roster_context(
+        &mut state,
+        &mut SwarmRuntime::default(),
+        &mut crate::shadow::ShadowRuntime::default()
+    ));
 
     let run_path = state
         .workspace_root
@@ -371,7 +379,11 @@ fn reset_context_persists_ad_hoc_artifacts_before_clearing_live_thread() {
         .codex_thread_ids
         .insert("gpt-5.1-codex-mini".into(), "thread-adhoc".into());
 
-    assert!(reset_roster_context(&mut state, &SwarmRuntime::default()));
+    assert!(reset_roster_context(
+        &mut state,
+        &mut SwarmRuntime::default(),
+        &mut crate::shadow::ShadowRuntime::default()
+    ));
 
     let run_path = state
         .workspace_root
@@ -423,7 +435,11 @@ fn reset_context_archives_saved_run_history_snapshot() {
         kind: None,
     });
 
-    assert!(reset_roster_context(&mut state, &SwarmRuntime::default()));
+    assert!(reset_roster_context(
+        &mut state,
+        &mut SwarmRuntime::default(),
+        &mut crate::shadow::ShadowRuntime::default()
+    ));
 
     let history_root = state
         .workspace_root
@@ -683,6 +699,7 @@ fn turn_completed_stores_thread_id_for_codex() {
     state.agents.active_turns.insert(
         "gpt-test".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: Instant::now(),
             last_heartbeat_at: Instant::now(),
             last_output_at: Instant::now(),
@@ -728,6 +745,7 @@ fn turn_completed_stores_session_id_for_claude_via_apply_claude_event() {
     state.agents.active_turns.insert(
         "claude-opus".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: Instant::now(),
             last_heartbeat_at: Instant::now(),
             last_output_at: Instant::now(),
@@ -774,6 +792,7 @@ fn turn_completed_stores_mission_scoped_session_for_claude() {
     state.agents.active_turns.insert(
         "claude-opus".into(),
         nit_core::state::AgentTurnState {
+            progress: None,
             started_at: Instant::now(),
             last_heartbeat_at: Instant::now(),
             last_output_at: Instant::now(),

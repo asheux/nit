@@ -36,6 +36,21 @@ pub struct AgentTokenCount {
 /// emit-side and bus match-side in sync via this single constant.
 pub const OPERATOR_CANCEL_TURN_MESSAGE: &str = "Cancelled by operator";
 
+/// Bound a public update before it enters the event queue. Reserve room
+/// for a visible notice instead of silently cutting a provider message.
+pub fn bounded_progress(text: &str) -> std::borrow::Cow<'_, str> {
+    const LIMIT: usize = 16 * 1024;
+    const NOTE: &str = "\n[Update exceeds 16 KiB]";
+    if text.len() <= LIMIT {
+        return text.into();
+    }
+    let mut end = LIMIT - NOTE.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{NOTE}", &text[..end]).into()
+}
+
 /// Event protocol for driving the Agent Station UI from an external runtime
 /// (Codex, Claude, etc.). Transported as NDJSON over stdio or a socket;
 /// each variant maps to a single state mutation.
@@ -80,6 +95,13 @@ pub enum AgentBusEvent {
         agent_id: String,
         mission_id: Option<String>,
         stage: String,
+    },
+    /// Only explicit public updates. Never raw protocol items or private reasoning.
+    #[serde(skip)]
+    TurnProgress {
+        agent_id: String,
+        mission_id: Option<String>,
+        message: String,
     },
     /// Free-form log line emitted during a turn (routed to diagnostics).
     TurnLog {
@@ -261,6 +283,13 @@ impl AgentBusEvent {
                 mission_id,
             } => {
                 turn_lifecycle::handle_turn_heartbeat(state, agent_id, mission_id);
+            }
+            AgentBusEvent::TurnProgress {
+                agent_id,
+                mission_id,
+                message,
+            } => {
+                turn_lifecycle::handle_progress(state, agent_id, mission_id.as_deref(), message);
             }
             AgentBusEvent::TurnStage {
                 agent_id,

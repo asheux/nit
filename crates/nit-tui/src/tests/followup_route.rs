@@ -1,0 +1,245 @@
+use super::*;
+use crate::swarm::test_fixtures::{merge_single_mission_runtime, test_runtime_with_running_tasks};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use nit_core::Buffer;
+
+const MID: &str = "mis-001";
+
+fn mission(mid: &str, root: &Path) -> SwarmRuntime {
+    let mut swarm = test_runtime_with_running_tasks(
+        mid,
+        &[
+            ("engine", "integrate"),
+            ("screen", "integrate"),
+            ("audit", "review"),
+            ("qa", "test"),
+        ],
+    );
+    swarm.set_test_workspace(mid, root);
+    let tasks = &mut swarm.runs.get_mut(mid).unwrap().tasks;
+    tasks[0].title = "Simulation".into();
+    tasks[1].title = "Terminal".into();
+    tasks[0].writes = true;
+    tasks[1].writes = true;
+    swarm
+}
+
+fn fixture() -> (SwarmRuntime, AppState, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::new(
+        dir.path().into(),
+        Buffer::empty("editor", None),
+        Buffer::empty("notes", None),
+    );
+    state.agents.selected_mission = Some(MID.into());
+    (mission(MID, dir.path()), state, dir)
+}
+
+fn send(swarm: &mut SwarmRuntime, state: &mut AppState) -> bool {
+    crate::app::submit_chat_input_and_dispatch(
+        state,
+        &mut crate::vitals::VitalsState::default(),
+        None,
+        None,
+        swarm,
+        &mut crate::shadow::ShadowRuntime::default(),
+    )
+}
+
+#[test]
+fn writer_topics_and_role_addresses_resolve_only_one_live_task() {
+    let (mut swarm, state, _dir) = fixture();
+    for (text, id) in [
+        ("Fix the simulation", "task-00"),
+        ("Use C17 for the terminal", "task-01"),
+        ("How does the Terminal work?", "task-01"),
+        ("Please ask the reviewer to inspect src/core.c", "task-02"),
+        ("Tester, check the simulation", "task-03"),
+        ("Tell task-01 to continue", "task-01"),
+    ] {
+        let (task, _) = swarm.infer_followup(&state, MID, text).unwrap().unwrap();
+        assert_eq!(task, id, "{text}");
+    }
+    assert!(swarm.infer_followup(&state, MID, "Use C17").is_err());
+    let tasks = &mut swarm.runs.get_mut(MID).unwrap().tasks;
+    tasks[0].title = "Canal simulation".into();
+    tasks[1].title = "Canal terminal".into();
+    assert_eq!(
+        swarm
+            .infer_followup(&state, MID, "Fix the canal terminal")
+            .unwrap(),
+        Some(("task-01".into(), "task topic"))
+    );
+    swarm.runs.get_mut(MID).unwrap().tasks[1].writes = false;
+    assert_eq!(
+        swarm.infer_followup(&state, MID, "Use C17").unwrap(),
+        Some(("task-00".into(), "writer"))
+    );
+    assert!(swarm.followups.is_empty());
+}
+
+#[test]
+fn file_ownership_must_agree_with_the_rest_of_the_request() {
+    let (mut swarm, mut state, _dir) = fixture();
+    swarm.record_task_write(MID, "engine", Path::new("src/clock.c"));
+    swarm.record_task_write(MID, "screen", Path::new("src/light.c"));
+    assert_eq!(
+        swarm
+            .infer_followup(&state, MID, "Check `src/clock.c`.")
+            .unwrap(),
+        Some(("task-00".into(), "file owner"))
+    );
+    for text in [
+        "Fix the simulation and the terminal",
+        "Fix the simulation and terminal in src/clock.c",
+        "Tell task-99 to fix the terminal",
+        "Tell @missing to fix the terminal",
+        "Update ../src/clock.c",
+        "Reviewer and tester, check this",
+        "Tell task-00 and task-01 to continue",
+        "Update src/clock.c and src/light.c",
+        "Fix the terminal in src/clock.c",
+        "Fix src/light.c for task-00",
+        "Edit src/unknown.c",
+    ] {
+        assert!(swarm.infer_followup(&state, MID, text).is_err(), "{text}");
+    }
+    swarm.record_task_write(MID, "screen", Path::new("src/clock.c"));
+    state.agents.chat_input = "Fix src/clock.c".into();
+    assert!(!send(&mut swarm, &mut state));
+    assert_eq!(state.agents.chat_input, "Fix src/clock.c");
+    assert!(swarm.followups.is_empty());
+}
+
+#[test]
+fn explicit_addresses_and_pinned_tasks_take_precedence_over_topics() {
+    for (draft, pinned, expected) in [
+        ("@task task-01 Fix the simulation", None, "task-01"),
+        ("@agent engine Fix the terminal", Some("task-01"), "task-00"),
+        ("Fix the simulation", Some("task-01"), "task-01"),
+    ] {
+        let (mut swarm, mut state, _dir) = fixture();
+        if pinned.is_some() {
+            crate::app::prepare_swarm_followup_draft(&mut state, MID, pinned, None).unwrap();
+        }
+        state.agents.chat_input = draft.into();
+        assert!(send(&mut swarm, &mut state), "{draft}");
+        let entries = &swarm.followups[MID].entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].task_id, expected, "{draft}");
+        assert!(entries[0].text.starts_with("Fix the "));
+    }
+}
+
+#[test]
+fn picker_replaces_a_typed_selector_after_queue_without_changing_the_note() {
+    for selector in ["@agent screen", "@task task-01"] {
+        let (mut swarm, mut state, _dir) = fixture();
+        state.agents.chat_input = format!("@queue {selector} Keep the terminal ✓");
+        state.agents.chat_input_cursor = state.agents.chat_input.chars().count();
+        let right = KeyEvent::new(KeyCode::Right, KeyModifiers::ALT);
+        assert!(crate::app::cycle_followup_target(
+            &mut state, &swarm, &right
+        ));
+        assert_eq!(
+            state.agents.chat_input,
+            "@queue @task task-00 Keep the terminal ✓"
+        );
+        assert_eq!(
+            state.agents.chat_input_cursor,
+            state.agents.chat_input.chars().count()
+        );
+        assert!(send(&mut swarm, &mut state));
+        let note = &swarm.followups[MID].entries[0];
+        assert_eq!(note.status, Status::Pending);
+        assert_eq!(note.task_id, "task-00");
+        assert_eq!(note.text, "Keep the terminal ✓");
+    }
+}
+
+#[test]
+fn a_continuation_never_follows_another_runs_matching_lane_and_task_ids() {
+    let (mut swarm, mut state, dir) = fixture();
+    let other = "mis-002";
+    merge_single_mission_runtime(&mut swarm, mission(other, dir.path()));
+    swarm
+        .queue_operator_followup(&state, MID, Some("task-01"), "Keep the layout", None)
+        .unwrap();
+    assert_eq!(
+        swarm
+            .infer_followup(&state, MID, "Also keep it compact")
+            .unwrap(),
+        Some(("task-01".into(), "same task"))
+    );
+    state.agents.selected_mission = Some(other.into());
+    state.agents.chat_input = "Also keep it compact".into();
+    assert!(!send(&mut swarm, &mut state));
+    assert!(!swarm.followups.contains_key(other));
+    assert_eq!(swarm.followups[MID].entries.len(), 1);
+    swarm.followups.get_mut(MID).unwrap().entries[0].status = Status::Unknown;
+    assert!(swarm
+        .infer_followup(&state, MID, "Also keep it compact")
+        .is_err());
+    let fresh = mission(MID, dir.path());
+    assert!(fresh
+        .infer_followup(&state, MID, "Also keep it compact")
+        .is_err());
+}
+
+#[test]
+fn a_finished_component_or_continuation_cannot_be_redirected_to_another_writer() {
+    let (mut swarm, mut state, _dir) = fixture();
+    swarm
+        .queue_operator_followup(&state, MID, Some("task-01"), "Add undo", None)
+        .unwrap();
+    let followup = "Make sure undo restores fuel and passengers too.";
+    assert_eq!(
+        swarm.infer_followup(&state, MID, followup).unwrap(),
+        Some(("task-01".into(), "same task"))
+    );
+    assert!(swarm
+        .infer_followup(&state, MID, "Also fix the simulation")
+        .is_err());
+    swarm.runs.get_mut(MID).unwrap().tasks[1].state = crate::swarm::SwarmTaskState::Done;
+    for text in [
+        "Fix the terminal",
+        "Writer, fix the terminal",
+        "Also use C17",
+        followup,
+    ] {
+        state.agents.chat_input = text.into();
+        assert!(!send(&mut swarm, &mut state), "{text}");
+        assert_eq!(state.agents.chat_input, text);
+        assert_eq!(swarm.followups[MID].entries.len(), 1);
+    }
+    assert_eq!(
+        swarm
+            .infer_followup(&state, MID, "Fix the simulation")
+            .unwrap()
+            .unwrap()
+            .0,
+        "task-00"
+    );
+}
+
+#[test]
+fn pasted_queue_keeps_its_mission_when_an_ambiguous_draft_is_addressed() {
+    for prefix in ["@queue", "@q"] {
+        let (mut swarm, mut state, dir) = fixture();
+        merge_single_mission_runtime(&mut swarm, mission("mis-002", dir.path()));
+        state.agents.chat_input = format!("{prefix} Use C17");
+        assert!(!send(&mut swarm, &mut state));
+        assert_eq!(
+            state.agents.swarm_draft_target.as_ref().unwrap().mission_id,
+            MID
+        );
+        state.agents.selected_mission = Some("mis-002".into());
+        state.agents.chat_input = format!("{prefix} @task task-00 Use C17");
+        assert!(send(&mut swarm, &mut state));
+        let note = &swarm.followups[MID].entries[0];
+        assert_eq!(note.task_id, "task-00");
+        assert_eq!(note.status, Status::Pending);
+        assert_eq!(note.text, "Use C17");
+        assert!(!swarm.followups.contains_key("mis-002"));
+    }
+}

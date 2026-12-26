@@ -20,6 +20,7 @@ use crate::widgets::{agent_ops_view, text_selection::apply_ui_selection};
 
 mod breather;
 mod finished;
+mod progress;
 mod rendering;
 mod reply;
 mod workspace_access;
@@ -263,7 +264,11 @@ fn composer_title(
         return "Choose live task · Alt+→".into();
     }
     let mut words = draft.split_whitespace();
-    let typed = match words.next() {
+    let mut command = words.next();
+    if matches!(command, Some("@queue" | "@q")) {
+        command = words.next();
+    }
+    let typed = match command {
         Some("@task" | "@agent") => words.next(),
         Some("@all") => return "CHAT BOX → all".into(),
         Some("@swarm" | "@shadow" | "@multiway" | "@new") => return "CHAT BOX".into(),
@@ -582,7 +587,7 @@ pub fn render(
                 .iter()
                 .any(|m| !matches!(m.status.as_str(), "DONE" | "ABORTED" | "FAILED" | ""));
         let hint_text = if crate::app::followup_mission(state, swarm).is_some() {
-            "Alt+←/→ task · @task ID message · @queue next turn · /followups"
+            "Enter follow up · Alt+←/→ choose task · @queue next turn · /followups"
         } else if agent.is_some_and(|id| crate::swarm::is_agent_busy(state, id)) {
             "Enter follow up · @queue next turn · /followups receipts · /abort"
         } else if any_mission_active {
@@ -666,6 +671,21 @@ pub fn render(
             .take(thread_height)
             .collect()
     };
+    // Long updates can scroll the speaker's row out of view. Reuse the
+    // free end of the context strip without consuming a transcript line.
+    if state.station_chat_center() && scroll_usize == max_scroll {
+        if let Some(ThreadRowKind::Progress { speaker, .. }) = visible_rows.first().map(|r| &r.kind)
+        {
+            let free = (chunks[0].width as usize).saturating_sub(context_width + 1);
+            if let Some(label) = progress::speaker_label(speaker, free) {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(label, Style::default().fg(theme.accent)))
+                        .right_aligned(),
+                    chunks[0],
+                );
+            }
+        }
+    }
     if state.station_chat_center() {
         for (offset, row) in visible_rows.iter().enumerate() {
             finished::remember(
@@ -1020,7 +1040,7 @@ pub fn build_pane_thread_rows_for_pane(
 ) -> Vec<ThreadRow> {
     let ordered = visible_messages_grouped_for_pane(state, pane_idx, mission, agent);
     let mut rows = Vec::new();
-    for (_, msg) in ordered {
+    for (_, msg) in ordered.messages {
         rows.extend(format_message_rows(state, swarm, msg, width));
     }
     if suppress_artifacts {
@@ -1253,9 +1273,43 @@ pub fn artifact_message_index_for_line_with_pane(
     // with our row count.
     let ordered = visible_messages_grouped_for_pane(state, pane_idx, mission, agent);
 
-    // Also account for inline breather rows that the renderer inserts
-    // after each user prompt.
-    let mut pending_by_prompt: std::collections::HashMap<usize, Vec<String>> =
+    let pending = pending_by_message(state, &ordered.anchors);
+
+    let mut row_cursor = 0usize;
+    for (msg_idx, msg) in ordered.messages {
+        let rows = format_message_rows(state, swarm, msg, width);
+        if let Some(artifact_offset) = rows
+            .iter()
+            .position(|row| matches!(row.kind, ThreadRowKind::ArtifactLink))
+        {
+            if row_cursor + artifact_offset == line_idx {
+                return Some(msg_idx);
+            }
+        }
+        row_cursor = row_cursor.saturating_add(rows.len());
+
+        if let Some(agent_ids) = pending.get(&msg_idx) {
+            let breather = breather::inline_breather_rows(
+                state,
+                agent_ids,
+                false,
+                width,
+                msg.mission_id.as_deref(),
+            );
+            row_cursor = row_cursor.saturating_add(breather.len());
+        }
+    }
+    None
+}
+
+type SteerAnchors = std::collections::HashMap<usize, std::collections::HashMap<String, usize>>;
+
+/// Share placement across cached chat, individual panes and artifact hit testing.
+fn pending_by_message(
+    state: &AppState,
+    anchors: &SteerAnchors,
+) -> std::collections::HashMap<usize, Vec<String>> {
+    let mut pending: std::collections::HashMap<usize, Vec<String>> =
         std::collections::HashMap::new();
     for (agent_id, &prompt_idx) in state
         .agents
@@ -1275,36 +1329,16 @@ pub fn artifact_message_index_for_line_with_pane(
                 .iter()
                 .any(|t| t.agent_id == *agent_id);
         if is_active {
-            pending_by_prompt
-                .entry(prompt_idx)
-                .or_default()
-                .push(agent_id.clone());
+            let anchor = anchors
+                .get(&prompt_idx)
+                .and_then(|lanes| lanes.get(agent_id))
+                .copied()
+                .unwrap_or(prompt_idx);
+            pending.entry(anchor).or_default().push(agent_id.clone());
         }
     }
 
-    let mut row_cursor = 0usize;
-    for &(msg_idx, msg) in &ordered {
-        let rows = format_message_rows(state, swarm, msg, width);
-        if let Some(artifact_offset) = rows
-            .iter()
-            .position(|row| matches!(row.kind, ThreadRowKind::ArtifactLink))
-        {
-            if row_cursor + artifact_offset == line_idx {
-                return Some(msg_idx);
-            }
-        }
-        row_cursor = row_cursor.saturating_add(rows.len());
-
-        // After a user prompt, account for inline breather rows that thread_rows()
-        // would insert (they shift all subsequent line indices).
-        if msg.agent_id.is_none() {
-            if let Some(agent_ids) = pending_by_prompt.get(&msg_idx) {
-                let breather = breather::inline_breather_rows(state, agent_ids, false, width);
-                row_cursor = row_cursor.saturating_add(breather.len());
-            }
-        }
-    }
-    None
+    pending
 }
 
 type Inserts = Vec<(usize, Vec<ThreadRow>)>;
@@ -1317,41 +1351,20 @@ fn live_rows(
     history: &AgentConsoleRowsCache,
 ) -> Inserts {
     let mut inserts = Vec::new();
-    // Build pending_by_prompt: prompt_msg_idx → agent_ids still working on it.
-    let mut pending_by_prompt: std::collections::HashMap<usize, Vec<String>> =
-        std::collections::HashMap::new();
-    for (agent_id, &prompt_idx) in state
-        .agents
-        .codex_turn_prompt_idx
-        .iter()
-        .chain(state.agents.claude_turn_prompt_idx.iter())
-    {
-        let is_active = state.agents.active_turns.contains_key(agent_id)
-            || state
-                .agents
-                .queued_codex_turns
-                .iter()
-                .any(|t| t.agent_id == *agent_id)
-            || state
-                .agents
-                .queued_claude_turns
-                .iter()
-                .any(|t| t.agent_id == *agent_id);
-        if is_active {
-            pending_by_prompt
-                .entry(prompt_idx)
-                .or_default()
-                .push(agent_id.clone());
-        }
-    }
-
+    let pending = pending_by_message(state, &history.steer_anchors);
     let mut inline_shown = std::collections::HashSet::<&str>::new();
-    if !pending_by_prompt.is_empty() {
-        for &(pos, prompt) in &history.breather_slots {
-            if let Some(ids) = pending_by_prompt.get(&prompt) {
+    if !pending.is_empty() {
+        for &(pos, msg_idx) in &history.breather_slots {
+            if let Some(ids) = pending.get(&msg_idx) {
                 inserts.push((
                     pos,
-                    breather::inline_breather_rows(state, ids, pulse_on, thread_width),
+                    breather::inline_breather_rows(
+                        state,
+                        ids,
+                        pulse_on,
+                        thread_width,
+                        state.agents.messages[msg_idx].mission_id.as_deref(),
+                    ),
                 ));
                 inline_shown.extend(ids.iter().map(String::as_str));
             }
@@ -1470,8 +1483,9 @@ fn build_history(
 
     let mut history = AgentConsoleRowsCache::default();
     history.expanded_updates = state.agents.console_rows_cache.expanded_updates;
-    let ordered = visible_messages_grouped(state, mission_ref, agent_ref);
-    let mut messages = ordered.iter().copied().peekable();
+    let ordered = visible_messages_grouped_for_pane(state, None, mission_ref, agent_ref);
+    history.steer_anchors = ordered.anchors;
+    let mut messages = ordered.messages.into_iter().peekable();
     while let Some((msg_idx, msg)) = messages.next() {
         // Space belongs between turns. A final spacer can consume an
         // entire one-line viewport and hide the actual answer.
@@ -1523,7 +1537,7 @@ fn build_history(
             width,
             Some(msg_idx),
         ));
-        if msg.agent_id.is_none() {
+        if msg.agent_id.is_none() || msg.kind.as_deref() == Some("followup-history") {
             history.breather_slots.push((history.rows.len(), msg_idx));
         }
     }
@@ -1908,6 +1922,9 @@ pub(super) fn thread_lines<'a>(
                 Line::styled(row.text.clone(), theme.status_idle_style())
             }
             ThreadRowKind::Reply { ref spans } => finished::body_line(&row.text, spans, theme),
+            ThreadRowKind::Progress { panel_width, .. } => {
+                progress::line(&row.text, panel_width, theme)
+            }
             ThreadRowKind::ArtifactLink => artifact_link_line(&row.text, theme),
             ThreadRowKind::Breather => breather_line(&row.text, theme),
             ThreadRowKind::StatusHeader | ThreadRowKind::StatusSubRow => {
@@ -2509,21 +2526,18 @@ fn hoist_stale_callouts_above_breather(rows: &mut Vec<ThreadRow>) {
     }
 }
 
-// Group responses under their prompt via `prompt_msg_idx`; orphaned replies keep their place.
-fn visible_messages_grouped<'a>(
-    state: &'a AppState,
-    mission: Option<&str>,
-    agent: Option<&str>,
-) -> Vec<(usize, &'a AgentMessage)> {
-    visible_messages_grouped_for_pane(state, None, mission, agent)
+struct GroupedThread<'a> {
+    messages: Vec<(usize, &'a AgentMessage)>,
+    anchors: SteerAnchors,
 }
 
-pub(super) fn visible_messages_grouped_for_pane<'a>(
+// Group responses under their prompt. Orphaned replies keep their place.
+fn visible_messages_grouped_for_pane<'a>(
     state: &'a AppState,
     pane_idx: Option<usize>,
     mission: Option<&str>,
     agent: Option<&str>,
-) -> Vec<(usize, &'a AgentMessage)> {
+) -> GroupedThread<'a> {
     let multipane_active = state.multipane.is_some();
     let visible: Vec<(usize, &AgentMessage)> = state
         .agents
@@ -2557,19 +2571,53 @@ pub(super) fn visible_messages_grouped_for_pane<'a>(
         .map(|(idx, _)| *idx)
         .collect();
 
+    // A receipt points to the instruction. Only an accepted instruction
+    // points back to the original user prompt. Resolve in visible order so
+    // the latest receipt wins even if the turn finished before its ack.
+    let mut anchors = SteerAnchors::new();
+    for &(idx, msg) in &visible {
+        if msg.kind.as_deref() != Some("followup-history") {
+            continue;
+        }
+        let (Some(agent), Some(prompt)) = (msg.agent_id.as_ref(), msg.prompt_msg_idx) else {
+            continue;
+        };
+        if !visible_prompt_indices.contains(&prompt) || prompt >= idx {
+            continue;
+        }
+        let instruction = &state.agents.messages[prompt];
+        if let Some(parent) = instruction.prompt_msg_idx {
+            if parent < prompt
+                && visible_prompt_indices.contains(&parent)
+                && instruction.mission_id == msg.mission_id
+                && state.agents.messages[parent].mission_id == msg.mission_id
+            {
+                anchors
+                    .entry(parent)
+                    .or_default()
+                    .insert(agent.clone(), idx);
+            }
+        }
+    }
+
     let mut responses_by_prompt: std::collections::HashMap<usize, Vec<(usize, &AgentMessage)>> =
         std::collections::HashMap::new();
     let mut grouped_indices: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for &(msg_idx, msg) in &visible {
-        if msg.agent_id.is_some() {
-            if let Some(parent_idx) = msg.prompt_msg_idx {
-                if visible_prompt_indices.contains(&parent_idx) {
-                    responses_by_prompt
-                        .entry(parent_idx)
-                        .or_default()
-                        .push((msg_idx, msg));
-                    grouped_indices.insert(msg_idx);
-                }
+        if let (Some(agent), Some(parent)) = (msg.agent_id.as_ref(), msg.prompt_msg_idx) {
+            let parent_idx = anchors
+                .get(&parent)
+                .filter(|_| msg.turn.is_some())
+                .and_then(|lanes| lanes.get(agent))
+                .filter(|&&receipt| state.agents.messages[receipt].mission_id == msg.mission_id)
+                .and_then(|&receipt| state.agents.messages[receipt].prompt_msg_idx)
+                .unwrap_or(parent);
+            if visible_prompt_indices.contains(&parent_idx) {
+                responses_by_prompt
+                    .entry(parent_idx)
+                    .or_default()
+                    .push((msg_idx, msg));
+                grouped_indices.insert(msg_idx);
             }
         }
     }
@@ -2586,7 +2634,10 @@ pub(super) fn visible_messages_grouped_for_pane<'a>(
             }
         }
     }
-    result
+    GroupedThread {
+        messages: result,
+        anchors,
+    }
 }
 
 fn message_matches_context(

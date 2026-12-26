@@ -427,5 +427,30 @@ fn explicit_queue_and_task_survive_the_shared_chat_submit_path() {
     assert_eq!(r.task_id, "task-00");
     assert_eq!(r.text, "Retain the queued order");
     assert!(state.agents.chat_input.is_empty());
+    let notices = state
+        .agents
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.kind.as_deref() == Some("followup-history"))
+        .collect::<Vec<_>>();
+    assert_eq!(notices.len(), 1);
+    let (idx, notice) = notices[0];
+    assert_eq!(notice.mission_id.as_deref(), Some(MID));
+    assert_eq!(notice.prompt_msg_idx, Some(idx - 1));
+    assert_eq!(state.agents.messages[idx - 1].text, r.text);
+    assert!(notice.text.starts_with("Queued for task-00"));
+    assert!(state
+        .agents
+        .messages
+        .iter()
+        .all(|m| !m.text.contains(&r.id)));
+    assert!(!state.status.as_deref().unwrap_or_default().contains(&r.id));
+    rt.abort_mission(&mut state, MID);
+    assert_eq!(
+        state.agents.messages[idx].text,
+        "Failed on task-00 · /followups"
+    );
+    assert_eq!(receipt(&dir).status, Status::Failed);
     fs::remove_dir_all(dir).unwrap();
 }

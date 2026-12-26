@@ -115,6 +115,26 @@ def approval_fixture(home):
     turn = receive("turn/start")
     send(id=turn["id"], result={"turn": {"id": "active"}})
     target = dict(threadId="session", turnId="active", cwd=str(Path.cwd()))
+    for item in [
+        dict(type="reasoning", text="Hidden internal text"),
+        dict(type="agentMessage", phase="commentary", text=(
+            "I am checking the tests. I’ll test undo in both directions. After a pickup, "
+            "passengers must go back to their island. After a harbor delivery, they must "
+            "return to the ferry and come off the rescued total.\nBoth cases must refund "
+            "the exact fuel spent on that crossing."
+        )),
+    ]:
+        send(method="item/completed", params=dict(target, item=item))
+    send(method="item/started", params=dict(
+        target, item=dict(type="commandExecution", command="never display the raw command"),
+    ))
+    for index, instruction in enumerate(("Use C17", "Include the smoke tests")):
+        steer = receive("turn/steer")
+        assert steer["params"]["expectedTurnId"] == "active", steer
+        assert steer["params"]["input"][0]["text"] == instruction, steer
+        wait_for(home / f"accept-{index}")
+        send(id=steer["id"], result={"turnId": "active"})
+    wait_for(home / "progress-seen")
     send(id=71, method="item/commandExecution/requestApproval",
          params=dict(target, itemId="check", command="make test"))
     send(id=72, method="item/permissions/requestApproval",
@@ -126,7 +146,20 @@ def approval_fixture(home):
         reply = json.loads(sys.stdin.readline())
         assert reply == expected, reply
         (home / str(reply["id"])).touch()
-    answer = {"type": "agentMessage", "text": "Allowed tests, declined network."}
+    answer = {"type": "agentMessage", "text": """Allowed tests, declined network.
+
+## Start playing
+
+```bash
+./play
+```
+
+| Key | Action |
+|---|---|
+| ← → | Select a server hall |
+| Enter | Advance 30 minutes |
+
+[Full gameplay guide](./README.md)"""}
     send(method="turn/completed", params={
         "threadId": "session", "turn": {"id": "active", "status": "completed", "items": [answer]},
     })
@@ -135,6 +168,20 @@ def approval_fixture(home):
 def approval_session(terminal, workspace, home):
     terminal.wait("READY")
     terminal.send("Check the test suite.\r")
+    frame = terminal.wait(chat=("I am checking the tests.", "Running a command", "spent on that crossing."))
+    assert "Hidden internal text" not in frame and "never display" not in frame, frame
+    for index, instruction in enumerate(("Use C17", "Include the smoke tests")):
+        terminal.send(instruction + "\r")
+        pending = terminal.wait(chat=(instruction, "Sending to the active turn", "Working ..."))
+        assert pending.index("Working ...") < pending.index(instruction), pending
+        (home / f"accept-{index}").touch()
+        frame = terminal.wait(chat=(instruction, "Accepted on the current turn", "Working ..."), steady=0.2)
+        assert "Sending to the active turn" not in frame, frame
+        assert frame.count("Working ...") == 1, frame
+        assert frame.index(instruction) < frame.rindex("Accepted on the current turn") < frame.index("Working ..."), frame
+        assert frame.index("Working ...") < frame.index("I am checking the tests."), frame
+        assert frame.count("spent on that crossing.") == 1, frame
+    (home / "progress-seen").touch()
     terminal.wait("Approval required", "Codex", "make test", "Allow once", "Deny")
     terminal.send("\r")
     terminal.wait("Approval required", "make test", steady=0.15)
@@ -149,7 +196,14 @@ def approval_session(terminal, workspace, home):
     terminal.wait("Tab then Ctrl+Y", steady=0.15)
     assert not (home / "72").exists()
     terminal.click("Deny")
-    terminal.wait(chat=("Allowed tests, declined network.",))
+    frame = terminal.wait(chat=(
+        "Allowed tests, declined network.", "code block (bash)", "1 │ ./play",
+        "Key   │ Action", "Enter │ Advance 30 minutes", "Full gameplay guide → ./README.md",
+    ))
+    assert "|---|" not in frame and "](./README.md)" not in frame, frame
+    assert frame.index("Include the smoke tests") < frame.rindex("Turn completed with your follow-up") < frame.index("Allowed tests"), frame
+    assert "Working ..." not in frame, frame
+    assert "I am checking the tests." not in frame, frame
     assert (home / "72").exists()
     terminal.quit()
     print("Auto off. Allowed one command and denied network access in the same turn.")
@@ -199,6 +253,13 @@ def fixture():
             # Neither proposer can finish before its peer starts.
             for peer in PROPOSALS:
                 wait_for(home / f"{turn}-{peer}.json")
+            if turn == 1 and not (home / "delivery").exists():
+                emit("item.completed", item={
+                    "type": "agent_message", "phase": "commentary",
+                    "text": ("Checking a mild dose.\nConfirming the first batch."
+                             if key == PROPOSALS[0] else "Checking a strong dose.\nConfirming the second batch."),
+                })
+                wait_for(home / "proposals-seen")
         notes = {
             "propose-01": f"Mild dose {20 * turn} g.",
             "propose-02": f"Strong dose {30 * turn} g.",
@@ -235,6 +296,9 @@ def check_calls(home, turn, template, writer_sandbox):
     assert f"Template: `{template}`" in prompts["plan"]
     if turn == 2:
         assert REQUEST in prompts["plan"] and ANSWERS[0] in prompts["plan"]
+    if turn == 1:
+        assert prompts["integrate"].count("Use metric units.") == 1
+        assert all("Use metric units." not in prompts[k] for k in (*PROPOSALS, "judge"))
     if inspection:
         assert keys == ["plan", "inspect", "summary"], keys
     else:
@@ -279,14 +343,25 @@ def conversation(terminal, workspace, home, *, mode):
         for key, label in [("plan", planning), ("summary", "Synthesizing")]:
             terminal.wait(chat=(label, "AGENT", "ELAP", "HB", "OUT"))
             (home / f"{turn}-{key}.go").touch()
+            if turn == 1 and key == "plan":
+                terminal.wait(chat=("Checking a mild dose.", "Checking a strong dose.",
+                                    "Confirming the first batch.", "Confirming the second batch."))
+                terminal.send("Use metric units.\r")
+                frame = terminal.wait(chat=("Queued for integrate · writer", "Checking a mild dose."))
+                assert frame.index("Use metric units.") < frame.index("Queued for integrate") < frame.index("Checking a mild dose."), frame
+                (home / "proposals-seen").touch()
         frame = terminal.wait(
             chat=("Team summary", ANSWERS[turn - 1], "Mission · Done"), steady=0.3
         )
+        assert "Checking a mild dose." not in frame and "Checking a strong dose." not in frame
         check_calls(home, turn, template, "workspace-write" if mode == "lab" else "danger-full-access")
         for path, text in OUTPUTS.items():
             assert (workspace / path).read_text() == text
         assert ("Auto swarm chose lab with 4 agents" in frame) == (mode == "auto")
-        assert frame.count("Team summary") == frame.count("team updates") == turn, frame
+        assert frame.count("Team summary") == turn, frame
+        assert frame.count("team update") >= turn, frame
+        assert frame.count("Delivered to integrate · writer") == 1, frame
+        assert "Queued for integrate" not in frame, frame
         for private in ("Private plan", "Private note", "SWARM_TASK_COMPLETE", '"agent_id"'):
             assert private not in frame, frame
         assert frame.index(REQUEST) < frame.index("Team summary") < frame.index(ANSWERS[0])

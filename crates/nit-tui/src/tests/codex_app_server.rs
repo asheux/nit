@@ -348,3 +348,108 @@ read -r turn; echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn progress_is_live_commentary_for_this_turn_only_and_not_replayed_from_the_snapshot() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "read -r request"]);
+    let mut rpc = Rpc::connect(cmd).unwrap();
+    let live = json!({"type":"agentMessage", "phase":"commentary", "text":"Checking tests."});
+    let answer = json!({"type":"agentMessage", "phase":"final_answer", "text":"Done."});
+    for (method, turn, item) in [
+        ("item/completed", "other", live.clone()),
+        ("item/started", "turn", live.clone()),
+        ("item/agentMessage/delta", "turn", live.clone()),
+        (
+            "item/completed",
+            "turn",
+            json!({"type":"agentMessage","text":"legacy"}),
+        ),
+        (
+            "item/completed",
+            "turn",
+            json!({"type":"agentMessage","phase":"unknown","text":"unknown"}),
+        ),
+        (
+            "item/completed",
+            "turn",
+            json!({"type":"reasoning","phase":"commentary","text":"private"}),
+        ),
+        (
+            "item/started",
+            "turn",
+            json!({"type":"commandExecution","command":"private","title":"private","commandActions":[{"type":"read","path":"private"}]}),
+        ),
+        (
+            "item/completed",
+            "turn",
+            json!({"type":"commandExecution","status":"failed","aggregatedOutput":"private"}),
+        ),
+        ("item/completed", "turn", live.clone()),
+        ("item/completed", "turn", answer.clone()),
+    ] {
+        rpc.early.push_back(json!({"method":method, "params":{
+            "threadId":"thread", "turnId":turn, "item":item
+        }}));
+    }
+    rpc.early
+        .push_back(json!({"method":"turn/completed","params":{
+            "threadId":"thread","turn":{"id":"turn","status":"completed","items":[live, answer]}
+        }}));
+    let (events, rx) = mpsc::channel();
+    let mut session = Session {
+        target: &target(),
+        events: &events,
+        cancel: &ExecStop::default(),
+        incoming: mpsc::sync_channel(1).1,
+        tokens: None,
+        text: None,
+        written: Default::default(),
+        final_answer_seen: false,
+    };
+    assert_eq!(
+        session
+            .drive(&mut rpc, &CodexRunnerConfig::default())
+            .unwrap(),
+        "Done."
+    );
+    let mut updates = vec![];
+    for event in rx.try_iter() {
+        match event {
+            AgentBusEvent::TurnStage { stage, .. } => updates.push(stage),
+            AgentBusEvent::TurnProgress {
+                agent_id,
+                mission_id,
+                message,
+            } => {
+                assert_eq!(agent_id, "writer");
+                assert_eq!(mission_id.as_deref(), Some("mission"));
+                updates.push(message);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(updates, ["Reading a file", "Working", "Checking tests."]);
+}
+
+#[test]
+fn tool_stages_follow_overlapping_items_and_clear_after_the_last_completion() {
+    let mut stages = ToolStages::default();
+    let list = json!({"id":"1","type":"commandExecution","commandActions":[{"type":"listFiles"}]});
+    let edit = json!({"id":"2","type":"fileChange","changes":[{"path":"private"}]});
+    let mcp = json!({"id":"3","type":"mcpToolCall","tool":"private"});
+    assert_eq!(stages.observe("item/started", &list), Some("Listing files"));
+    assert_eq!(stages.observe("item/started", &edit), Some("Editing files"));
+    assert_eq!(stages.observe("item/started", &mcp), Some("Using a tool"));
+    assert_eq!(stages.observe("item/completed", &edit), None);
+    assert_eq!(
+        stages.observe("item/completed", &mcp),
+        Some("Listing files")
+    );
+    // The completed command need not repeat the original command actions.
+    let done = json!({"id":"1","type":"commandExecution","status":"failed"});
+    assert_eq!(stages.observe("item/completed", &done), Some("Working"));
+    assert_eq!(stages.observe("item/completed", &done), None);
+    assert_eq!(stages.observe("turn/completed", &list), None);
+}

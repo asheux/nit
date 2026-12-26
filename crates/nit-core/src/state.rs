@@ -26,12 +26,12 @@ pub use action_apply::apply_action;
 pub use agent_types::{
     AgentAlert, AgentAlertSeverity, AgentChannel, AgentConsoleRow, AgentConsoleRowKind,
     AgentConsoleRowsCache, AgentConsoleRowsCacheKey, AgentConsoleTab, AgentDiagnosticEvent,
-    AgentLane, AgentLaneKind, AgentMessage, AgentOpsTab, AgentStatus, AgentTurnReceipt,
-    AgentTurnState, ConsoleAction, EvidenceItem, GenomeEvalBatch, GlobalArchiveEntry,
-    GlobalArchiveSourceKind, McpConnectionState, McpStatus, MissionPhase, MissionRecord,
-    PatchProposal, PatchStatus, PendingIntake, QueuedClaudeTurn, QueuedCodexTurn, ReplyTone,
-    RosterTreeBranch, RosterTreeSelection, SavedRunHistoryFilter, SavedRunHistoryPendingAction,
-    TurnOutcome, TurnSession,
+    AgentLane, AgentLaneKind, AgentMessage, AgentOpsTab, AgentStatus, AgentTurnProgress,
+    AgentTurnReceipt, AgentTurnState, ConsoleAction, EvidenceItem, GenomeEvalBatch,
+    GlobalArchiveEntry, GlobalArchiveSourceKind, McpConnectionState, McpStatus, MissionPhase,
+    MissionRecord, PatchProposal, PatchStatus, PendingIntake, QueuedClaudeTurn, QueuedCodexTurn,
+    ReplyTone, RosterTreeBranch, RosterTreeSelection, SavedRunHistoryFilter,
+    SavedRunHistoryPendingAction, TurnOutcome, TurnSession,
 };
 pub use agents_state::{AgentsState, SwarmDraftTarget};
 pub use file_tree::{DirEntryModel, FileTreeKind, FileTreeRow, FileTreeState};
@@ -370,6 +370,9 @@ pub struct AppState {
     /// Last source analysis summary for the current session.
     #[serde(skip)]
     pub last_genome_diff: Option<String>,
+    /// When the watcher last signalled a workspace source change. It cannot identify a writer.
+    #[serde(skip)]
+    pub last_source_change_seen: Option<Instant>,
     /// Files modified during each agent's current turn.
     #[serde(skip)]
     pub genome_turn_modified: HashMap<String, HashSet<PathBuf>>,
@@ -778,6 +781,7 @@ impl AppState {
             genome_reports: HashMap::new(),
             last_genome_diff: None,
             genome_computing: false,
+            last_source_change_seen: None,
             genome_turn_modified: HashMap::new(),
             genome_mission_modified: HashMap::new(),
             genome_turn_active: HashSet::new(),

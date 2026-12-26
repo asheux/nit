@@ -86,6 +86,7 @@ fn install_active_turn(state: &mut AppState, lane_id: &str) {
     state.agents.active_turns.insert(
         lane_id.into(),
         AgentTurnState {
+            progress: None,
             started_at: now,
             last_heartbeat_at: now,
             last_output_at: now,
