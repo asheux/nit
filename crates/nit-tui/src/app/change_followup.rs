@@ -185,6 +185,26 @@ mod tests {
     }
 
     #[test]
+    fn deletion_metadata_references_the_last_existing_version() {
+        for (index, worktree, label) in [
+            ('D', ' ', "Staged · HEAD"),
+            (' ', 'D', "Unstaged · index"),
+            ('?', '?', "Untracked"),
+        ] {
+            let mut state = state();
+            let r = &mut state.change_review;
+            r.files[0].index = index;
+            r.files[0].worktree = worktree;
+            r.preview = vec!["deleted file mode 100644".into()];
+            draft(&mut state, &SwarmRuntime::default(), None);
+            assert!(state
+                .agents
+                .chat_input
+                .starts_with(&format!("{label} · src/lib.rs")));
+        }
+    }
+
+    #[test]
     fn staged_and_unstaged_lines_cite_the_version_that_contains_the_excerpt() {
         for (row, label, text) in [
             (2, "Staged · HEAD", "first"),

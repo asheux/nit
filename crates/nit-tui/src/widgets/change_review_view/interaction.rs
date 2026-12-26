@@ -185,7 +185,10 @@ pub(crate) fn section(state: &AppState, old: bool) -> Option<&'static str> {
         }
         (staged, _) => staged,
     };
-    Some(match (staged, old) {
+    // Metadata and hunk headings have no coordinates. A deletion exists
+    // only on the old side, even before its patch has loaded.
+    let deleted = if staged { file.index } else { file.worktree } == 'D';
+    Some(match (staged, old || deleted) {
         (true, true) => "Staged · HEAD",
         (true, false) => "Staged · index",
         (false, true) => "Unstaged · index",
