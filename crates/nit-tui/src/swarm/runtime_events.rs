@@ -1158,6 +1158,12 @@ fn handle_failed_executing(
         if run.verifier_agent_id.as_deref() == Some(agent_id) {
             run.verifier_agent_id = None;
         }
+    } else if message == crate::codex_runner::MCP_STOP_CONNECTION_LOST {
+        // A sibling may still be writing remotely. Neither an immediate
+        // retry nor a later gate failure should replay its work.
+        if run.integrator_agent_id.as_deref() == Some(agent_id) {
+            run.integrator_agent_id = None;
+        }
     } else if try_retry_failed_task(state, run, agent_id, message) {
         refresh_task_readiness(run);
         emit_unresolved_dep_signals(state, run);

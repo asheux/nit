@@ -266,18 +266,7 @@ pub(super) fn handle_agent_ops_key(
                         mission.id
                     ));
                 } else {
-                    for agent_id in &agent_ids {
-                        if let Some(c) = codex {
-                            let _ = c.send(crate::codex_runner::CodexCommand::CancelTurn {
-                                agent_id: agent_id.clone(),
-                            });
-                        }
-                        if let Some(c) = claude {
-                            let _ = c.send(crate::claude_runner::ClaudeCommand::CancelTurn {
-                                agent_id: agent_id.clone(),
-                            });
-                        }
-                    }
+                    chat_input::cancel_targets(codex, claude, swarm, &agent_ids);
                     changed = true;
                 }
             }

@@ -175,9 +175,243 @@ fn export_into(record: &VerificationRecord, root: &Path, base: &Path) -> io::Res
     Ok(file.keep().map_err(|e| e.error)?.1)
 }
 
+/// Observe only operator-selected inputs, on the runner thread. Sample
+/// both edges *before* forwarding the event. A busy UI must not turn an
+/// idle save after completion into an automatic proof request.
+#[derive(Clone, Default)]
+pub(crate) struct TurnProof(std::sync::Arc<std::sync::OnceLock<TurnWatch>>);
+
+type Fingerprint = std::collections::BTreeMap<String, String>;
+
+struct TurnWatch {
+    plan: nit_verify::Plan,
+    active: std::sync::Mutex<std::collections::HashMap<String, Option<Fingerprint>>>,
+}
+
+impl TurnProof {
+    pub(crate) fn enroll(&self, plan: &nit_verify::Plan) {
+        self.0.get_or_init(|| TurnWatch {
+            plan: plan.clone(),
+            active: Default::default(),
+        });
+    }
+
+    pub(crate) fn events(
+        &self,
+        tx: std::sync::mpsc::Sender<nit_core::AgentBusEvent>,
+    ) -> ProviderEvents {
+        ProviderEvents {
+            tx,
+            proof: self.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ProviderEvents {
+    tx: std::sync::mpsc::Sender<nit_core::AgentBusEvent>,
+    proof: TurnProof,
+}
+
+impl ProviderEvents {
+    /// Only for helpers that never finish an active turn. Require an explicit
+    /// opt-out so a new terminal path cannot bypass observation by coercion.
+    pub(crate) fn unobserved(&self) -> &std::sync::mpsc::Sender<nit_core::AgentBusEvent> {
+        &self.tx
+    }
+
+    pub(crate) fn send(&self, event: nit_core::AgentBusEvent) -> Result<(), ()> {
+        if let Some(watch) = self.proof.0.get() {
+            if let Some(observation) = watch.observe(&event) {
+                self.tx.send(observation).map_err(|_| ())?;
+            }
+        }
+        self.tx.send(event).map_err(|_| ())
+    }
+}
+
+impl TurnWatch {
+    fn observe(&self, event: &nit_core::AgentBusEvent) -> Option<nit_core::AgentBusEvent> {
+        use nit_core::AgentBusEvent;
+        match event {
+            AgentBusEvent::TurnStarted {
+                agent_id,
+                mission_id,
+                ..
+            } => {
+                self.active.lock().unwrap().remove(agent_id);
+                if mission_id.is_none()
+                    && crate::shadow::parse_shadow_lane_id(agent_id).is_none()
+                    && crate::intake::parse_intake_lane_id(agent_id).is_none()
+                {
+                    let before = self.plan.input_fingerprint().ok();
+                    self.active.lock().unwrap().insert(agent_id.clone(), before);
+                }
+            }
+            AgentBusEvent::TurnCompleted { agent_id, .. }
+            | AgentBusEvent::TurnFailed { agent_id, .. } => {
+                let before = self.active.lock().unwrap().remove(agent_id)?;
+                if matches!(event, AgentBusEvent::TurnFailed { message, .. } if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE || nit_core::agent_bus::is_runner_internal_cancel(message))
+                {
+                    return None;
+                }
+                let after = self.plan.input_fingerprint().ok();
+                if after.is_none() || before != after {
+                    return Some(AgentBusEvent::ProofObserved {
+                        agent_id: agent_id.clone(),
+                        observation: nit_core::verification::ProofObservation {
+                            changed: before.is_some() && after.is_some(),
+                            after,
+                        },
+                    });
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nit_core::AgentBusEvent::{self, ProofObserved, TurnCompleted, TurnFailed, TurnStarted};
+    use std::sync::mpsc::{channel, Receiver};
+
+    fn proof_events() -> (
+        tempfile::TempDir,
+        nit_verify::Plan,
+        ProviderEvents,
+        Receiver<AgentBusEvent>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = dir.path().join("proof.c");
+        let input = dir.path().join("input.c");
+        std::fs::write(&harness, "reviewed").unwrap();
+        std::fs::write(&input, "A").unwrap();
+        let plan = nit_verify::Plan::new(&harness, &[input], 4, 10).unwrap();
+        let (tx, rx) = channel();
+        let proof = TurnProof::default();
+        let events = proof.events(tx);
+        // A :prove session enrolls after the runner has started.
+        proof.enroll(&plan);
+        (dir, plan, events, rx)
+    }
+
+    fn start(agent: &str, mission: Option<&str>) -> AgentBusEvent {
+        TurnStarted {
+            agent_id: agent.into(),
+            mission_id: mission.map(str::to_owned),
+            resume_thread_id: None,
+        }
+    }
+
+    fn complete(agent: &str, mission: Option<&str>) -> AgentBusEvent {
+        TurnCompleted {
+            agent_id: agent.into(),
+            mission_id: mission.map(str::to_owned),
+            thread_id: None,
+            token_count: None,
+            message: "done".into(),
+        }
+    }
+
+    fn fail(agent: &str, message: &str) -> AgentBusEvent {
+        TurnFailed {
+            agent_id: agent.into(),
+            mission_id: None,
+            thread_id: None,
+            token_count: None,
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn idle_save_before_ui_drain_cannot_trigger_or_retarget_a_proof() {
+        let (dir, plan, events, rx) = proof_events();
+        let path = dir.path().join("input.c");
+        events.send(start("reader", None)).unwrap();
+        events.send(complete("reader", None)).unwrap();
+        std::fs::write(&path, "idle").unwrap();
+        events.send(start("writer", None)).unwrap();
+        std::fs::write(&path, "turn").unwrap();
+        let saved = plan.input_fingerprint().unwrap();
+        events.send(complete("writer", None)).unwrap();
+        std::fs::write(&path, "later").unwrap();
+
+        // Both idle saves happened before the UI received any events.
+        let received: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(received.as_slice(), [
+            TurnStarted { .. }, TurnCompleted { .. },
+            TurnStarted { .. }, ProofObserved { agent_id, observation }, TurnCompleted { .. }
+        ] if agent_id == "writer" && observation.changed && observation.after.as_ref() == Some(&saved)));
+    }
+
+    #[test]
+    fn overlapping_turns_consume_only_their_own_baseline_once() {
+        let (dir, _, events, rx) = proof_events();
+        let other = events.clone();
+        events.send(start("first", None)).unwrap();
+        std::fs::write(dir.path().join("input.c"), "B").unwrap();
+        other.send(start("second", None)).unwrap();
+        other.send(complete("second", None)).unwrap();
+        events.send(fail("first", "turn limit")).unwrap();
+        events.send(complete("first", None)).unwrap();
+
+        let received: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(received.as_slice(), [
+            TurnStarted { .. }, TurnStarted { .. }, TurnCompleted { .. },
+            ProofObserved { agent_id, observation }, TurnFailed { .. }, TurnCompleted { .. }
+        ] if agent_id == "first" && observation.changed));
+    }
+
+    #[test]
+    fn helpers_missions_and_cancelled_turns_forward_without_observations() {
+        let (dir, _, events, rx) = proof_events();
+        let intake = crate::intake::intake_lane_id("writer", "01");
+        let shadow = crate::shadow::shadow_lane_id("writer", "02", "judge");
+        for (agent, mission) in [
+            (intake.as_str(), None),
+            (shadow.as_str(), None),
+            ("team", Some("mission")),
+        ] {
+            events.send(start(agent, mission)).unwrap();
+            std::fs::write(dir.path().join("input.c"), agent).unwrap();
+            events.send(complete(agent, mission)).unwrap();
+            let received: Vec<_> = rx.try_iter().collect();
+            assert!(
+                matches!(
+                    received.as_slice(),
+                    [TurnStarted { .. }, TurnCompleted { .. }]
+                ),
+                "{agent}"
+            );
+        }
+
+        events.send(start("writer", None)).unwrap();
+        std::fs::write(dir.path().join("input.c"), "partial").unwrap();
+        events
+            .send(fail("writer", nit_core::OPERATOR_CANCEL_TURN_MESSAGE))
+            .unwrap();
+        events.send(complete("writer", None)).unwrap();
+        let received: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(
+            received.as_slice(),
+            [TurnStarted { .. }, TurnFailed { .. }, TurnCompleted { .. }]
+        ));
+    }
+
+    #[test]
+    fn absent_input_is_inconclusive_without_claiming_a_change() {
+        let (dir, _, events, rx) = proof_events();
+        std::fs::remove_file(dir.path().join("input.c")).unwrap();
+        events.send(start("reader", None)).unwrap();
+        events.send(complete("reader", None)).unwrap();
+        let received: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(received.as_slice(), [
+            TurnStarted { .. }, ProofObserved { observation, .. }, TurnCompleted { .. }
+        ] if !observation.changed && observation.after.is_none()));
+    }
 
     #[test]
     fn exported_records_are_private_and_cannot_overwrite_an_earlier_run() {

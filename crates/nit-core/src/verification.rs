@@ -140,6 +140,14 @@ impl WorkspaceCoverage {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofObservation {
+    /// Absent when an input is unavailable or the reviewed harness changed.
+    pub after: Option<std::collections::BTreeMap<String, String>>,
+    /// True only for two readable, distinct snapshots.
+    pub changed: bool,
+}
+
 /// Only the operator's command and explicit confirmation can start a session proof.
 /// Never read this request from the workspace or from a provider message.
 #[derive(Clone, Debug)]
@@ -158,6 +166,11 @@ pub struct VerificationPanel {
     /// One bounded, verification-only batch per active exec lane.
     pub turn_hints: std::collections::HashMap<String, VerificationTurn>,
     pub pending_turns: VecDeque<VerificationTurn>,
+    /// Only trusted runner threads may report a change in reviewed inputs.
+    pub turn_observations: std::collections::HashMap<String, ProofObservation>,
+    pub watched_paths: std::collections::HashSet<PathBuf>,
+    pub pending_observations: Vec<ProofObservation>,
+    pub observed_change: bool,
     pub proof_waiting: bool,
     pub agent_proof_requested: bool,
     /// A turn unrelated to the configured proof must show its own

@@ -1103,6 +1103,24 @@ fn offline_or_disconnected_runner_leaves_first_send_editable() {
 }
 
 #[test]
+fn scoped_abort_keeps_codex_targets_in_one_command() {
+    use crate::codex_runner::{CodexCommand, CodexRunner};
+    let (runner, commands) = CodexRunner::test_channel();
+    let targets = ["writer".to_owned(), "reviewer".to_owned()];
+    assert!(crate::app::chat_input::cancel_targets(
+        Some(&runner),
+        None,
+        &mut SwarmRuntime::default(),
+        &targets,
+    ));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(CodexCommand::CancelTurns { agent_ids }) if agent_ids == targets.into()
+    ));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
 fn direct_abort_preserves_other_mission_turns_on_the_same_agent() {
     use crate::codex_runner::CodexCommand;
     for already_started in [false, true] {

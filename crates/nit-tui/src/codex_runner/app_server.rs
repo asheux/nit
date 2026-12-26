@@ -663,7 +663,7 @@ impl Session<'_> {
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
-    events: &Sender<AgentBusEvent>,
+    events: &crate::verification::ProviderEvents,
     agent: String,
     cwd: PathBuf,
     mission: Option<String>,
@@ -681,7 +681,7 @@ pub(super) fn run(
     let run = (|| {
         let mut rpc = Rpc::spawn(&cwd, &agent, &config)?;
         let task = Task {
-            events,
+            events: events.unobserved(),
             agent: &agent,
             mission: &mission,
             cwd: &cwd,
@@ -694,7 +694,12 @@ pub(super) fn run(
         let target = task.open(&mut rpc, &cancel)?;
         connected = true;
         thread_id = (persist || resume.is_some()).then(|| target.thread_id.clone());
-        crate::swarm::report_provider_followup_input(events, &agent, mission.as_deref(), &prompt);
+        crate::swarm::report_provider_followup_input(
+            events.unobserved(),
+            &agent,
+            mission.as_deref(),
+            &prompt,
+        );
         let (tx, rx) = mpsc::sync_channel(8);
         routes
             .0
@@ -711,7 +716,7 @@ pub(super) fn run(
         });
         let mut session = Session {
             target: &target,
-            events,
+            events: events.unobserved(),
             cancel: &cancel,
             incoming: rx,
             tokens: None,

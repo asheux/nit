@@ -611,14 +611,20 @@ fn queue_len_returns_to_zero_after_cancel_all_with_queued_turns() {
         pending("gpt-test", "second"),
     ]);
     let (tx, rx) = std::sync::mpsc::channel();
-    super::cancel_queued_turns(&mut queue, &tx, Some("other"));
+    super::cancel_queued_turns(
+        &mut queue,
+        &tx,
+        &super::CodexCommand::CancelTurn {
+            agent_id: "other".into(),
+        },
+    );
     assert!(
         matches!(rx.try_recv().unwrap(), AgentBusEvent::TurnFailed { agent_id, .. } if agent_id == "other")
     );
     assert_eq!(queue.len(), 2);
 
-    super::cancel_queued_turns(&mut queue, &tx, None);
-    super::cancel_queued_turns(&mut queue, &tx, None);
+    super::cancel_queued_turns(&mut queue, &tx, &super::CodexCommand::CancelAll);
+    super::cancel_queued_turns(&mut queue, &tx, &super::CodexCommand::CancelAll);
     assert!(queue.is_empty());
     for expected in ["first", "second"] {
         let event = rx.try_recv().unwrap();
@@ -805,7 +811,7 @@ exit "$1"
         let worker = thread::spawn(move || {
             super::run_exec_command(
                 cmd,
-                &tx,
+                &crate::verification::TurnProof::default().events(tx.clone()),
                 1,
                 "codex".into(),
                 None,
@@ -899,7 +905,7 @@ fn exec_falls_back_to_last_message_and_honors_failures_and_cancellation() {
         let (tx, rx) = mpsc::channel();
         super::run_exec_command(
             command,
-            &tx,
+            &crate::verification::TurnProof::default().events(tx.clone()),
             1,
             "codex".into(),
             None,
@@ -1083,7 +1089,7 @@ exit "$1"
         let worker = thread::spawn(move || {
             super::run_exec_command(
                 cmd,
-                &tx,
+                &crate::verification::TurnProof::default().events(tx.clone()),
                 1,
                 "codex".into(),
                 None,
@@ -1133,7 +1139,7 @@ fn cancellation_does_not_wait_for_exec_prompt_reader() {
             .args(["-c", ": > ready; exec sleep 6"]);
         super::run_exec_command(
             cmd,
-            &tx,
+            &crate::verification::TurnProof::default().events(tx.clone()),
             1,
             "codex".into(),
             None,
@@ -1308,6 +1314,33 @@ read -r next
 #[cfg(unix)]
 #[test]
 fn mcp_write_failure_retires_all_calls_and_releases_queued_agent() {
+    exercise_mcp_broken_pipe(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_failed_stop_retires_siblings_and_only_runs_unsent_untargeted_work() {
+    exercise_mcp_broken_pipe(Some(super::CodexCommand::CancelTurn {
+        agent_id: "writer".into(),
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_failed_group_stop_keeps_entire_requested_scope() {
+    exercise_mcp_broken_pipe(Some(super::CodexCommand::CancelTurns {
+        agent_ids: ["writer".into(), "reviewer".into()].into(),
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_failed_stop_all_releases_all_slots_without_replaying_work() {
+    exercise_mcp_broken_pipe(Some(super::CodexCommand::CancelAll));
+}
+
+#[cfg(unix)]
+fn exercise_mcp_broken_pipe(cancel: Option<super::CodexCommand>) {
     use super::{CodexCommand, CodexRunner, CodexRuntimeMode};
     use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
@@ -1394,10 +1427,31 @@ exec sleep 30
             _ => {}
         }
     }
-    // This queued turn has no request ID yet. Keep it for the next connection.
-    send("writer", "fresh");
-    send("tester", "trigger");
+    let stopping = cancel.is_some();
+    let stop_reviewer = matches!(
+        cancel,
+        Some(CodexCommand::CancelTurns { .. } | CodexCommand::CancelAll)
+    );
+    if let Some(command) = cancel {
+        send("writer", "drop");
+        send(
+            "reviewer",
+            if stop_reviewer { "drop_peer" } else { "fresh" },
+        );
+        assert!(runner.send(command));
+        if stop_reviewer {
+            // A new submission after the stop must still work.
+            send("reviewer", "fresh");
+        }
+    } else {
+        send("writer", "fresh");
+        send("tester", "trigger");
+    }
+    // Skip the reconnect delay without cancelling outstanding calls.
+    assert!(runner.send(CodexCommand::McpStart));
     let mut failed = Vec::new();
+    let mut warnings = Vec::new();
+    let mut errors = 0;
     loop {
         match next() {
             AgentBusEvent::TurnFailed {
@@ -1407,31 +1461,61 @@ exec sleep 30
                 token_count,
                 message,
             } => {
-                match agent_id.as_str() {
-                    "tester" => {
-                        assert_eq!(mission_id.as_deref(), Some("trigger"));
+                let mission = mission_id.unwrap();
+                match mission.as_str() {
+                    "trigger" if !stopping => {
+                        assert_eq!(agent_id, "tester");
                         assert!(
                             message.starts_with("Failed to write to MCP stdin"),
                             "{message}"
                         );
-                        // Skip the retry delay without cancelling outstanding calls.
-                        assert!(runner.send(CodexCommand::McpStart));
                     }
-                    "writer" => {
-                        assert_eq!(mission_id.as_deref(), Some("resumed"));
+                    "resumed" => {
+                        assert_eq!(agent_id, "writer");
                         assert_eq!(thread_id.as_deref(), Some("saved"));
                         assert_eq!(token_count.unwrap().total_tokens, 123);
                     }
-                    "reviewer" => assert_eq!(mission_id.as_deref(), Some("sibling")),
-                    _ => panic!("unexpected failure of {agent_id}"),
+                    "sibling" => {
+                        assert_eq!(agent_id, "reviewer");
+                        if stopping && !stop_reviewer {
+                            assert_eq!(message, super::MCP_STOP_CONNECTION_LOST);
+                        }
+                    }
+                    "drop" | "drop_peer" if stopping => {
+                        assert!(token_count.is_none() && thread_id.is_none());
+                    }
+                    _ => panic!("unexpected failure of {mission}"),
                 }
-                failed.push(agent_id);
+                assert_eq!(
+                    message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE,
+                    stopping && (mission != "sibling" || stop_reviewer)
+                );
+                failed.push(mission);
+            }
+            AgentBusEvent::MessageAppend { message } => {
+                assert_eq!(
+                    message.kind.as_deref(),
+                    Some(crate::swarm::SYSTEM_ALERT_KIND)
+                );
+                assert!(message.text.contains("Remote work may continue"));
+                warnings.push(message.mission_id.unwrap());
+            }
+            AgentBusEvent::McpStatus { status }
+                if status.state == nit_core::McpConnectionState::Error =>
+            {
+                errors += 1;
+                if stopping {
+                    assert_eq!(
+                        status.last_error.as_deref(),
+                        Some(super::MCP_STOP_UNDELIVERED)
+                    );
+                }
             }
             AgentBusEvent::McpStatus { status }
                 if status.state == nit_core::McpConnectionState::Connecting =>
             {
-                failed.sort();
-                assert_eq!(failed, ["reviewer", "tester", "writer"]);
+                assert_eq!(errors, 1);
+                assert_eq!(failed.len(), if stop_reviewer { 4 } else { 3 });
             }
             AgentBusEvent::TurnCompleted {
                 agent_id,
@@ -1439,7 +1523,7 @@ exec sleep 30
                 message,
                 ..
             } => {
-                assert_eq!(agent_id, "writer");
+                assert_eq!(agent_id, if stopping { "reviewer" } else { "writer" });
                 assert_eq!(mission_id.as_deref(), Some("fresh"));
                 assert_eq!(message, "recovered");
                 break;
@@ -1447,7 +1531,19 @@ exec sleep 30
             _ => {}
         }
     }
-    assert_eq!(failed.len(), 3);
+    assert_eq!(errors, 1);
+    failed.sort();
+    warnings.sort();
+    if stop_reviewer {
+        assert_eq!(failed, ["drop", "drop_peer", "resumed", "sibling"]);
+        assert_eq!(warnings, ["resumed", "sibling"]);
+    } else if stopping {
+        assert_eq!(failed, ["drop", "resumed", "sibling"]);
+        assert_eq!(warnings, ["resumed"]);
+    } else {
+        assert_eq!(failed, ["resumed", "sibling", "trigger"]);
+        assert!(warnings.is_empty());
+    }
     let call: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(dir.path().join("codex.fresh")).unwrap()).unwrap();
     // send() appends the local skills hint after the prompt.

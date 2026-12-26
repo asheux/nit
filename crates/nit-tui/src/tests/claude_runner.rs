@@ -631,7 +631,7 @@ fn provider_error_result_never_completes_the_turn() {
 {"type":"result","subtype":"success","is_error":true,"session_id":"abc","result":"Subscription access disabled"}"#;
     assert!(report_terminal_error(
         stream,
-        &tx,
+        &crate::verification::TurnProof::default().events(tx.clone()),
         "claude",
         &None,
         None,
@@ -670,7 +670,7 @@ fn cold_result_and_same_lane_successor_finish_while_descendants_hold_streams() {
             cmd.arg("-c").arg(r#"sleep 5 & printf '%s\n' '{"type":"result","subtype":"success","result":"answer","session_id":"session-fixture","usage":{"input_tokens":9,"output_tokens":2}}'"#);
             run_cold_process(
                 cmd,
-                &worker,
+                &crate::verification::TurnProof::default().events(worker.clone()),
                 seq,
                 "model".into(),
                 work.clone(),
@@ -738,7 +738,7 @@ fn cold_error_malformed_and_cancel_emit_one_failure_while_streams_are_inherited(
         let before = Instant::now();
         run_cold_process(
             cmd,
-            &tx,
+            &crate::verification::TurnProof::default().events(tx.clone()),
             17,
             "model".into(),
             dir.path().into(),
@@ -1085,7 +1085,7 @@ fn cancel_blocked_cold_reader(approvals: Option<nit_core::approval::ApprovalQueu
         cmd.current_dir(&cwd).args(["-c", "exec sleep 6"]);
         run_cold_process(
             cmd,
-            &tx,
+            &crate::verification::TurnProof::default().events(tx.clone()),
             1,
             "sonnet".into(),
             cwd,
@@ -1171,7 +1171,7 @@ time.sleep(8)
         };
         let task = thread::spawn(move || {
             run_turn_pooled(
-                &tx,
+                &crate::verification::TurnProof::default().events(tx.clone()),
                 worker,
                 1,
                 stage.into(),

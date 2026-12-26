@@ -1,3 +1,4 @@
+use crate::verification::{ProviderEvents, TurnProof};
 mod approvals;
 mod live;
 pub use live::ClaudeLiveTurn;
@@ -127,6 +128,7 @@ pub const SWARM_SUPPORT_MAX_TURNS: u32 = 200;
 pub const INTEGRATOR_MAX_TURNS: u32 = 500;
 
 pub struct ClaudeRunner {
+    pub(crate) proof: TurnProof,
     live: live::Registry,
     cmd_tx: Sender<ClaudeCommand>,
     pub events: Receiver<AgentBusEvent>,
@@ -151,6 +153,7 @@ impl ClaudeRunner {
         let (_, events) = mpsc::channel();
         (
             Self {
+                proof: Default::default(),
                 live: Default::default(),
                 cmd_tx,
                 events,
@@ -178,6 +181,8 @@ impl ClaudeRunner {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
+        let proof = TurnProof::default();
+        let event_tx = proof.events(event_tx);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_worker = Arc::clone(&shutdown);
         let live = live::Registry::default();
@@ -187,6 +192,7 @@ impl ClaudeRunner {
             .spawn(move || runner_loop(config, shutdown_worker, cmd_rx, event_tx, pool, sessions))
             .expect("spawn claude runner");
         Self {
+            proof,
             live,
             cmd_tx,
             events: event_rx,
@@ -270,7 +276,7 @@ fn runner_loop(
     config: ClaudeRunnerConfig,
     _shutdown: Arc<AtomicBool>,
     cmd_rx: Receiver<ClaudeCommand>,
-    event_tx: Sender<AgentBusEvent>,
+    event_tx: ProviderEvents,
     pool: Option<Arc<ClaudePool>>,
     live: live::Registry,
 ) {
@@ -317,10 +323,10 @@ fn runner_loop(
                             turn.cancel.store(true, Ordering::Relaxed);
                         }
                     }
-                    cancel_queued_turns(&mut queue, &event_tx, Some(&agent_id));
+                    cancel_queued_turns(&mut queue, event_tx.unobserved(), Some(&agent_id));
                 }
                 ClaudeCommand::CancelAll => {
-                    cancel_queued_turns(&mut queue, &event_tx, None);
+                    cancel_queued_turns(&mut queue, event_tx.unobserved(), None);
                     for turn in active.iter() {
                         turn.cancel.store(true, Ordering::Relaxed);
                     }
@@ -398,7 +404,7 @@ fn runner_loop(
                     resume_thread_id: resume_session_id.clone(),
                 });
                 crate::swarm::report_provider_followup_input(
-                    &event_tx,
+                    event_tx.unobserved(),
                     &model,
                     mission_id.as_deref(),
                     &prompt,
@@ -526,7 +532,7 @@ fn bash_command_writes(cmd: &str) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_turn_worker(
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &ProviderEvents,
     seq: u64,
     model: String,
     cwd: PathBuf,
@@ -579,7 +585,7 @@ fn spawn_turn_worker(
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_turn(
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &ProviderEvents,
     seq: u64,
     model: String,
     cwd: PathBuf,
@@ -669,7 +675,7 @@ fn turn_supports_pool(
 
 #[allow(clippy::too_many_arguments)]
 fn run_turn(
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &ProviderEvents,
     seq: u64,
     model: String,
     cwd: PathBuf,
@@ -710,7 +716,7 @@ fn run_turn(
 #[allow(clippy::too_many_arguments)]
 fn run_cold_process(
     mut cmd: Command,
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &ProviderEvents,
     seq: u64,
     model: String,
     cwd: PathBuf,
@@ -852,7 +858,7 @@ fn run_cold_process(
                 if !pending.is_empty() && kill_reason.is_none() {
                     stream.observe(
                         &String::from_utf8_lossy(&pending),
-                        event_tx,
+                        event_tx.unobserved(),
                         &model,
                         &mission_id,
                         &cwd,
@@ -909,7 +915,7 @@ fn run_cold_process(
                     stream.protocol_failed = true;
                     break;
                 }
-                stream.observe(&line, event_tx, &model, &mission_id, &cwd);
+                stream.observe(&line, event_tx.unobserved(), &model, &mission_id, &cwd);
                 pending.clear();
                 if stream.result_seen || stream.protocol_failed {
                     break;
@@ -1651,7 +1657,7 @@ fn build_pool_worker_args(key: &WorkerKey, config: &ClaudeRunnerConfig) -> Vec<S
 
 #[allow(clippy::too_many_arguments)]
 fn run_turn_pooled(
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &ProviderEvents,
     mut worker: PoolWorker,
     _seq: u64,
     model: String,
@@ -1789,7 +1795,7 @@ fn run_turn_pooled(
                 continue;
             }
         }
-        state.observe(&line.raw, event_tx, &model, &mission_id, &cwd);
+        state.observe(&line.raw, event_tx.unobserved(), &model, &mission_id, &cwd);
     }
 
     let stdout = std::mem::take(&mut state.stdout_buf);
@@ -1830,7 +1836,7 @@ fn run_turn_pooled(
 
 #[allow(clippy::too_many_arguments)]
 fn finish_pooled_primary(
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &ProviderEvents,
     model: String,
     mission_id: Option<String>,
     resume_session_id: Option<String>,
@@ -2005,7 +2011,7 @@ fn terminal_result_error(stdout: &[u8]) -> Option<String> {
 
 fn report_terminal_error(
     stdout: &[u8],
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &ProviderEvents,
     model: &str,
     mission_id: &Option<String>,
     resume_session: Option<&str>,

@@ -161,6 +161,7 @@ fn drain_event_inner(
     }
     if let Some(agent) = terminal_agent {
         state.verification.turn_hints.remove(agent);
+        state.verification.turn_observations.remove(agent);
     }
 
     if let Some((agent_id, mission_id)) = pending {
@@ -238,6 +239,22 @@ fn capture_verification_turn(state: &mut AppState, agent: &str) {
             truncated = true;
             break;
         }
+    }
+    // Queue proofs independently. Dropping a scan under load must never
+    // lose a proof request, and draining the scan later must not repeat it.
+    let panel = &mut state.verification;
+    if let Some(observation) = panel.turn_observations.remove(agent) {
+        // Provider queues drain independently. The last message read can
+        // describe an older edit. Let the watcher match the actual bytes.
+        let pending = &mut panel.pending_observations;
+        if !pending.contains(&observation) {
+            if pending.len() == MAX_VERIFICATION_TURNS {
+                pending.remove(0);
+            }
+            pending.push(observation);
+        }
+    } else {
+        panel.agent_proof_requested |= paths.iter().any(|p| panel.watched_paths.contains(p));
     }
     if paths.is_empty() {
         return;

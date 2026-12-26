@@ -288,13 +288,23 @@ pub(super) fn run_loop(
     // Keep the MCP listener alive for the lifetime of the run loop.
     #[cfg(unix)]
     let _mcp_backchannel_keepalive = mcp_backchannel;
+    let enroll = |plan: &nit_verify::Plan| {
+        codex_runner.proof.enroll(plan);
+        claude_runner.proof.enroll(plan);
+    };
+    if let Some(plan) = proof
+        .as_ref()
+        .filter(|_| state.verification.enabled && !state.verification.builtin)
+    {
+        enroll(plan);
+    }
     let mut startup_proof = proof
         .clone()
         .map(|plan| super::startup_proof::StartupProof::start(state, plan));
     let mut startup_source = state
         .verification
         .enabled
-        .then(|| super::startup_source::SourceWatch::start(proof.as_ref()));
+        .then(super::startup_source::SourceWatch::start);
     // A discovered property is strictly observational. Only an explicitly
     // required or remembered proof is a mission completion condition.
     let mut swarm = SwarmRuntime::with_proof(proof.filter(|_| !state.verification.builtin));
@@ -1151,11 +1161,8 @@ pub(super) fn run_loop(
             &mut workspace_scan,
             startup_source.as_mut(),
         );
-        if let Some(source) = &mut startup_source {
-            if state.verification.session_request.is_some() {
-                needs_redraw |=
-                    super::startup_proof::review_session(state, source, &mut startup_proof);
-            }
+        if startup_source.is_some() && state.verification.session_request.is_some() {
+            needs_redraw |= super::startup_proof::review_session(state, &mut startup_proof, enroll);
         }
         // Mission proof reports remain independent. A background result
         // never authorizes completion of a swarm or initiates a writer.
