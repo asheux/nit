@@ -1329,7 +1329,11 @@ fn mcp_failed_stop_retires_siblings_and_only_runs_unsent_untargeted_work() {
 #[test]
 fn mcp_failed_group_stop_keeps_entire_requested_scope() {
     exercise_mcp_broken_pipe(Some(super::CodexCommand::CancelTurns {
-        agent_ids: ["writer".into(), "reviewer".into()].into(),
+        agent_ids: [
+            "writer".into(),
+            "reviewer#mp-pane-01#shadow-01-judge".into(),
+        ]
+        .into(),
     }));
 }
 
@@ -1418,8 +1422,14 @@ exec sleep 30
             _ => {}
         }
     }
+    // Group stop also targets a hidden shadow worker in a second pane.
+    let (reviewer, owner) = if matches!(cancel, Some(CodexCommand::CancelTurns { .. })) {
+        ("reviewer#mp-pane-01#shadow-01-judge", "reviewer#mp-pane-01")
+    } else {
+        ("reviewer", "reviewer")
+    };
     send("writer", "resumed");
-    send("reviewer", "sibling");
+    send(reviewer, "sibling");
     loop {
         match next() {
             AgentBusEvent::TokenCount { agent_id, .. } if agent_id == "writer" => break,
@@ -1434,14 +1444,11 @@ exec sleep 30
     );
     if let Some(command) = cancel {
         send("writer", "drop");
-        send(
-            "reviewer",
-            if stop_reviewer { "drop_peer" } else { "fresh" },
-        );
+        send(reviewer, if stop_reviewer { "drop_peer" } else { "fresh" });
         assert!(runner.send(command));
         if stop_reviewer {
             // A new submission after the stop must still work.
-            send("reviewer", "fresh");
+            send(reviewer, "fresh");
         }
     } else {
         send("writer", "fresh");
@@ -1476,7 +1483,7 @@ exec sleep 30
                         assert_eq!(token_count.unwrap().total_tokens, 123);
                     }
                     "sibling" => {
-                        assert_eq!(agent_id, "reviewer");
+                        assert_eq!(agent_id, reviewer);
                         if stopping && !stop_reviewer {
                             assert_eq!(message, super::MCP_STOP_CONNECTION_LOST);
                         }
@@ -1498,6 +1505,10 @@ exec sleep 30
                     Some(crate::swarm::SYSTEM_ALERT_KIND)
                 );
                 assert!(message.text.contains("Remote work may continue"));
+                if message.mission_id.as_deref() == Some("sibling") {
+                    assert_eq!(message.agent_id.as_deref(), Some(owner));
+                    assert!(message.text.contains(reviewer));
+                }
                 warnings.push(message.mission_id.unwrap());
             }
             AgentBusEvent::McpStatus { status }
@@ -1523,7 +1534,7 @@ exec sleep 30
                 message,
                 ..
             } => {
-                assert_eq!(agent_id, if stopping { "reviewer" } else { "writer" });
+                assert_eq!(agent_id, if stopping { reviewer } else { "writer" });
                 assert_eq!(mission_id.as_deref(), Some("fresh"));
                 assert_eq!(message, "recovered");
                 break;

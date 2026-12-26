@@ -497,6 +497,14 @@ fn apply_backend_models_loaded(
     // Discovery can finish after the user dispatched work. Runtime clones and
     // lanes referenced by turns or missions must keep their IDs and state.
     let roster = &mut state.agents;
+    // Chat filters direct replies by lane ID. Even a completed turn without a
+    // provider session needs its original lane until the transcript is cleared.
+    let conversations: std::collections::HashSet<&str> = roster
+        .messages
+        .iter()
+        .filter(|msg| msg.mission_id.is_none() && msg.turn.is_some())
+        .filter_map(|msg| msg.agent_id.as_deref())
+        .collect();
     roster.agents.retain(|lane| {
         let catalog_lane =
             lane.id.eq_ignore_ascii_case(display_name) || previous_models.contains(&lane.id);
@@ -507,6 +515,7 @@ fn apply_backend_models_loaded(
             || lane.queue_len > 0
             || lane.current_mission.is_some()
             || roster.active_turns.contains_key(&lane.id)
+            || conversations.contains(lane.id.as_str())
             // Intake runs on a separate lane. Its idle recipient must
             // still exist when the original prompt resumes.
             || roster.pending_intake.as_ref().is_some_and(|pending| {

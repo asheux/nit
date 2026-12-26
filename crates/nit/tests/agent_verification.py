@@ -27,7 +27,11 @@ COLS, ROWS = 247, 72
 CLAUDE = r'''#!/bin/sh
 set -eu
 case " $* " in
-    *" --bare "*)
+    *" --bare "*|*" --help "*)
+        # Discovery has a separate HOME. Gate both probes beside the executable
+        # so a slow first frame can use the CLI fallback after --bare times out.
+        while [ -f "$0.hold" ]; do /bin/sleep 0.02; done
+        if [ "$1" = "--help" ]; then echo "--model sonnet"; exit 0; fi
         echo '{"type":"control_response","response":{"request_id":"nit-catalog","subtype":"success","response":{"models":[{"value":"sonnet"}]}}}'
         exit 0 ;;
     *" -p "*) ;;
@@ -503,6 +507,30 @@ def prepare_proof(workspace, checker, cbmc):
     return ["--require-proof", "proof.c", "--proof-source", "edge.c", "--proof-source", "edge.h"]
 
 
+def exercise_late_claude_catalog(terminal, workspace, home):
+    """Discovery after a sessionless reply must keep the original chat selected."""
+    hold = home.parent / "bin/claude.hold"
+    chat = ("SilentEdge", "All checks passed.", "To claude")
+    try:
+        terminal.wait("READY", "loading models", chat=("To claude",))
+        terminal.send("@single SilentEdge\r")
+        terminal.wait("Agents idle", chat=chat)
+    finally:
+        hold.unlink(missing_ok=True)
+
+    # The collapsed roster hides model names. Observe discovery in the picker
+    # without selecting the new model, then check the unobstructed thread.
+    terminal.send("@sonn")
+    terminal.wait(chat=("@agent sonnet",))
+    terminal.send("\x7f" * len("@sonn"))
+    thread = terminal.wait(chat=("@ agents, files & actions",))
+    missing = [part for part in chat if part not in thread]
+    assert not missing, f"Claude discovery lost {missing!r} from the original chat"
+    assert (home / "turns").read_text().splitlines() == ["claude"]
+    terminal.quit()
+    print("Late Claude discovery preserved the sessionless reply and recipient.")
+
+
 def exercise_claude_proof(terminal, workspace, home):
     terminal.wait("READY", "sonnet")
     assert not (home / "checker-starts").exists()
@@ -600,7 +628,7 @@ def exercise_proof(terminal, home):
 def run(
     binary, base, cbmc=None, *, fallback=False, stall_probe=False, swarm=False,
     codex=None, scenario=None, session=False, auto_swarm=False, second_agent=False, extra_args=(), runtime="exec",
-    claude=False,
+    claude=False, hold_catalog=False,
 ):
     workspace, home = base / "workspace", base / "home"
     for directory in ("workspace", "home", "codex-home", "bin", "tmp", "cache", "config", "state", "data"):
@@ -622,6 +650,8 @@ def run(
     fixture.parent.mkdir(parents=True, exist_ok=True)
     fixture.write_text(CLAUDE if claude else (codex if codex is not None else CODEX))
     fixture.chmod(0o700)
+    if hold_catalog:
+        fixture.with_suffix(".hold").touch()
     if stall_probe:
         (home / "stall-probe").touch()
     # No inherited credentials, executable search path, Git settings or user profiles.
@@ -724,6 +754,8 @@ if __name__ == "__main__":
         run(nit, Path(temp).resolve(), scenario=exercise_task_picker)
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve(), second_agent=True, scenario=exercise_broadcast)
+    with tempfile.TemporaryDirectory() as temp:
+        run(nit, Path(temp).resolve(), claude=True, hold_catalog=True, scenario=exercise_late_claude_catalog)
     if args.cbmc:
         with tempfile.TemporaryDirectory() as temp:
             run(nit, Path(temp).resolve(), args.cbmc.resolve(strict=True))
