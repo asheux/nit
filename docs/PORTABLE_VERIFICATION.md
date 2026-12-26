@@ -108,6 +108,16 @@ Nit traverses the reversed transitions once and validates the resulting distance
 
 Inspect `recovery.recoverable_states` and `recovery.witness` for a shortest trace to a state that has no path back. `witness` at the top level concerns only forbidden states. The property applies to the submitted model. To check against a program, supply its complete transition table. `mismatched_rows` counts differing transitions, including unreachable ones. A missing `mismatch.model_prefix` (JSON null) indicates an unreachable source state. The comparison cannot see effects that the table omits.
 
+### Can the operator recover in time?
+
+Add `"recover_within": 3` alongside `"recover_to": "free"` to require a repair of at most three events from **every reachable state**. The limit must be an unsigned 32-bit integer. Zero allows only the goal itself to be reachable. A missing goal or an explicit null makes the input invalid. Omitting the limit preserves the unbounded check.
+
+For example, a dispatcher might need to clear a fault, confirm the track is empty and release the reservation. A two-event limit fails if that is the shortest sequence available. The check assumes the operator can choose the repair events. Use universal progress for an adversarial event stream. Events have no wall-clock duration.
+
+When every reachable state has a repair, `recovery.budget.worst` gives the state requiring the most steps, a shortest `prefix` to reach it and a shortest repair in `events`. Ties prefer shorter prefixes, then declared event order. A route over the limit is a counterexample even if safety passes. When some state cannot recover at all, `worst` is null and `recovery.witness` identifies a stuck state. Version 2 and 3 observations get the same check from their own start under `observed_recovery`.
+
+To establish minimality, the checker also requires that no edge between finite ranks drops by more than one. The theorem `Recovery.bounded` proves the equivalence between meeting a rank limit and having a path within that limit under the certificate assumptions.
+
 ### Does every possible schedule reach the goal?
 
 Add `"must_reach": "free"` to a version 1 model. From the initial state, **every infinite event stream** must visit the named state at least once. The initial state counts as a visit at step zero. Repeating an event that leaves the state unchanged can prevent progress forever. Nit assumes no fairness. Missing, unknown or null values in a supplied field are invalid. Omit the field to skip this check.
@@ -243,6 +253,7 @@ From the repository root with Nit built and the optional Lean toolchain installe
 ```sh
 target/debug/nit verify --trusted-lean crates/nit-verify/proofs/GuardDomain.lean --theorem GuardDomain.representatives
 target/debug/nit verify --trusted-lean crates/nit-verify/proofs/Recovery.lean --theorem Recovery.safeRecovery
+target/debug/nit verify --trusted-lean crates/nit-verify/proofs/Recovery.lean --theorem Recovery.bounded
 python3 scripts/check_guard_domains.py target/debug/nit --native
 python3 crates/nit/tests/agent_verification.py target/debug/nit --cbmc "$(command -v cbmc)"
 ```

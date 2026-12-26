@@ -716,6 +716,23 @@ fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
                     model_label(&w.state),
                     model_trace(&w.events)
                 ));
+            } else if let Some(budget) = recovery.budget {
+                if let Some(route) = &budget.worst {
+                    let line = format!(
+                        "Recovery to {} · worst case {} events from {} · limit {}",
+                        model_label(&recovery.goal),
+                        route.events.len(),
+                        model_label(&route.state),
+                        budget.limit
+                    );
+                    if budget.exceeded() {
+                        failed_properties.push("recovery");
+                        details.push(line);
+                        details.push(format!("Shortest repair · {}", model_trace(&route.events)));
+                    } else {
+                        passed.push(line);
+                    }
+                }
             } else if details.is_empty() {
                 passed.push(format!(
                     "{} reachable · all can reach {} · no forbidden state reached",

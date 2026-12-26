@@ -479,3 +479,34 @@ fn workspace_distinguishes_event_labels_from_trace_markers() {
     assert!(!lengthy.contains('\\'));
     assert!(lengthy.chars().count() <= 512);
 }
+
+#[test]
+fn a_late_but_possible_repair_fails_the_workspace_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("relay.nit-model.json");
+    let mut model = json!({
+        "version":1, "initial":"online", "states":["online","offline","standby","lost"],
+        "events":["tick"], "forbidden":["lost"], "recover_to":"online", "recover_within":1,
+        "transitions":[
+            {"from":"online","event":"tick","to":"offline"},
+            {"from":"offline","event":"tick","to":"standby"},
+            {"from":"standby","event":"tick","to":"online"},
+            {"from":"lost","event":"tick","to":"lost"}
+        ]
+    });
+    fs::write(&file, model.to_string()).unwrap();
+    let failed = &scan(dir.path(), 1, "findings")["coverage"]["models"][0];
+    assert_eq!(failed["failed_properties"], json!(["recovery"]));
+    assert!(failed["detail"]
+        .as_str()
+        .unwrap()
+        .contains("2 events from offline"));
+    assert!(failed["additional_details"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("Shortest repair"));
+    model["recover_within"] = json!(2);
+    fs::write(&file, model.to_string()).unwrap();
+    let passed = &scan(dir.path(), 0, "checked")["coverage"]["models"][0];
+    assert!(passed["detail"].as_str().unwrap().contains("limit 2"));
+}

@@ -64,4 +64,29 @@ theorem safeRecovery (cert : Certificate step goal rank) (initial : S)
     | cons e es ih => exact ih _ (closed initial start e)
   exact ⟨safe _ hit, (correct cert _).mp (finite _ hit)⟩
 
+/-- A descending path supplies an upper bound. Requiring every edge to
+    drop at most one rank makes it the shortest possible repair. -/
+theorem bounded (cert : Certificate step goal rank)
+    (edge : ∀ s e a b, rank s = some a → rank (step s e) = some b → a ≤ b + 1)
+    (s : S) (limit : Nat) :
+    (∃ n, rank s = some n ∧ n ≤ limit) ↔
+      ∃ events, run step s events = goal ∧ events.length ≤ limit := by
+  constructor
+  · rintro ⟨n, finite, small⟩
+    obtain ⟨es, hit, len⟩ := path cert s n finite
+    exact ⟨es, hit, len.symm ▸ small⟩
+  · rintro ⟨es, hit, small⟩
+    suffices ∃ n, rank s = some n ∧ n ≤ es.length by
+      obtain ⟨n, finite, bound⟩ := this
+      exact ⟨n, finite, Nat.le_trans bound small⟩
+    clear small
+    induction es generalizing s with
+    | nil =>
+      have eq : s = goal := hit
+      exact ⟨0, eq.symm ▸ cert.atGoal, Nat.le_refl 0⟩
+    | cons e es ih =>
+      obtain ⟨b, child, bound⟩ := ih (step s e) hit
+      obtain ⟨a, finite⟩ := (correct cert s).mpr ⟨e :: es, hit⟩
+      exact ⟨a, finite, Nat.le_trans (edge s e a b finite child) (Nat.succ_le_succ bound)⟩
+
 end Recovery
