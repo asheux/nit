@@ -485,7 +485,7 @@ pub(super) fn handle_file_tree_key(
                     let path = row.path.clone();
                     apply_action_with_syntax(state, syntax, Action::OpenFile(path.clone()));
                     state.file_tree.open =
-                        state.station_chat_center() || state.editor_buffer().path() != Some(&path);
+                        state.station_chat_center() || !state.editor_has_path(&path);
                     true
                 }
                 nit_core::FileTreeKind::Dir => {
@@ -731,7 +731,7 @@ pub(super) fn handle_fuzzy_search_key(
                 return true;
             };
             let _ = apply_action_with_syntax(state, syntax, Action::OpenFile(path.clone()));
-            if state.editor_buffer().path() != Some(&path) {
+            if !state.editor_has_path(&path) {
                 if let Some(message) = &state.status {
                     state.fuzzy_search.status_msg.clone_from(message);
                 }

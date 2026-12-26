@@ -140,15 +140,12 @@ pub(super) fn close_active_editor_buffer(state: &mut AppState) {
                 state.notes_buffer_id -= 1;
             }
             let new_active = if idx > active { idx - 1 } else { idx };
-            state.active_editor_buffer_id = new_active;
-            state.select_station_center(crate::StationCenterTab::Editor);
-            state.mode = Mode::Normal;
-            let label = state
-                .editor_buffer()
+            let label = state.buffers[new_active]
                 .path()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "untitled".into());
             state.status = Some(format!("Buffer closed; switched to {label}"));
+            state.activate_cached_editor(new_active);
         }
         None => {
             // No fallback buffer — replace the just-closed slot with an
@@ -165,11 +162,6 @@ pub(super) fn close_active_editor_buffer(state: &mut AppState) {
     }
 }
 
-/// Open a file at `path` in the editor. Mirrors `Action::OpenFile`:
-/// reuses an existing buffer if one already holds the same path, swaps
-/// in place when the current editor buffer is clean, or appends a new
-/// buffer when the current is dirty. Path is interpreted relative to
-/// `workspace_root` when not already absolute.
 fn open_file_at_path(state: &mut AppState, raw_path: &str) {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -183,17 +175,28 @@ fn open_file_at_path(state: &mut AppState, raw_path: &str) {
         state.workspace_root.join(path)
     };
 
-    // Push the live cursor before the buffer swap so `:e other` is
-    // reachable via `Ctrl-O` exactly like the NITTree / Ctrl-P paths.
+    open_editor_file(state, absolute);
+}
+
+/// All entry points share buffer identity, disk refresh and jump history.
+pub(super) fn open_editor_file(state: &mut AppState, absolute: PathBuf) {
+    // Keep a stable path when `:e sub/../file` is the first open and sub
+    // later disappears. Resolve through the filesystem, including symlinks.
+    let absolute = if absolute
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        absolute.canonicalize().unwrap_or(absolute)
+    } else {
+        absolute
+    };
     let pre_open = state.current_jump_entry();
     if let Some(buffer_id) = state.find_editor_buffer_by_path(&absolute) {
         if buffer_id != state.active_editor_buffer_id {
             state.jumplist.push(pre_open);
         }
-        state.active_editor_buffer_id = buffer_id;
-        state.select_station_center(crate::StationCenterTab::Editor);
-        state.mode = Mode::Normal;
         state.status = Some(format!("Opened {}", absolute.display()));
+        state.activate_cached_editor(buffer_id);
         return;
     }
     match io::load_to_string(&absolute) {
@@ -203,7 +206,7 @@ fn open_file_at_path(state: &mut AppState, raw_path: &str) {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "untitled".into());
             let buf = Buffer::from_str(name, &content, Some(absolute.clone()));
-            // Mirrors `Action::OpenFile`: only the never-touched untitled
+            // Only the never-touched untitled
             // buffer is safe to overwrite in place; a clean real file
             // stays in `buffers` so Ctrl-O can return to it.
             let active_is_initial_blank =
