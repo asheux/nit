@@ -837,6 +837,7 @@ pub(crate) fn handle_artifacts_popup_key(
                     agent_id: artifact_agent.clone(),
                     task_id: None,
                     source: None,
+                    ..Default::default()
                 });
             swap_in_artifacts_popup_chat(state);
             let submitted =

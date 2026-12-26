@@ -70,7 +70,8 @@ pub(crate) mod live_followup;
 mod swarm_chat;
 pub(crate) use swarm_chat::drafts::restore_on_start as restore_followup_drafts;
 pub(crate) use swarm_chat::{
-    cycle_followup_target, followup_mission, pin_composing_mission, prepare_swarm_followup_draft,
+    choose_followup_task, cycle_followup_target, followup_mission, pin_composing_mission,
+    prepare_swarm_followup_draft,
 };
 mod compile_gate;
 mod dispatch;

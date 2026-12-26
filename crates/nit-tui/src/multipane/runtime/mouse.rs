@@ -33,12 +33,13 @@ pub(super) fn handle_mouse(
     let grid_area = super::render::grid_area(area);
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
+            PICKER_CLICK.set(false);
             handle_mouse_left_down(state, swarm, theme, clipboard, grid_area, mouse);
         }
-        MouseEventKind::Drag(MouseButton::Left) => {
+        MouseEventKind::Drag(MouseButton::Left) if !PICKER_CLICK.get() => {
             handle_mouse_left_drag(state, swarm, theme, clipboard, grid_area, mouse);
         }
-        MouseEventKind::Up(MouseButton::Left) => {
+        MouseEventKind::Up(MouseButton::Left) if !PICKER_CLICK.replace(false) => {
             handle_mouse_left_up(state, swarm, grid_area, mouse.column, mouse.row);
         }
         MouseEventKind::ScrollUp => {
@@ -57,6 +58,8 @@ pub(super) fn handle_mouse(
 // is bounded by a single mouse-down → drag → up gesture, so leaking
 // it across multipane / single-pane boundaries would just be noise.
 thread_local! {
+    // The picker closes on Down. Don't let Drag or Up reach the thread underneath.
+    static PICKER_CLICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static POPUP_BODY_ANCHOR: std::cell::Cell<Option<(usize, usize)>>
         = const { std::cell::Cell::new(None) };
     /// Per-gesture sentinel: which pane currently owns an in-progress
@@ -269,6 +272,25 @@ fn handle_mouse_left_down(
     if let Some(mp) = state.multipane.as_ref() {
         if let Some(pane_idx) = grid::pane_at_point(area, mp.grid_cols, mp.grid_rows, x, y) {
             let pane_rect = grid::pane_rect(area, mp.grid_cols, mp.grid_rows, pane_idx);
+            if let Some(hit) = mp.panes.get(pane_idx).and_then(|pane| {
+                agent_console_view::task_picker::pane_hit(
+                    pane_inner_after_chrome(pane_rect),
+                    pane,
+                    x,
+                    y,
+                )
+            }) {
+                PICKER_CLICK.set(true);
+                if let Some(mp) = state.multipane.as_mut() {
+                    mp.focused = pane_idx;
+                }
+                if let agent_console_view::task_picker::Hit::Task(index) = hit {
+                    with_pane_aliased(state, pane_idx, |state| {
+                        crate::app::choose_followup_task(state, swarm, index);
+                    });
+                }
+                return;
+            }
             if y == pane_rect.y {
                 let col_in_rect = x.saturating_sub(pane_rect.x);
                 if let Some(tab) = super::render::pane_tab_at_column(pane_idx, col_in_rect) {
@@ -295,6 +317,9 @@ fn handle_mouse_left_down(
             mp.focused = pane_idx;
         }
         with_pane_aliased(state, pane_idx, |state| {
+            if let Some(target) = state.agents.swarm_draft_target.as_mut() {
+                target.task_choices.clear();
+            }
             let total_chars = state.agents.chat_input.chars().count();
             let new_cursor = cursor_char_idx.min(total_chars);
             let cursor_pos = state.agents.chat_input_cursor;

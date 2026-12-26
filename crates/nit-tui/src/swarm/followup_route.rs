@@ -8,6 +8,7 @@ use std::{
 };
 
 type Route = (String, &'static str);
+type Choices = Vec<(String, String)>;
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -71,24 +72,18 @@ fn role_hint(word: &str) -> Option<&'static str> {
     }
 }
 
-fn choose(candidates: &[&SwarmTask], reason: &'static str) -> Result<Option<Route>, String> {
+fn choose(candidates: &[&SwarmTask], reason: &'static str) -> Result<Option<Route>, Choices> {
     match candidates {
         [task] => Ok(Some((task.id.clone(), reason))),
         _ => Err(clarify(candidates)),
     }
 }
 
-fn clarify(tasks: &[&SwarmTask]) -> String {
-    let mut names = tasks
+fn clarify(tasks: &[&SwarmTask]) -> Choices {
+    tasks
         .iter()
-        .take(3)
-        .map(|t| t.id.as_str())
-        .collect::<Vec<_>>()
-        .join(" · ");
-    if tasks.len() > 3 {
-        names.push_str(" …");
-    }
-    format!("Who should take this? {names}  Alt+←/→ to choose")
+        .map(|task| (task.id.clone(), task.title.clone()))
+        .collect()
 }
 
 impl SwarmRuntime {
@@ -97,7 +92,7 @@ impl SwarmRuntime {
         state: &AppState,
         mid: &str,
         text: &str,
-    ) -> Result<Option<Route>, String> {
+    ) -> Result<Option<Route>, Choices> {
         // Leave closed-stage explanations to the normal submit path.
         // Never consult another mission or a cached plan.
         let Some(run) = self
@@ -159,7 +154,7 @@ impl SwarmRuntime {
                 ));
         let mut candidates = live.clone();
         let mut why = None;
-        let mut narrow = |matches: &dyn Fn(&SwarmTask) -> bool, reason| -> Result<(), String> {
+        let mut narrow = |matches: &dyn Fn(&SwarmTask) -> bool, reason| -> Result<(), Choices> {
             let before = candidates.len();
             candidates.retain(|task| matches(task));
             if candidates.is_empty() {

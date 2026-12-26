@@ -654,7 +654,20 @@ fn active_swarm_draft_survives_ambiguity_and_queues_once_to_chosen_task() {
     ));
     assert_eq!(state.agents.chat_input, "Preserve the public option.");
     assert_eq!(state.agents.chat_input_cursor, 4);
-    assert!(state.status.as_deref().unwrap().contains("task-01"));
+    let choices = &state
+        .agents
+        .swarm_draft_target
+        .as_ref()
+        .unwrap()
+        .task_choices;
+    assert_eq!(
+        choices
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["task-00", "task-01"]
+    );
+    assert!(state.status.as_deref().unwrap().contains("Draft kept"));
     assert!(handle_agent_station_key(
         KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
         &mut state,
