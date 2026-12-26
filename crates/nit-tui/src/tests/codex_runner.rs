@@ -1307,6 +1307,162 @@ read -r next
 
 #[cfg(unix)]
 #[test]
+fn mcp_write_failure_retires_all_calls_and_releases_queued_agent() {
+    use super::{CodexCommand, CodexRunner, CodexRuntimeMode};
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("codex");
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    help) exit 0 ;;
+    mcp-server) ;;
+    *) exit 1 ;;
+esac
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r tools
+echo '{"id":2,"result":{"tools":[{"name":"codex"},{"name":"codex-reply"}]}}'
+read -r first
+if [ -f "$0.closed" ]; then
+    printf '%s\n' "$first" > "$0.fresh"
+    echo '{"id":3,"result":{"threadId":"new","content":"recovered"}}'
+    read -r next
+    exit
+fi
+echo '{"id":3,"result":{"threadId":"saved","content":"seeded"}}'
+read -r resumed
+read -r sibling
+# Keep stdout, stderr and the child alive. The notification is a barrier:
+# the next call must hit the broken input pipe, never an exit or EOF.
+exec 0<&-
+: > "$0.closed"
+echo '{"method":"codex/event","params":{"_meta":{"requestId":4},"msg":{"type":"token_count","info":{"total_token_usage":{"total_tokens":123},"model_context_window":1000}}}}'
+exec sleep 30
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = CodexRunnerConfig {
+        executable: Some(executable),
+        max_parallel_turns: 3,
+        ..custom_config()
+    };
+    let runner = CodexRunner::spawn(CodexRuntimeMode::Mcp, config, None);
+    let send = |agent: &str, prompt: &str| {
+        assert!(runner.send(CodexCommand::RunTurn {
+            model: agent.into(),
+            cwd: dir.path().to_owned(),
+            mission_id: Some(prompt.into()),
+            resume_thread_id: (prompt == "resumed").then(|| "saved".into()),
+            persist_session: true,
+            reasoning_effort: None,
+            prompt: prompt.into(),
+            read_only: false,
+            workspace_edits: false,
+            auto: None,
+        }));
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let next = || {
+        runner
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("MCP stranded a turn")
+    };
+    send("writer", "seed");
+    loop {
+        match next() {
+            AgentBusEvent::TurnCompleted { message, .. } => {
+                assert_eq!(message, "seeded");
+                break;
+            }
+            AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    send("writer", "resumed");
+    send("reviewer", "sibling");
+    loop {
+        match next() {
+            AgentBusEvent::TokenCount { agent_id, .. } if agent_id == "writer" => break,
+            AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    // This queued turn has no request ID yet. Keep it for the next connection.
+    send("writer", "fresh");
+    send("tester", "trigger");
+    let mut failed = Vec::new();
+    loop {
+        match next() {
+            AgentBusEvent::TurnFailed {
+                agent_id,
+                mission_id,
+                thread_id,
+                token_count,
+                message,
+            } => {
+                match agent_id.as_str() {
+                    "tester" => {
+                        assert_eq!(mission_id.as_deref(), Some("trigger"));
+                        assert!(
+                            message.starts_with("Failed to write to MCP stdin"),
+                            "{message}"
+                        );
+                        // Skip the retry delay without cancelling outstanding calls.
+                        assert!(runner.send(CodexCommand::McpStart));
+                    }
+                    "writer" => {
+                        assert_eq!(mission_id.as_deref(), Some("resumed"));
+                        assert_eq!(thread_id.as_deref(), Some("saved"));
+                        assert_eq!(token_count.unwrap().total_tokens, 123);
+                    }
+                    "reviewer" => assert_eq!(mission_id.as_deref(), Some("sibling")),
+                    _ => panic!("unexpected failure of {agent_id}"),
+                }
+                failed.push(agent_id);
+            }
+            AgentBusEvent::McpStatus { status }
+                if status.state == nit_core::McpConnectionState::Connecting =>
+            {
+                failed.sort();
+                assert_eq!(failed, ["reviewer", "tester", "writer"]);
+            }
+            AgentBusEvent::TurnCompleted {
+                agent_id,
+                mission_id,
+                message,
+                ..
+            } => {
+                assert_eq!(agent_id, "writer");
+                assert_eq!(mission_id.as_deref(), Some("fresh"));
+                assert_eq!(message, "recovered");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(failed.len(), 3);
+    let call: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("codex.fresh")).unwrap()).unwrap();
+    // send() appends the local skills hint after the prompt.
+    assert_eq!(
+        call["params"]["arguments"]["prompt"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .next(),
+        Some("fresh")
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn mcp_startup_failure_finishes_waiters_and_reconnect_only_runs_fresh_turns() {
     use super::{CodexCommand, CodexRunner, CodexRuntimeMode};
     use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
