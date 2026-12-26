@@ -1036,6 +1036,19 @@ pub(super) fn handle_mouse_down_with_swarm(
             }
             return true;
         }
+        if state.focus == PaneId::Notes {
+            if let Some(menu) = crate::composer::menu(state, None, Some(swarm)) {
+                if let Some(hit) =
+                    agent_console_view::mentions::station_hit(area, state, &menu, x, y)
+                {
+                    input_state.mouse_select_anchor = None;
+                    if let agent_console_view::mentions::Hit::Item(index) = hit {
+                        crate::composer::accept(state, swarm, &menu, index);
+                    }
+                    return true;
+                }
+            }
+        }
         if agent_console_view::auto_toggle_hit(area, state, x, y) {
             input_state.mouse_select_anchor = None;
             state.focus = PaneId::Notes;

@@ -20,6 +20,7 @@ use crate::widgets::agent_ops_view;
 
 mod breather;
 mod finished;
+pub(crate) mod mentions;
 mod progress;
 mod rendering;
 mod reply;
@@ -260,6 +261,7 @@ fn composer_title(
     mission: Option<&str>,
     agent: Option<&str>,
     draft: &str,
+    direct_chat: bool,
 ) -> String {
     if mission.is_some() && crate::app::is_single_command(draft) {
         return "Choose a separate agent chat".into();
@@ -269,6 +271,11 @@ fn composer_title(
     }
     let mut words = draft.split_whitespace();
     let mut command = words.next();
+    if direct_chat && mission.is_none() && command == Some("@agent") {
+        return words
+            .next()
+            .map_or_else(|| "Choose an agent".into(), |id| format!("To {id}"));
+    }
     if matches!(command, Some("@queue" | "@q")) {
         command = words.next();
     }
@@ -412,6 +419,12 @@ fn queued_prompt_receipt(state: &AppState, width: usize) -> Option<String> {
     Some(label)
 }
 
+// Direct addresses are meaningful in fresh chats and synthetic pane chats.
+// Existing mission threads have their own routing rules.
+fn direct_chat(mission: Option<&str>) -> bool {
+    mission.is_none_or(crate::multipane::agent_id::is_pane_chat_mission_id)
+}
+
 /// Composer border action, using the same label and available cells for painting and hit-testing.
 fn recipient_action(
     state: &AppState,
@@ -422,6 +435,8 @@ fn recipient_action(
         || !state.station_chat_center()
         || crate::app::followup_mission(state, swarm).is_some()
         || crate::app::chat_recipient(state).is_some()
+        || (direct_chat(state.agents.selected_context_mission())
+            && state.agents.chat_input.split_whitespace().next() == Some("@agent"))
         || matches!(
             state.agents.chat_input.split_whitespace().next(),
             Some(
@@ -579,13 +594,7 @@ pub fn render(
     let context_width = context_line.width();
     frame.render_widget(Paragraph::new(context_line), chunks[0]);
 
-    // Italic, dimmed hint strip above the input box. Always shown when
-    // there's room (compute_console_layout zeros `hint_chunk.height`
-    // below a small height threshold). Content is context-aware: when a
-    // swarm is mid-flight we promote the abort triggers; when idle we
-    // promote the dispatch grammar so first-time operators see how to
-    // spawn one. Single line, Unicode-width-aware so a narrow terminal
-    // never wraps it onto a second row.
+    // Keep shortcuts separate from the empty draft's @ and / prompts.
     if layout.hint_chunk.height > 0
         && layout.hint_chunk.width >= 4
         && !workspace_access::render_notice(frame, layout.hint_chunk, state, theme)
@@ -603,33 +612,17 @@ pub fn render(
                 "Enter follow up · Alt+←/→ choose task · @queue next turn · /followups"
             }
         } else if agent.is_some_and(|id| crate::swarm::is_agent_busy(state, id)) {
-            "Enter follow up · @queue next turn · /followups receipts · /abort"
+            "Enter follow up · @queue next turn · /followups · /abort"
         } else if any_mission_active {
-            "/abort  ·  Ctrl+C  ·  Esc Esc  ·  x in Missions tab"
+            "Enter send · /abort · Ctrl+C · Esc Esc"
+        } else if state.agents.chat_input.is_empty() {
+            "Enter send · Shift+Enter new line"
         } else {
-            "@single <prompt>  ·  @swarm <N> t=lab|parallel|bulk <prompt>  ·  /abort"
+            "Enter send · Shift+Enter new line · @swarm start a team"
         };
         let hint_style = theme.status_idle_style().add_modifier(Modifier::ITALIC);
         let max_width = layout.hint_chunk.width as usize;
-        let truncated = if UnicodeWidthStr::width(hint_text) > max_width {
-            // Cheap byte-level cut + ellipsis is fine here — hint is
-            // ASCII so chars and bytes align, and we never want the
-            // hint to push other rows around.
-            let mut acc = String::new();
-            let mut w = 0usize;
-            for ch in hint_text.chars() {
-                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w + cw + 1 > max_width {
-                    break;
-                }
-                acc.push(ch);
-                w += cw;
-            }
-            acc.push('…');
-            acc
-        } else {
-            hint_text.to_string()
-        };
+        let truncated = mentions::fit(hint_text, max_width);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(truncated, hint_style))),
             layout.hint_chunk,
@@ -829,6 +822,7 @@ pub fn render(
                         state.agents.selected_context_agent()
                     },
                     &state.agents.chat_input,
+                    direct_chat(state.agents.selected_context_mission()),
                 ),
                 Style::default()
                     .fg(if focused {
@@ -921,6 +915,11 @@ pub fn render(
         }
         bg
     };
+    let input_visible = if focused && state.agents.chat_input.is_empty() {
+        vec![mentions::placeholder(layout.input_area.width, theme)]
+    } else {
+        input_visible
+    };
     frame.render_widget(
         Paragraph::new(input_visible)
             .style(Style::default().fg(theme.foreground).bg(input_bg))
@@ -939,7 +938,13 @@ pub fn render(
     ) {
         return None;
     }
-    if focused && cursor_visible(state) {
+    let menu = focused
+        .then(|| crate::composer::menu(state, None, Some(swarm)))
+        .flatten();
+    if let Some(menu) = &menu {
+        mentions::render(frame, &layout, menu, theme);
+    }
+    if focused && (menu.is_some() || cursor_visible(state)) {
         let cursor_visible_in_window = layout.cursor_line_all >= layout.input_window_start
             && layout.cursor_line_all
                 < layout

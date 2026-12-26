@@ -291,6 +291,25 @@ fn handle_mouse_left_down(
                 }
                 return;
             }
+            if pane_idx == mp.focused {
+                if let Some(pane) = mp.panes.get(pane_idx) {
+                    if let Some(menu) = crate::composer::menu(state, Some(pane), Some(swarm)) {
+                        if let Some(hit) = agent_console_view::mentions::pane_hit(
+                            pane_inner_after_chrome(pane_rect),
+                            pane,
+                            &menu,
+                            x,
+                            y,
+                        ) {
+                            PICKER_CLICK.set(true);
+                            if let agent_console_view::mentions::Hit::Item(index) = hit {
+                                crate::composer::accept(state, swarm, &menu, index);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
             if y == pane_rect.y {
                 let col_in_rect = x.saturating_sub(pane_rect.x);
                 if let Some(tab) = super::render::pane_tab_at_column(pane_idx, col_in_rect) {

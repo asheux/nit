@@ -539,6 +539,7 @@ pub(crate) fn handle_chat_input_editing_key(
     state: &mut AppState,
     clipboard: &mut Option<Clipboard>,
 ) -> ChatInputEditResult {
+    state.agents.composer_selection = None;
     let mut changed = false;
     let mut handled = false;
     let mut follow_cursor = false;
@@ -1519,7 +1520,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
     if let Some(handled) = receipts::handle(state, &raw) {
         return handled;
     }
-    if let Some(reply) = nit_core::skills::chat_reply(&raw) {
+    if let Some(reply) = crate::composer::local_reply(state, &raw) {
         let message = AgentMessage {
             at: timestamp_label(state),
             channel: AgentChannel::Agent,
@@ -1528,7 +1529,14 @@ pub(crate) fn submit_chat_input_and_dispatch(
             text: reply,
             prompt_msg_idx: None,
             turn: None,
-            kind: Some("nit-skills".into()),
+            kind: Some(
+                if raw.trim_start().starts_with("/tools") {
+                    "nit-tools"
+                } else {
+                    "nit-skills"
+                }
+                .into(),
+            ),
         };
         chat_history_remember(state, &raw);
         reset_chat_input_and_history_nav(state);
@@ -1697,7 +1705,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
     let mut swarm_handled = false;
     // When `@shadow` was given explicitly, do NOT also try to interpret the
     // prompt as `@swarm` — the user picked shadows on purpose.
-    let cmd = if shadow_explicit || single {
+    let cmd = if shadow_explicit || single || direct_address {
         None
     } else {
         parse_swarm_command(&raw)
@@ -1711,7 +1719,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
             })
             .or_else(|| {
                 chat_recipient(state)
-                    .filter(|id| !direct_address && !is_agent_busy(state, id))
+                    .filter(|id| !is_agent_busy(state, id))
                     .and_then(|_| detect_implicit_swarm_command(state, &raw))
             })
             .map(|cmd| (cmd, SwarmLaunch::Requested))
@@ -1897,6 +1905,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
         // Both shadow review and intake can add provider calls. An explicit
         // single-agent turn must reach only the selected model.
         let pipeline_eligible = !single
+            && !direct_address
             && !completed_team
             && !force_new
             && !legacy_queue
@@ -2024,7 +2033,7 @@ pub(crate) fn augment_with_module_file_checklist(cwd: &std::path::Path, prompt: 
     out
 }
 
-pub(super) fn chat_input_byte_index(input: &str, char_idx: usize) -> usize {
+pub(crate) fn chat_input_byte_index(input: &str, char_idx: usize) -> usize {
     if char_idx == 0 {
         return 0;
     }

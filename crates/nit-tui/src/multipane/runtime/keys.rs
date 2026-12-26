@@ -55,7 +55,7 @@ pub(super) fn handle_key(
         return false;
     }
 
-    if try_cycle_focus(state, &key) {
+    if crate::composer::handle_key(state, swarm, &key) || try_cycle_focus(state, &key) {
         return false;
     }
 
@@ -332,7 +332,7 @@ fn handle_chat_key(
             }
             false
         }
-        KeyCode::Enter => {
+        KeyCode::Enter if !modifiers.contains(KeyModifiers::SHIFT) => {
             submit_focused_pane_input(state, vitals, codex, claude, swarm, shadow);
             false
         }

@@ -207,18 +207,28 @@ impl SwarmRuntime {
     }
 
     pub(crate) fn operator_followup_tasks(&self, mid: &str) -> Vec<String> {
-        let Some(run) = self
-            .runs
+        self.followup_candidates(mid)
+            .map(|(task, _, _)| task.id.clone())
+            .collect()
+    }
+
+    /// Share the picker's eligibility rules without building a dashboard on
+    /// each keystroke. Finished writers accept a task follow-up only.
+    pub(crate) fn followup_candidates(
+        &self,
+        mid: &str,
+    ) -> impl Iterator<Item = (&super::SwarmTask, &'static str, bool)> {
+        self.runs
             .get(mid)
             .filter(|run| run.stage == SwarmStage::Executing)
-        else {
-            return vec![];
-        };
-        run.tasks
-            .iter()
-            .filter(|t| !t.state.is_terminal() || super::finished_followup::available(run, t))
-            .map(|t| t.id.clone())
-            .collect()
+            .into_iter()
+            .flat_map(|run| {
+                run.tasks.iter().filter_map(move |task| {
+                    let live = !task.state.is_terminal();
+                    (live || super::finished_followup::available(run, task))
+                        .then(|| (task, super::task_state_dashboard_label(task.state), live))
+                })
+            })
     }
 
     pub(crate) fn operator_followup_task_for_path(

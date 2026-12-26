@@ -907,7 +907,10 @@ fn direct_address_queues_only_the_named_model_and_keeps_failed_submits_unsent() 
         &mut shadow
     ));
     assert!(commands.try_recv().is_err());
-    state.agents.chat_input = "@agent codex-test @all remains literal".into();
+    state.settings.intake_enabled = true;
+    let body = "@all remains literal even if I say implement or refactor";
+    assert!(crate::shadow::should_auto_enable_shadows(body));
+    state.agents.chat_input = format!("@agent codex-test {body}");
     assert!(submit_chat_input_and_dispatch(
         &mut state,
         &mut vitals,
@@ -918,7 +921,9 @@ fn direct_address_queues_only_the_named_model_and_keeps_failed_submits_unsent() 
     ));
     assert_eq!(state.agents.messages.len(), 1);
     assert_eq!(state.agents.messages[0].channel, AgentChannel::Agent);
-    assert_eq!(state.agents.messages[0].text, "@all remains literal");
+    assert_eq!(state.agents.messages[0].text, body);
+    assert!(state.agents.pending_intake.is_none());
+    assert!(!shadow.has_run_for("codex-test"));
     assert!(
         matches!(commands.try_recv(), Ok(crate::codex_runner::CodexCommand::RunTurn { model, .. }) if model == "codex-test")
     );

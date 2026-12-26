@@ -214,6 +214,7 @@ pub fn render_pane(
                     }),
                 Some(&pane.agent_id),
                 &pane.chat_input,
+                super::direct_chat(pane.mission_id.as_deref()),
             ),
             Style::default()
                 .fg(if focused {
@@ -264,6 +265,11 @@ pub fn render_pane(
         }
         bg
     };
+    let input_visible = if focused && pane.chat_input.is_empty() {
+        vec![super::mentions::placeholder(layout.input_area.width, theme)]
+    } else {
+        input_visible
+    };
     frame.render_widget(
         Paragraph::new(input_visible)
             .style(Style::default().fg(theme.foreground).bg(input_bg))
@@ -276,6 +282,9 @@ pub fn render_pane(
     }
     // The terminal blinks this caret even when the grid is idle.
     if focused {
+        if let Some(menu) = crate::composer::menu(state, Some(pane), swarm) {
+            super::mentions::render(frame, &layout, &menu, theme);
+        }
         let cursor_visible_in_window = layout.cursor_line_all >= layout.input_window_start
             && layout.cursor_line_all
                 < layout

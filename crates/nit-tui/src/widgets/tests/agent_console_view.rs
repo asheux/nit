@@ -2983,7 +2983,58 @@ fn composer_recipient_action_uses_the_visible_border_label_for_clicks() {
     state.agents.selected_agent = Some("codex".into());
     assert!(super::recipient_action(&state, &swarm, 60).is_none());
     assert_eq!(
-        super::composer_title(None, None, None, Some("codex"), ""),
+        super::composer_title(None, None, None, Some("codex"), "", true),
         "To codex"
     );
+}
+
+#[test]
+fn composer_title_respects_mentions_only_where_dispatch_can_route_them() {
+    let title = |mission, draft, direct| {
+        super::composer_title(None, None, mission, Some("codex"), draft, direct)
+    };
+    assert_eq!(title(None, "@agent claude hi", true), "To claude");
+    assert_eq!(title(None, "@agent claude hi", false), "To codex");
+    assert_eq!(title(None, "hello @agent claude", true), "To codex");
+    assert_eq!(title(Some("m"), "@queue @task t hi", false), "To t · m");
+}
+
+#[test]
+fn station_mentions_track_input_after_resize_and_keep_the_caret() {
+    use super::mentions::{station_hit, Hit};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut state = test_state();
+    state.focus = nit_core::PaneId::Notes;
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    state.agents.chat_input = "@".into();
+    state.agents.chat_input_cursor = 1;
+    state.metrics.frame_count = 6; // off phase of the normal blinking caret
+    let swarm = SwarmRuntime::default();
+    let theme = Theme::default();
+    let menu = crate::composer::menu(&state, None, Some(&swarm)).unwrap();
+    assert!(!menu.choices.is_empty());
+    for (w, h) in [(99, 24), (32, 8), (6, 5)] {
+        let area = Rect::new(8, 5, w, h);
+        let mut term = Terminal::new(TestBackend::new(area.right(), area.bottom())).unwrap();
+        let input = super::compute_console_layout(area, &state)
+            .unwrap()
+            .input_chunk;
+        term.draw(|frame| {
+            let caret = super::render(frame, area, &mut state, &swarm, &theme).unwrap();
+            assert!(input.contains((caret.x, caret.y).into()));
+        })
+        .unwrap();
+        let hit = |y| station_hit(area, &state, &menu, input.x, y);
+        assert!(hit(input.y).is_none());
+        assert!(matches!(hit(input.y - 1), Some(Hit::Item(_))));
+        let y = (area.y..input.y)
+            .find(|&row| matches!(hit(row), Some(Hit::Item(0))))
+            .unwrap();
+        assert!(matches!(hit(y - 1), Some(Hit::Header)));
+        assert_eq!(
+            term.backend().buffer().get(input.right() - 1, y).bg,
+            theme.selection_bg
+        );
+    }
 }
