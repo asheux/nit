@@ -30,26 +30,14 @@ pub(crate) fn insert_chat_input_text(state: &mut AppState, text: &str) -> bool {
 }
 
 pub(super) fn normalize_chat_input_text(text: &str) -> String {
-    if !text.contains('\r') {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if matches!(chars.peek(), Some('\n')) {
-                chars.next();
-            }
-            out.push('\n');
-        } else {
-            out.push(ch);
-        }
-    }
-    out
+    normalize_buffer_input_text(text, "\n").into_owned()
 }
 
-pub(super) fn normalize_buffer_input_text(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains('\r') {
+fn normalize_buffer_input_text<'a>(
+    text: &'a str,
+    ending: &'static str,
+) -> std::borrow::Cow<'a, str> {
+    if !text.contains('\r') && (ending == "\n" || !text.contains('\n')) {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
@@ -59,7 +47,9 @@ pub(super) fn normalize_buffer_input_text(text: &str) -> std::borrow::Cow<'_, st
             if matches!(chars.peek(), Some('\n')) {
                 chars.next();
             }
-            out.push('\n');
+            out.push_str(ending);
+        } else if ch == '\n' {
+            out.push_str(ending);
         } else {
             out.push(ch);
         }
@@ -123,29 +113,19 @@ pub(super) fn insert_text_into_focused_buffer(
     if text.is_empty() {
         return false;
     }
-    let normalized = normalize_buffer_input_text(text);
-    if normalized.is_empty() {
+    let id = if state.focus == PaneId::Editor {
+        state.active_editor_buffer_id
+    } else {
+        state.notes_buffer_id
+    };
+    let Some(buffer) = state.focused_buffer_mut() else {
         return false;
-    }
-    let editor_id = state.active_editor_buffer_id;
-    let notes_id = state.notes_buffer_id;
-    let editor_version = state.editor_buffer().version();
-    let notes_version = state.notes_buffer().version();
-    {
-        let Some(buffer) = state.focused_buffer_mut() else {
-            return false;
-        };
-        buffer.break_undo_group();
-        buffer.insert_str(normalized.as_ref());
-    }
-    if state.editor_buffer().version() != editor_version {
-        let buf = state.editor_buffer_mut();
-        syntax.note_buffer_change(editor_id, buf);
-    }
-    if state.notes_buffer().version() != notes_version {
-        let buf = state.notes_buffer_mut();
-        syntax.note_buffer_change(notes_id, buf);
-    }
+    };
+    let normalized = normalize_buffer_input_text(text, buffer.line_ending());
+    buffer.break_undo_group();
+    buffer.insert_str(&normalized);
+    buffer.ensure_visible();
+    syntax.note_buffer_change(id, buffer);
     true
 }
 

@@ -454,3 +454,41 @@ fn writing_proof_artifacts_ignores_preexisting_temporary_symlinks() {
     assert_eq!(fs::read_to_string(target).unwrap(), "unchanged");
     assert_eq!(fs::read_to_string(path).unwrap(), "new proof");
 }
+
+#[test]
+fn bracketed_paste_replaces_visual_selection_in_one_undo() {
+    let mut state = state_for_test();
+    state.focus = PaneId::Editor;
+    state.mode = Mode::Normal;
+    state.file_tree.open = false;
+    state.buffers[state.active_editor_buffer_id] =
+        nit_core::Buffer::from_str("test", "alpha beta\r\n", None);
+    let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
+    let mut runtime = FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+    let mut vitals = VitalsState::default();
+    assert!(!handle_paste_event(
+        "NEW",
+        &mut state,
+        &mut syntax,
+        &mut runtime,
+        &mut vitals
+    ));
+    apply_action(&mut state, Action::EnterVisual);
+    state.editor_buffer_mut().cursor.col = 4;
+    assert!(handle_paste_event(
+        "NEW\nline",
+        &mut state,
+        &mut syntax,
+        &mut runtime,
+        &mut vitals
+    ));
+    assert_eq!(state.mode, Mode::Insert);
+    assert_eq!(
+        state.editor_buffer().content_as_string(),
+        "NEW\r\nline beta\r\n"
+    );
+    assert!(state.editor_buffer().selection_range().is_none());
+    assert!(state.editor_buffer_mut().undo());
+    assert_eq!(state.editor_buffer().content_as_string(), "alpha beta\r\n");
+    assert!(!state.editor_buffer().is_dirty());
+}
