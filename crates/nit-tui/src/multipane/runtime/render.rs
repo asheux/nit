@@ -320,7 +320,12 @@ fn render_one_pane(
 
     let search_cursor = pane.dir_search.as_ref().and_then(|ds| {
         let (_, bar, _) = compute_dir_search_layout(inner, &pane)?;
-        let col = unicode_width::UnicodeWidthStr::width(ds.query.as_str()).saturating_add(9);
+        let end = ds
+            .query
+            .char_indices()
+            .nth(ds.query_cursor)
+            .map_or(ds.query.len(), |(i, _)| i);
+        let col = unicode_width::UnicodeWidthStr::width(&ds.query[..end]).saturating_add(9);
         Some(ChatCursor {
             x: bar.x + col.min(bar.width.saturating_sub(1) as usize) as u16,
             y: bar.y,

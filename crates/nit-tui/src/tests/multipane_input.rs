@@ -704,3 +704,51 @@ fn paste_before_shell_start_reports_failure_without_touching_the_draft() {
             .starts_with("Paste not sent"));
     }
 }
+
+#[test]
+fn directory_search_caret_tracks_home_paste_and_end_in_terminal_cells() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut state = chat(workspace.path(), 1);
+    let dirs = DirSearchRunner::spawn();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+        SCREEN.width,
+        SCREEN.height,
+    ))
+    .unwrap();
+    let x = |state: &mut AppState,
+             terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>| {
+        let mut caret = None;
+        terminal
+            .draw(|frame| {
+                caret = render_grid(
+                    frame,
+                    SCREEN,
+                    state,
+                    &SwarmRuntime::default(),
+                    &crate::theme::Theme::default(),
+                );
+            })
+            .unwrap();
+        caret.unwrap().x
+    };
+    burst(&mut state, &dirs, [key(KeyCode::F(2))]);
+    let start = x(&mut state, &mut terminal);
+    burst(
+        &mut state,
+        &dirs,
+        [Event::Paste("tail".into()), key(KeyCode::Home)],
+    );
+    assert_eq!(x(&mut state, &mut terminal), start);
+    burst(&mut state, &dirs, [Event::Paste("界e\u{301}".into())]);
+    assert_eq!(x(&mut state, &mut terminal), start + 3);
+    assert_eq!(
+        state.multipane.as_ref().unwrap().panes[0]
+            .dir_search
+            .as_ref()
+            .unwrap()
+            .query,
+        "界e\u{301}tail"
+    );
+    burst(&mut state, &dirs, [key(KeyCode::End)]);
+    assert_eq!(x(&mut state, &mut terminal), start + 7);
+}
