@@ -352,6 +352,10 @@ fn destination_check_rejects_distinct_hard_links_and_noop_renames() {
             .unwrap_err()
             .contains("already exists"));
     }
+    let other_case = root.path().join("Other");
+    if other_case.exists() {
+        assert!(super::check_destination(Some(&from), &other_case).is_err());
+    }
     assert!(from.is_file() && other.is_file());
 }
 

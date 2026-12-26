@@ -324,6 +324,12 @@ pub(crate) fn check_destination(from: Option<&Path>, target: &Path) -> Result<De
 }
 
 fn same_entry(from: &Path, target: &Path, metadata: &fs::Metadata) -> std::io::Result<bool> {
+    // An alternate spelling of a *different* hard link can also have the
+    // same inode and no exact match in read_dir on a case-insensitive disk.
+    let folded_name = |path: &Path| path.file_name()?.to_str().map(str::to_lowercase);
+    if folded_name(from) != folded_name(target) {
+        return Ok(false);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
