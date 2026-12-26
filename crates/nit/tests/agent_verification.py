@@ -29,7 +29,12 @@ CODEX = r'''#!/bin/sh
 set -eu
 [ "$(pwd -P)" = "$FIXTURE_ROOT" ] || exit 2
 case " $* " in
-    *" help mcp-server "*) echo probed >> "$HOME/probes"; exit 2 ;;
+    *" help mcp-server "*)
+        echo probed >> "$HOME/probes"
+        # Replace the probe so killing it leaves no sleeping subprocess.
+        if [ -f "$HOME/stall-probe" ]; then exec /bin/sleep 60; fi
+        exit 2 ;;
+    *" mcp-server "*) echo started >> "$HOME/mcp-starts"; exit 1 ;;
     *" exec "*) ;;
     *) echo "codex-cli 0.100.0"; exit 0 ;;
 esac
@@ -489,7 +494,7 @@ def exercise_proof(terminal, home):
 
 
 def run(
-    binary, base, cbmc=None, *, fallback=False, swarm=False,
+    binary, base, cbmc=None, *, fallback=False, stall_probe=False, swarm=False,
     codex=None, scenario=None, session=False, auto_swarm=False, second_agent=False, extra_args=(), runtime="exec",
 ):
     workspace, home = base / "workspace", base / "home"
@@ -511,6 +516,8 @@ def run(
     fixture.parent.mkdir(parents=True, exist_ok=True)
     fixture.write_text(codex if codex is not None else CODEX)
     fixture.chmod(0o700)
+    if stall_probe:
+        (home / "stall-probe").touch()
     # No inherited credentials, executable search path, Git settings or user profiles.
     env = dict(
         HOME=str(home), CODEX_HOME=str(base / "codex-home"), PATH=str(base / "bin"), TMPDIR=str(base / "tmp"),
@@ -542,10 +549,12 @@ def run(
                         "CONSTANT IF", "Reported by gpt-fixture", "change.py:3",
                         chat=("Fixture create complete",),
                     )
-                    assert (home / "probes").read_text().splitlines() == ["probed"]
-                    assert (home / "turns").read_text().splitlines() == ["create"]
-                    print("Auto probed and launched Codex from outside PATH.")
                     terminal.quit()
+                    assert (home / "probes").read_text().splitlines() == ["probed"]
+                    assert not (home / "mcp-starts").exists()
+                    assert (home / "turns").read_text().splitlines() == ["create"]
+                    reason = "timed out" if stall_probe else "reported unsupported"
+                    print(f"Auto used Codex exec outside PATH once after MCP help {reason}.")
                 elif session:
                     terminal.wait("READY")
                     command = ":prove proof.c edge.c edge.h\r"
@@ -598,8 +607,9 @@ if __name__ == "__main__":
         run(nit, Path(temp).resolve(), scenario=exercise_earlier_model)
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve())
-    with tempfile.TemporaryDirectory() as temp:
-        run(nit, Path(temp).resolve(), fallback=True)
+    for stall_probe in (False, True):
+        with tempfile.TemporaryDirectory() as temp:
+            run(nit, Path(temp).resolve(), fallback=True, stall_probe=stall_probe)
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve(), swarm=True)
     with tempfile.TemporaryDirectory() as temp:
