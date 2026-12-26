@@ -725,6 +725,7 @@ fn changes_followup_keeps_an_existing_draft_and_rejects_a_conflicting_handoff() 
         path: "src/lib.rs".into(),
         revision: None,
         hunk: Some("@@ -3 +3 @@".into()),
+        section: None,
     };
     prepare_swarm_followup_draft(&mut state, "one", Some("edit"), Some(source.clone())).unwrap();
     assert!(prepare_swarm_followup_draft(&mut state, "two", Some("test"), None).is_err());
