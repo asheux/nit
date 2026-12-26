@@ -10,7 +10,13 @@ fn main() -> io::Result<()> {
     let parser = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("parser.c");
     let mut source = GzDecoder::new(File::open("src/parser.c.gz")?);
     io::copy(&mut source, &mut File::create(&parser)?)?;
-    cc::Build::new()
+    // The generated symbol table uses narrow C strings for Unicode operators.
+    // Tree-sitter looks up their names by UTF-8 bytes, even on Windows.
+    let mut build = cc::Build::new();
+    if build.get_compiler().is_like_msvc() {
+        build.flag("/utf-8");
+    }
+    build
         .include("src")
         .flag_if_supported("-Wno-unused-parameter")
         .flag_if_supported("-Wno-unused-but-set-variable")

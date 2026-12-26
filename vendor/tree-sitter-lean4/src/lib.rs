@@ -13,6 +13,15 @@ mod tests {
     use super::LANGUAGE;
 
     #[test]
+    fn unicode_operators_keep_their_query_names() {
+        let language = tree_sitter::Language::from(LANGUAGE);
+        for operator in ["⊢", "∈", "∉", "⊆", "≤", "≥"] {
+            let id = language.id_for_node_kind(operator, false);
+            assert_eq!(language.node_kind_for_id(id), Some(operator));
+        }
+    }
+
+    #[test]
     fn parses_branches_and_patterns_as_structured_syntax() {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&LANGUAGE.into()).unwrap();
