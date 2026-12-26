@@ -609,10 +609,10 @@ fn runner_loop_process(
                     }
                     // Drop pending RunTurn commands for the same agent so a
                     // queued turn doesn't fire after the user aborted.
-                    cancel_queued_turns(&mut queue, &event_tx, Some(&agent_id));
+                    cancel_queued_turns(&mut queue, event_tx.unobserved(), Some(&agent_id));
                 }
                 CodexCommand::CancelAll => {
-                    cancel_queued_turns(&mut queue, &event_tx, None);
+                    cancel_queued_turns(&mut queue, event_tx.unobserved(), None);
                     for turn in active.iter() {
                         turn.cancel.cancelled.store(true, Ordering::Relaxed);
                     }
@@ -709,7 +709,7 @@ fn runner_loop_process(
                 });
                 if live.is_none() {
                     crate::swarm::report_provider_followup_input(
-                        &event_tx,
+                        event_tx.unobserved(),
                         &model,
                         mission_id.as_deref(),
                         &prompt,
@@ -1189,7 +1189,7 @@ fn runner_loop_mcp(
                         &event_tx,
                         Some(&agent_id),
                     );
-                    cancel_queued_turns(&mut queue, &event_tx, Some(&agent_id));
+                    cancel_queued_turns(&mut queue, event_tx.unobserved(), Some(&agent_id));
                 }
                 CodexCommand::CancelAll => {
                     cancel_mcp_turns(
@@ -1199,7 +1199,7 @@ fn runner_loop_mcp(
                         &event_tx,
                         None,
                     );
-                    cancel_queued_turns(&mut queue, &event_tx, None);
+                    cancel_queued_turns(&mut queue, event_tx.unobserved(), None);
                 }
             },
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1267,7 +1267,12 @@ fn runner_loop_mcp(
                         });
                     }
                     in_flight_by_agent.clear();
-                    fail_queued_mcp_turns(&mut queue, &event_tx, "Cancelled (MCP stop)", false);
+                    fail_queued_mcp_turns(
+                        &mut queue,
+                        event_tx.unobserved(),
+                        "Cancelled (MCP stop)",
+                        false,
+                    );
                     let _ = event_tx.send(AgentBusEvent::McpStatus {
                         status: McpStatus {
                             state: McpConnectionState::Disconnected,
@@ -1321,7 +1326,7 @@ fn runner_loop_mcp(
         if !mcp_enabled {
             fail_queued_mcp_turns(
                 &mut queue,
-                &event_tx,
+                event_tx.unobserved(),
                 "Codex MCP is stopped. Start it and resubmit the request.",
                 false,
             );
@@ -1353,10 +1358,10 @@ fn runner_loop_mcp(
                 match command {
                     CodexCommand::RunTurn { .. } => queue.push_back(command),
                     CodexCommand::CancelTurn { agent_id } => {
-                        cancel_queued_turns(&mut queue, &event_tx, Some(&agent_id));
+                        cancel_queued_turns(&mut queue, event_tx.unobserved(), Some(&agent_id));
                     }
                     CodexCommand::CancelAll => {
-                        cancel_queued_turns(&mut queue, &event_tx, None);
+                        cancel_queued_turns(&mut queue, event_tx.unobserved(), None);
                     }
                     control => {
                         deferred_control = Some(control);
@@ -1391,7 +1396,7 @@ fn runner_loop_mcp(
                     });
                 }
                 Err(err) => {
-                    fail_queued_mcp_turns(&mut queue, &event_tx, err, true);
+                    fail_queued_mcp_turns(&mut queue, event_tx.unobserved(), err, true);
                     let _ = event_tx.send(AgentBusEvent::McpStatus {
                         status: McpStatus {
                             state: McpConnectionState::Error,
@@ -1564,7 +1569,7 @@ fn runner_loop_mcp(
                             if let Some(turn) = in_flight.get_mut(&request_id) {
                                 turn.last_activity_at = Instant::now();
                                 let _ = handle_codex_mcp_notification(
-                                    &event_tx,
+                                    event_tx.unobserved(),
                                     &turn.agent_id,
                                     turn.mission_id.as_deref(),
                                     request_id,
@@ -1579,7 +1584,7 @@ fn runner_loop_mcp(
                             if let Some((&only_id, turn)) = in_flight.iter_mut().next() {
                                 turn.last_activity_at = Instant::now();
                                 let _ = handle_codex_mcp_notification(
-                                    &event_tx,
+                                    event_tx.unobserved(),
                                     &turn.agent_id,
                                     turn.mission_id.as_deref(),
                                     only_id,
@@ -1693,7 +1698,7 @@ fn runner_loop_mcp(
                     resume_thread_id: resume_thread_id.clone(),
                 });
                 crate::swarm::report_provider_followup_input(
-                    &event_tx,
+                    event_tx.unobserved(),
                     &model,
                     mission_id.as_deref(),
                     &prompt,
@@ -2510,7 +2515,7 @@ fn run_exec_command(
 
                             if let Some(completed) = reply.observe(&value, resume.as_deref()) {
                                 // The worker may release this lane before CLI exit.
-                                changes.publish(&event_tx, &model);
+                                changes.publish(event_tx.unobserved(), &model);
                                 let _ = reply_tx.send(completed);
                                 terminal = true;
                                 continue;
@@ -2525,7 +2530,7 @@ fn run_exec_command(
                                 }
                                 if kind == "item.completed" {
                                     publish_commentary(
-                                        &event_tx,
+                                        event_tx.unobserved(),
                                         &model,
                                         mission_id.as_deref(),
                                         item,
@@ -2569,7 +2574,7 @@ fn run_exec_command(
                     }
                 }
                 // Legacy and failed turns publish after joining the reader.
-                changes.publish(&event_tx, &model);
+                changes.publish(event_tx.unobserved(), &model);
                 StdoutCapture {
                     stdout: buf,
                     json_errors,

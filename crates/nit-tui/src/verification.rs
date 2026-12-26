@@ -213,16 +213,13 @@ pub(crate) struct ProviderEvents {
     proof: TurnProof,
 }
 
-// Progress and scheduling helpers only need the underlying sender. Keep
-// all active-turn lifecycle events on ProviderEvents::send.
-impl std::ops::Deref for ProviderEvents {
-    type Target = std::sync::mpsc::Sender<nit_core::AgentBusEvent>;
-    fn deref(&self) -> &Self::Target {
+impl ProviderEvents {
+    /// Only for helpers that never finish an active turn. Require an explicit
+    /// opt-out so a new terminal path cannot bypass observation by coercion.
+    pub(crate) fn unobserved(&self) -> &std::sync::mpsc::Sender<nit_core::AgentBusEvent> {
         &self.tx
     }
-}
 
-impl ProviderEvents {
     pub(crate) fn send(&self, event: nit_core::AgentBusEvent) -> Result<(), ()> {
         if let Some(watch) = self.proof.0.get() {
             if let Some(observation) = watch.observe(&event) {

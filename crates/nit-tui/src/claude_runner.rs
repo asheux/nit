@@ -323,10 +323,10 @@ fn runner_loop(
                             turn.cancel.store(true, Ordering::Relaxed);
                         }
                     }
-                    cancel_queued_turns(&mut queue, &event_tx, Some(&agent_id));
+                    cancel_queued_turns(&mut queue, event_tx.unobserved(), Some(&agent_id));
                 }
                 ClaudeCommand::CancelAll => {
-                    cancel_queued_turns(&mut queue, &event_tx, None);
+                    cancel_queued_turns(&mut queue, event_tx.unobserved(), None);
                     for turn in active.iter() {
                         turn.cancel.store(true, Ordering::Relaxed);
                     }
@@ -404,7 +404,7 @@ fn runner_loop(
                     resume_thread_id: resume_session_id.clone(),
                 });
                 crate::swarm::report_provider_followup_input(
-                    &event_tx,
+                    event_tx.unobserved(),
                     &model,
                     mission_id.as_deref(),
                     &prompt,
@@ -858,7 +858,7 @@ fn run_cold_process(
                 if !pending.is_empty() && kill_reason.is_none() {
                     stream.observe(
                         &String::from_utf8_lossy(&pending),
-                        event_tx,
+                        event_tx.unobserved(),
                         &model,
                         &mission_id,
                         &cwd,
@@ -915,7 +915,7 @@ fn run_cold_process(
                     stream.protocol_failed = true;
                     break;
                 }
-                stream.observe(&line, event_tx, &model, &mission_id, &cwd);
+                stream.observe(&line, event_tx.unobserved(), &model, &mission_id, &cwd);
                 pending.clear();
                 if stream.result_seen || stream.protocol_failed {
                     break;
@@ -1795,7 +1795,7 @@ fn run_turn_pooled(
                 continue;
             }
         }
-        state.observe(&line.raw, event_tx, &model, &mission_id, &cwd);
+        state.observe(&line.raw, event_tx.unobserved(), &model, &mission_id, &cwd);
     }
 
     let stdout = std::mem::take(&mut state.stdout_buf);
