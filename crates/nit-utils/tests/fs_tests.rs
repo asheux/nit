@@ -123,3 +123,39 @@ fn atomic_replacement_preserves_restricted_executable_mode() {
         0o700
     );
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn atomic_replacement_preserves_extended_attributes() {
+    let dir = ScratchDir::new("fs_xattr");
+    let path = dir.join("sample.txt");
+    std::fs::write(&path, "sample").unwrap();
+    let markers = [
+        ("user.com.example.reviewed", b"yes".as_slice()),
+        ("user.com.example.binary", &[0, 255, 0]),
+        ("user.com.example.empty", &[]),
+    ];
+    for (name, value) in markers {
+        match xattr::set(&path, name, value) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return,
+            Err(err) => panic!("set marker: {err}"),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    xattr::set(&path, "com.example.reviewed", b"yes").unwrap();
+
+    for content in ["edited", "edited again"] {
+        nit_utils::write_atomic(&path, |w| w.write_all(content.as_bytes())).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        for (name, value) in markers {
+            assert_eq!(xattr::get(&path, name).unwrap().as_deref(), Some(value));
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            xattr::get(&path, "com.example.reviewed").unwrap().unwrap(),
+            b"yes"
+        );
+    }
+    assert!(!has_tmp_residue(&dir));
+}

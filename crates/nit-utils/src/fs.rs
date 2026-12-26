@@ -67,6 +67,13 @@ where
     #[cfg(unix)]
     if let Some(permissions) = permissions {
         file.set_permissions(permissions)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        copy_attributes(path, &file).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("cannot preserve extended attributes: {err}"),
+            )
+        })?;
     }
     let mut writer = BufWriter::new(file);
 
@@ -74,5 +81,30 @@ where
     commit(writer, &tmp_path, path)?;
 
     guard.0 = None;
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn copy_attributes(source: &Path, staged: &File) -> io::Result<()> {
+    use xattr::FileExt;
+
+    // Operate on the staged descriptor before sync and rename. If copying a
+    // listed value fails, the old file stays intact and TempGuard cleans up.
+    let names = match xattr::list(source) {
+        Ok(names) => names,
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for name in names {
+        // Never transfer Linux capabilities or other system-managed data
+        // onto newly edited bytes.
+        #[cfg(target_os = "linux")]
+        if !name.as_encoded_bytes().starts_with(b"user.") {
+            continue;
+        }
+        if let Some(value) = xattr::get(source, &name)? {
+            staged.set_xattr(&name, &value)?;
+        }
+    }
     Ok(())
 }
