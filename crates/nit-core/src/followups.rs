@@ -11,6 +11,9 @@ pub struct Source {
     pub path: String,
     pub revision: Option<String>,
     pub hunk: Option<String>,
+    /// Source version for uncommitted patches. Older receipts omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -200,6 +203,9 @@ pub fn describe(note: &Receipt) -> String {
         let _ = write!(out, "\n{}", source.path);
         if let Some(revision) = &source.revision {
             let _ = write!(out, " · {revision}");
+        }
+        if let Some(section) = &source.section {
+            let _ = write!(out, " · {section}");
         }
         if let Some(hunk) = &source.hunk {
             let _ = write!(out, " · {hunk}");

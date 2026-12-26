@@ -34,12 +34,17 @@ struct HistoryCache {
 #[derive(Clone, PartialEq, Eq)]
 enum Target {
     File(PathBuf),
+    Untracked(PathBuf),
     Commit(String, usize),
 }
 
 fn selected_target(review: &ChangeReview) -> Option<Target> {
     if let Some(file) = review.files.get(review.selected) {
-        Some(Target::File(file.path.clone()))
+        Some(if file.index == '?' {
+            Target::Untracked(file.path.clone())
+        } else {
+            Target::File(file.path.clone())
+        })
     } else {
         review
             .commits
@@ -83,6 +88,7 @@ impl ReviewRuntime {
                     snapshot.history_patch_open = review.history_patch_open;
                 }
                 if snapshot.preview_path == review.preview_path
+                    && snapshot.preview_untracked == review.preview_untracked
                     && snapshot.preview_commit == review.preview_commit
                     && snapshot.commit_file == review.commit_file
                 {
@@ -91,6 +97,7 @@ impl ReviewRuntime {
                 }
                 snapshot.preview_generation = review.preview_generation.wrapping_add(u64::from(
                     snapshot.preview_path != review.preview_path
+                        || snapshot.preview_untracked != review.preview_untracked
                         || snapshot.preview_commit != review.preview_commit
                         || snapshot.commit_file != review.commit_file
                         || snapshot.root != review.root
@@ -287,11 +294,13 @@ fn read_review(
             worktree: char::from(if worktree == b'.' { b' ' } else { worktree }),
         });
     }
-    if let Some(Target::File(path)) = preferred {
+    if let Some(Target::File(path) | Target::Untracked(path)) = preferred {
+        let untracked = matches!(preferred, Some(Target::Untracked(_)));
         review.selected = review
             .files
             .iter()
-            .position(|f| &f.path == path)
+            .position(|f| &f.path == path && (f.index == '?') == untracked)
+            .or_else(|| review.files.iter().position(|f| &f.path == path))
             .unwrap_or(0);
     }
     if review.files.is_empty() && !review.unborn && !review.truncated && valid_oid(&head) {
@@ -300,7 +309,8 @@ fn read_review(
     let selected = review.selected;
     if let Some(file) = review.files.get(selected) {
         review.preview_path = Some(file.path.clone());
-        if file.index == '?' {
+        review.preview_untracked = file.index == '?';
+        if review.preview_untracked {
             review
                 .preview
                 .push("Untracked file. Press Enter to inspect.".into());
@@ -428,6 +438,73 @@ fn populate_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn initial_commit(dir: &Path, path: &str) {
+        let run = |args: &[&str]| git(dir, args.iter().copied(), MAX_STATUS).unwrap();
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Review Tester"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "original\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "initial"]);
+    }
+
+    #[test]
+    fn staged_deletion_and_untracked_copy_survive_round_trips_without_sharing_a_preview() {
+        use crate::widgets::change_review_view::{interaction::ready, select};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        initial_commit(dir, "module.rs");
+        git(dir, ["rm", "--cached", "module.rs"], MAX_STATUS).unwrap();
+        let mut cache = HistoryCache::default();
+        let mut review = read_review(dir, None, false, &mut cache).unwrap();
+        assert_eq!(review.files.len(), 2);
+        for index in [1, 0, 1, 0, 1] {
+            select(&mut review, index);
+            assert!(!ready(&review));
+            let target = selected_target(&review).unwrap();
+            review = read_review(dir, Some(&target), false, &mut cache).unwrap();
+            assert!(ready(&review));
+            assert_eq!(review.selected, index);
+            assert_eq!(review.preview.iter().any(|s| s == "-original"), index == 0);
+            assert_eq!(review.preview[0].starts_with("Untracked"), index == 1);
+        }
+        let target = selected_target(&review).unwrap();
+        std::fs::remove_file(dir.join("module.rs")).unwrap();
+        let remaining = read_review(dir, Some(&target), false, &mut cache).unwrap();
+        assert!(ready(&remaining));
+        assert_eq!(remaining.files[remaining.selected].index, 'D');
+    }
+
+    #[test]
+    fn commit_followup_retains_a_real_prefix_under_nonstandard_git_settings() {
+        use crate::widgets::change_review_view::interaction;
+        use nit_core::{AppState, Buffer};
+        for path in ["module.rs", "b/module.rs", "a/module.rs"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            initial_commit(dir, path);
+            std::fs::write(dir.join(path), "original\nsecond\n").unwrap();
+            git(dir, ["commit", "-qam", "next"], MAX_STATUS).unwrap();
+            for setting in ["diff.noprefix", "diff.mnemonicPrefix"] {
+                git(dir, ["config", setting, "true"], MAX_STATUS).unwrap();
+                let mut state = AppState::new(
+                    dir.into(),
+                    Buffer::empty("e", None),
+                    Buffer::empty("n", None),
+                );
+                let r = &mut state.change_review;
+                *r = read_review(dir, None, true, &mut HistoryCache::default()).unwrap();
+                r.scroll = r.preview.iter().position(|s| s == "+second").unwrap();
+                assert_eq!(interaction::context(&state).unwrap().0, path);
+                assert_eq!(interaction::source_line(&state), Some((false, 2)));
+                git(dir, ["config", "--unset", setting], MAX_STATUS).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn a_file_directory_replacement_preserves_the_selected_path_in_both_directions() {

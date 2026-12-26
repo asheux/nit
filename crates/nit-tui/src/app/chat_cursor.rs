@@ -1,8 +1,5 @@
 use arboard::Clipboard;
-use nit_core::{
-    AgentAlert, AgentAlertSeverity, AgentChannel, AgentMessage, AppState, MissionPhase,
-    MissionRecord, PatchProposal, PatchStatus, YankKind,
-};
+use nit_core::{AgentAlert, AgentAlertSeverity, AppState, MissionPhase, MissionRecord, YankKind};
 
 use crate::syntax::SyntaxRuntime;
 
@@ -347,93 +344,33 @@ pub(super) fn chat_cursor_move_word_right(input: &str, cursor_char_idx: usize) -
     idx
 }
 
-pub(super) fn spawn_mock_mission(state: &mut AppState) {
-    let mission_id = format!("mis-{:03}", state.agents.missions.len() + 1);
-    let assigned_agents = if let Some(agent_id) = state.agents.selected_context_agent() {
-        let mut agents = vec![agent_id.to_string()];
-        for extra in state.agents.agents.iter().take(2) {
-            if !agents.iter().any(|id| id == &extra.id) {
-                agents.push(extra.id.clone());
-            }
+pub(super) fn create_mission_draft(state: &mut AppState) {
+    let mission_id = match crate::swarm::next_mission_id(state, &state.workspace_root) {
+        Ok(id) => id,
+        Err(error) => {
+            state.status = Some(format!("Could not reserve a mission ID · {error}"));
+            return;
         }
-        agents
-    } else {
-        state
-            .agents
-            .agents
-            .iter()
-            .take(2)
-            .map(|agent| agent.id.clone())
-            .collect::<Vec<_>>()
     };
+    // Only real dispatch and provider events can populate the transcript,
+    // record work, charge tokens or create proposals.
     state.agents.missions.push(MissionRecord {
         id: mission_id.clone(),
         title: format!("Mission {}", state.agents.missions.len() + 1),
         phase: MissionPhase::Plan,
-        swarm: assigned_agents.len() > 1,
-        assigned_agents: assigned_agents.clone(),
-        status: "QUEUED".into(),
+        swarm: false,
+        assigned_agents: Vec::new(),
+        status: "DRAFT".into(),
         updated_at: timestamp_label(state),
     });
-    state.agents.mission_selected = state.agents.missions.len().saturating_sub(1);
+    state.agents.mission_selected = state.agents.missions.len() - 1;
     state.agents.selected_mission = Some(mission_id.clone());
-    let message_text = format!(
-        "New mission queued with swarm agents: {}",
-        assigned_agents.join(", ")
-    );
-    state.agents.messages.push(AgentMessage {
-        at: timestamp_label(state),
-        channel: AgentChannel::Broadcast,
-        agent_id: None,
-        mission_id: Some(mission_id.clone()),
-        text: message_text.clone(),
-        prompt_msg_idx: None,
-        turn: None,
-        kind: None,
-    });
-    let delta = estimate_codex_context_tokens(&message_text);
-    let entry = state
-        .agents
-        .codex_estimated_tokens_used_by_mission
-        .entry(mission_id.clone())
-        .or_insert(0);
-    *entry = entry.saturating_add(delta);
-
-    let patch_base = state.agents.patches.len() + 1;
-    state.agents.patches.push(PatchProposal {
-        id: format!("patch-{patch_base:03}"),
-        mission_id: Some(mission_id.clone()),
-        agent_id: assigned_agents
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "coder".into()),
-        title: "Swarm proposal A".into(),
-        summary: "Primary implementation candidate from lane A.".into(),
-        diff: "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,4 @@\n+// swarm proposal A\n"
-            .into(),
-        status: PatchStatus::New,
-    });
-    state.agents.patches.push(PatchProposal {
-        id: format!("patch-{:03}", patch_base + 1),
-        mission_id: Some(mission_id.clone()),
-        agent_id: assigned_agents
-            .get(1)
-            .cloned()
-            .unwrap_or_else(|| "reviewer".into()),
-        title: "Swarm proposal B".into(),
-        summary: "Alternative implementation from parallel lane.".into(),
-        diff: "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,4 @@\n+// swarm proposal B\n"
-            .into(),
-        status: PatchStatus::New,
-    });
-    state.agents.patch_selected = 0;
     state.agents.alerts.push(AgentAlert {
         severity: AgentAlertSeverity::Info,
         source: "mission".into(),
         message: format!("Created mission {mission_id}"),
         at: timestamp_label(state),
     });
-    mark_mission_provenance_dirty(state, &mission_id);
 }
 
 pub(crate) fn mark_mission_provenance_dirty(state: &mut AppState, mission_id: &str) {
