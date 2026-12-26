@@ -8,7 +8,7 @@ use super::{
     SwarmMissionKind, SwarmRun, SwarmSize, SwarmStage, SwarmTemplate, DEFAULT_SWARM_SIZE,
 };
 
-pub(super) fn next_mission_id(
+pub(crate) fn next_mission_id(
     state: &AppState,
     workspace: &std::path::Path,
 ) -> std::io::Result<String> {
