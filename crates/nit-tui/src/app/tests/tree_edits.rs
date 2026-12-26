@@ -246,3 +246,49 @@ fn failed_worker_rename_leaves_the_editor_on_the_source() {
     assert_eq!(fs::read_to_string(old).unwrap(), "!base");
     assert_eq!(fs::read_to_string(other).unwrap(), "peer");
 }
+
+#[test]
+fn removed_destinations_held_by_open_documents_block_file_and_directory_rename() {
+    for child in ["", "nested/child.txt"] {
+        let mut tree = Tree::new();
+        let root = tree.workspace.path().to_path_buf();
+        let source = root.join("a");
+        let destination = root.join("b");
+        let (old, held) = if child.is_empty() {
+            (source.clone(), destination.clone())
+        } else {
+            fs::create_dir_all(source.join("nested")).unwrap();
+            fs::create_dir_all(destination.join("nested")).unwrap();
+            (source.join(child), destination.join(child))
+        };
+        fs::write(&old, "first").unwrap();
+        fs::write(&held, "second").unwrap();
+        for path in [&old, &held] {
+            nit_core::apply_action(&mut tree.state, Action::OpenFile(path.clone()));
+            tree.state.editor_buffer_mut().insert_char('!');
+        }
+        if child.is_empty() {
+            fs::remove_file(&held).unwrap();
+        } else {
+            fs::remove_dir_all(&destination).unwrap();
+        }
+        tree.state.focus_file_tree();
+        tree.wait_for_entry("a");
+        tree.submit('r', "b");
+        assert!(file_tree_tick(&mut tree.state, &tree.runner));
+        assert!(tree
+            .state
+            .status
+            .as_deref()
+            .unwrap()
+            .contains("open in another buffer"));
+        assert!(!tree.state.file_tree.prompt.as_ref().unwrap().submitted);
+        assert!(tree.state.file_tree.pending_rename.is_none());
+        assert_eq!(tree.state.editor_buffer().path(), Some(&held));
+        assert_eq!(tree.state.editor_buffer().content_as_string(), "!second");
+        assert_eq!(tree.state.buffers[0].path(), Some(&old));
+        assert_eq!(tree.state.buffers[0].content_as_string(), "!first");
+        assert_eq!(fs::read_to_string(old).unwrap(), "first");
+        assert!(!destination.exists());
+    }
+}

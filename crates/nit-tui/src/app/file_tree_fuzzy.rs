@@ -664,18 +664,31 @@ fn dispatch_submitted_prompt(state: &mut AppState, runner: &FileTreeRunner) -> b
     if !matches!(state.file_tree.prompt.as_ref(), Some(p) if p.submitted) {
         return false;
     }
-    let prompt = state
+    let mut prompt = state
         .file_tree
         .prompt
         .take()
         .expect("submitted prompt present");
     let name = prompt.input.trim().to_string();
     let target = prompt.target_dir.join(&name);
-    let op = match (prompt.kind, prompt.source) {
+    let op = match (prompt.kind, prompt.source.as_ref()) {
         (FileTreePromptKind::Rename, Some(from)) => {
-            state.file_tree.pending_rename =
-                Some(PendingRename::new(&from, &target, &state.buffers));
-            FileTreeMutation::Rename { from, to: target }
+            match PendingRename::prepare(from, &target, &state.buffers) {
+                Ok(rename) => state.file_tree.pending_rename = Some(rename),
+                Err(path) => {
+                    state.status = Some(format!(
+                        "NITTree: {} is open in another buffer",
+                        path.display()
+                    ));
+                    prompt.submitted = false;
+                    state.file_tree.prompt = Some(prompt);
+                    return true;
+                }
+            }
+            FileTreeMutation::Rename {
+                from: from.clone(),
+                to: target,
+            }
         }
         (FileTreePromptKind::Rename, None) => return true,
         (FileTreePromptKind::NewFile, _) => FileTreeMutation::CreateFile { path: target },

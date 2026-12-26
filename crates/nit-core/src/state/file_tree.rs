@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -56,14 +56,14 @@ pub struct PendingRename {
 }
 
 impl PendingRename {
-    pub fn new(from: &std::path::Path, to: &std::path::Path, buffers: &[crate::Buffer]) -> Self {
+    pub fn prepare(from: &Path, to: &Path, buffers: &[crate::Buffer]) -> Result<Self, PathBuf> {
         // A renamed symlink moves only that entry, not its target.
         let canonical = if from.is_symlink() {
             None
         } else {
             from.canonicalize().ok()
         };
-        let documents = buffers
+        let documents: HashMap<_, _> = buffers
             .iter()
             .filter_map(|buffer| {
                 let path = buffer.path()?;
@@ -82,12 +82,37 @@ impl PendingRename {
                 Some((buffer.document_id(), path))
             })
             .collect();
-        Self {
+        // A deleted file can still have a live document. Reserve its name
+        // until that document closes, including descendants of missing folders.
+        let destination = resolve_existing_prefix(to);
+        for buffer in buffers {
+            if documents.contains_key(&buffer.document_id()) {
+                continue;
+            }
+            if let Some(path) = buffer.path() {
+                if path.starts_with(to) || resolve_existing_prefix(path).starts_with(&destination) {
+                    return Err(path.clone());
+                }
+            }
+        }
+        Ok(Self {
             from: from.to_owned(),
             to: to.to_owned(),
             documents,
+        })
+    }
+}
+
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(mut resolved) = ancestor.canonicalize() {
+            if ancestor != path {
+                resolved.push(path.strip_prefix(ancestor).expect("ancestor is a prefix"));
+            }
+            return resolved;
         }
     }
+    path.to_owned()
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
