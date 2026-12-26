@@ -73,6 +73,7 @@ pub enum ExportNotice {
 pub struct LanguageCoverage {
     pub parsed: usize,
     pub conditions: usize,
+    pub unmodeled_conditions: usize,
     pub constant: usize,
 }
 
@@ -120,6 +121,10 @@ pub struct WorkspaceCoverage {
     pub skipped: usize,
     pub errors: usize,
     pub guards: usize,
+    /// Parsed candidate conditions outside the model, separate from skipped files.
+    pub unmodeled_conditions: usize,
+    /// Bounded sample of workspace-relative path:line labels.
+    pub unmodeled_locations: Vec<String>,
     pub constant: usize,
     pub guard_files: usize,
     pub truncated: bool,

@@ -2,7 +2,9 @@
 //! input bytes recorded in the certificate are part of the branch model.
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use nit_core::genome_report::delta::is_generated;
-use nit_core::guard_check::{self, AnalysisError, GuardCheck};
+use nit_core::guard_check::{
+    self, AnalysisError, GuardCheck, UnmodeledConditions, MAX_UNMODELED_LOCATIONS,
+};
 use nit_core::verification::{
     EarlierAgentModels, ModelEvidence, ScanScope, VerificationTurn, VerificationVerdict,
     WorkspaceCoverage,
@@ -360,6 +362,7 @@ type Cache = HashMap<PathBuf, Analysis>;
 struct Analysis {
     digest: blake3::Hash,
     guards: Result<Vec<GuardCheck>, AnalysisError>,
+    unmodeled: UnmodeledConditions,
     more: bool,
     warning: Option<String>,
     model: Option<ModelEvidence>,
@@ -372,22 +375,36 @@ impl Analysis {
             .filter(|old| {
                 old.digest == digest
                     && match &old.guards {
-                        Ok(found) => !old.more || found.len() >= limit,
+                        // A smaller prefix may not reach all previously seen
+                        // omissions. Recompute it when the counts could change.
+                        Ok(found) => {
+                            (!old.more || found.len() >= limit)
+                                && (found.len() <= limit || old.unmodeled.count == 0)
+                        }
                         Err(reason) => matches!(reason, AnalysisError::Syntax { .. }),
                     }
             })
-            .unwrap_or_else(|| Self {
-                digest,
-                // One extra match distinguishes a full report from a truncated
-                // one. Continue checking syntax after the evidence cap.
-                guards: if crate::file_watcher::is_model_file(path) {
+            .unwrap_or_else(|| {
+                let model = crate::file_watcher::is_model_file(path);
+                // The extra match detects truncation. Count only unsupported
+                // candidates seen before it, never the extra match itself.
+                let mut unmodeled = UnmodeledConditions::default();
+                let guards = if model {
                     Ok(Vec::new())
                 } else {
-                    guard_check::analyze_detailed(text, path, limit + 1)
-                },
-                warning: crate::file_watcher::text_warning(text),
-                model: crate::file_watcher::is_model_file(path).then(|| check_model(text, digest)),
-                more: false,
+                    guard_check::analyze_for_scan(text, path, limit + 1).map(|(found, skipped)| {
+                        unmodeled = skipped;
+                        found
+                    })
+                };
+                Self {
+                    digest,
+                    guards,
+                    unmodeled,
+                    warning: crate::file_watcher::text_warning(text),
+                    model: model.then(|| check_model(text, digest)),
+                    more: false,
+                }
             });
         if let Ok(guards) = &mut analysis.guards {
             if guards.len() > limit {
@@ -446,6 +463,9 @@ fn check_scope(
     let started = Instant::now();
     let mut remaining = MAX_BYTES;
     let mut previous = std::mem::take(cache);
+    // Sample one location per file before taking second or later locations.
+    // A long first file shouldn't hide an unsupported guard in another file.
+    let mut locations: Vec<(usize, String)> = Vec::new();
     let mut report = Report {
         verdict: Verdict::Verified,
         checker: GUARD_CHECKER.into(),
@@ -551,6 +571,16 @@ fn check_scope(
         let language = coverage.languages.entry(label).or_default();
         language.parsed += 1;
         language.conditions += guards.len();
+        language.unmodeled_conditions += entry.unmodeled.count;
+        coverage.unmodeled_conditions += entry.unmodeled.count;
+        for (index, line) in entry.unmodeled.lines.iter().enumerate() {
+            let at = locations.partition_point(|(rank, _)| *rank <= index);
+            if at >= MAX_UNMODELED_LOCATIONS {
+                break;
+            }
+            locations.insert(at, (index, format!("{name}:{line}")));
+            locations.truncate(MAX_UNMODELED_LOCATIONS);
+        }
         if guards.is_empty() {
             continue;
         }
@@ -603,12 +633,16 @@ fn check_scope(
             });
         }
     }
+    coverage.unmodeled_locations = locations
+        .into_iter()
+        .map(|(_, location)| location)
+        .collect();
     let scope = match &coverage.scope {
         ScanScope::Agent(agent) => format!("Files reported by {agent}"),
         _ => "Workspace".to_owned(),
     };
     let mut counts = format!(
-        "{scope} · {} scanned · {} parsed · {} · {} skipped{}",
+        "{scope} · {} scanned · {} parsed · {} · {} skipped {}{}",
         coverage.visited,
         coverage.parsed,
         if coverage.errors == 1 {
@@ -617,12 +651,20 @@ fn check_scope(
             format!("{} parser warnings", coverage.errors)
         },
         coverage.skipped,
+        if coverage.skipped == 1 {
+            "file"
+        } else {
+            "files"
+        },
         if coverage.truncated {
             " · partial"
         } else {
             ""
         }
     );
+    if coverage.unmodeled_conditions > 0 {
+        counts.push_str(&format!(" · {} unmodeled", coverage.unmodeled_conditions));
+    }
     if coverage.text_only + coverage.text_warnings > 0 {
         counts.push_str(&format!(
             " · {} text only · {} text warnings",
@@ -644,8 +686,9 @@ fn check_scope(
         });
     }
     let label = format!(
-        "{} conditions · {} constant · {counts}",
-        coverage.guards, coverage.constant
+        "{} · {} constant · {counts}",
+        condition_count(coverage.guards),
+        coverage.constant
     );
     report.reason = format!("{label}. Each condition is checked independently. Names represent stable, independent integers or booleans. Source types, aliasing, macros and prior branches are outside this model.");
     Some(Sample {
@@ -658,6 +701,14 @@ fn check_scope(
             0,
         )),
     })
+}
+
+fn condition_count(n: usize) -> String {
+    if n == 1 {
+        "1 condition".into()
+    } else {
+        format!("{n} conditions")
+    }
 }
 
 // Workspace evidence is a short preview. Quote labels that could be
@@ -1461,6 +1512,63 @@ mod tests {
     }
 
     #[test]
+    fn agent_scan_samples_unmodeled_locations_across_files_without_claiming_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let first = root.join("many.py");
+        let second = root.join("route.c");
+        std::fs::write(&first, "if unavailable(): pass\n".repeat(45)).unwrap();
+        std::fs::write(&second, "void f(int x) {\n if (x & 1) {}\n}").unwrap();
+        let mut cache = Cache::new();
+        let scan = |cache: &mut Cache| {
+            check_scope(
+                &root,
+                [first.clone(), second.clone()].into_iter().map(Ok),
+                cache,
+                WorkspaceCoverage {
+                    scope: ScanScope::Agent("Rowan".into()),
+                    ..Default::default()
+                },
+                |_| true,
+            )
+            .unwrap()
+        };
+        for _ in 0..2 {
+            let sample = scan(&mut cache);
+            let c = sample.coverage;
+            assert!(sample.record.is_none());
+            assert_eq!((c.guards, c.skipped, c.unmodeled_conditions), (0, 0, 46));
+            assert_eq!(c.unmodeled_locations.len(), MAX_UNMODELED_LOCATIONS);
+            assert_eq!(&c.unmodeled_locations[..2], ["many.py:1", "route.c:2"]);
+            assert!(!c.truncated);
+        }
+        std::fs::write(&second, "void f(int x) { if (x > 0 && x < 3) {} }").unwrap();
+        assert!(!unchanged(&root, &cache, None));
+        let updated = scan(&mut cache);
+        assert_eq!(updated.coverage.unmodeled_conditions, 45);
+        assert_eq!(updated.record.unwrap().inputs.len(), 1);
+    }
+
+    #[test]
+    fn cached_omissions_match_the_guard_prefix_actually_visited() {
+        let text = "if first(): pass\nif 0 < x < 3: pass\nif second(): pass\nif 0 < x < 4: pass\nif third(): pass\n";
+        let mut previous = None;
+        for (limit, lines) in [
+            (2, vec![1, 3, 5]),
+            (1, vec![1, 3]),
+            (0, vec![1]),
+            (2, vec![1, 3, 5]),
+        ] {
+            let found = Analysis::read(previous, text, Path::new("sample.py"), limit);
+            assert_eq!(found.guards.as_ref().unwrap().len(), limit);
+            assert_eq!(found.unmodeled.lines, lines);
+            assert_eq!(found.unmodeled.count, lines.len());
+            assert_eq!(found.more, limit < 2);
+            previous = Some(found);
+        }
+    }
+
+    #[test]
     fn guard_limit_does_not_stop_syntax_or_hide_newly_prioritized_inputs() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1483,6 +1591,7 @@ mod tests {
         assert!(first.coverage.truncated);
         assert_eq!(first.coverage.parsed, 2);
         assert_eq!(first.coverage.guards, MAX_GUARDS);
+        assert_eq!(first.coverage.unmodeled_conditions, 0);
         assert_eq!(first.coverage.guard_files, 1);
         assert_eq!(first.record.unwrap().inputs.len(), 1);
         let second = check(&root, [extra, full].into_iter().map(Ok), &mut cache, |_| {
