@@ -902,8 +902,7 @@ fn handle_structural_compliance_gap(state: &mut AppState, run: &mut SwarmRun, ta
     // — the judge's verdict prose is what binds the integrator, not the
     // proposer/judge files arrays. So we only auto-re-dispatch on
     // signals that mean the agent's actual work product is broken:
-    //   1. NEW stub files (a newly-created declared file is < 20 lines
-    //      — performative compliance, the agent created a shell)
+    //   1. NEW stub files (empty files or comment-only source shells)
     //   2. INCOMPLETE splits (declared "huge" source didn't shrink
     //      ≥30% but sibling submodules were created — the move never
     //      happened)

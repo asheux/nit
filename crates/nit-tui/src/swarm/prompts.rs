@@ -861,7 +861,7 @@ pub(crate) fn role_contract_lines(role: &str) -> &'static [&'static str] {
             "Implement the selected plan as sole writer. The judge’s verdict prose is authoritative. Without a judge, follow the proposer. Preserve approved paths, identifiers, constants, architecture and ordering. Do not restart ideation.",
             "FILE CHECKLIST: Open and read each listed file. Edit when required by the verdict. Report unmodified hints under `audit-only` with a reason. Missing-file retries require NIT_STRICT_CHECKLIST=1.",
             "DEFERRAL = TASK FAILURE: Deliver the whole accepted plan, not just its non-structural portion. The orchestrator detects the gap. Deviate only for a direct conflict with the operator request or genuine technical impossibility. Attempt risky changes in compiling steps. For a blocker, leave progress on disk, name completed and remaining files and record the exact failure per file in swarm_artifacts.risks.",
-            "STUB FILES = TASK FAILURE: The runtime snapshots every declared file's line count and flags newly created declared files under 20 lines or performative splits. Move real code, shrink the large source by ≥30%, repair imports and verify each step.",
+            "STUB FILES = TASK FAILURE. Implement the requested behavior. Nit checks for empty files, comment-only source files and incomplete splits. Keep valid short files compact. Never pad files. For a split, move the implementation, repair imports and verify each step.",
             "Complete end-to-end wiring outside the checklist when needed. List each under `out-of-scope edits` with a reason. Do not revive rejected changes, add unrelated features or refactor incidental code. Report exact files and validation results.",
             "Inspect changed branches and their tests. See NitSkill swarm-integrate.",
             TEST_DISCIPLINE_CLAUSE,
@@ -1025,7 +1025,7 @@ pub(super) fn append_task_continuation_preamble(out: &mut String, task: &SwarmTa
     if structural_gap {
         out.push_str(&format!(
             "## CONTINUATION (attempt {}) — STRUCTURAL COMPLIANCE FAILURE\n\
-             Your previous turn finished but did NOT modify these blueprint files (declared by the proposers/judge as in-scope):\n",
+             Review the following missing edits or structural gaps in the declared files.\n",
             task.retries + 1
         ));
         for file in task.compliance_missing_files.iter() {

@@ -150,6 +150,23 @@ pub(crate) fn parse_complete(text: &str, path: &Path) -> Result<Tree, &'static s
     Ok(tree)
 }
 
+/// True only when a recognized code file parses as comments alone.
+/// Include anonymous children so punctuation cannot be mistaken for a comment.
+pub fn is_comment_only_source(text: &str, path: &Path) -> bool {
+    if !crate::languages::detect_by_path(path).is_some_and(|lang| lang.is_code) {
+        return false;
+    }
+    let Ok(tree) = parse_complete(text, path) else {
+        return false;
+    };
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    root.child_count() > 0
+        && root
+            .children(&mut cursor)
+            .all(|n| n.kind().ends_with("comment"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +184,29 @@ mod tests {
             parse_complete("class Reader {", path).unwrap_err(),
             "syntax error"
         );
+    }
+
+    #[test]
+    fn comments_are_distinct_from_code_or_unrecognized_input() {
+        for (path, text) in [
+            ("lib.rs", "//! Placeholder.\n// No code yet."),
+            ("lib.c", "/* not implemented */"),
+            ("lib.py", "# Empty module"),
+            ("lib.js", "// placeholder"),
+        ] {
+            assert!(is_comment_only_source(text, Path::new(path)), "{path}");
+        }
+        for (path, text) in [
+            ("lib.rs", "/* comment */ pub fn f() {}"),
+            ("lib.c", "/* incomplete"),
+            ("lib.js", "// comment\n;"),
+            ("lib.py", "'# this is a string'"),
+            ("file.txt", "// valid replay data"),
+            ("file.md", "# Title"),
+            ("lib.rs", ""),
+        ] {
+            assert!(!is_comment_only_source(text, Path::new(path)), "{path}");
+        }
     }
 
     #[test]

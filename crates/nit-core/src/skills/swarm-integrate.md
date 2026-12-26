@@ -11,7 +11,7 @@ Make the edits described in the judge's verdict and verify the resulting behavio
 
 ## Complete module splits
 
-Move real functions and types into each planned file. Update imports and callers, then build each coherent step. A placeholder or a cosmetic edit leaves the split incomplete. Nit can flag a newly declared file with fewer than 20 lines, or a declared large source that retains at least 70% of its original line count. Explain genuine exceptions and finish the implementation within the turn when possible.
+Move real functions and types into each planned file. Update imports and callers, then build each coherent step. A placeholder or a cosmetic edit leaves the split incomplete. Nit checks for empty files, comment-only source files and incomplete splits of large modules. Keep working files as short as the task allows. Never pad a file to satisfy a line count. Explain genuine exceptions and finish the implementation within the turn when possible.
 
 ## GENOME QUALITY OBLIGATION
 
