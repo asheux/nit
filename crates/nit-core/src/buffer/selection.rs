@@ -23,7 +23,11 @@ impl Buffer {
         } else {
             (cursor, anchor)
         };
-        let end = (hi + 1).min(len);
+        // An inclusive selection on a line break must cover both CR and LF.
+        let mut end = (hi + 1).min(len);
+        if end < len && self.rope.char(hi) == '\r' && self.rope.char(end) == '\n' {
+            end += 1;
+        }
         (lo < len && end > lo).then_some((lo, end))
     }
 
@@ -41,7 +45,7 @@ impl Buffer {
         let end = self.line_char_end(line);
         let mut text = self.rope.slice(start..end).to_string();
         if !text.ends_with('\n') {
-            text.push('\n');
+            text.push_str(self.line_ending());
         }
         text
     }

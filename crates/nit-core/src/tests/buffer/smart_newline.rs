@@ -297,3 +297,37 @@ fn newline_after_return_in_nested_block_dedents_one_step() {
         "double-nested `return` should drop one level (to 4-space indent), got {line3:?}"
     );
 }
+
+#[test]
+fn crlf_is_one_break_for_splits_joins_and_history() {
+    for col in [0, 2, 5] {
+        let mut b = buf("alpha\r\nbeta");
+        assert_eq!(b.line_char_len(0), 5);
+        b.cursor.col = col;
+        b.insert_newline();
+        let expected = format!("{}\r\n{}\r\nbeta", &"alpha"[..col], &"alpha"[col..]);
+        assert_eq!(b.content_as_string(), expected);
+        assert_eq!((b.cursor.line, b.cursor.col), (1, 0));
+        b.backspace();
+        assert_eq!(b.content_as_string(), "alpha\r\nbeta");
+        assert!(b.undo());
+        assert_eq!(b.content_as_string(), expected);
+        assert!(b.undo());
+        assert_eq!(b.content_as_string(), "alpha\r\nbeta");
+        b.move_end();
+        b.delete_forward();
+        assert_eq!(b.content_as_string(), "alphabeta");
+    }
+}
+
+#[test]
+fn crlf_survives_bracket_expansion_and_open_lines_at_eof() {
+    let mut b = buf("{}\r\ntail");
+    b.cursor.col = 1;
+    b.insert_newline();
+    assert_eq!(b.content_as_string(), "{\r\n    \r\n}\r\ntail");
+    b.go_to_line(4);
+    b.open_line_above();
+    b.open_line_below();
+    assert_eq!(b.content_as_string(), "{\r\n    \r\n}\r\n\r\n\r\ntail");
+}

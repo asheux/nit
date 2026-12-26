@@ -96,6 +96,9 @@ impl Buffer {
         let mut line = self.rope.line(0).to_string();
         if line.ends_with('\n') {
             line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
         }
         Some(line)
     }
@@ -172,9 +175,30 @@ impl Buffer {
         // Strip the trailing newline so col == 0..line_char_len reflects
         // visible character width (vim semantics).
         if len > 0 && slice.char(len - 1) == '\n' {
-            len = len.saturating_sub(1);
+            len -= 1;
+            if len > 0 && slice.char(len - 1) == '\r' {
+                len -= 1;
+            }
         }
         len
+    }
+    /// Use the local terminator, falling back to the previous line at EOF.
+    /// The saved snapshot retains the convention if all breaks were deleted.
+    pub fn line_ending(&self) -> &'static str {
+        let line = self.clamped_cursor_line();
+        let (rope, end) = if self.rope.len_lines() > 1 {
+            let next = (line + 1).min(self.rope.len_lines() - 1);
+            (&self.rope, self.rope.line_to_char(next))
+        } else if self.saved_rope.len_lines() > 1 {
+            (&self.saved_rope, self.saved_rope.line_to_char(1))
+        } else {
+            return "\n";
+        };
+        if end >= 2 && rope.char(end - 2) == '\r' && rope.char(end - 1) == '\n' {
+            "\r\n"
+        } else {
+            "\n"
+        }
     }
     pub(in crate::buffer) fn char_index(&self) -> usize {
         let line_start = self.rope.line_to_char(self.cursor.line);

@@ -17,17 +17,17 @@ impl Buffer {
             return;
         }
         let before = self.cursor;
-        let text = self.rope.slice(idx - 1..idx).to_string();
-        if self.cursor.col > 0 {
-            self.apply_rope_remove(idx - 1, idx);
+        let start = if self.cursor.col > 0 {
             self.cursor.col -= 1;
+            idx - 1
         } else {
-            let prev_len = self.line_char_len(self.cursor.line - 1);
-            self.apply_rope_remove(idx - 1, idx);
             self.cursor.line -= 1;
-            self.cursor.col = prev_len;
-        }
-        self.record_delete_delta(idx - 1, &text, before, GroupHint::DeleteBack);
+            self.cursor.col = self.line_char_len(self.cursor.line);
+            self.char_index()
+        };
+        let text = self.rope.slice(start..idx).to_string();
+        self.apply_rope_remove(start, idx);
+        self.record_delete_delta(start, &text, before, GroupHint::DeleteBack);
     }
 
     /// T8b smart-delete: cursor sits on a whitespace-only line, so pull the
@@ -39,10 +39,10 @@ impl Buffer {
         let line = self.cursor.line;
         let line_start = self.rope.line_to_char(line);
         let line_content_len = self.line_char_len(line);
-        let start = line_start - 1;
+        let prev_len = self.line_char_len(line - 1);
+        let start = self.rope.line_to_char(line - 1) + prev_len;
         let end = line_start + line_content_len;
         let text = self.rope.slice(start..end).to_string();
-        let prev_len = self.line_char_len(line - 1);
         self.apply_rope_remove(start, end);
         self.cursor.line = line - 1;
         self.cursor.col = prev_len;
@@ -92,8 +92,13 @@ impl Buffer {
             return;
         }
         let before = self.cursor;
-        let text = self.rope.slice(idx..idx + 1).to_string();
-        self.apply_rope_remove(idx, idx + 1);
+        let end = if on_char {
+            idx + 1
+        } else {
+            self.line_char_end(self.cursor.line)
+        };
+        let text = self.rope.slice(idx..end).to_string();
+        self.apply_rope_remove(idx, end);
         self.record_delete_delta(idx, &text, before, GroupHint::DeleteForward);
     }
 
@@ -230,7 +235,7 @@ impl Buffer {
             String::new()
         };
         if !removed.ends_with('\n') {
-            removed.push('\n');
+            removed.push_str(self.line_ending());
         }
         let new_total = self.rope.len_lines();
         self.cursor.col = 0;
