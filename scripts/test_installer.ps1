@@ -11,6 +11,7 @@ try {
     $env:NIT_INSTALL_DIR = Join-Path $root.FullName "Robin's nit bin"
     $installer = Get-Content -Raw -LiteralPath ./install.ps1
     $tag = 'v99.88.77'
+    function Expand-Archive { throw 'Expand-Archive incompatible with this host' }
     function Get-FileHash { throw 'Get-FileHash unavailable in this host' }
     function Invoke-RestMethod($Uri, $Headers) {
         if ($Uri -ne "$env:NIT_DOWNLOAD_BASE/latest.json") { throw "Unexpected manifest $Uri" }

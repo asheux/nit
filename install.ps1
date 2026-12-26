@@ -89,7 +89,10 @@ try {
 
   Write-Info "Extracting..."
   $extractRoot = Join-Path $tmp.FullName "extract"
-  Expand-Archive -LiteralPath $archivePath -DestinationPath $extractRoot -Force
+  # A child Windows PowerShell can inherit a newer Archive module from
+  # pwsh. Use the common two-argument API and a fresh destination.
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $extractRoot)
   $payload = Join-Path $extractRoot "nit-$tag-$target"
   if (-not (Test-Path -LiteralPath $payload)) { Write-Err "Unexpected archive layout: $payload not found" }
 
