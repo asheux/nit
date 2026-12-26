@@ -27,14 +27,18 @@ fi
 
 # SHA256
 if command -v sha256sum >/dev/null; then
-  sha256sum "${asset}" > "${asset}.sha256"
+  digest=$(sha256sum "$asset")
 else
-  shasum -a 256 "${asset}" > "${asset}.sha256"
+  digest=$(shasum -a 256 "$asset")
 fi
+# Keep the release manifest identical on hosts that emit a binary marker.
+digest=${digest%% *}
+[[ "$digest" =~ ^[[:xdigit:]]{64}$ ]]
+printf '%s  %s\n' "$digest" "$asset" > "$asset.sha256"
 
 {
   echo "asset=dist/${asset}"
   echo "asset_name=${asset}"
   echo "checksum=dist/${asset}.sha256"
-  echo "sha=$(cut -d' ' -f1 "${asset}.sha256")"
+  echo "sha=$digest"
 } >> "$GITHUB_OUTPUT"
