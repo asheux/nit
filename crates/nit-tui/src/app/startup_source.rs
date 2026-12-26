@@ -718,10 +718,11 @@ fn check_model(text: &str, digest: blake3::Hash) -> ModelEvidence {
                 ));
             } else if let Some(budget) = recovery.budget {
                 if let Some(route) = &budget.worst {
+                    let count = route.events.len();
+                    let unit = if count == 1 { "event" } else { "events" };
                     let line = format!(
-                        "Recovery to {} · worst case {} events from {} · limit {}",
+                        "Recovery to {} · worst case {count} {unit} from {} · limit {}",
                         model_label(&recovery.goal),
-                        route.events.len(),
                         model_label(&route.state),
                         budget.limit
                     );

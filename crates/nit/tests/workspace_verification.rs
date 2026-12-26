@@ -509,4 +509,12 @@ fn a_late_but_possible_repair_fails_the_workspace_gate() {
     fs::write(&file, model.to_string()).unwrap();
     let passed = &scan(dir.path(), 0, "checked")["coverage"]["models"][0];
     assert!(passed["detail"].as_str().unwrap().contains("limit 2"));
+
+    model["transitions"][1]["to"] = json!("online");
+    fs::write(&file, model.to_string()).unwrap();
+    let shorter = &scan(dir.path(), 0, "checked")["coverage"]["models"][0];
+    assert!(shorter["detail"]
+        .as_str()
+        .unwrap()
+        .contains("1 event from offline"));
 }
