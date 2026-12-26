@@ -29,9 +29,9 @@ pub(super) fn append(
         return;
     };
 
-    // Limit the reading width, but align the tint with the full status row.
-    // Reserve four cells for the rail and one after the text.
-    let measure = (width - 5).min(92);
+    // Match the rail's two-cell outer margin on the right. At the smallest
+    // supported width leave room for one double-width grapheme.
+    let measure = (width - 6).max(2);
     let kind = ThreadRowKind::Progress {
         speaker: agent_roster_label(agent).into(),
         panel_width: width,
