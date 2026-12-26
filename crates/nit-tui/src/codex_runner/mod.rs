@@ -1,5 +1,5 @@
 use crate::verification::{ProviderEvents, TurnProof};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -226,6 +226,11 @@ pub enum CodexCommand {
     CancelTurn {
         agent_id: String,
     },
+    /// One pane or mission stop. Keep the complete scope together even if
+    /// the shared MCP pipe breaks on the first notification.
+    CancelTurns {
+        agent_ids: HashSet<String>,
+    },
     /// Cancel every in-flight turn and drop the entire queue. Used by the
     /// global `/abort all` path. Cheaper than enumerating agents when the
     /// caller wants to clear the runner wholesale.
@@ -373,10 +378,21 @@ impl Drop for CodexRunner {
     }
 }
 
+impl CodexCommand {
+    fn cancels(&self, agent: &str) -> bool {
+        match self {
+            Self::CancelTurn { agent_id } => agent_id == agent,
+            Self::CancelTurns { agent_ids } => agent_ids.contains(agent),
+            Self::CancelAll => true,
+            _ => false,
+        }
+    }
+}
+
 fn cancel_queued_turns(
     queue: &mut VecDeque<CodexCommand>,
     event_tx: &Sender<AgentBusEvent>,
-    agent: Option<&str>,
+    cancel: &CodexCommand,
 ) {
     queue.retain(|command| {
         let CodexCommand::RunTurn {
@@ -385,7 +401,7 @@ fn cancel_queued_turns(
         else {
             return true;
         };
-        if agent.is_some_and(|id| id != model) {
+        if !cancel.cancels(model) {
             return true;
         }
         let _ = event_tx.send(AgentBusEvent::TurnFailed {
@@ -598,24 +614,15 @@ fn runner_loop_process(
                         turn.cancel.cancelled.store(true, Ordering::Relaxed);
                     }
                 }
-                CodexCommand::CancelTurn { agent_id } => {
-                    // Kill any in-flight turn for this agent: the worker checks
-                    // `cancel` between try_wait polls and calls child.kill()
-                    // within ~50ms.
+                CodexCommand::CancelTurn { .. }
+                | CodexCommand::CancelTurns { .. }
+                | CodexCommand::CancelAll => {
                     for turn in active.iter() {
-                        if turn.agent_id == agent_id {
+                        if cmd.cancels(&turn.agent_id) {
                             turn.cancel.cancelled.store(true, Ordering::Relaxed);
                         }
                     }
-                    // Drop pending RunTurn commands for the same agent so a
-                    // queued turn doesn't fire after the user aborted.
-                    cancel_queued_turns(&mut queue, event_tx.unobserved(), Some(&agent_id));
-                }
-                CodexCommand::CancelAll => {
-                    cancel_queued_turns(&mut queue, event_tx.unobserved(), None);
-                    for turn in active.iter() {
-                        turn.cancel.cancelled.store(true, Ordering::Relaxed);
-                    }
+                    cancel_queued_turns(&mut queue, event_tx.unobserved(), &cmd);
                 }
             }
         }
@@ -1030,18 +1037,24 @@ struct InFlightMcpTurn {
     last_token_count: Option<AgentTokenCount>,
 }
 
+pub(crate) const MCP_STOP_CONNECTION_LOST: &str =
+    "MCP connection lost while stopping another turn. Remote work may continue.";
+
+const MCP_STOP_UNDELIVERED: &str = "Could not send stop request to MCP. Remote work may continue.";
+
 /// Multiplexed calls share a server. Ask it to stop each targeted RPC
 /// before retiring the local request. MCP cancellation is best effort and
 /// servers need not reply, so late results are ignored by request ID.
 fn cancel_mcp_turns(
-    mut server: Option<&mut McpServer>,
+    server: &mut Option<McpServer>,
     active: &mut HashMap<u64, InFlightMcpTurn>,
     by_agent: &mut HashMap<String, u64>,
     events: &ProviderEvents,
-    target: Option<&str>,
-) {
+    cancel: &CodexCommand,
+) -> bool {
+    let mut lost = false;
     active.retain(|id, turn| {
-        if target.is_some_and(|agent| agent != turn.agent_id) {
+        if !cancel.cancels(&turn.agent_id) {
             return true;
         }
         let sent = server.as_mut().is_some_and(|server| {
@@ -1051,14 +1064,34 @@ fn cancel_mcp_turns(
             ).is_ok()
         });
         if !sent {
-            // Keep tracking the turn. Its slot must not be reused as if
-            // the request had been cancelled on a healthy connection.
-            let _ = events.send(AgentBusEvent::TurnStage {
-                agent_id: turn.agent_id.clone(),
-                mission_id: turn.mission_id.clone(),
-                stage: "Could not send stop request to MCP".into(),
+            // Retire the pipe before releasing any affected slot. Keep the
+            // operator cancellation sentinel for every requested turn, and
+            // make the delivery failure visible even after reconnection.
+            if !lost {
+                lost = true;
+                let endpoint = server.take().map(|srv| srv.endpoint.clone())
+                    .unwrap_or_else(|| "codex mcp-server".into());
+                let _ = events.send(AgentBusEvent::McpStatus {
+                    status: McpStatus {
+                        state: McpConnectionState::Error,
+                        endpoint,
+                        latency_ms: None,
+                        last_error: Some(MCP_STOP_UNDELIVERED.into()),
+                    },
+                });
+            }
+            let _ = events.send(AgentBusEvent::MessageAppend {
+                message: nit_core::AgentMessage {
+                    at: "t+0".into(),
+                    channel: nit_core::AgentChannel::Broadcast,
+                    agent_id: Some(turn.agent_id.clone()),
+                    mission_id: turn.mission_id.clone(),
+                    text: format!("{} · {MCP_STOP_UNDELIVERED}", turn.agent_id),
+                    prompt_msg_idx: None,
+                    turn: None,
+                    kind: Some(crate::swarm::SYSTEM_ALERT_KIND.into()),
+                },
             });
-            return true;
         }
         by_agent.remove(&turn.agent_id);
         let _ = events.send(AgentBusEvent::TurnFailed {
@@ -1070,6 +1103,10 @@ fn cancel_mcp_turns(
         });
         false
     });
+    if lost {
+        fail_in_flight_mcp_turns(active, by_agent, events, MCP_STOP_CONNECTION_LOST);
+    }
+    lost
 }
 
 /// Retire both indexes together when the shared transport is lost. A new
@@ -1181,25 +1218,19 @@ fn runner_loop_mcp(
                     shutting_down = true;
                     queue.clear();
                 }
-                CodexCommand::CancelTurn { agent_id } => {
-                    cancel_mcp_turns(
-                        server.as_mut(),
+                CodexCommand::CancelTurn { .. }
+                | CodexCommand::CancelTurns { .. }
+                | CodexCommand::CancelAll => {
+                    if cancel_mcp_turns(
+                        &mut server,
                         &mut in_flight,
                         &mut in_flight_by_agent,
                         &event_tx,
-                        Some(&agent_id),
-                    );
-                    cancel_queued_turns(&mut queue, event_tx.unobserved(), Some(&agent_id));
-                }
-                CodexCommand::CancelAll => {
-                    cancel_mcp_turns(
-                        server.as_mut(),
-                        &mut in_flight,
-                        &mut in_flight_by_agent,
-                        &event_tx,
-                        None,
-                    );
-                    cancel_queued_turns(&mut queue, event_tx.unobserved(), None);
+                        &cmd,
+                    ) {
+                        next_connect_attempt_at = Instant::now() + Duration::from_secs(2);
+                    }
+                    cancel_queued_turns(&mut queue, event_tx.unobserved(), &cmd);
                 }
             },
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1357,11 +1388,10 @@ fn runner_loop_mcp(
             for command in cmd_rx.try_iter() {
                 match command {
                     CodexCommand::RunTurn { .. } => queue.push_back(command),
-                    CodexCommand::CancelTurn { agent_id } => {
-                        cancel_queued_turns(&mut queue, event_tx.unobserved(), Some(&agent_id));
-                    }
-                    CodexCommand::CancelAll => {
-                        cancel_queued_turns(&mut queue, event_tx.unobserved(), None);
+                    CodexCommand::CancelTurn { .. }
+                    | CodexCommand::CancelTurns { .. }
+                    | CodexCommand::CancelAll => {
+                        cancel_queued_turns(&mut queue, event_tx.unobserved(), &command);
                     }
                     control => {
                         deferred_control = Some(control);

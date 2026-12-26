@@ -1104,7 +1104,7 @@ pub(crate) fn is_meta_prefix_only_command(raw: &str) -> bool {
 
 /// Routes every abort trigger (chat `/abort`, `@abort`, Ctrl+C with
 /// empty input, Esc-Esc, mission `x`) to the same path: resolve scope
-/// to a list of agent ids, send `CancelTurn` to each runner, and post
+/// to a list of agent ids, send the scope to each runner, and post
 /// a system alert. Returns true when at least one agent was cancelled.
 pub(crate) fn handle_abort(
     state: &mut AppState,
@@ -1179,13 +1179,23 @@ pub(super) fn cancel_targets(
     swarm: &mut SwarmRuntime,
     targets: &[String],
 ) -> bool {
+    if let Some(c) = codex {
+        match targets {
+            [] => {}
+            [agent_id] => {
+                let _ = c.send(CodexCommand::CancelTurn {
+                    agent_id: agent_id.clone(),
+                });
+            }
+            _ => {
+                let _ = c.send(CodexCommand::CancelTurns {
+                    agent_ids: targets.iter().cloned().collect(),
+                });
+            }
+        }
+    }
     for agent_id in targets {
         swarm.chat_steers.cancel(agent_id);
-        if let Some(c) = codex {
-            let _ = c.send(CodexCommand::CancelTurn {
-                agent_id: agent_id.clone(),
-            });
-        }
         if let Some(c) = claude {
             let _ = c.send(ClaudeCommand::CancelTurn {
                 agent_id: agent_id.clone(),
@@ -1213,7 +1223,7 @@ fn cancel_pending_intake_for_scope(state: &mut AppState, scope: &AbortScope) -> 
 }
 
 /// Resolve `AbortScope::Current` to the list of agent ids whose runners
-/// still need a `CancelTurn`. Returns `None` (with a `state.status`
+/// still need a stop request. Returns `None` (with a `state.status`
 /// message attached) when there's nothing to abort. In multipane the
 /// pane-aware caller routes synthetic-only state to `AbortScope::Agent`
 /// before this runs, so the global `active_mission_ids` fallback is
@@ -1284,8 +1294,7 @@ fn resolve_current_abort(
 
 /// Resolve `AbortScope::All`. Single-pane is global (`swarm.abort_all` +
 /// `CancelAll`). Multipane scopes to the focused pane's missions and
-/// emits per-agent `CancelTurn` instead of `CancelAll` so sibling-pane
-/// work survives.
+/// sends only those targets, leaving other panes out of the stop request.
 fn resolve_all_abort(
     state: &mut AppState,
     codex: Option<&CodexRunner>,
@@ -1336,7 +1345,7 @@ fn resolve_agent_abort(
 /// Pane-scoped `/abort all`. Aborts every active swarm mission owned
 /// by `pane_idx`, then surgically drains any pane-owned lane with an
 /// in-flight non-swarm turn. Returns the union of agent ids whose
-/// runners still need a `CancelTurn`.
+/// runners still need a stop request.
 fn abort_all_for_pane(
     state: &mut AppState,
     swarm: &mut SwarmRuntime,

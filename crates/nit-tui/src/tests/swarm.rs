@@ -5497,6 +5497,35 @@ fn operator_cancel_during_planning_never_starts_fallback_writers() {
 }
 
 #[test]
+fn mcp_stop_connection_loss_does_not_retry_a_sibling_writer() {
+    let mut state = make_state_for_retry();
+    let mut runtime = SwarmRuntime::default();
+    let mut run = make_verifying_run_with_fail_report();
+    run.stage = SwarmStage::Executing;
+    run.tasks[0].state = SwarmTaskState::Running;
+    let mut peer = make_writer_task("peer", "reader", Some("research"), false);
+    peer.state = SwarmTaskState::Running;
+    run.tasks.push(peer);
+    runtime.runs.insert("mis-retry".into(), run);
+    let output = runtime.handle_event(
+        &mut state,
+        &AgentBusEvent::TurnFailed {
+            agent_id: "integ".into(),
+            mission_id: Some("mis-retry".into()),
+            thread_id: None,
+            token_count: None,
+            message: crate::codex_runner::MCP_STOP_CONNECTION_LOST.into(),
+        },
+    );
+    assert!(output.is_empty());
+    let run = &runtime.runs["mis-retry"];
+    assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+    assert_eq!(run.tasks[0].retries, 0);
+    assert_eq!(run.tasks[1].state, SwarmTaskState::Running);
+    assert!(run.retry_writer().is_none());
+}
+
+#[test]
 fn operator_cancel_stops_writer_without_retries_or_cancelling_peers() {
     let mut state = make_state_for_retry();
     let mut runtime = SwarmRuntime::default();
