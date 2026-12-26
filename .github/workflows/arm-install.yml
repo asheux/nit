@@ -1,0 +1,59 @@
+name: ARM installer checks
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/arm-install.yml"
+      - ".github/workflows/release.yml"
+      - "scripts/package_release.sh"
+      - "scripts/check_release_install.py"
+      - "install.sh"
+      - "install.ps1"
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: Install (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: ${{ matrix.archive }}
+      TAG: v0.0.0-check
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=3 update
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88.0"
+          targets: ${{ matrix.target }}
+      - name: Build both binaries
+        shell: bash
+        run: |
+          test "$RUNNER_ARCH" = ARM64
+          cargo build --locked --release --workspace --target "$TARGET" --bin nit --bin nit-mcp-server
+      - name: Package without publishing
+        shell: bash
+        run: bash scripts/package_release.sh
+      - name: Install from a temporary local mirror and run Nit
+        run: python scripts/check_release_install.py

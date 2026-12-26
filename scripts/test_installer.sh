@@ -85,6 +85,45 @@ PATH="$NIT_INSTALL_DIR:$PATH" OS=Darwin ARCH=arm64 bash install.sh
 NIT_VERSION=v0.0.1 "$nit" self-update
 [ "$(cat "$NIT_INSTALL_DIR/nit")" = aarch64-unknown-linux-gnu ]
 [ ! -e "$HOME/.bashrc" ]
+# Fault injection after the server has been published. The installer must
+# restore an existing server and remove a server from a failed first install.
+cat > "$root/tools/mv" <<'EOF'
+#!/bin/sh
+if [ "$3" = "$NIT_INSTALL_DIR/nit" ]; then
+  [ "$(cat "$NIT_INSTALL_DIR/nit-mcp-server")" = server ] || exit 2
+  echo "injected CLI rename failure" >&2
+  exit 1
+fi
+exec /bin/mv "$@"
+EOF
+chmod +x "$root/tools/mv"
+for previous in existing absent; do
+  if [ "$previous" = existing ]; then
+    printf 'previous CLI' > "$NIT_INSTALL_DIR/nit"
+    printf 'previous server' > "$NIT_INSTALL_DIR/nit-mcp-server"
+  else
+    rm "$NIT_INSTALL_DIR/nit" "$NIT_INSTALL_DIR/nit-mcp-server"
+  fi
+  if bash install.sh > "$root/log" 2>&1; then exit 1; fi
+  grep -Fq 'injected CLI rename failure' "$root/log"
+  grep -Fq 'Rolled back' "$root/log"
+  if [ "$previous" = existing ]; then
+    [ "$(cat "$NIT_INSTALL_DIR/nit")" = 'previous CLI' ]
+    [ "$(cat "$NIT_INSTALL_DIR/nit-mcp-server")" = 'previous server' ]
+    [ -x "$NIT_INSTALL_DIR/nit-mcp-server" ]
+  else
+    [ ! -e "$NIT_INSTALL_DIR/nit" ]
+    [ ! -e "$NIT_INSTALL_DIR/nit-mcp-server" ]
+  fi
+  [ -z "$(find "$NIT_INSTALL_DIR" -name '.nit-install.*')" ]
+done
+rm "$root/tools/mv"
+mkdir "$NIT_INSTALL_DIR/nit"
+if bash install.sh > "$root/log" 2>&1; then exit 1; fi
+grep -Fq 'Invalid executable path' "$root/log"
+[ ! -e "$NIT_INSTALL_DIR/nit-mcp-server" ]
+rmdir "$NIT_INSTALL_DIR/nit"
+
 printf 'preserve' > "$NIT_INSTALL_DIR/nit"
 for invalid in corrupt absent; do
   if [ "$invalid" = corrupt ]; then
