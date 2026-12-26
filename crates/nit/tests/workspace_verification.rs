@@ -593,3 +593,56 @@ fn workspace_distinguishes_unmodeled_guards_from_skipped_files() {
     assert_eq!(report["coverage"]["unmodeled_conditions"], 1);
     assert!(report["branch_certificate"].is_null());
 }
+
+#[test]
+fn lean_proofs_get_syntax_coverage_without_elaboration_or_guard_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let proofs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nit-verify/proofs");
+    let names = [
+        "Inspect",
+        "Claims",
+        "GuardDomain",
+        "Recovery",
+        "Progress",
+        "Visible",
+    ];
+    for name in names {
+        let file = format!("{name}.lean");
+        fs::copy(proofs.join(&file), dir.path().join(file)).unwrap();
+    }
+    // A saved-source scan must never run #eval commands or process imports.
+    fs::write(
+        dir.path().join("OnlyParse.lean"),
+        "import Missing.Module\n#eval IO.FS.writeFile \"executed\" \"bad\"\n",
+    )
+    .unwrap();
+    let report = scan(dir.path(), 0, "checked");
+    let c = &report["coverage"];
+    assert_eq!(c["languages"]["lean"]["parsed"], names.len() + 1);
+    assert_eq!(c["errors"], 0);
+    assert_eq!(c["guards"], 0);
+    assert!(report["branch_certificate"].is_null());
+    assert!(!dir.path().join("executed").exists());
+}
+
+#[test]
+fn malformed_lean_keeps_parser_locations_and_incomplete_status() {
+    let dir = tempfile::tempdir().unwrap();
+    for source in [
+        "theorem broken (x : Nat : x = x := by rfl\n",
+        "theorem bad : ∀ x ∈ , x = x := by rfl\n",
+        "theorem bad : True := by\n  induction n with\n  | zero =>\n",
+        "def bad : IO Unit := do\n  let some (.mk x) := y |\n",
+    ] {
+        fs::write(dir.path().join("Broken.lean"), source).unwrap();
+        let report = scan(dir.path(), 2, "incomplete");
+        let c = &report["coverage"];
+        assert_eq!(c["errors"], 1, "{source}");
+        assert_eq!(c["parsed"], 0);
+        assert!(c["issues"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("Parser warning · Broken.lean:"));
+        assert!(report["branch_certificate"].is_null());
+    }
+}
