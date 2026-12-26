@@ -1961,6 +1961,7 @@ fn idle_empty_station_tree_lists_once_until_manual_refresh() {
     {
         FileTreeEvent::DirListed { dir, entries, .. } => (dir, entries),
         FileTreeEvent::Error { message, .. } => panic!("{message}"),
+        FileTreeEvent::RenameFinished(_) => panic!("unexpected rename"),
     };
     let (dir, entries) = list();
     assert!(entries.is_empty());
@@ -2156,7 +2157,13 @@ fn live_tree_follows_external_changes_while_chat_keeps_focus() {
         loop {
             file_tree_tick(state, &runner);
             drain_tree_events(state, &runner, &mut vitals);
-            let paths: Vec<_> = state.file_tree.rows.iter().map(|row| &row.path).collect();
+            let paths: Vec<_> = state
+                .file_tree
+                .rows
+                .iter()
+                .filter(|row| row.kind != nit_core::FileTreeKind::Root)
+                .map(|row| &row.path)
+                .collect();
             if state.file_tree.loading_dirs.is_empty() && paths.iter().copied().eq(&expected) {
                 break;
             }
@@ -2186,7 +2193,7 @@ fn live_tree_follows_external_changes_while_chat_keeps_focus() {
     assert!(state.file_tree.expanded_dirs.is_empty());
     fs::remove_file(&selected).unwrap();
     wait(&mut state, &["moved"]);
-    assert_eq!(state.file_tree.selected, 0);
+    assert_eq!(file_tree::selected_path(&state), root.join("moved"));
     runner.shutdown();
     fs::remove_dir_all(root).unwrap();
 }
@@ -2237,12 +2244,12 @@ fn tree_recovers_a_missing_root_and_reopens_a_folder_between_ticks() {
     };
     enter(&mut state);
     wait(&mut state);
-    assert_eq!(state.file_tree.rows[1].path, child);
+    assert_eq!(state.file_tree.rows[2].path, child);
     enter(&mut state);
-    assert_eq!(state.file_tree.rows.len(), 1);
+    assert_eq!(state.file_tree.rows.len(), 2);
     enter(&mut state);
     wait(&mut state);
-    assert_eq!(state.file_tree.rows[1].path, child);
+    assert_eq!(state.file_tree.rows[2].path, child);
     assert!(state.file_tree.loading_dirs.is_empty());
     runner.shutdown();
 }

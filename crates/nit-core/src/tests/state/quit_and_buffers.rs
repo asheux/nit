@@ -515,3 +515,108 @@ fn quit_follows_saved_revision_after_undo_and_redo() {
     assert!(handle_command_line(&mut state, "q"));
     assert!(state.prompt.is_none());
 }
+
+#[test]
+fn reopening_external_file_refreshes_clean_snapshot_and_refuses_later_divergence() {
+    let (root, mut state) = empty_state("reopen-local");
+    let outside = temp_dir("reopen-external");
+    let external = outside.join("external.txt");
+    fs::write(&external, "old").unwrap();
+    fs::write(root.join("next.txt"), "next").unwrap();
+    let command = format!(":e {}", external.display());
+    handle_command_line(&mut state, &command);
+    let id = state.editor_buffer().document_id();
+    handle_command_line(&mut state, ":e next.txt");
+    fs::write(&external, "new").unwrap();
+    handle_command_line(&mut state, &command);
+    assert_eq!(state.editor_buffer().document_id(), id);
+    assert_eq!(state.editor_buffer().content_as_string(), "new");
+    assert!(!state.editor_buffer().is_dirty());
+    state.editor_buffer_mut().insert_char('!');
+    handle_command_line(&mut state, ":w");
+    assert_eq!(fs::read_to_string(&external).unwrap(), "!new");
+    state.editor_buffer_mut().insert_char('?');
+    fs::write(&external, "peer").unwrap();
+    handle_command_line(&mut state, ":e next.txt");
+    apply_action(&mut state, Action::OpenFile(external.clone()));
+    assert!(state.status.as_deref().unwrap().contains("changed on disk"));
+    assert_eq!(state.editor_buffer().content_as_string(), "!?new");
+    handle_command_line(&mut state, ":w");
+    assert!(state.editor_buffer().is_dirty());
+    assert_eq!(fs::read_to_string(&external).unwrap(), "peer");
+    fs::remove_dir_all(outside).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cross_buffer_jump_and_close_refresh_clean_destinations() {
+    let (root, mut state) = empty_state("reactivate");
+    state.launched_with_file_path = false;
+    let a = root.join("a");
+    let b = root.join("b");
+    fs::write(&a, "first\nsecond").unwrap();
+    fs::write(&b, "other").unwrap();
+    apply_action(&mut state, Action::OpenFile(a.clone()));
+    state.editor_buffer_mut().go_to_line(2);
+    apply_action(&mut state, Action::OpenFile(b.clone()));
+    fs::write(&a, "new").unwrap();
+    apply_action(&mut state, Action::JumpBack);
+    assert_eq!(state.editor_buffer().content_as_string(), "new");
+    assert_eq!(state.editor_buffer().cursor.line, 0);
+    apply_action(&mut state, Action::OpenFile(b));
+    fs::write(&a, "again").unwrap();
+    handle_command_line(&mut state, ":q");
+    assert_eq!(state.editor_buffer().content_as_string(), "again");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn parent_directory_aliases_reuse_the_dirty_document_in_both_open_orders() {
+    for alias_first in [false, true] {
+        let (root, mut state) = empty_state("open-alias");
+        let path = root.join("sample.txt");
+        let sub = root.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(&path, "base").unwrap();
+        let alias = "sub/../sample.txt";
+        let (first, second) = if alias_first {
+            (alias, "sample.txt")
+        } else {
+            ("sample.txt", alias)
+        };
+        handle_command_line(&mut state, &format!(":e {first}"));
+        state.editor_buffer_mut().insert_str("FIRST-");
+        let id = state.editor_buffer().document_id();
+        handle_command_line(&mut state, &format!(":e {second}"));
+        assert!(state.editor_has_path(&path));
+        assert!(state.editor_has_path(&root.join(alias)));
+        assert_eq!(state.editor_buffer().document_id(), id);
+        assert_eq!(state.buffers.len(), 2);
+        assert!(state.editor_buffer().is_dirty());
+        fs::remove_dir(sub).unwrap();
+        state.editor_buffer_mut().insert_str("SECOND-");
+        handle_command_line(&mut state, ":w");
+        assert_eq!(fs::read_to_string(path).unwrap(), "FIRST-SECOND-base");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn picker_and_command_share_a_document_through_a_symlink() {
+    let (root, mut state) = empty_state("open-symlink");
+    let path = root.join("sample.txt");
+    let link = root.join("link");
+    fs::write(&path, "base").unwrap();
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    handle_command_line(&mut state, ":e link");
+    state.editor_buffer_mut().insert_char('!');
+    apply_action(&mut state, Action::OpenFile(path.clone()));
+    assert!(state.editor_has_path(&path));
+    assert_eq!(state.buffers.len(), 2);
+    assert_eq!(state.editor_buffer().content_as_string(), "!base");
+    handle_command_line(&mut state, ":w");
+    assert!(link.is_symlink());
+    assert_eq!(fs::read_to_string(path).unwrap(), "!base");
+    fs::remove_dir_all(root).unwrap();
+}

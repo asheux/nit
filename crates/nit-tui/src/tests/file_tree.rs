@@ -268,6 +268,7 @@ fn ignore_changes_only_relist_the_affected_subtree() {
     let refreshed = rx.try_iter().map(|event| match event {
         super::FileTreeEvent::DirListed { dir, .. } => dir,
         super::FileTreeEvent::Error { message, .. } => panic!("{message}"),
+        super::FileTreeEvent::RenameFinished(_) => panic!("unexpected rename"),
     });
     assert!(refreshed.eq([folder, nested]));
 }
@@ -307,4 +308,67 @@ fn watch_rechecks_names_once_after_directory_timestamp_collisions() {
     watch.refresh_at(&tx, now + LISTING_RECHECK_DELAY);
     assert!(rx.try_recv().is_err());
     assert!(watch.dirs[root].recheck.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlinks_are_occupied_for_create_and_rename() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("link");
+    let absent = root.path().join("missing");
+    std::os::unix::fs::symlink(&absent, &path).unwrap();
+    let from = root.path().join("original");
+    fs::write(&from, "text").unwrap();
+    for op in [
+        FileTreeMutation::CreateFile { path: path.clone() },
+        FileTreeMutation::CreateDir { path: path.clone() },
+        FileTreeMutation::Rename {
+            from: from.clone(),
+            to: path.clone(),
+        },
+    ] {
+        assert!(apply_mutation(root.path(), &op)
+            .unwrap_err()
+            .contains("already exists"));
+    }
+    assert!(path.is_symlink());
+    assert!(!absent.exists());
+    assert_eq!(fs::read_to_string(from).unwrap(), "text");
+}
+
+#[test]
+fn destination_check_rejects_distinct_hard_links_and_noop_renames() {
+    let root = tempfile::tempdir().unwrap();
+    let from = root.path().join("old");
+    let other = root.path().join("other");
+    fs::write(&from, "text").unwrap();
+    fs::hard_link(&from, &other).unwrap();
+    for to in [&from, &other] {
+        let op = FileTreeMutation::Rename {
+            from: from.clone(),
+            to: to.clone(),
+        };
+        assert!(apply_mutation(root.path(), &op)
+            .unwrap_err()
+            .contains("already exists"));
+    }
+    let other_case = root.path().join("Other");
+    if other_case.exists() {
+        assert!(super::check_destination(Some(&from), &other_case).is_err());
+    }
+    assert!(from.is_file() && other.is_file());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_newly_occupied_destination_is_never_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let from = root.path().join("old");
+    let to = root.path().join("new");
+    fs::write(&from, "local").unwrap();
+    let destination = super::check_destination(Some(&from), &to).unwrap();
+    fs::write(&to, "other").unwrap();
+    assert!(super::rename_entry(&from, &to, destination).is_err());
+    assert_eq!(fs::read_to_string(from).unwrap(), "local");
+    assert_eq!(fs::read_to_string(to).unwrap(), "other");
 }

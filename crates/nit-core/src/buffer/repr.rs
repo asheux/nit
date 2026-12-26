@@ -165,6 +165,16 @@ impl Buffer {
         self.disk_present = None;
         self.path = Some(path);
     }
+    /// Retarget the same document without resetting the saved text or undo log.
+    pub fn follow_rename(&mut self, path: PathBuf) {
+        if let Some(name) = path.file_name() {
+            self.name = name.to_string_lossy().into_owned();
+        }
+        self.path = Some(path);
+        // A previous watcher tick may have observed the old name disappear.
+        self.disk_present = Some(true);
+        self.record_full_reparse();
+    }
     pub fn set_viewport_size(&mut self, height: usize, width: usize) {
         self.viewport.height = height;
         self.viewport.width = width;
