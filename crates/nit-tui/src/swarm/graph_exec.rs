@@ -44,17 +44,19 @@ pub(super) fn tasks_terminal_count(tasks: &[SwarmTask]) -> usize {
     tasks.iter().filter(|task| task.state.is_terminal()).count()
 }
 
-pub(super) fn mark_task_running(run: &mut SwarmRun, agent_id: &str) {
+pub(super) fn mark_task_running(run: &mut SwarmRun, agent_id: &str) -> bool {
     if !matches!(run.stage, SwarmStage::Executing) {
-        return;
+        return false;
     }
-    if let Some(task) = run
+    let Some(task) = run
         .tasks
         .iter_mut()
         .find(|task| task.agent_id == agent_id && matches!(task.state, SwarmTaskState::Dispatched))
-    {
-        task.state = SwarmTaskState::Running;
-    }
+    else {
+        return false;
+    };
+    task.state = SwarmTaskState::Running;
+    true
 }
 
 pub(super) struct TaskCompletion {

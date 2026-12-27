@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use nit_core::AppState;
 #[cfg(test)]
@@ -83,6 +83,10 @@ pub struct SwarmRuntime {
     live_followups: live_followups::LiveFollowups,
     followups: HashMap<String, operator_followups::Inbox>,
     task_writes: HashMap<String, finished_followup::TaskWrites>,
+    /// Coalesce actual task starts until the next provenance flush.
+    pub(crate) pending_task_starts: BTreeSet<String>,
+    /// A task start cannot publish metadata ahead of unsaved evidence.
+    pub(crate) failed_full_saves: BTreeSet<String>,
     runs: HashMap<String, SwarmRun>,
     completed_runs: HashMap<String, SwarmRun>,
     /// Resolved once at construction from `NIT_PLANNER_LEGACY`. When `true`,
@@ -108,6 +112,8 @@ impl Default for SwarmRuntime {
             live_followups: Default::default(),
             followups: HashMap::new(),
             task_writes: HashMap::new(),
+            pending_task_starts: BTreeSet::new(),
+            failed_full_saves: BTreeSet::new(),
             runs: HashMap::new(),
             completed_runs: HashMap::new(),
             legacy_planner: read_legacy_planner_env(),
