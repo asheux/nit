@@ -286,6 +286,25 @@ fn stash_plan_json(run: &mut SwarmRun, planner_message: &str) {
     }
 }
 
+/// Validate and order tasks against the same writer. An unlocked suggestion
+/// can yield to an authorized implementation task, never just a planner label.
+fn planned_integrator<'a>(run: &'a SwarmRun, parsed: &'a ParsedSwarmPlan) -> Option<&'a str> {
+    let suggested = run.integrator_agent_id.as_deref();
+    if run.integrator_locked || matches!(run.launch, super::SwarmLaunch::Inferred(_)) {
+        return suggested;
+    }
+    parsed
+        .integrator_agent_id
+        .as_deref()
+        .filter(|id| {
+            parsed
+                .tasks
+                .iter()
+                .any(|task| task.agent_id == *id && task.is_implementation_writer())
+        })
+        .or(suggested)
+}
+
 fn dispatch_repair_or_finalize(
     state: &mut AppState,
     run: &mut SwarmRun,
@@ -302,7 +321,7 @@ fn dispatch_repair_or_finalize(
     let ctx = ValidationContext {
         tasks: parsed.tasks.as_slice(),
         available_agents: available,
-        integrator_agent_id: run.integrator_agent_id.as_deref(),
+        integrator_agent_id: planned_integrator(run, parsed),
         role_hints: &role_hints,
         template: run.template,
         mission_kind: run.mission_kind,
@@ -546,6 +565,7 @@ fn enrich_plan_with_required_tasks(
     multi_integrator: bool,
     read_only: bool,
 ) {
+    let integrator = planned_integrator(run, parsed).map(str::to_owned);
     // Synthesize integrate / proposer / judge BEFORE role-dep ordering so
     // downstream roles see them as producers and get the correct deps
     // wired. If synthesis ran after role-deps, test/review would have no
@@ -574,26 +594,20 @@ fn enrich_plan_with_required_tasks(
         parsed.warnings.extend(ensure_integrate_task(
             &mut parsed.tasks,
             run.mission_kind,
-            run.integrator_agent_id
-                .as_deref()
-                .or(parsed.integrator_agent_id.as_deref()),
+            integrator.as_deref(),
         ));
     }
     parsed.warnings.extend(ensure_proposer_task(
         &mut parsed.tasks,
         run.template,
         run.mission_kind,
-        run.integrator_agent_id
-            .as_deref()
-            .or(parsed.integrator_agent_id.as_deref()),
+        integrator.as_deref(),
     ));
     parsed.warnings.extend(ensure_judge_task_for_multi_proposer(
         &mut parsed.tasks,
         run.template,
         available,
-        run.integrator_agent_id
-            .as_deref()
-            .or(parsed.integrator_agent_id.as_deref()),
+        integrator.as_deref(),
     ));
     // Runtime invariant: large-scope Parallel runs with a single integrate
     // task get fanned into N sequential shards (one writer agent, smaller
@@ -610,7 +624,7 @@ fn enrich_plan_with_required_tasks(
         state.workspace_root.as_path(),
         &state.agents.swarm_role_by_agent_id,
         run.mission_kind,
-        run.integrator_agent_id.as_deref(),
+        integrator.as_deref(),
         parsed.tasks.as_mut_slice(),
         multi_integrator,
     ));
@@ -767,9 +781,14 @@ fn apply_post_plan_integrator_and_verifier(
     } else if parsed.integrator_agent_id.is_some() {
         run.integrator_agent_id = parsed.integrator_agent_id.clone();
     }
-    if run_gates_label(run).is_some() {
-        run.verifier_agent_id = pick_verifier_after_plan(run);
-    }
+    run.verifier_agent_id = super::runtime::select_verifier(
+        state,
+        &run.planner_agent_id,
+        run.integrator_agent_id.as_deref(),
+        &run.agent_ids,
+        run_gates_label(run).is_some(),
+        &parsed.tasks,
+    );
     if prev_integrator != run.integrator_agent_id || prev_verifier != run.verifier_agent_id {
         push_system_message_to_mission(
             state,
@@ -782,26 +801,6 @@ fn apply_post_plan_integrator_and_verifier(
                 gate_bundle_label(run.gate_bundle.as_ref(), run.gate_selection.as_str())
             ),
         );
-    }
-}
-
-fn pick_verifier_after_plan(run: &SwarmRun) -> Option<String> {
-    if let Some(integrator) = run.integrator_agent_id.as_deref() {
-        run.agent_ids
-            .iter()
-            .find(|id| id.as_str() != run.planner_agent_id.as_str() && id.as_str() != integrator)
-            .cloned()
-            .or_else(|| {
-                run.agent_ids
-                    .iter()
-                    .find(|id| id.as_str() != run.planner_agent_id.as_str())
-                    .cloned()
-            })
-    } else {
-        run.agent_ids
-            .iter()
-            .find(|id| id.as_str() != run.planner_agent_id.as_str())
-            .cloned()
     }
 }
 

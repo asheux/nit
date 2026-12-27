@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 #[path = "swarm_enforcement.rs"]
 mod enforcement;
+#[path = "swarm_selection.rs"]
+mod selection;
 
 fn new_state() -> AppState {
     let root = make_temp_workspace("swarm");
