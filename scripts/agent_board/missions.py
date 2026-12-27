@@ -1,0 +1,304 @@
+"""Optional, read-only views of nit's swarm run.json snapshots.
+
+Repeat --mission 'Label=/workspace/.nit/swarm/mis-001/run.json' to opt in.
+Any numeric mis-<id> is accepted.
+Each GET /missions.json returns {"missions": [...]} in command-line order.
+A mission exposes its label, id, template, status, gate_selection, proof_required,
+proof_verdict, proof, report_status and tasks. A task exposes id, agent_id,
+role, title, state, deps (recorded task IDs), output_present and writes
+(booleans). Role, report status and proof verdict can be null.
+Newer missions include handoffs with source task ID, dispatch index,
+selection mode and UTF-8 payload bytes. Commands and raw prompts are omitted.
+Missing, invalid or oversized runs are omitted
+until a later read succeeds. No directory discovery. When a verdict is recorded,
+a matching gates/proof.json supplies proof.{verdict,checker,unwind,check_count,
+checks}. Only up to 32 property IDs, statuses and harness flags are shown.
+Proof details are null if the file is unavailable or inconsistent.
+--include-outputs enables an optional excerpt (up to 600 characters)
+from tasks/<safe-id>/output.md for Done tasks with output_present set.
+It also reads .nit/agents/runs/<id>/run.json for roster_count and up to 512
+saved messages (at, agent_id, channel, text, task_id). Only a unique matching
+task output receives a task_id. Missing logs return null and [] respectively.
+Use only trusted local runs. Filtering paths and sensitive-looking lines
+cannot guarantee removal of confidential material from free-form prose.
+"""
+import argparse
+import json
+import os
+import re
+import stat
+from contextlib import ExitStack
+from pathlib import Path
+
+RUN = Path(".nit/swarm/mis-001/run.json")  # Example for --help and tests
+MAX_MISSIONS = 16
+MAX_BYTES = 1024 * 1024
+MAX_TASKS = 512
+VERDICTS = ("verified", "counterexample", "inconclusive")
+PRIVATE = re.compile(r"[/\\]|(?i:password|api[_-]?key|secret|token|bearer\s|\bsk-\w{12})")
+
+
+def source(spec):
+    label, _, filename = spec.partition("=")
+    label = label.strip()
+    path = Path(filename)
+    if (not label or len(label) > 80 or not label.isprintable() or PRIVATE.search(label)
+            or path.parts[-4:-2] != (".nit", "swarm") or path.name != "run.json"
+            or not re.fullmatch(r"mis-[0-9]+", path.parent.name)):
+        raise argparse.ArgumentTypeError(f"expected Label=/workspace/{RUN}")
+    try:
+        return label, path.expanduser().parents[3].resolve().joinpath(*path.parts[-4:])
+    except (OSError, RuntimeError) as error:
+        raise argparse.ArgumentTypeError("invalid workspace") from error
+
+
+def read_file(run, limit, *parts, agent_log=False):
+    # Reopen for every poll so atomic replacements show up. Refuse symlinks
+    # inside the workspace and avoid blocking on a pipe in place of run.json.
+    with ExitStack() as stack:
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        parent = None
+        folders = ("agents", "runs") if agent_log else ("swarm",)
+        for part in (run.parents[3], ".nit", *folders, run.parent.name, *parts[:-1]):
+            parent = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            stack.callback(os.close, parent)
+        fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=parent)
+        stack.callback(os.close, fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            return stream.read(limit)
+
+
+def field(value, nullable=False):
+    if nullable and value is None:
+        return None
+    if (not isinstance(value, str) or not value or len(value) > 128
+            or not value.isprintable() or PRIVATE.search(value)):
+        raise ValueError
+    return value
+
+
+HANDOFF_MODES = {"full", "truncated", "summary", "summarized-via-judge",
+                 "omitted", "findings", "duplicate"}
+
+
+def handoffs(records, receiver, deps, ids):
+    if not isinstance(records, list) or len(records) > MAX_TASKS * 8:
+        raise ValueError
+    result = []
+    for row in records:
+        sender, mode = field(row["from_task"]), field(row["mode"])
+        dispatch, size = row["dispatch"], row["bytes"]
+        if (sender == receiver or sender not in ids or mode not in HANDOFF_MODES
+                or (sender not in deps and mode not in {"findings", "duplicate"})
+                or type(dispatch) is not int or not 1 <= dispatch <= 65535
+                or type(size) is not int or not 0 <= size <= 2**32
+                or (mode in {"omitted", "summarized-via-judge", "duplicate"} and size)):
+            raise ValueError
+        result.append(dict(from_task=sender, mode=mode, dispatch=dispatch, bytes=size))
+    return result
+
+
+def command_gates(path):
+    try:
+        report = read_json(path, "gates", "report.json")
+        overall, gates = report["overall_ok"], report["gates"]
+        if type(overall) is not bool or not isinstance(gates, list) or not 1 <= len(gates) <= 64:
+            return {}
+        rows = []
+        for gate in gates:
+            if type(gate["ok"]) is not bool:
+                return {}
+            rows.append(dict(name=field(gate["name"]), ok=gate["ok"]))
+        if overall != all(g["ok"] for g in rows):
+            return {}
+        return {"gates": dict(overall_ok=overall, gates=rows)}
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return {}
+
+
+def task_view(task):
+    title, deps = task["title"], task["deps"]
+    if not isinstance(title, str) or not isinstance(deps, list) or len(deps) > MAX_TASKS:
+        raise ValueError
+    if not isinstance(task["writes"], bool) or not isinstance(task["output_present"], bool):
+        raise ValueError
+    if len(title) > 200 or not title.isprintable() or PRIVATE.search(title):
+        title = "[redacted]"
+    return dict(id=field(task["id"]), agent_id=field(task["agent_id"]),
+                role=field(task["role"], nullable=True), title=title, state=field(task["state"]),
+                deps=[field(dep) for dep in deps], output_present=task["output_present"],
+                writes=task["writes"])
+
+
+def output_prefix(path, task, limit=8192):
+    if (task["state"] != "Done" or not task["output_present"]
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", task["id"])):
+        return b""
+    try:
+        return read_file(path, limit, "tasks", task["id"], "output.md")
+    except (OSError, ValueError):
+        return b""
+
+
+def excerpt(text):
+    # Keep prose only. Stop at the first prompt or reasoning boundary, even
+    # if the closing marker lies beyond this bounded prefix.
+    if text.lstrip().startswith(("{", "[{", "```json")):
+        return ""
+    lines, fenced = [], False
+    for line in text[:8192].splitlines():
+        line = line.strip()
+        if line.startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        for sentence in re.split(r"(?<=[.!?]) +", line):
+            if re.search(r"(?i)prompt|reasoning|chain.of.thought|<think|<analysis|private key|"
+                         r"^(?:[#* ]*)(?:system|user|assistant|developer|analysis|thinking)\b", sentence):
+                return "\n".join(lines)[:600]
+            if (sentence and sentence.isprintable() and not PRIVATE.search(sentence)
+                    and not re.search(r"[<>{}|]|[a-zA-Z0-9_=-]{32,}|authorization|"
+                                      r"(?:^|[\s`])--?[A-Za-z]|^\$ |\b(?:argv|command args)\b",
+                                      sentence, re.I)
+                    and not re.match(r"I(?:['’]ll| will| need| should| left)\b", sentence)):
+                if lines and re.fullmatch(r"\d+[.)]", lines[-1]):
+                    lines[-1] += " " + sentence
+                else:
+                    lines.append(sentence)
+    return "\n".join(lines)[:600]
+
+
+def read_json(path, *parts, agent_log=False):
+    data = read_file(path, MAX_BYTES + 1, *parts, agent_log=agent_log)
+    if len(data) > MAX_BYTES:
+        raise ValueError
+    return json.loads(data.decode("utf-8"))
+
+
+def announcement(text):
+    first = text.splitlines()[0] if text else ""
+    if first.startswith("Nit requires a local proof"):
+        first = first[:first.index(". ") + 1] if ". " in first else first
+    elif not first.startswith(("Swarm template: ", "Swarm verify ", "Swarm deadlock:",
+                               "PLAN warning:", "WARNING: task ", "Local proof ", "VERIFY result: ")):
+        return ""
+    if PRIVATE.search(first) or re.search(r"[<>{}]|--|prompt|instructions|analysis", first, re.I):
+        return ""
+    return first[:600] if first.isprintable() else ""
+
+
+def saved_thread(path, tasks):
+    outputs = {}
+    for task in tasks:
+        data = output_prefix(path, task)
+        task["excerpt"] = excerpt(data.decode("utf-8", errors="ignore"))
+        if data:
+            outputs.setdefault((task["agent_id"], data), []).append(task)
+    empty = dict(messages=[], roster_count=None)
+    try:
+        log = read_json(path, "run.json", agent_log=True)
+        roster, records = log["assigned_agents"], log["messages"]
+        if (log["id"] != path.parent.name or not isinstance(records, list)
+                or not isinstance(roster, list) or not all(isinstance(a, str) for a in roster)):
+            return empty
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return empty
+    messages = []
+    agents = set(roster)
+    for msg in records:
+        if not isinstance(msg, dict) or msg.get("mission_id") != log["id"]:
+            continue
+        agent, channel, at = msg.get("agent_id"), msg.get("channel"), msg.get("at")
+        raw = msg.get("text")
+        if (not isinstance(raw, str) or not isinstance(agent, str)
+                or not isinstance(at, str) or not re.fullmatch(r"t\+[0-9]{1,20}", at)):
+            continue
+        task_id = None
+        if channel == "Broadcast" and agent == "swarm":
+            text = announcement(raw)
+        elif (channel == "Agent" and agent in agents and msg.get("kind") in (None, "synth")
+              and isinstance(msg.get("turn"), dict) and msg["turn"].get("outcome") == "completed"
+              and not PRIVATE.search(agent) and agent.isprintable() and len(agent) <= 128):
+            data = raw.encode("utf-8", errors="replace")
+            matches = outputs.get((agent, data[:8192]), [])
+            if len(matches) == 1 and (len(data) < 8192
+                                      or output_prefix(path, matches[0], len(data) + 1) == data):
+                task_id = matches[0]["id"]
+                text = matches[0]["excerpt"]
+            else:
+                text = excerpt(raw)
+        else:
+            continue
+        if text:
+            messages.append(dict(at=at, agent_id=agent, channel=channel, text=text, task_id=task_id))
+            if len(messages) == 512:
+                break
+    return dict(messages=messages, roster_count=len(roster))
+
+
+def proof_details(path, verdict):
+    if verdict is None:
+        return None
+    try:
+        report = read_json(path, "gates", "proof.json")
+        checks, unwind = report["checks"], report["unwind"]
+        checker = re.match(r"(?:CBMC|Kani)(?: [0-9.]{1,24})?\b", report["checker"])
+        if (report["verdict"] != verdict or not checker or not isinstance(checks, list)
+                or type(unwind) is not int or not 1 <= unwind <= 1024):
+            return None
+        rows = []
+        for check in checks:
+            name, status = check["property"], check["status"]
+            harness = check["harness_assertion"]
+            if (isinstance(harness, bool) and status in ("SUCCESS", "FAILURE", "SATISFIED", "UNKNOWN")
+                    and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}", name)
+                    and not PRIVATE.search(name)):
+                rows.append(dict(property=name, status=status, harness_assertion=harness))
+        rows.sort(key=lambda row: (row["status"] != "FAILURE", not row["harness_assertion"]))
+        return dict(verdict=verdict, checker=checker.group(), unwind=unwind,
+                    check_count=len(checks), checks=rows[:32])
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return None
+
+
+def snapshot(label, path, include_outputs):
+    run = read_json(path, path.name)
+    verdict = run["proof_verdict"]
+    if not isinstance(run["proof_required"], bool) or verdict not in (*VERDICTS, None):
+        raise ValueError
+    tasks = run["tasks"]
+    if run["id"] != path.parent.name or not isinstance(tasks, list) or len(tasks) > MAX_TASKS:
+        raise ValueError
+    rows = [task_view(task) for task in tasks]
+    ids = {task["id"] for task in rows}
+    if len(ids) != len(rows) or any(dep not in ids for task in rows for dep in task["deps"]):
+        raise ValueError
+    for task, row in zip(tasks, rows):
+        if "handoffs" in task:
+            row["handoffs"] = handoffs(task["handoffs"], row["id"], set(row["deps"]), ids)
+    status = run["status"]
+    if not re.fullmatch(r"EXEC [0-9]{1,8}/[0-9]{1,8}", status):
+        status = field(status)
+    thread = saved_thread(path, rows) if include_outputs else {}
+    # Follow-up turns reuse a mission directory. Old gates must not
+    # appear on a new plan or while a new review is in progress.
+    gates = command_gates(path) if status in ("DONE", "FAILED", "ERROR", "SYNTH") and run.get("report_present") else {}
+    return dict(**thread, **gates, label=label, id=run["id"], template=field(run["template"]),
+                status=status, gate_selection=field(run["gate_selection"]),
+                proof_required=run["proof_required"], proof_verdict=verdict,
+                proof=proof_details(path, verdict),
+                report_status=field(run["report_status"], nullable=True), tasks=rows)
+
+
+def collect(sources, include_outputs=False):
+    views = []
+    for label, path in sources:
+        try:
+            views.append(snapshot(label, path, include_outputs))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            # No stale state or filesystem errors in the browser.
+            continue
+    return {"missions": views}

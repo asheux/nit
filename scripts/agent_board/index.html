@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width,initial-scale=1" />
+        <meta name="color-scheme" content="dark" />
+        <title>Agent board · nit</title>
+        <link rel="icon" href="data:," />
+        <link rel="stylesheet" href="board.css" />
+        <script src="graph.js" defer></script>
+        <script src="live.js" defer></script>
+        <script src="board.js" defer></script>
+    </head>
+    <body>
+        <header>
+            <span class="brand">nit</span>
+            <h1>Agent board</h1>
+            <select id="source" aria-label="View a nit mission or simulation">
+                <option value="">Simulation · 160 agents</option>
+            </select>
+            <span id="sim">Simulation</span>
+            <button id="stats">Run report <i data-icon="arrow"></i></button>
+        </header>
+        <main id="replay">
+            <section id="map" aria-label="Communication network">
+                <div class="bar">
+                    <div>
+                        <h2 id="scope">Network</h2>
+                        <span id="meta">Reading substrate…</span>
+                    </div>
+                    <button id="clear" hidden>
+                        Clear <i data-icon="close"></i>
+                    </button>
+                    <div class="switch" aria-label="Graph detail" role="group">
+                        <button id="teams" aria-pressed="false">Teams</button>
+                        <button id="agents" aria-pressed="true">Agents</button>
+                    </div>
+                </div>
+                <div id="graph">
+                    <svg
+                        id="network"
+                        role="group"
+                        aria-label="Agent connections. Select a team to see its messages."
+                    ></svg>
+                    <div id="tooltip" hidden></div>
+                </div>
+                <div class="legend">
+                    <span><b class="codex"></b>Codex</span
+                    ><span><b class="claude"></b>Claude</span>
+                    <span><b class="hot"></b>Conflict</span
+                    ><span><b class="ok"></b>Evidence</span>
+                    <div class="zoom">
+                        <button
+                            id="minus"
+                            title="Zoom out"
+                            aria-label="Zoom out"
+                        >
+                            <i data-icon="minus"></i>
+                        </button>
+                        <button
+                            id="fit"
+                            title="Fit network"
+                            aria-label="Fit network"
+                        >
+                            <i data-icon="fit"></i>
+                        </button>
+                        <button id="plus" title="Zoom in" aria-label="Zoom in">
+                            <i data-icon="plus"></i>
+                        </button>
+                    </div>
+                </div>
+            </section>
+            <aside>
+                <div class="tabs">
+                    <button id="activity" aria-pressed="true">
+                        Activity <span id="matches"></span>
+                    </button>
+                    <button id="proof" aria-pressed="false">
+                        Proof reports <span id="proofCount"></span>
+                    </button>
+                    <button id="back" hidden>
+                        <i data-icon="back"></i> Activity
+                    </button>
+                    <span id="context"></span>
+                </div>
+                <div id="tools">
+                    <label
+                        ><i data-icon="search"></i
+                        ><input
+                            type="search"
+                            id="query"
+                            placeholder="Search messages or @agent"
+                            aria-label="Search messages"
+                    /></label>
+                    <select aria-label="Filter activity" id="filter">
+                        <option value="">All events</option>
+                        <option value="proof">CBMC reports</option>
+                        <option value="cross">Cross-backend</option>
+                        <option value="external">Cross-team</option>
+                        <option value="request">Requests</option>
+                        <option value="claim">Claims</option>
+                        <option value="conflict">Conflicts</option>
+                        <option value="stale">Invalidations</option>
+                        <option value="evidence">Evidence</option>
+                        <option value="reply">Replies</option>
+                        <option value="ack">Acknowledgments</option>
+                        <option value="done">Completed</option>
+                    </select>
+                </div>
+                <div
+                    id="feed"
+                    tabindex="0"
+                    aria-label="Matching posts at this point in the replay"
+                ></div>
+                <div id="panel" hidden></div>
+            </aside>
+        </main>
+        <footer id="player">
+            <button
+                id="restart"
+                title="Restart replay"
+                aria-label="Restart replay"
+            >
+                <i data-icon="restart"></i>
+            </button>
+            <button
+                id="play"
+                title="Play / pause (Space)"
+                aria-label="Pause replay"
+            ></button>
+            <button
+                id="end"
+                title="Jump to last event"
+                aria-label="Jump to last event"
+            >
+                <i data-icon="end"></i>
+            </button>
+            <span id="counter"></span>
+            <div id="timeline">
+                <div id="marks"></div>
+                <input
+                    id="seek"
+                    type="range"
+                    min="1"
+                    value="1"
+                    max="448"
+                    aria-label="Post number"
+                />
+            </div>
+            <output for="seek" id="event"></output>
+            <select id="rate" aria-label="Replay speed">
+                <option value="0.25">¼×</option>
+                <option value="1" selected>1×</option>
+                <option value="3">3×</option>
+                <option value="10">10×</option>
+            </select>
+        </footer>
+        <main id="live" hidden>
+            <section class="missionMap">
+                <div class="bar">
+                    <div>
+                        <h2>Task network</h2>
+                        <span id="progress"></span>
+                    </div>
+                    <button id="reset" hidden>Clear focus ×</button>
+                </div>
+                <section id="now" hidden aria-label="Current work">
+                    <div id="statusLine">
+                        <i></i><strong id="state"></strong
+                        ><span id="timing"></span>
+                    </div>
+                    <div id="working"></div>
+                    <progress
+                        id="fraction"
+                        max="1"
+                        value="0"
+                        aria-label="Tasks finished"
+                    ></progress>
+                </section>
+                <div id="canvas">
+                    <svg
+                        id="dag"
+                        aria-label="Task dependencies and prompt handoffs"
+                        aria-describedby="annotation"
+                        role="group"
+                    ></svg>
+                    <p id="notice"></p>
+                </div>
+                <div class="legend">
+                    <span><b class="running"></b>Running</span
+                    ><span><b class="done"></b>Done</span
+                    ><span><b class="waiting"></b>Waiting</span
+                    ><span><b class="failed"></b>Failed</span>
+                    <div class="zoom">
+                        <button id="out" aria-label="Zoom out">
+                            <i data-icon="minus"></i>
+                        </button>
+                        <button id="home" aria-label="Fit tasks">
+                            <i data-icon="fit"></i>
+                        </button>
+                        <button id="in" aria-label="Zoom in">
+                            <i data-icon="plus"></i>
+                        </button>
+                    </div>
+                </div>
+            </section>
+            <aside>
+                <div class="tabs">
+                    <button id="tasks" aria-pressed="true">
+                        Tasks <span id="total"></span></button
+                    ><button id="messages">
+                        Messages <span id="outputs"></span></button
+                    ><button id="checks">Verification</button>
+                </div>
+                <div id="find">
+                    <input
+                        type="search"
+                        id="look"
+                        aria-label="Find a task"
+                        placeholder="Search tasks, agents or roles"
+                    /><select id="phase" aria-label="Task state">
+                        <option value="">All states</option>
+                    </select>
+                </div>
+                <button id="newPosts" hidden>↑ New messages</button>
+                <div id="stream" tabindex="0"></div>
+            </aside>
+        </main>
+        <footer id="monitor" hidden>
+            <span id="run"></span>
+            <span id="annotation">
+                <span id="planned">Arrows show task dependencies</span>
+                <span id="payloadKey" hidden
+                    ><span>Prompt input</span
+                    ><span>No direct bytes recorded</span></span
+                >
+            </span>
+            <span id="sync"></span>
+        </footer>
+        <dialog id="drawer" aria-labelledby="reportTitle">
+            <div class="bar">
+                <h2 id="reportTitle">Run report</h2>
+                <button id="close" aria-label="Close report">
+                    <i data-icon="close"></i>
+                </button>
+            </div>
+            <div id="report"></div>
+        </dialog>
+    </body>
+</html>
