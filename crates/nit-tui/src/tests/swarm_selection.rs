@@ -256,6 +256,10 @@ fn followup_keeps_the_original_roster_for_planning_and_broadcasts() {
     for (marked, count) in [(false, 4), (true, 2), (true, 4)] {
         let mut state = team(&["peer"]);
         state.settings.intake_enabled = false;
+        state
+            .agents
+            .swarm_role_by_agent_id
+            .insert("planner".into(), "review".into());
         state.agents.codex_cli_available = true;
         state.agents.codex_max_parallel_turns = 8;
         state.agents.selected_agent = Some("planner".into());
@@ -323,6 +327,7 @@ fn followup_keeps_the_original_roster_for_planning_and_broadcasts() {
         assert_eq!(state.agents.swarm_role_by_agent_id, roles);
         assert!(prompt.contains(&format!("Primary integrator: `{writer}`")));
         assert!(!prompt.contains(&format!("  - {writer}: propose")));
+        assert!(!prompt.contains(&format!("  - {writer}: review")));
 
         send(&mut state, &mut swarm, "@all Check the parser");
         let targets: Vec<_> = commands
