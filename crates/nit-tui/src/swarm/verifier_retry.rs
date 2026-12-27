@@ -70,7 +70,10 @@ pub(super) fn try_dispatch_verifier_findings_retry(
 
     let attempt = super::constants::VERIFIER_RETRY_BUDGET_DEFAULT - run.verifier_retry_budget + 1;
     let prompt = build_verifier_retry_prompt(run, &actionable, completed_task_id, attempt);
-    let task_id = format!("verifier-retry-{completed_task_id}");
+    let task_id = super::bulk_plan::unused_task_id(
+        &run.tasks,
+        &format!("verifier-retry-{completed_task_id}"),
+    );
 
     let active_task = run
         .tasks

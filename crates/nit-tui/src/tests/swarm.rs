@@ -4635,6 +4635,61 @@ fn gate_fail_dispatches_retry_to_integrator() {
 }
 
 #[test]
+fn gate_retry_keeps_planner_handoffs_separate() {
+    assert_retry_handoffs(
+        "gate-retry-1",
+        make_verifying_run_with_fail_report(),
+        FAILING_GATE_REPORT,
+    );
+}
+
+#[test]
+fn verifier_retry_keeps_planner_handoffs_separate() {
+    let mut run = make_verifying_run_with_fail_report();
+    run.stage = SwarmStage::Executing;
+    let mut review = make_task("verify-1", "verify", Some("review"), vec!["integrate"]);
+    review.state = SwarmTaskState::Dispatched;
+    run.tasks.push(review);
+    assert_retry_handoffs(
+        "verifier-retry-verify-1",
+        run,
+        &format!("{FINDINGS_MESSAGE}\n<SWARM_TASK_COMPLETE>"),
+    );
+}
+
+fn assert_retry_handoffs(id: &str, mut run: SwarmRun, message: &str) {
+    let mut state = make_state_for_retry();
+    let mut runtime = SwarmRuntime::default();
+    // A planner task already occupies the retry's preferred ID and has
+    // received a dependency payload. This history belongs to it alone.
+    let mut planned = make_task(id, "planner", Some("review"), vec!["integrate"]);
+    planned.state = SwarmTaskState::Ready;
+    run.tasks.push(planned);
+    assert_eq!(dispatch_ready_tasks(&mut run).len(), 1);
+    run.tasks.last_mut().unwrap().state = SwarmTaskState::Done;
+    let planned_index = run.tasks.len() - 1;
+    runtime.runs.insert("mis-retry".into(), run);
+    let event = AgentBusEvent::TurnCompleted {
+        agent_id: "verify".into(),
+        mission_id: Some("mis-retry".into()),
+        thread_id: None,
+        token_count: None,
+        message: message.into(),
+    };
+    let dispatches = runtime.handle_event(&mut state, &event);
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].agent_id, "integ");
+    let view = runtime.swarm_persistence("mis-retry").unwrap();
+    let planned = &view.tasks[planned_index];
+    assert_eq!(planned.id, id);
+    assert_eq!(planned.handoffs.len(), 1);
+    assert_eq!(planned.handoffs[0].from_task, "integrate");
+    let retry = &view.tasks[planned_index + 1];
+    assert_ne!(retry.id, planned.id);
+    assert!(retry.handoffs.is_empty());
+}
+
+#[test]
 fn gate_fail_skips_retry_when_limit_reached() {
     let mut state = make_state_for_retry();
     let mut run = make_verifying_run_with_fail_report();
@@ -8490,6 +8545,8 @@ mod local_proof_tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut runtime, mut state) = setup(dir.path(), true);
         state.settings.swarm.gate_retry_limit = 1;
+        // The planner may already have used the proof retry's preferred ID.
+        runtime.runs.get_mut(ID).unwrap().tasks[0].id = "proof-retry-1".into();
         let plan = runtime.proof.clone().unwrap();
         let attempt = |verdict| {
             proof::Pending::completed(nit_verify::Report {
@@ -8506,6 +8563,8 @@ mod local_proof_tests {
             .proofs_pending
             .insert(ID.into(), attempt(nit_verify::Verdict::Counterexample));
         assert!(wait(&mut runtime, &mut state).is_some());
+        let tasks = &runtime.runs[ID].tasks;
+        assert_ne!(tasks[0].id, tasks[1].id);
         assert_eq!(
             state.verification.history[0].verdict,
             VerificationVerdict::Counterexample

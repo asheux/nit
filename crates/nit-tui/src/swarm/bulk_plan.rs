@@ -290,7 +290,7 @@ pub(super) fn normalize_bulk_plan(
     warnings
 }
 
-fn unused_task_id(tasks: &[SwarmTask], name: &str) -> String {
+pub(super) fn unused_task_id(tasks: &[SwarmTask], name: &str) -> String {
     let mut id = name.to_owned();
     let mut suffix = 1;
     while tasks.iter().any(|t| t.id == id) {
