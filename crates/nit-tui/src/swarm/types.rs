@@ -674,6 +674,8 @@ pub enum HandoffMode {
     Summary,
     Truncated,
     SummarizedViaJudge,
+    Findings,
+    Duplicate,
     Omitted,
 }
 
@@ -938,6 +940,7 @@ pub(super) struct FollowupMessage {
 }
 
 pub(super) struct SwarmRun {
+    pub(super) review_mail: Option<Box<super::verifier_retry::ReviewMail>>,
     /// Per-receiver dispatch history, scoped to this task graph.
     pub(super) handoffs: HashMap<String, Vec<SwarmHandoff>>,
     pub(super) launch: super::SwarmLaunch,

@@ -755,6 +755,13 @@ fn render_task_prompt(
     task: &SwarmTask,
     dispatch: usize,
 ) -> (String, Vec<SwarmHandoff>) {
+    if let Some(mail) = run
+        .review_mail
+        .as_ref()
+        .filter(|mail| mail.repair_id == task.id)
+    {
+        return mail.render(run, dispatch);
+    }
     let mut handoffs = Vec::with_capacity(task.deps.len());
     let entries = collect_dependency_payload(run, task, dispatch, &mut handoffs);
     let payload = (!entries.is_empty()).then(|| DependencyContext {

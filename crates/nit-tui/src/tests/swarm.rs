@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 #[path = "swarm_enforcement.rs"]
 mod enforcement;
+#[path = "swarm_review_mail.rs"]
+mod review_mail;
 
 fn new_state() -> AppState {
     let root = make_temp_workspace("swarm");
@@ -1599,6 +1601,7 @@ fn dag_scheduler_dispatches_after_deps() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
@@ -1722,6 +1725,7 @@ fn single_writer_limits_concurrent_write_tasks() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
@@ -1840,6 +1844,7 @@ fn parallel_template_dispatches_multiple_writers_concurrently() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
@@ -2689,6 +2694,7 @@ fn deadlock_detection_skips_pending_tasks() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
@@ -3153,6 +3159,7 @@ fn dashboard_distinguishes_pending_queued_and_skipped() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
@@ -3501,6 +3508,7 @@ fn test_run(mission_id: &str, spawn_cwd: std::path::PathBuf) -> SwarmRun {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
@@ -4577,6 +4585,7 @@ fn make_verifying_run_with_fail_report() -> SwarmRun {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
@@ -5125,6 +5134,7 @@ fn make_run_with_tasks(template: SwarmTemplate, tasks: Vec<SwarmTask>) -> SwarmR
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),

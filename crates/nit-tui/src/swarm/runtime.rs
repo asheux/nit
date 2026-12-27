@@ -202,6 +202,7 @@ impl SwarmRuntime {
         run.stage = SwarmStage::Planning;
         run.tasks.clear();
         run.handoffs.clear();
+        run.review_mail = None;
         run.synthesis_prompt = None;
         run.gate_output = None;
         run.gate_report = None;
@@ -595,6 +596,7 @@ impl SwarmRuntime {
                 repair_round: 0,
                 last_plan_json: None,
                 prior_violations: Vec::new(),
+                review_mail: None,
                 handoffs: Default::default(),
                 prompt_budget_defaults: self.prompt_budgets.clone(),
                 prompt_budgets,
