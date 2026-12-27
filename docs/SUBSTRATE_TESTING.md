@@ -4,7 +4,7 @@ Use a temporary workspace to follow a coordination event from an agent through t
 
 ## Inspect a live workspace
 
-1. Open the workspace in Nit. In Normal mode enter `:signals`. Check the sender, target, kind and generation of a record. Esc closes the overlay.
+1. Open the workspace in nit. In Normal mode enter `:signals`. Check the sender, target, kind and generation of a record. Esc closes the overlay.
 2. Use `:claims` to inspect file and region claims, including their remaining lifetime. Use `:assumptions` to inspect recorded dependencies. These views can be empty before agents report activity.
 3. After a turn completes, compare the visible events with `.nit/substrate/state.json`. A recorded file write can invalidate overlapping assumptions. A write by an unrelated process may never reach the agent event stream.
 4. For an unexpected retry, check Agent Ops → Diag for a file conflict, failure or corrective action. Compare the current diff with the agent's last artifact before rerunning the task.
@@ -19,7 +19,7 @@ The snapshot can lag the live view. Expiry uses completed-turn generations. The 
 
 ## Reproduce a specific behavior
 
-From the Nit source checkout, these tests exercise the event handlers and the MCP server.
+From the nit source checkout, these tests exercise the event handlers and the MCP server.
 
 ```sh
 cargo test --locked -p nit-core file_write_auto_claim_conflict

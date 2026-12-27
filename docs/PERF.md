@@ -19,7 +19,7 @@ These are local observations. The latency includes tmux input and capture overhe
 
 ## How quickly does the first file get syntax colors?
 
-Nit loads the highlighting rules for a language when you first open it. In a release-build comparison on Apple silicon, the first highlighted Rust snapshot took a median of **7.2 ms** for the whole file and **4.6 ms** for the visible region. Loading the language rules together at startup had taken **588.6 ms** and **580.4 ms** on the same file.
+nit loads the highlighting rules for a language when you first open it. In a release-build comparison on Apple silicon, the first highlighted Rust snapshot took a median of **7.2 ms** for the whole file and **4.6 ms** for the visible region. Loading the language rules together at startup had taken **588.6 ms** and **580.4 ms** on the same file.
 
 The sample was `crates/nit-core/src/buffer/cursor_motion.rs` at `7715252` (584 lines, 19,149 bytes). The comparison used that revision with and without the change in `67b982e`. After one warm-up per build and mode, nine fresh processes per condition ran in alternating order. Timing started after the file was read, as the syntax manager was created, and ended when a snapshot contained a keyword on a visible line. Terminal startup, file reads and drawing the frame take additional time.
 
@@ -37,7 +37,7 @@ On a generated 12.9 MB Rust file, an in-editor open also had to wait for the who
 
 ## How much text do NitSkills save?
 
-Nit puts required instructions in each request and lets agents fetch detailed references when needed. We counted four representative prompt bodies from the initial six-playbook rollout at `3b82579` against the earlier implementation at `69657d0`, using the `o200k_base` tokenizer. The NitSkills counts include the Codex hint pointing to the local skills directory. The catalog now includes 17 playbooks. These figures describe the original measurement.
+nit puts required instructions in each request and lets agents fetch detailed references when needed. We counted four representative prompt bodies from the initial six-playbook rollout at `3b82579` against the earlier implementation at `69657d0`, using the `o200k_base` tokenizer. The NitSkills counts include the Codex hint pointing to the local skills directory. The catalog now includes 17 playbooks. These figures describe the original measurement.
 
 | Prompt | Earlier input tokens | With NitSkills |
 | --- | ---: | ---: |
@@ -54,6 +54,6 @@ For the 16-playbook catalog at `5c97c1c`, the `nit skills` listing is 247 tokens
 
 A background process launched by a tool can keep the CLI’s output handles open after the provider finishes its reply. In a macOS release-build terminal fixture, a cold Claude worker emitted its final result while a child kept those handles open for another 1.5 seconds. The next task received its prompt **59–61 ms** after the result across three runs, compared with 1,549 ms before the fix. Without the extra child, the same fixture took 58–60 ms across two runs. These measurements include station dispatch and fixture process startup. They exclude model generation and network time.
 
-Nit reads the Claude result, reported session ID and available token usage from the provider’s stream. Provider errors and operator cancellations remain distinct from successful replies. These changes apply to cold CLI turns; pooled Claude workers already read their results directly from the stream.
+nit reads the Claude result, reported session ID and available token usage from the provider’s stream. Provider errors and operator cancellations remain distinct from successful replies. These changes apply to cold CLI turns; pooled Claude workers already read their results directly from the stream.
 
-For Codex exec, Nit can show a final reply as soon as the CLI emits a successful terminal event with a complete message and matching session identity. In a macOS terminal test with GPT-6.2-Astra, the gap between that event and the visible result was 2.26–3.35 seconds across three turns before the change and 34–81 ms across three turns afterward. In the latter run, each CLI launched within 27 ms of Enter and both follow-ups recalled a value from the first turn. Provider response times varied between runs.
+For Codex exec, nit can show a final reply as soon as the CLI emits a successful terminal event with a complete message and matching session identity. In a macOS terminal test with GPT-6.2-Astra, the gap between that event and the visible result was 2.26–3.35 seconds across three turns before the change and 34–81 ms across three turns afterward. In the latter run, each CLI launched within 27 ms of Enter and both follow-ups recalled a value from the first turn. Provider response times varied between runs.

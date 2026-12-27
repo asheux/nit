@@ -1,4 +1,4 @@
-# How Nit will measure autonomous coding
+# How nit will measure autonomous coding
 
 A successful task solves the request in a clean checkout, stays within its permissions and budget, and gives a reviewer enough evidence to reject a wrong answer. The unit of measurement is a completed task. More agents, a larger diff and lower complexity earn no credit on their own.
 

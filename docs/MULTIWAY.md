@@ -1,6 +1,6 @@
 # Compare candidate changes in Git worktrees
 
-Multiway is an experimental, single-pane Claude workflow. Use it to try alternative changes to the same task without applying them to your checked-out files. Each candidate runs in a separate Git worktree. Nit checks candidates against the configured gates and saves a graph of the search.
+Multiway is an experimental, single-pane Claude workflow. Use it to try alternative changes to the same task without applying them to your checked-out files. Each candidate runs in a separate Git worktree. nit checks candidates against the configured gates and saves a graph of the search.
 
 ## Enable and run
 
@@ -83,7 +83,7 @@ A typed `mode=` or `mood=` token always overrides the roster selection.
 
 A failed check excludes a candidate from further expansion and from the result. Successful candidates remain unranked. Check behavior, maintainability and performance before adopting a change.
 
-By default Nit detects a gate bundle once in the original checkout and runs it in each worktree. Supported bundles include `rust-ci`, `node-ci`,
+By default nit detects a gate bundle once in the original checkout and runs it in each worktree. Supported bundles include `rust-ci`, `node-ci`,
 `python-ci`, or `go-ci`. These are the same bundles used by [swarm verification](SWARM.md#verification-gates).
 `NIT_MULTIWAY_GATES` overrides them:
 
@@ -96,19 +96,19 @@ By default Nit detects a gate bundle once in the original checkout and runs it i
 The retired `genome` gate is rejected. A gate program that cannot be started fails that node instead of aborting the
 search. When every candidate fails its gates, the result says so and points at
 the override. For a `uv` project that means
-`NIT_MULTIWAY_GATES="uv run pytest -q"`. Nit also checks scanned source files for matching opening and closing Git conflict markers.
+`NIT_MULTIWAY_GATES="uv run pytest -q"`. nit also checks scanned source files for matching opening and closing Git conflict markers.
 
 ## How candidates are selected
 
-Viable candidates tie. Nit orders them by ascending commit ID for a deterministic choice within a saved graph. A different run can generate different commit IDs. After each expansion, `exploit` follows the first viable child, `balanced` keeps the first half rounded up, and `explore` keeps all viable children. The scheduler can return to other candidates on the frontier.
+Viable candidates tie. nit orders them by ascending commit ID for a deterministic choice within a saved graph. A different run can generate different commit IDs. After each expansion, `exploit` follows the first viable child, `balanced` keeps the first half rounded up, and `explore` keeps all viable children. The scheduler can return to other candidates on the frontier.
 
-Balanced and explore can merge the first two viable candidates from one expansion. A clean merge uses `git merge-tree --write-tree`, available with Git 2.38 or newer. If there is a conflict, a Claude judge turn can resolve it in an isolated worktree. Nit checks the merged result before considering it for further work. Exploit follows a single branch.
+Balanced and explore can merge the first two viable candidates from one expansion. A clean merge uses `git merge-tree --write-tree`, available with Git 2.38 or newer. If there is a conflict, a Claude judge turn can resolve it in an isolated worktree. nit checks the merged result before considering it for further work. Exploit follows a single branch.
 
-Candidate edits and commits stay in temporary worktrees and refs, which Nit cleans up after a run or cancellation. Your checkout stays unchanged. Live searches stop when the budget runs out or when the frontier empties.
+Candidate edits and commits stay in temporary worktrees and refs, which nit cleans up after a run or cancellation. Your checkout stays unchanged. Live searches stop when the budget runs out or when the frontier empties.
 
 ## Interpret a result
 
-Read the stop reason, the gate outcomes and the number of turns used. The highlighted candidate is one option to review. Passing a weak or empty gate set says little about correctness. Older graphs may show a historical solution status. Nit ignores their saved scores and tiers. The saved graph records what was tried. In the original repository, use `git show <commit>` with the candidate’s commit ID from that graph to read its patch. To keep a candidate, create a named branch at its commit while the object is still available. Git can eventually prune commits left without a reference.
+Read the stop reason, the gate outcomes and the number of turns used. The highlighted candidate is one option to review. Passing a weak or empty gate set says little about correctness. Older graphs may show a historical solution status. nit ignores their saved scores and tiers. The saved graph records what was tried. In the original repository, use `git show <commit>` with the candidate’s commit ID from that graph to read its patch. To keep a candidate, create a named branch at its commit while the object is still available. Git can eventually prune commits left without a reference.
 
 To export a saved graph from a source checkout, replace the path with your mission's graph file.
 
