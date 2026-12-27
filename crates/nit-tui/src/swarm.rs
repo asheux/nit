@@ -135,7 +135,7 @@ pub struct SwarmSessionConfig {
     pub planner_agent_id: String,
 }
 
-// Returns the full list of agent IDs (planner + clones) ready for dispatch.
+// Recreate the original mixed roster, including the planner's temporary clones.
 // Re-applies parallel-template clone role coverage so follow-up dispatches
 // see the same role assignments as the original mission, and writes the
 // agent list back to `mission.assigned_agents` so broadcast targeting can
@@ -148,6 +148,21 @@ pub fn ensure_swarm_agents_for_followup(
     let template = parse_swarm_template(Some(config.template.as_str()));
     let size = SwarmSize::Count(config.size);
     let mut agents = vec![config.planner_agent_id.clone()];
+    if let Some(mission) = state.agents.missions.iter().find(|m| m.id == mission_id) {
+        // Never recruit a newly marked provider into an existing conversation.
+        agents.extend(
+            mission
+                .assigned_agents
+                .iter()
+                .filter(|id| {
+                    **id != config.planner_agent_id
+                        && !is_swarm_clone_agent_id(id)
+                        && state.agents.agents.iter().any(|lane| lane.id == **id)
+                })
+                .take(config.size.saturating_sub(1))
+                .cloned(),
+        );
+    }
     ensure_size_clones(
         state,
         mission_id,
@@ -160,7 +175,7 @@ pub fn ensure_swarm_agents_for_followup(
         state,
         template,
         &config.planner_agent_id,
-        None,
+        runtime::preferred_astra_worker(&config.planner_agent_id, &agents).as_deref(),
         &agents,
     );
     if let Some(mission) = state
@@ -209,9 +224,11 @@ pub use command::{parse_swarm_command, SwarmCommand};
 use config::{
     read_workspace_custom_gates, read_workspace_dag_validation_mode, read_workspace_gate_default,
 };
+#[cfg(test)]
+use constants::MAX_SWARM_SIZE;
 use constants::{
-    COMPUTATIONAL_RESEARCH_ROLE, COMPUTATIONAL_RESEARCH_ROLE_LEGACY, MAX_SWARM_SIZE,
-    REPAIR_RETRY_LIMIT, SWARM_DEP_OUTPUT_MAX_CHARS, SWARM_DEP_OUTPUT_MAX_CHARS_FULL,
+    COMPUTATIONAL_RESEARCH_ROLE, COMPUTATIONAL_RESEARCH_ROLE_LEGACY, REPAIR_RETRY_LIMIT,
+    SWARM_DEP_OUTPUT_MAX_CHARS, SWARM_DEP_OUTPUT_MAX_CHARS_FULL,
     SWARM_DEP_OUTPUT_TOTAL_MAX_CHARS_FULL, SWARM_VERIFY_MAX_CHARS,
 };
 pub(crate) use constants::{

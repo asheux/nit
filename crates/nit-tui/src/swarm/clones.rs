@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use nit_core::{AgentStatus, AppState};
 
+use super::runtime::astra_version;
 use super::{
-    effective_max_swarm_size, SwarmSize, SwarmTemplate, DEFAULT_SWARM_SIZE, MAX_SWARM_SIZE,
+    effective_max_swarm_size, SwarmSize, SwarmTemplate, BULK_PRACTICAL_MAX, DEFAULT_SWARM_SIZE,
 };
 
 /// Infix in a swarm clone's agent_id: `<base>#swarm-<mission_id>-clone-NN`.
@@ -560,17 +561,26 @@ pub(super) fn ensure_size_clones(
     ) {
         return;
     }
-    if matches!(size, SwarmSize::All) {
-        return;
-    }
-
+    // A planner cannot also be a worker. If it is the strongest Astra, use
+    // one of its own clones to integrate without recruiting another model.
+    let reserve_astra = astra_version(planner_agent_id).is_some_and(|planner_version| {
+        !agents
+            .iter()
+            .filter(|id| id.as_str() != planner_agent_id)
+            .filter_map(|id| astra_version(id))
+            .any(|version| version >= planner_version)
+    });
     let target = match size {
         SwarmSize::Default => DEFAULT_SWARM_SIZE,
-        SwarmSize::All => MAX_SWARM_SIZE,
+        SwarmSize::All if !reserve_astra => return,
+        SwarmSize::All if template == SwarmTemplate::Bulk => {
+            (agents.len() + 1).min(BULK_PRACTICAL_MAX)
+        }
+        SwarmSize::All => agents.len() + 1,
         SwarmSize::Count(n) => n,
     }
     .clamp(1, effective_max_swarm_size());
-    if agents.len() >= target {
+    if target < 2 || (agents.len() >= target && !reserve_astra) {
         return;
     }
 
@@ -587,6 +597,15 @@ pub(super) fn ensure_size_clones(
     else {
         return;
     };
+
+    // At capacity, make room by dropping the last-ranked worker, never the
+    // planner. An uncapped "all" keeps every marked lane.
+    while agents.len() >= target {
+        let Some(index) = agents.iter().rposition(|id| id != planner_agent_id) else {
+            return;
+        };
+        agents.remove(index);
+    }
 
     let mut clone_num: usize = 0;
     while agents.len() < target {

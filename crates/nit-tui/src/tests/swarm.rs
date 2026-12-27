@@ -2,6 +2,8 @@ use super::*;
 use nit_core::{AgentLane, AgentLaneKind, Buffer};
 use std::path::PathBuf;
 
+#[path = "swarm_astra_roster.rs"]
+mod astra_roster;
 #[path = "swarm_enforcement.rs"]
 mod enforcement;
 
