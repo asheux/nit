@@ -95,6 +95,41 @@ fn only_integrators_and_authorized_parallel_researchers_can_write() {
 }
 
 #[test]
+fn planner_and_repair_name_only_authorized_research_writers() {
+    use validator::{
+        planner_invariants_for_prompt, role_can_write, validate_plan, ValidationContext,
+    };
+    use SwarmMissionKind::*;
+    use SwarmTemplate::*;
+    let tasks = [make_writer_task("check", "a", Some("review"), true)];
+    for template in [Parallel, Lab, Bulk] {
+        for mission_kind in [Research, ComputationalResearch, General] {
+            let rules = planner_invariants_for_prompt(template, mission_kind).join(" ");
+            let repair = validate_plan(&ValidationContext {
+                template,
+                mission_kind,
+                tasks: &tasks,
+                available_agents: &["a".into()],
+                integrator_agent_id: None,
+                role_hints: &HashMap::new(),
+                root_prompt: "Save findings to report.md",
+                intent: Default::default(),
+            })
+            .into_iter()
+            .find(|v| v.id.starts_with("INV-06"))
+            .unwrap();
+            for role in ["research", "computational-research"] {
+                let allowed = role_can_write(template, mission_kind, Some(role));
+                for text in [&rules, &repair.hint] {
+                    let named = text.split([' ', '`']).any(|word| word == role);
+                    assert_eq!(named, allowed, "{template:?} {mission_kind:?}: {text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_research_writer_cannot_become_the_repair_integrator() {
     let mut state = make_state_for_retry();
     let mut runtime = planning("Save the research findings to topic.md", false);

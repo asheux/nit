@@ -457,6 +457,18 @@ pub(super) fn role_can_write(
     }
 }
 
+fn writer_rule(template: SwarmTemplate, mission_kind: SwarmMissionKind) -> &'static str {
+    if role_can_write(template, mission_kind, Some("computational-research")) {
+        "Only research or computational-research producers and the designated index integrator may write."
+    } else if role_can_write(template, mission_kind, Some("research")) {
+        "Only research producers and the designated index integrator may write."
+    } else if template == SwarmTemplate::Parallel {
+        "Only integrate may write."
+    } else {
+        "Only the designated integrator may write."
+    }
+}
+
 fn invariant_writes_only_on_integrator(ctx: &ValidationContext<'_>) -> Vec<Violation> {
     let mut violations = Vec::new();
     for task in ctx.tasks.iter() {
@@ -476,10 +488,9 @@ fn invariant_writes_only_on_integrator(ctx: &ValidationContext<'_>) -> Vec<Viola
                     role.as_deref().unwrap_or("<none>")
                 ),
                 hint: format!(
-                    "Set `role=integrate` for task `{}`, or `writes=false` — on parallel \
-                     research missions, `research` / `computational-research` tasks may also \
-                     write their own findings files.",
-                    task.id
+                    "Set `writes=false` for task `{}` or assign its edits to an authorized writer. {}",
+                    task.id,
+                    writer_rule(ctx.template, ctx.mission_kind)
                 ),
             });
         }
@@ -938,19 +949,14 @@ fn root_prompt_requests_code_change(root_prompt: &str) -> bool {
 pub(super) fn planner_invariants_for_prompt(
     template: SwarmTemplate,
     mission_kind: SwarmMissionKind,
-) -> &'static [&'static str] {
-    match (template, mission_kind) {
-        (SwarmTemplate::Parallel, SwarmMissionKind::General) => &[
-            "Only integrate may write. For multiple proposals use one judge depending on all proposers, then integrate depends on the judge.",
-        ],
-        (SwarmTemplate::Parallel, _) => &[
-            "Only research or computational-research producers and the designated index integrator may write. Give each writer a distinct path.",
-        ],
-        (SwarmTemplate::Lab, _) => &[
-            "Only the designated integrator may write. Review and test after integration.",
-        ],
-        (SwarmTemplate::Bulk, _) => &[
-            "Only the designated integrator may write. Use 2-12 producers when at least two other agents are available.",
-        ],
-    }
+) -> [&'static str; 2] {
+    let workflow = match (template, mission_kind) {
+        (SwarmTemplate::Parallel, SwarmMissionKind::General) => {
+            "For multiple proposals use one judge depending on all proposers, then integrate depends on the judge."
+        }
+        (SwarmTemplate::Parallel, _) => "Give each writer a distinct path.",
+        (SwarmTemplate::Lab, _) => "Review and test after integration.",
+        (SwarmTemplate::Bulk, _) => "Use 2-12 producers when at least two other agents are available.",
+    };
+    [writer_rule(template, mission_kind), workflow]
 }
