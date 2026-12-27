@@ -250,6 +250,16 @@ pub fn is_agent_busy(state: &AppState, agent_id: &str) -> bool {
             .any(|turn| turn.agent_id == agent_id)
 }
 
+/// The lane count includes queued turns. A shadow can also keep a lane
+/// busy while its own count is zero.
+pub(super) fn agent_workload(state: &AppState, agent_id: &str) -> (bool, usize) {
+    let queued = state
+        .agents
+        .agents_get(agent_id)
+        .map_or(0, |lane| lane.queue_len);
+    (queued != 0 || is_agent_busy(state, agent_id), queued)
+}
+
 // Understands chat clones (`#chat-clone-`), swarm clones (`#swarm-`), shadow
 // clones (`#shadow-`), and intake lanes. Without shadow-awareness here,
 // [`is_agent_family_busy`] wouldn't notice that a base agent's shadow

@@ -1,6 +1,7 @@
 use nit_core::{AgentMessage, AppState, MissionPhase, MissionRecord};
 
-use super::types::{FollowupContext, FollowupMessage, FollowupTaskSnapshot};
+use super::mission::agent_workload;
+use super::types::{FollowupContext, FollowupMessage, FollowupTaskSnapshot, SwarmTask};
 use super::{
     assign_clone_roles_for_parallel_coverage, blocked_on, classify_swarm_mission_kind,
     dashboard_gate_rows, deduplicate_inherited_role_hints, direct_role_hint_for_agent,
@@ -549,6 +550,7 @@ impl SwarmRuntime {
             integrator_agent_id.as_deref(),
             &agents,
             gate_setup.has_gates(),
+            &[],
         );
 
         push_system_message_to_mission(
@@ -876,72 +878,39 @@ fn record_mission_in_state(
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RoleFit {
+    Match,
+    Flexible,
+    Other,
+}
+
+fn role_fit(state: &AppState, id: &str, roles: &[&str]) -> RoleFit {
+    match direct_role_hint_for_agent(&state.agents.swarm_role_by_agent_id, id) {
+        Some(role) if roles.contains(&role.as_str()) => RoleFit::Match,
+        None => RoleFit::Flexible,
+        Some(_) => RoleFit::Other,
+    }
+}
+
 fn select_integrator(
     state: &AppState,
     template: SwarmTemplate,
     planner_agent_id: &str,
     agents: &[String],
 ) -> (Option<String>, bool) {
-    let mut integrator_locked = false;
-    let mut integrator: Option<String> = None;
-
-    if matches!(template, SwarmTemplate::Parallel) {
-        integrator = agents
-            .iter()
-            .filter(|id| id.as_str() != planner_agent_id)
-            .find(|id| {
-                direct_role_hint_for_agent(&state.agents.swarm_role_by_agent_id, id.as_str())
-                    .as_deref()
-                    == Some("integrate")
-            })
-            .cloned();
-    }
-
-    let needs_fallback_pick = matches!(template, SwarmTemplate::Lab | SwarmTemplate::Bulk)
-        || (matches!(template, SwarmTemplate::Parallel) && integrator.is_none());
-
-    if needs_fallback_pick {
-        let candidates = candidate_pool(state, planner_agent_id, agents);
-        integrator = candidates.first().cloned();
-
-        if matches!(template, SwarmTemplate::Bulk) {
-            if let Some(forced) = candidates
-                .iter()
-                .find(|id| {
-                    state
-                        .agents
-                        .swarm_role_by_agent_id
-                        .get(*id)
-                        .map(|role| role.trim())
-                        .filter(|role| !role.is_empty())
-                        .is_some_and(|role| role.eq_ignore_ascii_case("integrate"))
-                })
-                .cloned()
-            {
-                integrator = Some(forced);
-                integrator_locked = true;
-            }
-        }
-    }
-
-    (integrator, integrator_locked)
-}
-
-fn candidate_pool(state: &AppState, planner_agent_id: &str, agents: &[String]) -> Vec<String> {
-    let eligible: Vec<String> = agents
-        .iter()
-        .filter(|id| id.as_str() != planner_agent_id)
-        .cloned()
-        .collect();
-    let priority_eligible: Vec<String> = eligible
-        .iter()
-        .filter(|id| is_priority_agent(state, id.as_str()))
-        .cloned()
-        .collect();
-    if !priority_eligible.is_empty() {
-        priority_eligible
-    } else {
-        eligible
+    let workers = agents.iter().filter(|id| id.as_str() != planner_agent_id);
+    // Bulk designations apply within the operator's marked pool. Other
+    // templates only suggest a writer, leaving the final plan in control.
+    let bulk = template == SwarmTemplate::Bulk;
+    let marked_only = bulk && workers.clone().any(|id| is_priority_agent(state, id));
+    let best = workers
+        .filter(|id| !marked_only || is_priority_agent(state, id))
+        .map(|id| (id, role_fit(state, id, &["integrate"])))
+        .min_by_key(|(id, fit)| (*fit, agent_workload(state, id)));
+    match best {
+        Some((id, fit)) => (Some(id.clone()), bulk && fit == RoleFit::Match),
+        None => (None, false),
     }
 }
 
@@ -1134,24 +1103,33 @@ fn resolve_gates(spawn_cwd: &std::path::Path) -> Result<GateSetup, String> {
     })
 }
 
-fn select_verifier(
+pub(super) fn select_verifier(
     state: &AppState,
     planner_agent_id: &str,
     integrator_agent_id: Option<&str>,
     agents: &[String],
     has_gates: bool,
+    tasks: &[SwarmTask],
 ) -> Option<String> {
     if !has_gates {
         return None;
     }
-    let candidates = candidate_pool(state, planner_agent_id, agents);
-    if let Some(integrator) = integrator_agent_id {
-        candidates
-            .iter()
-            .find(|id| id.as_str() != integrator)
-            .cloned()
-            .or_else(|| candidates.first().cloned())
-    } else {
-        candidates.first().cloned()
-    }
+    // Prefer an independent check. Once planned, actual assignments take
+    // precedence over roster hints. Exact ties retain the supplied order.
+    agents
+        .iter()
+        .filter(|id| id.as_str() != planner_agent_id)
+        .min_by_key(|id| {
+            let mut assigned = tasks.iter().filter(|t| t.agent_id == id.as_str());
+            let writes = assigned.clone().any(|t| t.writes);
+            let checks = assigned.any(|t| matches!(t.role.as_deref(), Some("test" | "review")));
+            (
+                integrator_agent_id == Some(id.as_str()),
+                writes,
+                !checks,
+                role_fit(state, id, &["test", "review"]),
+                agent_workload(state, id),
+            )
+        })
+        .cloned()
 }
