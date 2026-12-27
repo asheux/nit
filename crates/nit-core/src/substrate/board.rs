@@ -252,8 +252,15 @@ impl Board {
         if self.history.len() == MAX_HISTORY {
             let expired = self.history.pop_front().unwrap();
             let old = self.messages.remove(&expired).unwrap();
+            // If the feed was restored or reconciled, the ID may now
+            // identify another mission's signal.
+            if state.signals.get(&expired).is_some_and(|signal| {
+                let entry = &signal.payload["board"];
+                entry["mission"] == self.mission && entry["key"] == old.key
+            }) {
+                state.signals.remove(&expired);
+            }
             self.keys.remove(&(old.from, old.key));
-            state.signals.remove(&expired);
         }
         let message = Message {
             id: id.clone(),

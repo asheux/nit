@@ -171,6 +171,21 @@ fn history_eviction_respects_unread_mail_and_does_not_prune_other_missions() {
     assert!(state.signals.contains_key(&keep.id));
     assert!(!state.signals.contains_key(&first.id));
     assert!(board.get(&first.id).is_none());
+
+    // After a substrate restore a pruned ID can belong to another mission.
+    // Evicting the retained message must not delete the new signal.
+    let next = board.history().next().unwrap().id.clone();
+    state.signals.remove(&next);
+    state.signal_counter = 2;
+    let replacement = other
+        .publish(&mut state, "dev", "2", post(Kind::Done, &[]))
+        .unwrap();
+    assert_eq!(replacement.id, next);
+    board
+        .publish(&mut state, "dev", "last", post(Kind::Done, &[]))
+        .unwrap();
+    assert!(board.get(&next).is_none());
+    assert_eq!(state.signals[&next].payload["board"]["mission"], "b");
 }
 
 #[test]
@@ -229,4 +244,53 @@ fn exhausted_ids_leave_existing_history_and_retries_intact() {
             .unwrap()
             .duplicate
     );
+}
+
+#[test]
+fn mixed_roster_delivers_every_handoff_after_signal_decay() {
+    let planner = "gpt-6.3-astra";
+    let writer = "claude-sonnet-5-6";
+    let clones: Vec<_> = (1..=46)
+        .map(|n| format!("{planner}#swarm-mis-001-clone-{n:02}"))
+        .collect();
+    let roster = [planner, writer]
+        .into_iter()
+        .chain(clones.iter().map(String::as_str));
+    let mut board = Board::new("mis-001", roster).unwrap();
+    let mut state = SubstrateState::new();
+    // A burst spanning multiple dispatch batches. Keys are scoped to
+    // senders, including clones running on the same backend.
+    for clone in &clones {
+        let handoff = post(Kind::Request, &[writer]);
+        board
+            .publish(&mut state, clone, "handoff", handoff.clone())
+            .unwrap();
+        let retry = board
+            .publish(&mut state, clone, "handoff", handoff)
+            .unwrap();
+        assert!(retry.duplicate);
+        state.advance_generation();
+    }
+    for _ in 0..8 {
+        state.advance_generation();
+    }
+    assert_eq!(
+        state.prune_signals_below(SubstrateState::DEFAULT_PRUNE_THRESHOLD),
+        clones.len()
+    );
+    let inbox = board.drain(writer).unwrap();
+    assert_eq!(inbox.len(), clones.len());
+    for (msg, clone) in inbox.iter().zip(&clones) {
+        assert_eq!(&msg.from, clone);
+        let mut ack = post(Kind::Ack, &[clone]);
+        ack.reply_to = Some(msg.id.clone());
+        board.publish(&mut state, writer, &msg.id, ack).unwrap();
+    }
+    for clone in &clones {
+        let messages = board.drain(clone).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].from, writer);
+    }
+    assert!(board.drain(planner).unwrap().is_empty());
+    assert!(board.drain(writer).unwrap().is_empty());
 }
