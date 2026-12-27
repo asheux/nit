@@ -138,7 +138,28 @@ pub(crate) fn read_only_request(prompt: &str) -> bool {
         return false;
     }
     if normalized.contains("read-only") || normalized.contains("read only") {
-        return true;
+        // Require a separate edit instruction before a review-scoped
+        // restriction. A global restriction anywhere still wins.
+        let text = normalized.replace("read only", "read-only");
+        let mut requested_edit = false;
+        for clause in text.split(['.', '!', '?', ';']) {
+            if clause.contains("read-only") {
+                let scoped = clause.split_whitespace().collect::<Vec<_>>();
+                if !requested_edit
+                    || !scoped.windows(3).any(|w| {
+                        matches!(w[0], "in" | "during")
+                            && w[1] == "read-only"
+                            && matches!(w[2], "reviews" | "review")
+                    })
+                    || clause.matches("read-only").count() > 1
+                {
+                    return true;
+                }
+            } else if clause.split_whitespace().next().is_some_and(write_verb) {
+                requested_edit = true;
+            }
+        }
+        return !requested_edit;
     }
     if matches!(
         first,
@@ -303,6 +324,9 @@ mod tests {
             "Fix the parser. Do not edit any files.",
             "Update the plan. No edits.",
             "Fix the parser. No edits unless approved.",
+            "Polish the game. Fix the layout. No edits. Avoid builds in read-only reviews.",
+            "Polish the game. Fix the layout. Read-only for now. Avoid builds in read-only reviews.",
+            "Polish the plan in read-only reviews.",
         ] {
             assert!(read_only_request(request), "{request}");
         }
@@ -313,6 +337,7 @@ mod tests {
             "Update docs. Do not edit src/lib.rs.",
             "Fix the parser. Do not edit tests.",
             "Can you implement this?",
+            "Polish the game UI. Fix the escort banner. Add regression tests. Avoid running builds in read-only reviews.",
             "Compare two approaches and implement one.",
             "Compare alternatives and save the best to report.md",
         ] {
