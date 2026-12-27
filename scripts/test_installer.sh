@@ -22,7 +22,20 @@ chmod +x "$root/tools/uname"
 for target in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu universal-apple-darwin; do
   asset="nit-$tag-$target"
   mkdir "$release/$asset"
-  printf '%s' "$target" > "$release/$asset/nit"
+  cat > "$release/$asset/nit" <<'EOF'
+#!/bin/sh
+[ "$#" = 1 ] && [ "$1" = --version ] || exit 2
+case "$0" in
+  */.nit-install.*/nit)
+    [ "${NIT_NO_VERSION_CHECK:-}" = 1 ] || exit 2
+    if [ "${TEST_INCOMPATIBLE:-}" = 1 ]; then
+      echo 'GLIBC_2.39 not found' >&2
+      exit 1
+    fi
+    ;;
+esac
+EOF
+  printf "echo '%s'\n" "$target" >> "$release/$asset/nit"
   printf 'server' > "$release/$asset/nit-mcp-server"
   (
     cd "$release"
@@ -51,7 +64,7 @@ for kind in bash zsh fish unknown; do
     bash install.sh > "$root/log" 2>&1 || { cat "$root/log"; exit 1; }
     grep -Fq "Done. Run '$HOME/Robin'\\''s nit bin/nit' --version" "$root/log"
     if grep -q $'\033' "$root/log"; then exit 1; fi
-    [ "$(cat "$NIT_INSTALL_DIR/nit")" = aarch64-unknown-linux-gnu ]
+    [ "$("$NIT_INSTALL_DIR/nit" --version)" = aarch64-unknown-linux-gnu ]
     [ "$(cat "$NIT_INSTALL_DIR/nit-mcp-server")" = server ]
     [ -z "$(ls -A "$TMPDIR")" ]
     [ -z "$(find "$NIT_INSTALL_DIR" -name '.nit-install.*')" ]
@@ -75,15 +88,15 @@ export SHELL=/bin/bash
 rm "$HOME/.bashrc"
 NIT_NO_MODIFY_PATH=1 ARCH=x86_64 bash install.sh
 [ ! -e "$HOME/.bashrc" ]
-[ "$(cat "$NIT_INSTALL_DIR/nit")" = x86_64-unknown-linux-gnu ]
+[ "$("$NIT_INSTALL_DIR/nit" --version)" = x86_64-unknown-linux-gnu ]
 PATH="$NIT_INSTALL_DIR:$PATH" OS=Darwin ARCH=arm64 bash install.sh
 [ ! -e "$HOME/.bashrc" ]
-[ "$(cat "$NIT_INSTALL_DIR/nit")" = universal-apple-darwin ]
+[ "$("$NIT_INSTALL_DIR/nit" --version)" = universal-apple-darwin ]
 
 # A stale NIT_VERSION must not override a self-update. No request is made
 # to a live server. Running with a file:// base uses the fixtures above.
 NIT_VERSION=v0.0.1 "$nit" self-update
-[ "$(cat "$NIT_INSTALL_DIR/nit")" = aarch64-unknown-linux-gnu ]
+[ "$("$NIT_INSTALL_DIR/nit" --version)" = aarch64-unknown-linux-gnu ]
 [ ! -e "$HOME/.bashrc" ]
 # Fault injection after the server has been published. The installer must
 # restore an existing server and remove a server from a failed first install.
@@ -97,17 +110,8 @@ fi
 exec /bin/mv "$@"
 EOF
 chmod +x "$root/tools/mv"
-for previous in existing absent; do
-  if [ "$previous" = existing ]; then
-    printf 'previous CLI' > "$NIT_INSTALL_DIR/nit"
-    printf 'previous server' > "$NIT_INSTALL_DIR/nit-mcp-server"
-  else
-    rm "$NIT_INSTALL_DIR/nit" "$NIT_INSTALL_DIR/nit-mcp-server"
-  fi
-  if bash install.sh > "$root/log" 2>&1; then exit 1; fi
-  grep -Fq 'injected CLI rename failure' "$root/log"
-  grep -Fq 'Rolled back' "$root/log"
-  if [ "$previous" = existing ]; then
+assert_unchanged() {
+  if [ "$1" = existing ]; then
     [ "$(cat "$NIT_INSTALL_DIR/nit")" = 'previous CLI' ]
     [ "$(cat "$NIT_INSTALL_DIR/nit-mcp-server")" = 'previous server' ]
     [ -x "$NIT_INSTALL_DIR/nit-mcp-server" ]
@@ -115,7 +119,36 @@ for previous in existing absent; do
     [ ! -e "$NIT_INSTALL_DIR/nit" ]
     [ ! -e "$NIT_INSTALL_DIR/nit-mcp-server" ]
   fi
+  [ ! -e "$HOME/.bashrc" ]
   [ -z "$(find "$NIT_INSTALL_DIR" -name '.nit-install.*')" ]
+}
+
+for previous in existing absent; do
+  if [ "$previous" = existing ]; then
+    printf 'previous CLI' > "$NIT_INSTALL_DIR/nit"
+    printf 'previous server' > "$NIT_INSTALL_DIR/nit-mcp-server"
+  else
+    rm "$NIT_INSTALL_DIR/nit" "$NIT_INSTALL_DIR/nit-mcp-server"
+  fi
+  # A verified download may still require a newer runtime. Fail before
+  # either rename, even on first install, and leave shell startup alone.
+  for method in install update; do
+    if [ "$method" = install ]; then
+      cmd=(bash install.sh)
+    else
+      cmd=("$nit" self-update)
+    fi
+    if TEST_INCOMPATIBLE=1 "${cmd[@]}" > "$root/log" 2>&1; then exit 1; fi
+    grep -Fq 'GLIBC_2.39 not found' "$root/log"
+    grep -Fq 'glibc 2.36 or later' "$root/log"
+    grep -Fq 'No binaries were replaced' "$root/log"
+    if grep -Eq 'injected CLI rename failure|Done\.' "$root/log"; then exit 1; fi
+    assert_unchanged "$previous"
+  done
+  if bash install.sh > "$root/log" 2>&1; then exit 1; fi
+  grep -Fq 'injected CLI rename failure' "$root/log"
+  grep -Fq 'Rolled back' "$root/log"
+  assert_unchanged "$previous"
 done
 rm "$root/tools/mv"
 mkdir "$NIT_INSTALL_DIR/nit"

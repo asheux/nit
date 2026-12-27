@@ -1,4 +1,4 @@
-name: ARM installer checks
+name: Native installer checks
 
 on:
   pull_request:
@@ -6,6 +6,7 @@ on:
       - ".github/workflows/arm-install.yml"
       - ".github/workflows/release.yml"
       - "scripts/package_release.sh"
+      - "scripts/build_linux_release.sh"
       - "scripts/check_release_install.py"
       - "install.sh"
       - "install.ps1"
@@ -22,6 +23,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
@@ -36,18 +40,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Linux system dependencies
+      - name: Build Linux binaries on Debian 12
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=3 update
-          sudo apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends \
-            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxkbcommon-dev libdbus-1-dev pkg-config
+        run: bash scripts/build_linux_release.sh
       - uses: dtolnay/rust-toolchain@master
+        if: runner.os == 'Windows'
         with:
           toolchain: "1.88.0"
           targets: ${{ matrix.target }}
-      - name: Build both binaries
+      - name: Build Windows binaries
+        if: runner.os == 'Windows'
         shell: bash
         run: |
           test "$RUNNER_ARCH" = ARM64

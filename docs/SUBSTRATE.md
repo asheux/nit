@@ -1,10 +1,10 @@
 # Coordinate agents working in the same workspace
 
-When two agents may touch the same file, give each a clear scope. Nit's **substrate** records what agents have reported and which resource each expects to use. From Normal mode, enter `:claims` to see declared access, `:assumptions` to inspect recorded dependencies, or `:signals` to see recent events. Tab changes views. Use the arrow keys to move through the entries and Esc to close.
+When two agents may touch the same file, give each a clear scope. nit's **substrate** records what agents have reported and which resource each expects to use. From Normal mode, enter `:claims` to see declared access, `:assumptions` to inspect recorded dependencies, or `:signals` to see recent events. Tab changes views. Use the arrow keys to move through the entries and Esc to close.
 
 | View | What an entry means | Example |
 |---|---|---|
-| Signals | An agent or Nit reported an event about a file, an agent or the workspace. Strength affects display and retention. | A warning identifies a failing command. |
+| Signals | An agent or nit reported an event about a file, an agent or the workspace. Strength affects display and retention. | A warning identifies a failing command. |
 | Claims | An agent expects a particular kind of access for a limited number of generations. | A writer claims lines 100–180 in a parser. |
 | Assumptions | An agent recorded a fact that depends on a file or region. | A caller assumes a parser function has a particular signature. |
 
@@ -14,7 +14,7 @@ Signals fade as completed turns advance the generation counter. Different kinds 
 
 Claims can target the workspace, a file or an inclusive line range. A workspace claim overlaps all resources. A file claim overlaps every region of that file. Two ranges on the same file overlap if they share a line. For different claimants, an exclusive write conflicts with an overlapping exclusive write, shared read or append-only claim. Shared reads and append-only claims can coexist with each other. Soft claims are compatible with every kind.
 
-An observed file write can create an exclusive claim. A conflicting write can emit a violation and queue a corrective prompt. The write may already be on disk. Inspect the diff before assigning further work. When an observed write overlaps a recorded assumption, Nit removes the assumption and alerts its author. The payload of an assumption is opaque to Nit, so the warning asks the agent to recheck it.
+An observed file write can create an exclusive claim. A conflicting write can emit a violation and queue a corrective prompt. The write may already be on disk. Inspect the diff before assigning further work. When an observed write overlaps a recorded assumption, nit removes the assumption and alerts its author. The payload of an assumption is opaque to nit, so the warning asks the agent to recheck it.
 
 ## Give an agent the relevant operating instructions
 
@@ -30,7 +30,7 @@ Use `/skills` or `/skills swarm-integrate` in chat to read the same references w
 
 ## MCP tools
 
-The Codex runner can expose these tools through the bundled `nit-mcp-server`. The connection from Codex to these tools is separate from Nit's choice of Codex turn transport (`auto`, `exec` or `mcp`).
+The Codex runner can expose these tools through the bundled `nit-mcp-server`. The connection from Codex to these tools is separate from nit's choice of Codex turn transport (`auto`, `exec` or `mcp`).
 
 | Tool | Inputs | Result |
 |---|---|---|
@@ -53,10 +53,10 @@ For example, a worker can pass this tool call before changing a parser. The time
 }
 ```
 
-Nit looks for the server next to the running `nit` executable. Live coordination writes require a running TUI and its local backchannel. The TUI listener uses Unix sockets. Skill lookup can work independently of that live connection. Attribution follows the agent or persistent MCP session identity supplied when Nit launches the tool server.
+nit looks for the server next to the running `nit` executable. Live coordination writes require a running TUI and its local backchannel. The TUI listener uses Unix sockets. Skill lookup can work independently of that live connection. Attribution follows the agent or persistent MCP session identity supplied when nit launches the tool server.
 
 ## Saved state and previous missions
 
-Nit stores current coordination state at `.nit/substrate/state.json`. Missing or unreadable state can produce an empty view. Swarm reports live under `.nit/swarm/<mission-id>/`. Completed missions are indexed in `.nit/memory/index.json`. The planner can receive up to three prior missions selected by overlap in words and paths, with extra weight for uncommon terms. A matching title or path suggests a report to read. Check whether its conclusions still apply to the current revision.
+nit stores current coordination state at `.nit/substrate/state.json`. Missing or unreadable state can produce an empty view. Swarm reports live under `.nit/swarm/<mission-id>/`. Completed missions are indexed in `.nit/memory/index.json`. The planner can receive up to three prior missions selected by overlap in words and paths, with extra weight for uncommon terms. A matching title or path suggests a report to read. Check whether its conclusions still apply to the current revision.
 
 [Inspect coordination events](SUBSTRATE_TESTING.md) · [Automatic retries](LIVING_SYSTEM.md) · [Swarm missions](SWARM.md)

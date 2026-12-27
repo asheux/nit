@@ -15,7 +15,7 @@ If your draft has no recipient, press Enter or click **Select agent** to choose 
 
 While agents work, the live table shows who is running. When the team writes a summary, it appears in the conversation. Click **team updates** or press `Ctrl+O` to inspect individual contributions. A summary may arrive while checks are still running. Look in **Verification** for the result of a check.
 
-Nit shows up to 128 lines or 16 KiB of each reply in chat. **Artifacts** opens the original message, including any code beyond the preview.
+nit shows up to 128 lines or 16 KiB of each reply in chat. **Artifacts** opens the original message, including any code beyond the preview.
 
 ## Find a result
 
@@ -23,7 +23,7 @@ Nit shows up to 128 lines or 16 KiB of each reply in chat. **Artifacts** opens t
 | --- | --- |
 | Which agent is running, and what did it say? | **Agent Chat** for progress and replies, **Artifacts** for the full text |
 | What is blocking a team task? | **Missions** and **DAG**. A dependency is a task that must finish before another starts. |
-| What has Nit checked locally? | **Verification** opens by default. Press Enter for the saved inputs, properties and evidence. |
+| What has nit checked locally? | **Verification** opens by default. Press Enter for the saved inputs, properties and evidence. |
 | Did the requested check actually run? | **DAG** for the verification result and **Artifacts** for the gate report or command output |
 | What changed on disk? | **Changes** for the Git patch, then Enter to read the file |
 | Why did the provider turn fail? | **Diag** and **Alerts** for the provider error. With Codex MCP, the **MCP** tab also shows the connection state. |
@@ -54,9 +54,9 @@ If Codex reports `model_not_found`, choose a model your account can use or resta
 
 ## Providers and saved records
 
-Nit uses the same Codex executable for discovery and every turn, even when the CLI is installed in `~/.local/bin` outside your `PATH`. In the default `auto` mode nit selects MCP (Model Context Protocol) when the installed CLI provides the server command, and uses `codex exec` on versions that provide only the execution path. If MCP startup fails, Nit marks waiting turns as failed. It retries the connection without replaying them. After stopping MCP, start it again before resubmitting your request.
+nit uses the same Codex executable for discovery and every turn, even when the CLI is installed in `~/.local/bin` outside your `PATH`. In the default `auto` mode, nit prefers `codex app-server` for interactive sessions that support [live approvals](SECURITY.md#choose-access-in-agent-chat). Otherwise it uses MCP (Model Context Protocol) when available or falls back to `codex exec`. If MCP startup fails, nit marks waiting turns as failed. It retries the connection without replaying them. After stopping MCP, start it again before resubmitting your request.
 
-Claude uses its CLI and follows its account permissions. The local option is a mock for exploring the interface. Nit reads Gemini model names from a local package catalog. Gemini is visible in the roster for discovery only. Explicit requests for unsupported or disabled providers stop before dispatch.
+Claude uses its CLI and follows its account permissions. The local option is a mock for exploring the interface. nit reads Gemini model names from a local package catalog. Gemini is visible in the roster for discovery only. Explicit requests for unsupported or disabled providers stop before dispatch.
 
 The MCP bridge accepts one JSON object per line up to 1 MiB. It supports `ping`, `nit_skill`, `emit_signal`, `assert_claim` and `assert_assumption`. Only requests with IDs receive replies. Claims and assumptions require a positive integer `ttl_gens` and a string `rationale`.
 

@@ -188,6 +188,15 @@ main() {
     [ -f "$extracted/$bin" ] && [ ! -d "$NIT_INSTALL_DIR/$bin" ] || err "Invalid executable path for $bin."
     install -m 0755 "$extracted/$bin" "$stage/$bin"
   done
+  # Check the loader and runtime on the destination filesystem before
+  # replacing either binary. Keep the loader's diagnostic on stderr.
+  if ! NIT_NO_VERSION_CHECK=1 "$stage/nit" --version </dev/null >/dev/null; then
+    local hint="Check that the install directory allows execution."
+    if [[ "$target" == *-linux-gnu ]]; then
+      hint="Linux builds require glibc 2.36 or later. On older systems, build nit from source."
+    fi
+    err "Could not run nit $tag for $target. No binaries were replaced. $hint"
+  fi
   # Keep a copy of the first destination until the second rename succeeds.
   # Preserve symlinks and permissions when backing up a previous installation.
   local server="$NIT_INSTALL_DIR/nit-mcp-server"
