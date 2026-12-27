@@ -1201,7 +1201,7 @@ pub(super) fn run_loop(
             }
         }
 
-        if flush_agent_run_provenance(state, &swarm).is_err() {
+        if flush_agent_run_provenance(state, &mut swarm).is_err() {
             let now = Instant::now();
             vitals.record_diag_event(now, DiagSeverity::Warn);
         }

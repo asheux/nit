@@ -114,7 +114,9 @@ impl SwarmRuntime {
 
     fn handle_turn_started(&mut self, state: &mut AppState, mid: &str, agent_id: &str) {
         if let Some(run) = self.runs.get_mut(mid) {
-            mark_task_running(run, agent_id);
+            if mark_task_running(run, agent_id) {
+                self.pending_task_starts.insert(mid.to_owned());
+            }
             update_mission_status(state, run, None);
         }
     }

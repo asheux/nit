@@ -186,6 +186,18 @@ pub fn run_loop(
             }
         }
 
+        // Publish swarm snapshots in each pane's own workspace. Chat
+        // archives belong to the single-pane runner.
+        if crate::app::flush_mission_snapshots(
+            state,
+            &mut swarm,
+            crate::app::write_swarm_run_provenance,
+        )
+        .is_err()
+        {
+            vitals.record_diag_event(Instant::now(), crate::vitals::DiagSeverity::Warn);
+        }
+
         // Async backend-probe events (cache-miss path of init_agents).
         // See app/runner.rs for the single-pane mirror.
         for event in nit_core::agent_bus::async_queue::drain() {

@@ -841,7 +841,7 @@ fn terminal_receipts_are_flushed_after_the_prompt_was_persisted() {
         ("aborted", nit_core::OPERATOR_CANCEL_TURN_MESSAGE),
     ] {
         let mut state = state_for_test_in_workspace(&format!("terminal-receipt-{outcome}"));
-        let swarm = SwarmRuntime::default();
+        let mut swarm = SwarmRuntime::default();
         let agent = "test-agent";
         state.agents.messages.push(AgentMessage {
             at: "t+0".into(),
@@ -855,7 +855,7 @@ fn terminal_receipts_are_flushed_after_the_prompt_was_persisted() {
         });
         let prompt = state.agents.messages.len() - 1;
         state.agents.pending_provenance_agent_ids.push(agent.into());
-        super::super::provenance::flush_agent_run_provenance(&mut state, &swarm).unwrap();
+        super::super::provenance::flush_agent_run_provenance(&mut state, &mut swarm).unwrap();
         let event = if outcome == "completed" {
             AgentBusEvent::TurnCompleted {
                 agent_id: agent.into(),
@@ -874,7 +874,7 @@ fn terminal_receipts_are_flushed_after_the_prompt_was_persisted() {
             }
         };
         event.apply(&mut state);
-        super::super::provenance::flush_agent_run_provenance(&mut state, &swarm).unwrap();
+        super::super::provenance::flush_agent_run_provenance(&mut state, &mut swarm).unwrap();
         let path = state
             .workspace_root
             .join(".nit/agents/ad-hoc/test-agent/run.json");
@@ -948,4 +948,226 @@ fn mcp_navigation_reaches_the_last_row_and_returns() {
         move_agent_ops_selection(&mut s, &swarm, -1);
     }
     assert_eq!(s.agents.ops_scroll, 0);
+}
+
+fn started(agent: &str) -> AgentBusEvent {
+    AgentBusEvent::TurnStarted {
+        mission_id: Some("mis-001".into()),
+        agent_id: agent.into(),
+        resume_thread_id: None,
+    }
+}
+
+fn apply_swarm_event(state: &mut AppState, swarm: &mut SwarmRuntime, event: AgentBusEvent) {
+    event.apply(state);
+    swarm.handle_event(state, &event);
+}
+
+#[test]
+fn a_quiet_judge_start_publishes_only_the_swarm_snapshot() {
+    let (_root, mut state) = isolated_test_state();
+    let workspace = tempfile::tempdir().unwrap();
+    let mid = "mis-001";
+    state.agents.missions = vec![MissionRecord {
+        phase: MissionPhase::Execute,
+        ..verifying_swarm()
+    }];
+    let mut swarm = crate::swarm::test_runtime_with_running_and_queued_tasks(
+        mid,
+        &[("worker", "propose")],
+        &[("judge", "judge")],
+    );
+    swarm.set_test_workspace(mid, workspace.path());
+    apply_swarm_event(
+        &mut state,
+        &mut swarm,
+        AgentBusEvent::TurnCompleted {
+            agent_id: "worker".into(),
+            mission_id: Some(mid.into()),
+            thread_id: None,
+            token_count: None,
+            message: "A proposal\n<SWARM_TASK_COMPLETE>".into(),
+        },
+    );
+    flush_agent_run_provenance(&mut state, &mut swarm).unwrap();
+    let dir = workspace.path().join(".nit/swarm/mis-001");
+    let path = dir.join("run.json");
+    let snapshot =
+        || serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(snapshot()["tasks"][1]["state"], "Queued");
+    let output = dir.join("tasks/task-00/output.md");
+    assert!(output.exists());
+    fs::write(&output, "no rewrite").unwrap();
+    let thread = state
+        .workspace_root
+        .join(".nit/agents/runs/mis-001/thread.md");
+    fs::write(&thread, "no rewrite").unwrap();
+
+    apply_swarm_event(&mut state, &mut swarm, started("judge"));
+    assert_eq!(snapshot()["tasks"][1]["state"], "Queued");
+    flush_agent_run_provenance(&mut state, &mut swarm).unwrap();
+    let saved = snapshot();
+    assert_eq!(saved["status"], "EXEC 1/2");
+    assert_eq!(saved["tasks"][0]["output_present"], true);
+    assert_eq!(saved["tasks"][1]["state"], "Running");
+    assert_eq!(fs::read_to_string(output).unwrap(), "no rewrite");
+    assert_eq!(fs::read_to_string(thread).unwrap(), "no rewrite");
+
+    fs::remove_file(&path).unwrap();
+    apply_swarm_event(&mut state, &mut swarm, started("judge"));
+    for _ in 0..100 {
+        apply_swarm_event(
+            &mut state,
+            &mut swarm,
+            AgentBusEvent::TurnHeartbeat {
+                mission_id: Some(mid.into()),
+                agent_id: "judge".into(),
+            },
+        );
+    }
+    flush_agent_run_provenance(&mut state, &mut swarm).unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn task_starts_retry_failed_evidence_saves_only_on_activity() {
+    for save in [write_agent_run_provenance, write_swarm_run_provenance] {
+        let (_root, mut state) = isolated_test_state();
+        let workspace = tempfile::tempdir().unwrap();
+        let mid = "mis-001";
+        state.agents.missions = vec![MissionRecord {
+            phase: MissionPhase::Execute,
+            ..verifying_swarm()
+        }];
+        let mut swarm = crate::swarm::test_runtime_with_running_and_queued_tasks(
+            mid,
+            &[("worker", "propose")],
+            &[("a", "review"), ("b", "review"), ("c", "review")],
+        );
+        swarm.set_test_workspace(mid, workspace.path());
+        let dir = workspace.path().join(".nit/swarm/mis-001");
+        let output = dir.join("tasks/task-00/output.md");
+        let path = dir.join("run.json");
+        // A directory in the file's place makes atomic publication fail even as root.
+        fs::create_dir_all(&output).unwrap();
+        let proposal = "A proposal\n<SWARM_TASK_COMPLETE>";
+        apply_swarm_event(
+            &mut state,
+            &mut swarm,
+            AgentBusEvent::TurnCompleted {
+                agent_id: "worker".into(),
+                mission_id: Some(mid.into()),
+                thread_id: None,
+                token_count: None,
+                message: proposal.into(),
+            },
+        );
+        assert!(flush_mission_snapshots(&mut state, &mut swarm, save).is_err());
+        apply_swarm_event(&mut state, &mut swarm, started("a"));
+        assert!(flush_mission_snapshots(&mut state, &mut swarm, save).is_err());
+        assert!(!path.exists());
+
+        fs::remove_dir(&output).unwrap();
+        flush_mission_snapshots(&mut state, &mut swarm, save).unwrap();
+        assert!(!path.exists() && !output.exists());
+        apply_swarm_event(&mut state, &mut swarm, started("b"));
+        flush_mission_snapshots(&mut state, &mut swarm, save).unwrap();
+        assert_eq!(fs::read_to_string(&output).unwrap(), proposal);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["tasks"][0]["output_present"], true);
+        assert_eq!(saved["tasks"][2]["state"], "Running");
+
+        // Once the evidence is saved, later starts go back to metadata only.
+        fs::write(&output, "no rewrite").unwrap();
+        apply_swarm_event(&mut state, &mut swarm, started("c"));
+        flush_mission_snapshots(&mut state, &mut swarm, save).unwrap();
+        assert_eq!(fs::read_to_string(&output).unwrap(), "no rewrite");
+    }
+}
+
+#[test]
+fn a_burst_of_starts_coalesces_and_a_full_save_wins() {
+    let (_root, mut state) = isolated_test_state();
+    let mid = "mis-001";
+    state.agents.missions = vec![MissionRecord {
+        phase: MissionPhase::Execute,
+        ..verifying_swarm()
+    }];
+    let names: Vec<_> = (0..128).map(|i| format!("lane-{i}")).collect();
+    let queued: Vec<_> = names.iter().map(|id| (id.as_str(), "propose")).collect();
+    let mut swarm = crate::swarm::test_runtime_with_running_and_queued_tasks(mid, &[], &queued);
+    swarm.set_test_workspace(mid, &state.workspace_root);
+    for name in &names {
+        apply_swarm_event(&mut state, &mut swarm, started(name));
+    }
+    assert_eq!(swarm.pending_task_starts.len(), 1);
+    assert!(state.agents.pending_provenance_mission_ids.is_empty());
+    apply_swarm_event(
+        &mut state,
+        &mut swarm,
+        AgentBusEvent::TurnCompleted {
+            agent_id: names[0].clone(),
+            mission_id: Some(mid.into()),
+            thread_id: None,
+            token_count: None,
+            message: "Finished\n<SWARM_TASK_COMPLETE>".into(),
+        },
+    );
+    flush_agent_run_provenance(&mut state, &mut swarm).unwrap();
+    let dir = state.workspace_root.join(".nit/swarm/mis-001");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("run.json")).unwrap()).unwrap();
+    assert_eq!(saved["tasks"][0]["state"], "Done");
+    assert!(saved["tasks"].as_array().unwrap()[1..]
+        .iter()
+        .all(|t| t["state"] == "Running"));
+    assert!(dir.join("tasks/queued-00/output.md").exists());
+    assert!(state
+        .workspace_root
+        .join(".nit/agents/runs/mis-001/thread.md")
+        .exists());
+    assert!(swarm.pending_task_starts.is_empty());
+}
+
+#[test]
+fn a_pending_start_cannot_overwrite_the_final_pane_report() {
+    let (_root, mut state) = isolated_test_state();
+    let pane = tempfile::tempdir().unwrap();
+    let mid = "mis-001";
+    state.agents.missions = vec![MissionRecord {
+        phase: MissionPhase::Execute,
+        ..verifying_swarm()
+    }];
+    let mut swarm =
+        crate::swarm::test_runtime_with_running_and_queued_tasks(mid, &[], &[("judge", "judge")]);
+    swarm.set_test_workspace(mid, pane.path());
+    apply_swarm_event(&mut state, &mut swarm, started("judge"));
+    for (agent, message) in [
+        ("judge", "Approved\n<SWARM_TASK_COMPLETE>"),
+        ("planner", "Final report"),
+    ] {
+        apply_swarm_event(
+            &mut state,
+            &mut swarm,
+            AgentBusEvent::TurnCompleted {
+                agent_id: agent.into(),
+                mission_id: Some(mid.into()),
+                thread_id: None,
+                token_count: None,
+                message: message.into(),
+            },
+        );
+    }
+    flush_mission_snapshots(&mut state, &mut swarm, write_swarm_run_provenance).unwrap();
+    assert!(swarm.pending_task_starts.is_empty());
+    let dir = pane.path().join(".nit/swarm/mis-001");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("run.json")).unwrap()).unwrap();
+    assert_eq!(saved["status"], "DONE");
+    assert_eq!(saved["report_present"], true);
+    assert_eq!(
+        fs::read_to_string(dir.join("report/final.md")).unwrap(),
+        "Final report"
+    );
+    assert!(!state.workspace_root.join(".nit/swarm/mis-001").exists());
 }

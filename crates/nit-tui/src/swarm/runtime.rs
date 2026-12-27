@@ -265,7 +265,32 @@ impl SwarmRuntime {
     }
 
     pub fn swarm_persistence(&self, mission_id: &str) -> Option<SwarmPersistenceView> {
-        let run = self.run_for_mission(mission_id)?;
+        self.persistence_view(mission_id, true)
+    }
+
+    /// Task starts need the DAG metadata, never the accumulated output bodies.
+    pub(crate) fn task_start_snapshot(&self, mission_id: &str) -> Option<SwarmPersistenceView> {
+        self.persistence_view(mission_id, false)
+    }
+
+    fn persistence_view(
+        &self,
+        mission_id: &str,
+        include_outputs: bool,
+    ) -> Option<SwarmPersistenceView> {
+        let run = if include_outputs {
+            self.run_for_mission(mission_id)?
+        } else {
+            self.runs
+                .get(mission_id)
+                .filter(|run| run.stage == SwarmStage::Executing)?
+        };
+        let unfinished = run
+            .tasks
+            .iter()
+            .filter(|task| !task.state.is_terminal())
+            .map(|task| &task.id)
+            .collect::<std::collections::HashSet<_>>();
         let tasks = run
             .tasks
             .iter()
@@ -277,14 +302,27 @@ impl SwarmRuntime {
                 agent_id: task.agent_id.clone(),
                 state: task_state_dashboard_label(task.state).into(),
                 deps: task.deps.clone(),
-                blocked_on: blocked_on(run, task),
+                blocked_on: task
+                    .deps
+                    .iter()
+                    .filter(|id| unfinished.contains(*id))
+                    .cloned()
+                    .collect(),
                 writes: task.writes,
                 done_when: task.done_when.clone(),
                 expected_artifacts: task.artifacts.clone(),
                 expected_artifacts_missing: task.expected_artifacts_missing,
                 output_present: task.output.is_some(),
-                output: task.output.clone(),
-                artifacts: task.parsed_artifacts.clone(),
+                output: if include_outputs {
+                    task.output.clone()
+                } else {
+                    None
+                },
+                artifacts: if include_outputs {
+                    task.parsed_artifacts.clone()
+                } else {
+                    None
+                },
             })
             .collect::<Vec<_>>();
         let output = run
