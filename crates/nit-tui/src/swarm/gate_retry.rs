@@ -162,7 +162,7 @@ pub(super) fn try_dispatch_gate_retry(
 
     let attempt = run.gate_retry_count + 1;
     let prompt = build_gate_retry_prompt(run, report, attempt, limit);
-    let task_id = format!("gate-retry-{attempt}");
+    let task_id = super::bulk_plan::unused_task_id(&run.tasks, &format!("gate-retry-{attempt}"));
     enqueue_retry_task(
         run,
         integrator.clone(),
