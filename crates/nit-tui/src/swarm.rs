@@ -135,11 +135,7 @@ pub struct SwarmSessionConfig {
     pub planner_agent_id: String,
 }
 
-// Returns the full list of agent IDs (planner + clones) ready for dispatch.
-// Re-applies parallel-template clone role coverage so follow-up dispatches
-// see the same role assignments as the original mission, and writes the
-// agent list back to `mission.assigned_agents` so broadcast targeting can
-// find them.
+// Restore the original team for both task dispatch and mission broadcasts.
 pub fn ensure_swarm_agents_for_followup(
     state: &mut AppState,
     mission_id: &str,
@@ -147,21 +143,26 @@ pub fn ensure_swarm_agents_for_followup(
 ) -> Vec<String> {
     let template = parse_swarm_template(Some(config.template.as_str()));
     let size = SwarmSize::Count(config.size);
-    let mut agents = vec![config.planner_agent_id.clone()];
-    ensure_size_clones(
+    // Completion removes mission clones but retains the assigned roster.
+    // Marks may have changed since launch, so never reselect base workers.
+    let mut agents = state
+        .agents
+        .missions
+        .iter()
+        .find(|mission| mission.id == mission_id)
+        .map(|mission| mission.assigned_agents.clone())
+        .unwrap_or_default();
+    agents.retain(|id| !clones::is_swarm_clone_for_mission(id, mission_id));
+    if agents.is_empty() {
+        agents.push(config.planner_agent_id.clone());
+    }
+    runtime::scale_clones_preserving_roster(
         state,
         mission_id,
         template,
         size,
         &config.planner_agent_id,
         &mut agents,
-    );
-    let _ = assign_clone_roles_for_parallel_coverage(
-        state,
-        template,
-        &config.planner_agent_id,
-        None,
-        &agents,
     );
     if let Some(mission) = state
         .agents

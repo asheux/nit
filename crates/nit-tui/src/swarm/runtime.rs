@@ -157,6 +157,16 @@ impl SwarmRuntime {
             return self.runs.contains_key(mission_id);
         };
 
+        // Only the completed run knows which writer to exempt when restoring
+        // the parallel clone roles cleared at mission completion.
+        assign_clone_roles_for_parallel_coverage(
+            state,
+            run.template,
+            &run.planner_agent_id,
+            run.integrator_agent_id.as_deref(),
+            &run.agent_ids,
+        );
+
         // Mission-kind override: operator can flip Research -> General etc.
         // with the existing `mission:` token in @swarm syntax. Apply before
         // snapshotting so the prelude reflects the NEW kind, with a
@@ -774,7 +784,7 @@ fn filter_dispatchable_agents(
     agents
 }
 
-fn scale_clones_preserving_roster(
+pub(super) fn scale_clones_preserving_roster(
     state: &mut AppState,
     mission_id: &str,
     template: SwarmTemplate,
