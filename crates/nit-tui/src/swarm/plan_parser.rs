@@ -229,6 +229,13 @@ pub(super) fn planner_role_hint_for_agent(
     integrator_agent_id: Option<&str>,
     mission_kind: SwarmMissionKind,
 ) -> String {
+    // A writer clone must not inherit the planner's soft role. A role
+    // explicitly assigned to the worker still applies.
+    if integrator_agent_id == Some(agent_id)
+        && direct_role_hint_for_agent(role_hints_by_agent_id, agent_id).is_none()
+    {
+        return "all".into();
+    }
     inferred_role_hint_for_agent(
         role_hints_by_agent_id,
         agent_id,
