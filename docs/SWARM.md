@@ -56,7 +56,9 @@ nit recognizes common English instructions and questions. Use an explicit provid
 
 The chat syntax is `@swarm [all|N] [template=...] [mission=...] [budget=ROLE:N] <request>`. The short forms are `t=` and `m=`. The default explicit swarm has four agents including the planner. The eligible roster, template and available file descriptors can reduce the number that starts. The launch message reports any reduction. `--codex-max-parallel-turns` controls how many turns can run at once. Queued agents can belong to the same mission.
 
-In Roster, press **1**, **2** or **3** to select lab, parallel or bulk. Mark preferred models for parallel or bulk with Space. nit can clone a marked model when more workers are requested. With no priority marks it can clone the selected model. Expanding a model exposes role preferences. A preferred role guides the planner. Bulk also lets you designate the integrator.
+In Roster, press **1**, **2** or **3** to select lab, parallel or bulk. Use Space to mark the workers you want to include. Only the operator sets these marks. If the team has fewer slots than eligible workers, nit favors idle workers, then shorter queues. Ties preserve roster order. Extra workers use the selected planner’s model.
+
+Expand a worker to set a role preference. nit suggests a writer by role fit and workload. Neither the model name nor the provider enters this comparison. An explicit Bulk designation pins the writer. Otherwise a valid plan can choose another authorized writer in an explicitly launched swarm. For command gates, nit looks for an independent worker with a review or test assignment. When you resume a mission, follow-ups and broadcasts use the original team, even if you have since changed the roster marks.
 
 `@swarm all` uses the selected planner and available marked agents. When no agent is marked, nit stays on the planner’s model and limits the team to the available base roster, the default team size and the file descriptor budget. A disabled backend cannot receive a turn.
 

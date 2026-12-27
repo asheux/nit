@@ -248,3 +248,92 @@ fn explicit_bulk_and_inferred_writer_constraints_survive_a_planner_override() {
         }
     }
 }
+
+#[test]
+fn followup_keeps_the_original_roster_for_planning_and_broadcasts() {
+    use crate::codex_runner::{CodexCommand, CodexRunner};
+
+    for (marked, count) in [(false, 4), (true, 2), (true, 4)] {
+        let mut state = team(&["peer"]);
+        state.settings.intake_enabled = false;
+        state.agents.codex_cli_available = true;
+        state.agents.codex_max_parallel_turns = 8;
+        state.agents.selected_agent = Some("planner".into());
+        if marked {
+            state.agents.swarm_priority_agent_ids.insert("peer".into());
+        }
+        let mut swarm = SwarmRuntime::default();
+        let size = SwarmSize::Count(count);
+        let agents = select_swarm_agents(&state, "planner", size, Some("parallel"));
+        let (mid, _) = swarm
+            .start(
+                &mut state,
+                "planner".into(),
+                agents,
+                size,
+                Some("parallel".into()),
+                None,
+                "Fix the parser".into(),
+            )
+            .unwrap();
+        let run = swarm.runs.get_mut(&mid).unwrap();
+        let original = run.agent_ids.clone();
+        let writer = run.integrator_agent_id.clone().unwrap();
+        let roles = state.agents.swarm_role_by_agent_id.clone();
+        run.stage = SwarmStage::Synthesizing;
+        run.gate_bundle = None;
+        swarm.handle_event(
+            &mut state,
+            &AgentBusEvent::TurnCompleted {
+                mission_id: Some(mid.clone()),
+                agent_id: "planner".into(),
+                message: "Done".into(),
+                thread_id: None,
+                token_count: None,
+            },
+        );
+        assert!(swarm.mission_is_complete(&mid));
+        // A changed roster mark should affect new missions only.
+        if marked {
+            state.agents.swarm_priority_agent_ids.clear();
+        } else {
+            state.agents.swarm_priority_agent_ids.insert("peer".into());
+        }
+        state.agents.roster_selected = 1;
+        assert_eq!(state.agents.agents[1].id, "peer");
+        let (runner, commands) = CodexRunner::test_channel();
+        let send = |state: &mut AppState, swarm: &mut SwarmRuntime, text: &str| {
+            state.agents.chat_input = text.into();
+            assert!(crate::app::submit_chat_input_and_dispatch(
+                state,
+                &mut crate::vitals::VitalsState::default(),
+                Some(&runner),
+                None,
+                swarm,
+                &mut crate::shadow::ShadowRuntime::default(),
+            ));
+        };
+        send(&mut state, &mut swarm, "Update the parser");
+        let CodexCommand::RunTurn { prompt, .. } = commands.try_recv().unwrap() else {
+            panic!("expected the follow-up planner prompt")
+        };
+        assert_eq!(state.agents.agents[state.agents.roster_selected].id, "peer");
+        assert_eq!(state.agents.missions[0].assigned_agents, original);
+        assert_eq!(swarm.runs[&mid].agent_ids, original);
+        assert_eq!(state.agents.swarm_role_by_agent_id, roles);
+        assert!(prompt.contains(&format!("Primary integrator: `{writer}`")));
+        assert!(!prompt.contains(&format!("  - {writer}: propose")));
+
+        send(&mut state, &mut swarm, "@all Check the parser");
+        let targets: Vec<_> = commands
+            .try_iter()
+            .filter_map(|command| match command {
+                CodexCommand::RunTurn { model, .. } => Some(model),
+                _ => None,
+            })
+            .collect();
+        // The planner is still busy, so its broadcast is queued.
+        assert_eq!(targets, original[1..]);
+        remove_chat_workspace(state.workspace_root);
+    }
+}
