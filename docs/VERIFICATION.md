@@ -6,15 +6,17 @@ A **proof harness** is a small program that calls your code and states what must
 
 ## Try a failing implementation first
 
-This example runs locally with CBMC. You need Rust and a checkout of the [nit source](https://github.com/asheux/nit). No agent or provider account is required.
+[Install nit](../README.md#install) and open a new terminal. The release includes workspace scans and [state model checks](PORTABLE_VERIFICATION.md#one-specification-for-multiple-implementations). For code proofs, install only the checker you need. This example uses CBMC. Other guides cover [Rust with Kani](#verify-swarm-size-with-kani) and [theorems with Lean](PORTABLE_VERIFICATION.md#check-a-theorem). No agent account is required.
 
 ### Set up the checker
 
-On macOS, run `brew install cbmc`. For other platforms, see the [CBMC 6.11.0 release](https://github.com/diffblue/cbmc/releases/tag/cbmc-6.11.0). From the root of the nit checkout, confirm that `cbmc` is on your PATH and build the editor.
+On macOS, run `brew install cbmc`. For other platforms, see the [CBMC 6.11.0 release](https://github.com/diffblue/cbmc/releases/tag/cbmc-6.11.0). Check both commands, then get the example files with Git. If you already have the repository, run the examples from its root and skip the clone and directory change.
 
 ```sh
+nit --version
 cbmc --version
-cargo build --release --locked -p nit -p nit-mcp
+git clone --depth 1 --branch v0.2.24 https://github.com/asheux/nit.git nit-examples
+cd nit-examples
 ```
 
 Keep the same working directory for both checks. The first file, [reserve.c](../examples/verification/reserve.c), is the harness. It checks that `fits` accepts a request exactly when the space already used plus the request is within capacity. The harness adds the values in a wider type to avoid overflow.
@@ -24,7 +26,7 @@ Keep the same working directory for both checks. The first file, [reserve.c](../
 [overflow.c](../examples/verification/overflow.c) computes `used + requested <= capacity` with unsigned arithmetic. Run this command on its own. A failure is expected.
 
 ```sh
-./target/release/nit verify examples/verification/reserve.c examples/verification/overflow.c
+nit verify examples/verification/reserve.c examples/verification/overflow.c
 ```
 
 Look for **Counterexample** and exit code **1**. This line identifies the failed assertion in the harness.
@@ -40,7 +42,7 @@ Read the assignments just below it. In one CBMC 6.11.0 run, `used` was 2,217,501
 [fits.c](../examples/verification/fits.c) first checks `used <= capacity`. Only then does it compare `requested` with `capacity - used`. This avoids both the overflowing addition and a subtraction that could wrap.
 
 ```sh
-./target/release/nit verify examples/verification/reserve.c examples/verification/fits.c --json
+nit verify examples/verification/reserve.c examples/verification/fits.c --json
 ```
 
 Expect exit code **0**, a top-level `"verdict": "verified"` and `"status": "SUCCESS"` for `main.assertion.1`. Omit `--json` for the short **Verified** summary. Exit code **2** means the check was inconclusive. Read the reason before relying on the result.
@@ -50,17 +52,17 @@ Expect exit code **0**, a top-level `"verdict": "verified"` and `"status": "SUCC
 With the same CBMC installation, check a C++ class.
 
 ```sh
-./target/release/nit verify examples/verification/index.cpp
+nit verify examples/verification/index.cpp
 ```
 
 ### Verify swarm size with Kani
 
-How many agents can nit start under an open-file limit? The **Swarm size** proof checks the Rust [function nit uses to set the cap](../crates/nit-tui/src/swarm/capacity.rs). On a supported macOS or Linux host, [install Kani](https://model-checking.github.io/kani/install-guide.html) and run the check from the repository root after building nit.
+How many agents can nit start under an open-file limit? The **Swarm size** proof checks the Rust [function nit uses to set the cap](../crates/nit-tui/src/swarm/capacity.rs). On a supported macOS or Linux host, [install Kani](https://model-checking.github.io/kani/install-guide.html) and run the check from the same example directory.
 
 ```sh
 cargo +stable install --locked kani-verifier --version 0.69.0
 cargo kani setup
-./target/release/nit verify examples/verification/swarm_size.rs crates/nit-tui/src/swarm/capacity.rs
+nit verify examples/verification/swarm_size.rs crates/nit-tui/src/swarm/capacity.rs
 ```
 
 The [harness](../examples/verification/swarm_size.rs) checks every possible `usize` limit at the target's word size. It reserves 32 file descriptors for nit and budgets four per agent.
@@ -82,7 +84,7 @@ nit looks for `cbmc` or `kani` on PATH. This version targets CBMC 6.x and Kani 0
 Before accepting a specification, check that it distinguishes the corrected implementation from a known regression. Run the buggy example once to find the harness assertion ID in its counterexample. The following command requires the corrected candidate to pass and the overflow example to fail specifically at `main.assertion.1`.
 
 ```sh
-./target/release/nit verify examples/verification/reserve.c examples/verification/fits.c \
+nit verify examples/verification/reserve.c examples/verification/fits.c \
   --reject examples/verification/overflow.c --property main.assertion.1 --json
 ```
 
@@ -105,7 +107,7 @@ Choose one requirement, review the harness and name every implementation file. A
 ```sh
 demo=$(mktemp -d)
 cp examples/verification/reserve.c examples/verification/overflow.c "$demo/"
-./target/release/nit --agents codex --require-proof "$demo/reserve.c" --proof-source "$demo/overflow.c" "$demo"
+nit --agents codex --require-proof "$demo/reserve.c" --proof-source "$demo/overflow.c" "$demo"
 ```
 
 Select a model in Agent Ops, open a fresh chat and send a single prompt.
@@ -204,14 +206,14 @@ Review the harness and implementation before enabling automatic compiler runs. F
 demo=$(mktemp -d)
 cp examples/verification/reserve.c "$demo/"
 cp examples/verification/fits.c "$demo/code.c"
-./target/release/nit --agents local --remember-proof \
+nit --agents local --remember-proof \
   --require-proof "$demo/reserve.c" --proof-source "$demo/code.c" "$demo"
 ```
 
-Click **Verify workspace** and wait for the proof to pass. Quit with Ctrl+Q and reopen with `./target/release/nit "$demo"`. The pane stays ready. In another terminal replace `code.c` with the contents of `overflow.c` from the examples and save. Press `v` in the pane to see the counterexample. Restore `fits.c` and repeat the manual check. A missing checker, timeout or insufficient bound leaves the result **inconclusive**. Run `nit verify` on the same inputs to inspect the details.
+Click **Verify workspace** and wait for the proof to pass. Quit with Ctrl+Q and reopen with `nit "$demo"`. The pane stays ready. In another terminal replace `code.c` with the contents of `overflow.c` from the examples and save. Press `v` in the pane to see the counterexample. Restore `fits.c` and repeat the manual check. A missing checker, timeout or insufficient bound leaves the result **inconclusive**. Run `nit verify` on the same inputs to inspect the details.
 
 - `--require-proof` alone with its sources applies to one session and overrides any saved choice. Add `--remember-proof` to save the choice for that exact workspace root. Use direct paths inside the workspace.
-- The saved profile pins the reviewed harness by digest. Changing the harness blocks reuse. Review the replacement and save it again, or run `./target/release/nit --forget-proof "$demo"` to remove the profile. The selected implementation files can change. [Review the trust implications](SECURITY.md#automatic-proof-checks) before changing branches.
+- The saved profile pins the reviewed harness by digest. Changing the harness blocks reuse. Review the replacement and save it again, or run `nit --forget-proof "$demo"` to remove the profile. The selected implementation files can change. [Review the trust implications](SECURITY.md#automatic-proof-checks) before changing branches.
 - Background checks never start a writer. Each swarm in a proof-enabled session runs a separate, fresh check before completion. A passing result covers only the modeled properties of the checked inputs.
 
 ## Interpret a result

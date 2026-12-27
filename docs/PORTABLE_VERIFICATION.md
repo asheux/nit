@@ -30,6 +30,8 @@ Use the original bytes. Reformatting the nested JSON report, reordering fields o
 
 ## One specification for multiple implementations
 
+Use [the installed nit command](../README.md#install) from the root of the [example checkout](VERIFICATION.md#set-up-the-checker). The model check runs in nit without any extra proof tools. Python 3 is needed only to generate the observations in this example.
+
 The [order example](../examples/verification/portable/README.md) models an order that may ship only once and only after payment. The Python, JavaScript and Go handlers independently report effects to a small monitor. nit compares each supplied table against the same contract. Add an adapter for another language by emitting JSON from a trusted test environment.
 
 ```sh
