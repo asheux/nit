@@ -39,7 +39,7 @@ just run -- <args>  # cargo run -- <args>
 - `crates/nit-core/src/languages.rs` defines `LANGUAGES` for syntax detection, file watching and swarm scope. To add a language, register its `LanguageInfo` and its highlighting grammar in `nit-syntax/src/language/grammars.rs`. For source analysis, include the grammar in `SourceLanguage` in `nit-core/src/source.rs`.
 - `crates/nit-tui/src/swarm/`: swarm orchestrator (DAG planning and execution, gate bundles `rust-ci` / `node-ci` / `python-ci` / `go-ci`, custom gates, validator, repair, budgets).
 - `crates/nit-tui/src/shadow.rs`: shadow pipeline (`propose-a` / `propose-b`, then `judge`, then `review`, then the main agent).
-- `crates/nit-tui/src/intake.rs`: hidden intake classifier (Claude lanes only).
+- `crates/nit-tui/src/intake.rs`: local directory hints for direct Claude chats.
 - `crates/nit-tui/src/multiway/` and `crates/nit-multiway/`: multiway runtime and engine.
 - `crates/nit-tui/src/codex_runner/`: Codex integration (MCP server and exec runtime).
 - `crates/nit-tui/src/claude_runner.rs` and `claude_pool.rs`: Claude subprocess runner and warm pool.
@@ -83,7 +83,7 @@ the quick version; keep the two in sync.
 | `NIT_MCP_TURN_TIMEOUT_SECS` | none | Hard timeout for a Codex MCP turn. `0` or unset means no limit. |
 | `NIT_MCP_TURN_IDLE_TIMEOUT_SECS` | disabled | Idle timeout for a Codex MCP turn, for example `600`. |
 | `NIT_AUTO_SWARM` | enabled | Set to `0`, `false`, `no` or `off` to disable task-based team selection in single-pane chat. Explicit commands and roster choices still apply. |
-| `NIT_INTAKE_DISABLED` | unset | `1` turns the intake agent off. Read on every dispatch. |
+| `NIT_INTAKE_DISABLED` | unset | `1` disables local directory hints for direct Claude chats. |
 
 ## Swarm size limits
 

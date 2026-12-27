@@ -2,6 +2,9 @@ use super::*;
 use nit_core::{AgentLane, AgentLaneKind, Buffer};
 use std::path::PathBuf;
 
+#[path = "swarm_enforcement.rs"]
+mod enforcement;
+
 fn new_state() -> AppState {
     let root = make_temp_workspace("swarm");
     std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
@@ -1869,8 +1872,8 @@ fn task_prompt_includes_role_contract_guidance() {
     );
 
     assert!(prompt.contains("ROLE CONTRACT:"));
-    assert!(prompt.contains("Act strictly as the assigned role"));
-    assert!(prompt.contains("Compare the dependency outputs"));
+    assert!(prompt.contains("ROLE: judge"));
+    assert!(prompt.contains("compare all proposals"));
 }
 
 #[test]
@@ -1966,9 +1969,9 @@ fn planner_prompt_describes_research_roles_as_topic_research() {
         &[],
     );
 
-    assert!(prompt.contains("web/paper/resource exploration"));
-    assert!(prompt.contains("not routine codebase recon"));
-    assert!(prompt.contains("simulations, modeling, numerical methods, optimization"));
+    assert!(prompt.contains("research for external sources"));
+    assert!(prompt.contains("propose for codebase recon"));
+    assert!(prompt.contains("computational-research for reproducible experiments"));
 }
 
 #[test]
@@ -1988,11 +1991,11 @@ fn planner_prompt_describes_computational_research_mission_shape() {
         &[],
     );
 
-    assert!(prompt.contains("source survey -> modeling / experiments / analysis"));
+    assert!(prompt.contains("Rank strategies by evidence"));
     // computational-research is the default producer; research missions always
     // write their findings (no blanket read-only).
-    assert!(prompt.contains("is the DEFAULT producer role for this mission"));
-    assert!(prompt.contains("Producer roles WRITE the output"));
+    assert!(prompt.contains("read-only `role=computational-research`"));
+    assert!(prompt.contains("Persist findings in the requested format"));
 }
 
 // Research + parallel uses the two-judge / researchers-write / single-index
@@ -2025,11 +2028,13 @@ fn parallel_research_prompt_uses_single_index_not_multi_writer() {
         prompt.contains("RESEARCH PIPELINE (parallel)"),
         "missing research pipeline block:\n{prompt}"
     );
-    assert!(prompt.contains("TWO JUDGES ARE EXPECTED"));
+    assert!(
+        prompt.contains("judge-A maps topics") && prompt.contains("judge-B reconciles coverage")
+    );
     assert!(prompt.contains("Index integrator:"));
     // No contradictory multi-writer / general-fanout / propose-lens guidance.
     assert!(
-        !prompt.contains("additional `integrate` tasks may be assigned"),
+        !prompt.contains("each owning distinct files"),
         "research parallel prompt must not invite multi-writer fanout:\n{prompt}"
     );
     assert!(
@@ -2066,7 +2071,7 @@ fn bulk_planner_prompt_keeps_distinct_lens_guidance() {
         "bulk planner must still enforce distinct lenses per proposer"
     );
     assert!(
-        prompt.contains("judge task that depends on ALL proposer tasks"),
+        prompt.contains("One judge depends on all producers"),
         "bulk planner must still require judge fan-in"
     );
 }
@@ -2094,7 +2099,7 @@ fn parallel_planner_prompt_does_not_use_lab_parallelism_text() {
     );
 
     assert!(
-        !prompt.contains("PROPOSER PARALLELISM (lab)"),
+        !prompt.contains("`role=propose` tasks concurrently"),
         "parallel planner must not inherit lab-specific parallelism text"
     );
 }
@@ -2121,7 +2126,7 @@ fn lab_planner_prompt_tells_proposers_to_run_in_parallel() {
     );
 
     assert!(
-        prompt.contains("PROPOSER PARALLELISM (lab)"),
+        prompt.contains("`role=propose` tasks concurrently"),
         "lab planner must surface the proposer-parallelism rule"
     );
     assert!(
@@ -2129,7 +2134,7 @@ fn lab_planner_prompt_tells_proposers_to_run_in_parallel() {
         "lab planner must tell the LLM to use empty deps on proposers"
     );
     assert!(
-        prompt.contains("Do NOT chain them"),
+        prompt.contains("tasks concurrently with empty `deps`"),
         "lab planner must explicitly forbid chaining proposers"
     );
 }
@@ -2157,7 +2162,7 @@ fn lab_planner_prompt_teaches_distinct_lenses() {
     );
 
     assert!(
-        prompt.contains("PROPOSER LENSES (lab)"),
+        prompt.contains("a distinct lens in each prompt"),
         "lab planner must surface the lens-diversification rule"
     );
     // At least three concrete lenses named — the planner needs a menu,
@@ -2173,7 +2178,7 @@ fn lab_planner_prompt_teaches_distinct_lenses() {
     assert!(prompt.contains("architectural coherence"));
     // Instruction to actually embed the lens in task_prompt, not just
     // mention it in free-form planning text.
-    assert!(prompt.contains("task_prompt"));
+    assert!(prompt.contains("in each prompt"));
 }
 
 // Defensive repair: when the planner assigns multiple proposers without
@@ -2541,7 +2546,7 @@ fn normalize_lab_plan_is_noop_for_single_proposer() {
 // Lab-specific "PROPOSER PARALLELISM" text must not leak into bulk —
 // bulk has its own orchestration rules (distinct lens + judge fan-in).
 #[test]
-fn bulk_planner_prompt_does_not_use_lab_parallelism_text() {
+fn bulk_planner_prompt_keeps_bulk_producer_bounds() {
     let prompt = build_planner_prompt(
         "root",
         SwarmTemplate::Bulk,
@@ -2558,8 +2563,8 @@ fn bulk_planner_prompt_does_not_use_lab_parallelism_text() {
     );
 
     assert!(
-        !prompt.contains("PROPOSER PARALLELISM (lab)"),
-        "bulk planner must not inherit lab-specific parallelism text"
+        prompt.contains("Use 2-12 producers"),
+        "bulk should retain the validator's producer bounds"
     );
 }
 
@@ -2604,7 +2609,7 @@ fn shadow_prompts_do_not_inherit_lab_parallelism_text() {
 
     for d in &dispatches {
         assert!(
-            !d.prompt.contains("PROPOSER PARALLELISM (lab)"),
+            !d.prompt.contains("`role=propose` tasks concurrently"),
             "shadow proposer prompt must not inherit lab planner text"
         );
     }
@@ -4960,7 +4965,7 @@ fn verifier_findings_trigger_integrator_retry() {
         mission_id: Some("mis-vretry".into()),
         thread_id: None,
         token_count: None,
-        message: FINDINGS_MESSAGE.into(),
+        message: format!("{FINDINGS_MESSAGE}\n<SWARM_TASK_COMPLETE>"),
     };
     let outcome = runtime.handle_event_outcome(&mut state, &event);
 
@@ -5018,7 +5023,7 @@ fn verifier_findings_no_retry_when_budget_exhausted() {
         mission_id: Some("mis-vretry-2".into()),
         thread_id: None,
         token_count: None,
-        message: FINDINGS_MESSAGE.into(),
+        message: format!("{FINDINGS_MESSAGE}\n<SWARM_TASK_COMPLETE>"),
     };
     let outcome = runtime.handle_event_outcome(&mut state, &event);
 
@@ -5065,7 +5070,7 @@ fn verifier_findings_no_retry_when_artifacts_lack_findings() {
         mission_id: Some("mis-vretry-3".into()),
         thread_id: None,
         token_count: None,
-        message: clean_message.into(),
+        message: format!("{clean_message}\n<SWARM_TASK_COMPLETE>"),
     };
     let outcome = runtime.handle_event_outcome(&mut state, &event);
 
@@ -5786,32 +5791,6 @@ fn abort_all_aborts_every_active_run() {
     assert!(runtime.mission_is_complete("mis-002"));
 }
 
-#[test]
-fn fresh_prompt_gets_preamble_with_inline_test_rule() {
-    let preamble = code_hygiene_preamble("refactor crates/foo to extract helpers")
-        .expect("fresh prompt should get a preamble");
-    assert!(
-        preamble.contains("Do NOT add inline test modules"),
-        "preamble should carry the no-inline-tests rule:\n{preamble}",
-    );
-    assert!(preamble.starts_with(CODE_HYGIENE_OPEN_MARKER));
-}
-
-#[test]
-fn prompt_with_existing_marker_skips_preamble() {
-    let already_prefixed =
-        format!("{CODE_HYGIENE_OPEN_MARKER}\nfoo\n[/code hygiene]\n\nrun the task");
-    assert!(code_hygiene_preamble(&already_prefixed).is_none());
-}
-
-#[test]
-fn prompt_with_inline_no_padding_clause_skips_preamble() {
-    // The swarm `integrate` role contract inlines NO_PADDING_CLAUSE verbatim
-    // (no marker), so dedup must catch it without relying on the marker.
-    let role_contract = format!("Operator request:\n...\n\n{NO_PADDING_CLAUSE}\n");
-    assert!(code_hygiene_preamble(&role_contract).is_none());
-}
-
 // --- Structural-compliance retry + runtime sharding ---
 
 #[test]
@@ -5830,9 +5809,9 @@ fn structural_continuation_preamble_lists_missing_files() {
     assert!(out.contains("crates/nit-core/src/state.rs"));
     assert!(out.contains("crates/nit-core/src/buffer.rs"));
     assert!(!out.contains("did NOT modify"));
-    assert!(out.contains("Deferring any of these files as out-of-scope is a TASK FAILURE"));
+    assert!(out.contains("Finish each missing edit"));
     // Should not fall through to the generic continuation text.
-    assert!(!out.contains("Pick up where you left off and finish the ENTIRE scope"));
+    assert!(!out.contains("Resume the unfinished work"));
 }
 
 #[test]
@@ -5844,7 +5823,7 @@ fn signoff_continuation_preamble_used_when_no_compliance_gap() {
     let mut out = String::new();
     append_task_continuation_preamble(&mut out, &task);
     // Without compliance_missing_files, the generic continuation copy applies.
-    assert!(out.contains("did NOT complete the sign-off check"));
+    assert!(out.contains("Resume the unfinished work and complete the sign-off"));
     assert!(!out.contains("STRUCTURAL COMPLIANCE FAILURE"));
 }
 
@@ -5854,11 +5833,11 @@ fn integrate_role_contract_calls_out_deferral_as_failure() {
     let lines = role_contract_lines("integrate");
     let joined = lines.join(" || ");
     assert!(
-        joined.contains("DEFERRAL = TASK FAILURE"),
+        joined.contains("No deferrals"),
         "integrate role contract should explicitly call out the deferral failure mode; got: {joined}"
     );
-    assert!(joined.contains("non-structural portion"));
-    assert!(joined.contains("orchestrator detects the gap"));
+    assert!(joined.contains("Implement the full judge verdict"));
+    assert!(joined.contains("Explain conflicts"));
 }
 
 #[test]
@@ -6459,7 +6438,7 @@ fn integrate_role_contract_calls_out_stub_files_as_failure() {
     use super::role_contract_lines;
     let lines = role_contract_lines("integrate");
     let joined = lines.join(" || ");
-    assert!(joined.contains("STUB FILES = TASK FAILURE"));
+    assert!(joined.contains("No deferrals, comment-only source files or incomplete splits"));
     assert!(joined.contains("comment-only source files"));
     assert!(joined.contains("incomplete splits"));
     assert!(joined.contains("Never pad files"));
@@ -6688,106 +6667,36 @@ fn nonsharded_integrate_prompt_keeps_file_checklist() {
 // build_task_prompt is private; this test helper recreates the call path
 // so we can assert end-to-end behavior including the filter signal.
 fn build_task_prompt_for_test_with_judge_filter(run: &SwarmRun, task: &SwarmTask) -> String {
-    use super::partition_files_for_shard;
-    // Replicate the proposer-skip predicate: integrate task with judge
-    // dep that has parsed_artifacts.
-    let needs_full = matches!(task.role.as_deref(), Some("integrate")) || task.writes;
-    let judge_with_artifacts = task.deps.iter().any(|dep_id| {
-        run.tasks
-            .iter()
-            .find(|t| &t.id == dep_id)
-            .map(|dep| dep.role.as_deref() == Some("judge") && dep.parsed_artifacts.is_some())
-            .unwrap_or(false)
-    });
-    let skip_proposers = needs_full && judge_with_artifacts;
-
-    let mut declared: Vec<String> = Vec::new();
-    let mut payload: Vec<(String, String)> = Vec::new();
-    for dep_id in task.deps.iter() {
-        let Some(dep) = run.tasks.iter().find(|t| &t.id == dep_id) else {
-            continue;
-        };
-        let role = dep.role.as_deref();
-        if matches!(role, Some("propose") | Some("judge")) {
-            if let Some(artifacts) = dep.parsed_artifacts.as_ref() {
-                for entry in artifacts.files.iter() {
-                    let p = entry.path.trim();
-                    if !p.is_empty() {
-                        declared.push(p.to_string());
-                    }
-                }
-            }
-        }
-        if skip_proposers && role == Some("propose") {
-            continue;
-        }
-        let label = format!("{} [DONE] (agent {})", dep.id, dep.agent_id);
-        let text = dep.output.clone().unwrap_or_default();
-        payload.push((label, text));
-    }
-    let role_kind = task.role.as_deref();
-    let effective_scope: Vec<String> = if role_kind == Some("integrate") && !declared.is_empty() {
-        let mut sorted = declared;
-        sorted.sort();
-        sorted.dedup();
-        sorted
-    } else {
-        run.scope_files.clone()
-    };
-    let shard_files: Option<Vec<String>> = task.shard_index.map(|(idx, total)| {
-        let source: Vec<String> = if !effective_scope.is_empty() {
-            effective_scope.clone()
-        } else {
-            run.scope_files.clone()
-        };
-        partition_files_for_shard(&source, idx, total)
-    });
-    let payload_slice: Option<&[(String, String)]> =
-        (!payload.is_empty()).then_some(payload.as_slice());
-    wrap_task_prompt(
-        &run.root_prompt,
-        run.mission_kind,
-        task,
-        payload_slice,
-        &effective_scope,
-        run.spawn_cwd.as_path(),
-        shard_files.as_deref(),
-        skip_proposers,
-    )
+    super::graph_exec::build_task_prompt(run, task)
 }
 
 #[test]
 fn propose_role_contract_calls_out_files_array_as_load_bearing() {
-    use super::role_contract_lines;
-    let lines = role_contract_lines("propose");
-    let joined = lines.join(" || ");
-    assert!(
-        joined.contains("FILES ARRAY = LOAD-BEARING HANDOFF"),
-        "propose contract should call out files array semantics; got: {joined}"
+    let task = make_task("plan", "a", Some("propose"), vec![]);
+    let prompt = wrap_task_prompt(
+        "fix",
+        SwarmMissionKind::General,
+        &task,
+        None,
+        &[],
+        std::path::Path::new("."),
+        None,
+        false,
     );
-    assert!(joined.contains("structural-compliance check"));
-    assert!(joined.contains("Files omitted"));
+    assert_eq!(
+        prompt
+            .matches("Include EVERY file the integrator must MODIFY or CREATE in `files`")
+            .count(),
+        1
+    );
+    assert!(prompt.contains("```json") && prompt.contains("swarm_artifacts"));
 }
 
 #[test]
 fn judge_role_contract_calls_out_files_array_as_scope_hint() {
-    use super::role_contract_lines;
-    let lines = role_contract_lines("judge");
-    let joined = lines.join(" || ");
-    assert!(
-        joined.contains("FILES ARRAY = SCOPE HINT"),
-        "judge contract should describe the files array as a scope hint; got: {joined}"
-    );
-    // New contract phrasing: verdict prose is authoritative, files array is advisory.
-    assert!(
-        joined.contains("VERDICT PROSE") && joined.contains("advisory"),
-        "judge contract should distinguish prose from files-array; got: {joined}"
-    );
-    // The mechanical opt-in for the old strict behaviour is surfaced.
-    assert!(
-        joined.contains("NIT_STRICT_CHECKLIST"),
-        "judge contract should mention the strict-mode opt-in; got: {joined}"
-    );
+    let text = role_contract_text("judge");
+    assert!(text.contains("files list is advisory"));
+    assert!(text.contains("NIT_STRICT_CHECKLIST enables retries"));
 }
 
 #[test]
@@ -6880,7 +6789,7 @@ fn parallel_template_planner_prompt_does_not_say_single_writer() {
         "parallel template must NOT use single-writer phrasing"
     );
     assert!(
-        !prompt.contains("only this agent may do workspace writes"),
+        !prompt.contains("Only the designated integrator may write"),
         "parallel template must NOT lock writes to one agent"
     );
     assert!(
@@ -6892,7 +6801,7 @@ fn parallel_template_planner_prompt_does_not_say_single_writer() {
         "parallel template should mark the chosen agent as PRIMARY, not SOLE"
     );
     assert!(
-        prompt.contains("additional `integrate` tasks may be assigned"),
+        prompt.contains("each owning distinct files"),
         "parallel header should explicitly permit multi-writer fan-out"
     );
 }
@@ -6914,19 +6823,19 @@ fn parallel_template_constraints_allow_multi_writer() {
         &[],
     );
     assert!(
-        !prompt.contains("exactly one task with `role=integrate`"),
+        !prompt.contains("then one integrate task implements"),
         "parallel must not require exactly one integrate task"
     );
     assert!(
-        prompt.contains("AT LEAST ONE task with `role=integrate`"),
+        prompt.contains("AT LEAST 2 `role=integrate` tasks"),
         "parallel should require AT LEAST ONE integrate task"
     );
     assert!(
-        !prompt.contains("Treat `judge` and `integrate` as singleton roles"),
+        !prompt.contains("One judge depends on all producers, then one integrate task"),
         "parallel must not call integrate a singleton role"
     );
     assert!(
-        prompt.contains("`integrate` role MAY be split across multiple tasks"),
+        prompt.contains("each owning distinct files"),
         "parallel constraints should explicitly permit multiple integrate tasks"
     );
 }
@@ -6948,8 +6857,8 @@ fn lab_template_keeps_single_writer_constraint() {
         &[],
     );
     assert!(prompt.contains("Single-writer integrator: `a1`"));
-    assert!(prompt.contains("only this agent may do workspace writes"));
-    assert!(prompt.contains("exactly one task with `role=integrate`"));
+    assert!(prompt.contains("Only the designated integrator may write"));
+    assert!(prompt.contains("then one integrate task implements"));
 }
 
 #[test]
@@ -6969,9 +6878,9 @@ fn bulk_template_keeps_single_writer_constraint() {
         &[],
     );
     assert!(prompt.contains("Single-writer integrator: `a1`"));
-    assert!(prompt.contains("only this agent may do workspace writes"));
+    assert!(prompt.contains("Only the designated integrator may write"));
     assert!(
-        prompt.contains("Treat `judge` and `integrate` as singleton roles"),
+        prompt.contains("One judge depends on all producers, then one integrate task"),
         "bulk template should keep both judge and integrate as singletons"
     );
 }
@@ -7365,32 +7274,25 @@ fn compliance_flags_declared_file_written_then_deleted() {
 
 #[test]
 fn propose_role_contract_excludes_audit_only_files_from_array() {
-    use super::role_contract_lines;
-    let lines = role_contract_lines("propose");
-    let joined = lines.join(" || ");
-    assert!(joined.contains("FILES ARRAY = LOAD-BEARING HANDOFF"));
-    assert!(
-        joined.contains(
-            "Do NOT include files where you concluded \"audit only / no changes needed\""
-        ),
-        "propose contract should explicitly exclude audit-only files; got: {joined}"
+    let task = make_task("plan", "a", Some("propose"), vec![]);
+    let prompt = wrap_task_prompt(
+        "fix",
+        SwarmMissionKind::General,
+        &task,
+        None,
+        &[],
+        std::path::Path::new("."),
+        None,
+        false,
     );
-    assert!(joined.contains("false-positive re-dispatch"));
+    assert!(prompt.contains("Put paths read for context and AUDIT-ONLY decisions in `notes`"));
 }
 
 #[test]
 fn judge_role_contract_describes_verdict_prose_as_authoritative() {
-    use super::role_contract_lines;
-    let lines = role_contract_lines("judge");
-    let joined = lines.join(" || ");
-    assert!(joined.contains("FILES ARRAY = SCOPE HINT"));
-    // Under the v0.2.15 contract, the judge's verdict prose binds the
-    // integrator; the files array is advisory. The runtime no longer
-    // auto-re-dispatches the integrator for skipped files in soft mode.
-    assert!(
-        joined.contains("no longer auto-re-dispatches"),
-        "judge contract should state that missing-file re-dispatch is off by default; got: {joined}"
-    );
+    let text = role_contract_text("judge");
+    assert!(text.contains("Your verdict binds the writer"));
+    assert!(text.contains("advisory unless NIT_STRICT_CHECKLIST"));
 }
 
 // Helper: build a SwarmRun with a propose dep that has parsed_artifacts +
@@ -7910,8 +7812,8 @@ fn judge_prompt_renders_proposer_declared_files_block_when_scope_present() {
         "judge prompt should render the proposer-nominated files header; got:\n{prompt}"
     );
     assert!(
-        prompt.contains("AUTHORITATIVE")
-            && prompt.contains("when non-empty, the runtime drops the proposer arrays entirely"),
+        prompt.contains("nonempty `files` array replaces this list")
+            && prompt.contains("An empty array falls back to the proposer union"),
         "judge prompt should explain the new authority semantics; got:\n{prompt}"
     );
     assert!(
@@ -7921,7 +7823,7 @@ fn judge_prompt_renders_proposer_declared_files_block_when_scope_present() {
         "judge prompt should enumerate every proposer-nominated file; got:\n{prompt}"
     );
     assert!(
-        prompt.contains("Files you REJECT"),
+        prompt.contains("omit rejected ones"),
         "judge prompt should describe the rejection lever; got:\n{prompt}"
     );
     // The FILE CHECKLIST framing is for integrators only — the judge gets
@@ -7962,7 +7864,7 @@ fn integrate_prompt_still_uses_file_checklist_after_judge_block_added() {
     // helper. The integrator still gets the strict "FILE CHECKLIST
     // (non-negotiable)" framing the runtime's structural-compliance check
     // is keyed to.
-    let task = make_task("integrate-01", "agent-i", Some("integrate"), Vec::new());
+    let task = make_writer_task("integrate-01", "agent-i", Some("integrate"), true);
     let scope = vec!["src/lib.rs".to_string(), "src/main.rs".to_string()];
     let prompt = wrap_task_prompt(
         "refactor",
@@ -8422,7 +8324,7 @@ mod local_proof_tests {
             mission_id: Some(ID.into()),
             thread_id: None,
             token_count: None,
-            message: "All checks passed according to the agent. <SWARM_TASK_COMPLETE>".into(),
+            message: "All checks passed according to the agent.\n<SWARM_TASK_COMPLETE>".into(),
         }
     }
 

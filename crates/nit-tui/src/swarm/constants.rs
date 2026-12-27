@@ -79,44 +79,15 @@ pub(super) const COMPUTATIONAL_RESEARCH_ROLE_LEGACY: &str = "computational resea
 // (= 1) so a single retry pass happens automatically; further fixes are
 // the operator's call.
 pub(crate) const FINDINGS_RETRY_CLAUSE: &str =
-    "FINDINGS = AUTO-RETRY TRIGGER: Stay READ-ONLY. Put concrete fixable issues in swarm_artifacts.findings. \
-     Each requires file (repo-relative) and issue (one line). Include line, severity (error|warning), \
-     category (fmt|clippy|test|other) and suggestion when known. Nonempty findings trigger a scoped \
-     integrator retry if budget remains (default one). Put subjective feedback in notes.";
+    "FINDINGS = AUTO-RETRY TRIGGER: put fixable issues in artifacts.findings as objects with file (repo-relative), issue, line, severity (error|warning), category (fmt|clippy|test|other) and suggestion. Put opinions in notes.";
 
 pub(crate) const TEST_DISCIPLINE_CLAUSE: &str =
-    "TEST DISCIPLINE — Workspace-wide commands in any toolchain (including cargo test --all, \
-     --workspace, format, build and lint sweeps) are ONLY allowed when the OPERATOR explicitly \
-     asked. Otherwise target only the code changed for this task and its relevant tests. \
-     Ignore unrelated edits already present in the workspace. MULTI-MODULE: combine \
-     targeted flags or run each module separately. Never widen after success or failure; report \
-     failures. Leave configured gates to the post-execution verifier. NitSkill swarm-verification \
-     contains examples.";
+    "TEST DISCIPLINE: workspace-wide checks (cargo test --all, --workspace, format, lint, build) are ONLY allowed when the OPERATOR explicitly asked. Combine multiple targeted flags for changed modules. Report failures. Leave configured gates to nit.";
 
 pub(crate) const NO_PADDING_CLAUSE: &str =
-    "CODE SHAPE: Do NOT add inline test modules in production sources. Keep tests in dedicated \
-     test files or directories; move existing inline tests there when refactoring. Keep re-export \
-     files minimal. Do not over-engineer for metrics. Trim comments that repeat names, signatures \
-     or obvious behavior; retain reasons, constraints, safety invariants and algorithmic choices.";
+    "CODE SHAPE: keep tests in dedicated files, exports minimal and comments focused on reasons and invariants.";
 
 pub(crate) const NO_REVERT_CLAUSE: &str =
     "REVERT POLICY: You may revert your own broken edits. Never discard working changes or delete \
      required files just to pass a gate or metric. If further changes cannot improve the metric, \
      report that and stop with the mission changes on disk.";
-
-pub(crate) const CODE_HYGIENE_OPEN_MARKER: &str = "[code hygiene]";
-
-// Same intent as `NO_PADDING_CLAUSE` but always prepended at dispatch time.
-// Returns `None` when the prompt already carries the marker OR inlines
-// `NO_PADDING_CLAUSE` verbatim via a role contract — so the same rules
-// never get duplicated in one prompt.
-pub(crate) fn code_hygiene_preamble(prompt: &str) -> Option<String> {
-    if prompt.contains(CODE_HYGIENE_OPEN_MARKER)
-        || prompt.contains("CODE SHAPE: Do NOT add inline test modules")
-    {
-        return None;
-    }
-    Some(format!(
-        "{CODE_HYGIENE_OPEN_MARKER}\n{NO_PADDING_CLAUSE}\n[/code hygiene]\n\n"
-    ))
-}

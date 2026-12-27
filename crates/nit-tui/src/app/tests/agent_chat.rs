@@ -881,7 +881,6 @@ fn single_command_bypasses_multiway_and_intake_on_claude() {
         &mut crate::shadow::ShadowRuntime::default(),
     ));
     assert!(state.agents.pending_multiway.is_none());
-    assert!(state.agents.pending_intake.is_none());
     assert!(
         matches!(commands.try_recv(), Ok(ClaudeCommand::RunTurn { model, prompt, .. })
         if model == "claude-test" && prompt.contains("Implement a game") && !prompt.contains("@single"))
@@ -923,7 +922,6 @@ fn direct_address_queues_only_the_named_model_and_keeps_failed_submits_unsent() 
     assert_eq!(state.agents.messages.len(), 1);
     assert_eq!(state.agents.messages[0].channel, AgentChannel::Agent);
     assert_eq!(state.agents.messages[0].text, body);
-    assert!(state.agents.pending_intake.is_none());
     assert!(!shadow.has_run_for("codex-test"));
     assert!(
         matches!(commands.try_recv(), Ok(crate::codex_runner::CodexCommand::RunTurn { model, .. }) if model == "codex-test")

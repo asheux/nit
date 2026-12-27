@@ -29,7 +29,7 @@ nit shows up to 128 lines or 16 KiB of each reply in chat. **Artifacts** opens t
 | Why did the provider turn fail? | **Diag** and **Alerts** for the provider error. With Codex MCP, the **MCP** tab also shows the connection state. |
 | What guidance can the agent read? | Open **NitSkills** with `:skills`, filter with `/`, then click **Use skill** or press `a` to add that reference to your draft. |
 
-You can inspect a playbook yourself with `/skills NAME` in chat or `nit skills NAME` in a shell. The chat command displays the playbook locally. When you send a task, Codex and Claude receive a hint telling them where to read the built-in references on demand. Choosing **Use skill** names a particular playbook in your request. Include any requirement you need the agent to follow in the task itself.
+You can inspect a playbook with `/skills NAME` in chat or `nit skills NAME` in a shell. The chat command displays the playbook locally. Choosing **Use skill** adds a reference to your request. Agents can fetch the playbook on demand with `nit skills NAME` or the `nit_skill` MCP tool when available. Read-only Claude workers can also open the local playbook files. Include any requirement you need the agent to follow in the task itself.
 
 A swarm can finish with no verification commands configured. Check which commands ran, their exit status and their coverage of your acceptance criterion before treating a mission as verified. [Swarm verification](SWARM.md)
 

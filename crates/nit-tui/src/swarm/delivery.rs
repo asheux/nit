@@ -76,7 +76,7 @@ pub(super) fn failure(
 }
 
 /// A failed dependency normally counts as terminal. An undelivered change
-/// must not be reviewed or tested as if the writer had installed it. Allow
+/// or unsigned draft must not unblock downstream work. Allow
 /// independent branches and already-running siblings to finish.
 pub(super) fn skip_dependents(run: &mut SwarmRun, failed: &str) {
     let mut unavailable = HashSet::from([failed.to_owned()]);
@@ -88,8 +88,7 @@ pub(super) fn skip_dependents(run: &mut SwarmRun, failed: &str) {
             {
                 task.state = SwarmTaskState::Skipped;
                 task.failed = true;
-                task.output =
-                    Some("Skipped because a required workspace change was not delivered.".into());
+                task.output = Some("Skipped because a required task failed its handoff.".into());
                 unavailable.insert(task.id.clone());
             }
         }

@@ -93,6 +93,60 @@ pub(crate) fn enumerate_scope_files_with_deadline(
     prompt: &str,
     deadline: Duration,
 ) -> Vec<String> {
+    let prompt = prompt.to_owned();
+    walk_with_deadline(workspace_root, deadline, move |root| {
+        enumerate_scope_files_blocking(root, &prompt)
+    })
+}
+
+/// Local chat hints only consider a named directory. Never use the swarm
+/// fallback to unrelated working-tree changes. Limit directory entries as
+/// well as files so even trees with no matching sources have bounded cost.
+pub(crate) fn intake_directory_files(workspace_root: &Path, relative: &str) -> Vec<String> {
+    let timeout = std::env::var("NIT_SCOPE_WALK_TIMEOUT_MS").ok();
+    let deadline = scope_walk_timeout(timeout.as_deref()).min(Duration::from_millis(40));
+    let relative = relative.to_owned();
+    walk_with_deadline(workspace_root, deadline, move |root| {
+        let mut dir = root.to_owned();
+        for part in Path::new(&relative).components() {
+            let std::path::Component::Normal(name) = part else {
+                return Vec::new();
+            };
+            if name
+                .to_str()
+                .is_none_or(|s| s.starts_with('.') || SCOPE_WALK_SKIP_DIRS.contains(&s))
+            {
+                return Vec::new();
+            }
+            dir.push(name);
+            if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return Vec::new();
+            }
+        }
+        if dir == root {
+            return Vec::new();
+        }
+        let mut files = Vec::new();
+        let mut remaining = 256;
+        collect_source_files(&dir, root, &mut files, 0, &mut remaining);
+        if remaining == 0 {
+            return Vec::new();
+        }
+        files.retain(|f| {
+            Path::new(f)
+                .file_name()
+                .is_some_and(|n| !n.to_string_lossy().starts_with('.'))
+        });
+        files.sort();
+        files
+    })
+}
+
+fn walk_with_deadline(
+    workspace_root: &Path,
+    deadline: Duration,
+    walk: impl FnOnce(&Path) -> Vec<String> + Send + 'static,
+) -> Vec<String> {
     // `recv_timeout(Duration::ZERO)` races with the worker on fast machines
     // (the walker can deliver before the timeout fires), so short-circuit
     // before spawning when callers explicitly request "skip the walk".
@@ -100,13 +154,12 @@ pub(crate) fn enumerate_scope_files_with_deadline(
         return Vec::new();
     }
     let workspace_root = workspace_root.to_path_buf();
-    let prompt = prompt.to_string();
     let (tx, rx) = mpsc::channel();
 
     if thread::Builder::new()
         .name("nit-scope-walk".into())
         .spawn(move || {
-            let result = enumerate_scope_files_blocking(&workspace_root, &prompt);
+            let result = walk(&workspace_root);
             let _ = tx.send(result);
         })
         .is_err()
@@ -156,8 +209,9 @@ fn enumerate_scope_files_blocking(workspace_root: &Path, prompt: &str) -> Vec<St
     }
 
     let mut files = Vec::new();
+    let mut remaining = usize::MAX;
     for dir in scan.dirs.iter() {
-        collect_source_files(dir, workspace_root, &mut files, 0);
+        collect_source_files(dir, workspace_root, &mut files, 0, &mut remaining);
         if files.len() >= SCOPE_WALK_MAX_FILES {
             break;
         }
@@ -311,17 +365,25 @@ fn git_diff_base(workspace_root: &Path) -> Option<String> {
     None
 }
 
-fn collect_source_files(dir: &Path, workspace_root: &Path, out: &mut Vec<String>, depth: usize) {
+fn collect_source_files(
+    dir: &Path,
+    workspace_root: &Path,
+    out: &mut Vec<String>,
+    depth: usize,
+    remaining: &mut usize,
+) {
     if depth >= SCOPE_WALK_MAX_DEPTH || out.len() >= SCOPE_WALK_MAX_FILES {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        if out.len() >= SCOPE_WALK_MAX_FILES {
+    for entry in entries {
+        if *remaining == 0 || out.len() >= SCOPE_WALK_MAX_FILES {
             return;
         }
+        *remaining -= 1;
+        let Ok(entry) = entry else { continue };
         // `symlink_metadata` does not follow symlinks: any symlink (including
         // self-loops or upward-pointing links) shows up as a symlink, not as
         // its target. This is the cycle guard — cheap and traversal-free.
@@ -338,7 +400,7 @@ fn collect_source_files(dir: &Path, workspace_root: &Path, out: &mut Vec<String>
                     continue;
                 }
             }
-            collect_source_files(&path, workspace_root, out, depth + 1);
+            collect_source_files(&path, workspace_root, out, depth + 1, remaining);
         } else if meta.is_file() && has_source_basename_path(&path) {
             if let Ok(rel) = path.strip_prefix(workspace_root) {
                 out.push(rel.display().to_string());

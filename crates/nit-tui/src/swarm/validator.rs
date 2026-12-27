@@ -67,6 +67,15 @@ pub fn validate_plan(ctx: &ValidationContext<'_>) -> Vec<Violation> {
     violations.extend(invariant_nonempty_tasks(ctx));
     violations.extend(invariant_unique_task_ids(ctx));
     violations.extend(invariant_agent_ids_allowed(ctx));
+    let read_only = super::intent::read_only_request(ctx.root_prompt);
+    // Read-only Bulk uses the operator's inspection graph. Do not ask
+    // the planner to manufacture a producer quorum or a writer pipeline.
+    if read_only && ctx.template == SwarmTemplate::Bulk {
+        violations.extend(invariant_no_unknown_deps(ctx));
+        violations.extend(invariant_acyclic(ctx));
+        violations.extend(invariant_artifacts_field_shape(ctx));
+        return violations;
+    }
     violations.extend(invariant_singleton_judge(ctx));
     violations.extend(invariant_singleton_integrate(ctx));
     violations.extend(invariant_writes_only_on_integrator(ctx));
@@ -75,13 +84,17 @@ pub fn validate_plan(ctx: &ValidationContext<'_>) -> Vec<Violation> {
     violations.extend(invariant_integrate_depends_on_judge(ctx));
     violations.extend(invariant_no_unknown_deps(ctx));
     violations.extend(invariant_acyclic(ctx));
-    violations.extend(invariant_integrate_present_for_code_change(ctx));
+    if !read_only {
+        violations.extend(invariant_integrate_present_for_code_change(ctx));
+    }
     violations.extend(invariant_min_proposers(ctx));
-    violations.extend(invariant_role_hint_honored(ctx));
+    violations.extend(invariant_role_hint_honored(ctx, read_only));
     violations.extend(invariant_no_proposer_to_proposer_dep(ctx));
     violations.extend(invariant_artifacts_field_shape(ctx));
     violations.extend(invariant_bulk_max_proposers(ctx));
-    violations.extend(invariant_parallel_min_integrators(ctx));
+    if !read_only {
+        violations.extend(invariant_parallel_min_integrators(ctx));
+    }
     violations.extend(invariant_parallel_multi_proposer_needs_judge(ctx));
     violations
 }
@@ -266,22 +279,20 @@ fn is_research_mission(ctx: &ValidationContext<'_>) -> bool {
     !matches!(ctx.mission_kind, SwarmMissionKind::General)
 }
 
+pub(super) fn is_proposer(task: &SwarmTask, mission: SwarmMissionKind) -> bool {
+    is_role(task, "propose")
+        || task.id.to_ascii_lowercase().starts_with("propose-")
+        || task.id.eq_ignore_ascii_case("propose")
+        // Parallel research writers are downstream of the survey.
+        || (mission.allows_research_roles()
+            && !task.writes
+            && matches!(task_role(task).as_deref(), Some("research" | "computational-research")))
+}
+
 fn proposer_tasks<'a>(ctx: &ValidationContext<'a>) -> Vec<&'a SwarmTask> {
-    // In research / computational-research missions the producer lenses are
-    // `research` / `computational-research` (read-only survey), not `propose`,
-    // so count those as proposers too — but NOT the writers (`writes=true`),
-    // which are a downstream write phase (parallel research), not survey lenses.
-    let research = is_research_mission(ctx);
     ctx.tasks
         .iter()
-        .filter(|t| {
-            is_role(t, "propose")
-                || t.id.to_ascii_lowercase().starts_with("propose-")
-                || t.id.eq_ignore_ascii_case("propose")
-                || (research
-                    && !t.writes
-                    && (is_role(t, "research") || is_role(t, "computational-research")))
-        })
+        .filter(|t| is_proposer(t, ctx.mission_kind))
         .collect()
 }
 
@@ -428,25 +439,32 @@ fn invariant_singleton_integrate(ctx: &ValidationContext<'_>) -> Vec<Violation> 
     }]
 }
 
+/// Shared by planner diagnostics and the runtime. Parallel research producers
+/// may write their own findings. Other missions reserve writes for integrators.
+pub(super) fn role_can_write(
+    template: SwarmTemplate,
+    mission_kind: SwarmMissionKind,
+    role: Option<&str>,
+) -> bool {
+    match role {
+        Some("integrate") => true,
+        Some(role @ ("research" | "computational-research")) => {
+            template == SwarmTemplate::Parallel
+                && mission_kind.allows_research_roles()
+                && mission_kind.allows_role(role)
+        }
+        _ => false,
+    }
+}
+
 fn invariant_writes_only_on_integrator(ctx: &ValidationContext<'_>) -> Vec<Violation> {
-    // General missions and BULK research keep the strict rule: only `integrate`
-    // writes. Research / computational-research on the PARALLEL template let
-    // their producer roles (`research`, `computational-research`) write their
-    // OWN findings files — the researcher is the writer. `propose` stays
-    // read-only; the `integrate` role (the master-index writer) is always
-    // allowed.
-    let research_writers_allowed =
-        is_research_mission(ctx) && matches!(ctx.template, SwarmTemplate::Parallel);
     let mut violations = Vec::new();
     for task in ctx.tasks.iter() {
         if !task.writes {
             continue;
         }
         let role = task_role(task);
-        let writer_ok = role.as_deref() == Some("integrate")
-            || (research_writers_allowed
-                && matches!(role.as_deref(), Some("research" | "computational-research")));
-        if !writer_ok {
+        if !role_can_write(ctx.template, ctx.mission_kind, role.as_deref()) {
             violations.push(Violation {
                 id: "INV-06 writes_only_on_integrator",
                 task_id: Some(task.id.clone()),
@@ -614,16 +632,50 @@ fn invariant_acyclic(ctx: &ValidationContext<'_>) -> Vec<Violation> {
         .unwrap_or_default()
 }
 
+pub(super) fn has_implementation_writer(tasks: &[SwarmTask]) -> bool {
+    tasks.iter().any(|t| t.writes && is_role(t, "integrate"))
+}
+
+/// Broad keyword matches are useful for planner feedback. Only a direct
+/// edit request warrants stopping the mission when no writer remains.
+pub(super) fn explicit_edit_request(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    let mut words = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty());
+    let Some(verb) = words.find(|s| !matches!(*s, "please" | "just")) else {
+        return false;
+    };
+    match verb {
+        "save" => true,
+        // Writing prose in chat does not require workspace access.
+        "write" => {
+            let object = words.find(|s| !matches!(*s, "me" | "a" | "an" | "the"));
+            !matches!(
+                object,
+                Some(
+                    "poem" | "response" | "reply" | "answer" | "summary" | "explanation" | "story"
+                )
+            ) || words.any(|s| matches!(s, "file" | "disk" | "save"))
+                || lower.split_whitespace().any(|s| {
+                    s.trim_end_matches(['.', ',', '!', '?'])
+                        .rsplit_once('.')
+                        .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+                })
+        }
+        _ => super::intent::write_verb(verb),
+    }
+}
+
 fn invariant_integrate_present_for_code_change(ctx: &ValidationContext<'_>) -> Vec<Violation> {
     if !matches!(ctx.mission_kind, SwarmMissionKind::General) {
         return Vec::new();
     }
-    if super::intent::read_only_request(ctx.root_prompt)
-        || !root_prompt_requests_code_change(ctx.root_prompt)
+    if !explicit_edit_request(ctx.root_prompt) && !root_prompt_requests_code_change(ctx.root_prompt)
     {
         return Vec::new();
     }
-    if integrate_tasks(ctx).is_empty() {
+    if !has_implementation_writer(ctx.tasks) {
         return vec![Violation {
             id: "INV-12 integrate_present_for_code_change",
             task_id: None,
@@ -668,14 +720,16 @@ fn invariant_min_proposers(ctx: &ValidationContext<'_>) -> Vec<Violation> {
     }]
 }
 
-fn invariant_role_hint_honored(ctx: &ValidationContext<'_>) -> Vec<Violation> {
+fn invariant_role_hint_honored(ctx: &ValidationContext<'_>, read_only: bool) -> Vec<Violation> {
     let mut violations = Vec::new();
     for (agent_id, expected) in ctx.role_hints.iter() {
         let expected_norm = normalize_role_label(expected);
         let Some(expected_norm) = expected_norm else {
             continue;
         };
-        if expected_norm == "all" {
+        if (read_only && expected_norm == "integrate")
+            || !ctx.mission_kind.allows_role(&expected_norm)
+        {
             continue;
         }
         let matched = ctx.tasks.iter().any(|task| {
@@ -831,70 +885,24 @@ fn root_prompt_requests_code_change(root_prompt: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
-/// Renders the validator's MustFix invariant catalog as a bulleted list for
-/// inclusion in the planner prompt. Keeps the planner's constraints in lock-
-/// step with what the validator actually enforces — both sides read the same
-/// list, so drift between the prompt and the check is impossible by
-/// construction.
+/// Keep the static plan rules next to their checks. The planner supplies the
+/// capacity-dependent fanout or bundling rule, never both.
 pub(super) fn planner_invariants_for_prompt(
     template: SwarmTemplate,
     mission_kind: SwarmMissionKind,
-) -> Vec<&'static str> {
-    let research = !matches!(mission_kind, SwarmMissionKind::General);
-    let research_parallel = research && matches!(template, SwarmTemplate::Parallel);
-    let mut lines: Vec<&'static str> = vec![
-        "Every task must have a unique `id`.",
-        "Every task's `agent_id` must be in the allowed agent list.",
-    ];
-    // Judge count + writer rule differ for parallel research (two judges, the
-    // researchers are the writers); everything else keeps the single-judge,
-    // only-integrate-writes rules. This mirrors the research-aware validator.
-    if research_parallel {
-        lines.push(
-            "UP TO TWO `role=judge` tasks are allowed here (judge-A maps the survey before the writers run, judge-B reconciles the written files); each judge depends on the producers it synthesises.",
-        );
-        lines.push(
-            "`writes=true` is allowed on the single `role=integrate` (the index) AND on `role=research` / `role=computational-research` producers writing their OWN findings files; `role=propose` stays read-only.",
-        );
-    } else {
-        lines.push("At most one `role=judge` task. The judge MUST depend on every proposer task.");
-        lines.push("Every task with `writes=true` MUST have `role=integrate`.");
+) -> &'static [&'static str] {
+    match (template, mission_kind) {
+        (SwarmTemplate::Parallel, SwarmMissionKind::General) => &[
+            "Only integrate may write. For multiple proposals use one judge depending on all proposers, then integrate depends on the judge.",
+        ],
+        (SwarmTemplate::Parallel, _) => &[
+            "Only research or computational-research producers and the designated index integrator may write. Give each writer a distinct path.",
+        ],
+        (SwarmTemplate::Lab, _) => &[
+            "Only the designated integrator may write. Review and test after integration.",
+        ],
+        (SwarmTemplate::Bulk, _) => &[
+            "Only the designated integrator may write. Use 2-12 producers when at least two other agents are available.",
+        ],
     }
-    lines.push("Every `integrate` task MUST depend on a judge task when a judge is present.");
-    lines.push("All `deps` must reference task ids that exist in the same plan.");
-    lines.push("Tasks must form a DAG (no cycles).");
-    lines.push("When an agent has a non-`all` role hint, you MUST assign that agent a task with the matching role.");
-    lines.push("Proposers / survey lenses must run in parallel; never make one depend on another.");
-    // Singleton integrate: every shape EXCEPT general-parallel converges on one
-    // integrate task (lab/bulk always, research-parallel = the single index).
-    if !matches!(template, SwarmTemplate::Parallel) || research_parallel {
-        lines.push(
-            "Exactly one `role=integrate` task, assigned to the designated integrator agent.",
-        );
-    }
-    if matches!(template, SwarmTemplate::Bulk) {
-        lines.push(
-            "Emit at least 2 producer/proposer tasks when there are 2+ non-integrator agents.",
-        );
-        lines.push("Cap proposers at 12 to keep the per-dep budget meaningful.");
-    }
-    // General-parallel fanout rules — these do NOT apply to research, which
-    // converges on a single index integrator.
-    if matches!(template, SwarmTemplate::Parallel) && !research {
-        // Parallel-template fanout floor. The actual numeric floor comes
-        // from `parallel_integrate_floor` at validation time (operator
-        // intent + available-writer count); the prompt-side rule states
-        // the contract so the planner emits N integrators on the first
-        // attempt rather than waiting for a repair round.
-        lines.push(
-            "PARALLEL FANOUT — MUST: when the operator's prompt enumerates distinct tickets (bullet list, numbered list, `T<n>.` headers, or multiple `Files:` blocks), produce one `role=integrate` task per ticket. Consolidating multiple tickets into a single integrator is a plan failure that the post-parse validator auto-rejects. The OPERATOR INTENT block earlier in this prompt gives the exact count.",
-        );
-        lines.push(
-            "PARALLEL DISTINCT SCOPE: each integrate task MUST declare a distinct scope (different files / different ticket). Two integrators with the same scope is a plan failure.",
-        );
-        lines.push(
-            "PARALLEL MULTI-PROPOSER → JUDGE: when you emit ≥2 `role=propose` tasks under the parallel template, you MUST also emit exactly one `role=judge` task whose `deps` include every proposer. Integrators then depend on the judge (not the raw proposals). Multi-lens proposals without a synthesiser is auto-rejected (INV-18).",
-        );
-    }
-    lines
 }

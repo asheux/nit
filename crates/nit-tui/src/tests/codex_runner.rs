@@ -30,6 +30,36 @@ fn custom_config() -> CodexRunnerConfig {
     }
 }
 
+#[test]
+fn send_preserves_fresh_and_resumed_prompts_verbatim() {
+    use super::{CodexCommand, CodexRunner};
+    let (runner, commands) = CodexRunner::test_channel();
+    for (text, resume) in [
+        ("Review this diff", None),
+        (
+            "Follow up\nRead NitSkill swarm-review with `nit skills swarm-review`.\n",
+            Some("thread"),
+        ),
+    ] {
+        assert!(runner.send(CodexCommand::RunTurn {
+            model: "codex".into(),
+            cwd: ".".into(),
+            mission_id: None,
+            resume_thread_id: resume.map(str::to_owned),
+            persist_session: true,
+            reasoning_effort: None,
+            prompt: text.into(),
+            read_only: true,
+            workspace_edits: false,
+            auto: None,
+        }));
+        let CodexCommand::RunTurn { prompt, .. } = commands.try_recv().unwrap() else {
+            panic!("expected a turn");
+        };
+        assert_eq!(prompt, text);
+    }
+}
+
 // Every Codex turn must spawn with current_dir bound to the per-pane cwd.
 #[test]
 fn prepare_codex_command_binds_current_dir_with_empty_args() {
@@ -1532,15 +1562,7 @@ exec sleep 30
     }
     let call: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(dir.path().join("codex.fresh")).unwrap()).unwrap();
-    // send() appends the local skills hint after the prompt.
-    assert_eq!(
-        call["params"]["arguments"]["prompt"]
-            .as_str()
-            .unwrap()
-            .lines()
-            .next(),
-        Some("fresh")
-    );
+    assert_eq!(call["params"]["arguments"]["prompt"], "fresh");
 }
 
 #[cfg(unix)]

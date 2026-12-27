@@ -374,7 +374,9 @@ fn wire_empty_verifiers_to_integrate(
     if integrate_ids.is_empty() {
         return;
     }
-    for task in tasks.iter_mut() {
+    let mut index = None;
+    for i in 0..tasks.len() {
+        let task = &tasks[i];
         if !task.deps.is_empty() {
             continue;
         }
@@ -382,23 +384,30 @@ fn wire_empty_verifiers_to_integrate(
         if !matches!(role.as_deref(), Some("test") | Some("review")) {
             continue;
         }
-        // Skip self-deps — a verifier task carrying integrate as a secondary
-        // intent in hand-edited plans must not point to its own id.
+        // Preserve explicit pre-integration checks. This fallback must
+        // not re-add an edge rejected by role ordering as cyclic.
+        let idx_by_id = index.get_or_insert_with(|| {
+            tasks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.id.clone(), i))
+                .collect()
+        });
         let deps: Vec<String> = integrate_ids
             .iter()
-            .filter(|id| id.as_str() != task.id.as_str())
+            .filter(|id| !super::plan_parser::would_create_cycle(tasks, idx_by_id, &task.id, id))
             .cloned()
             .collect();
         if deps.is_empty() {
             continue;
         }
-        task.deps = deps.clone();
         repairs.push(format!(
             "parallel auto-repair: verifier {} (role={}) had empty deps -> wired to integrate tasks {:?}",
             task.id,
             role.as_deref().unwrap_or("?"),
             deps,
         ));
+        tasks[i].deps = deps;
     }
 }
 

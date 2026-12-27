@@ -5,7 +5,7 @@
 //! received a FILE CHECKLIST referencing `crates/nit-tui/...` and refused to
 //! proceed. This test wires up a synthetic dotfiles workspace, exercises every
 //! prompt-construction surface (planner, wrap_task_prompt for integrate /
-//! test / review, build_verify_prompt, augment_with_module_file_checklist),
+//! test / review, build_verify_prompt),
 //! and asserts each output contains zero literal occurrences of the leak
 //! tokens. One test, eight surfaces — locks in the invariant for CI.
 //!
@@ -431,12 +431,9 @@ fn chat_dispatch_does_not_augment_with_file_checklist() {
     let _ = fs::remove_dir_all(&cwd);
 }
 
-// After the intake-agent migration, the chat-dispatch heuristic is gone.
-// With `intake_enabled` defaulting to false, every chat dispatch — including
-// writer-verb prompts naming on-disk directories — must hand the operator's
-// prompt to the runner verbatim.
+// Direct Codex submissions stay verbatim even when local intake is enabled.
 #[test]
-fn chat_dispatch_attaches_checklist_for_real_work() {
+fn chat_dispatch_keeps_codex_edit_request_verbatim() {
     let cwd = cargo_workspace("chat_dispatch_real_work");
     let mut state = busy_codex_state(cwd.clone(), true);
 
@@ -469,13 +466,10 @@ fn chat_dispatch_attaches_checklist_for_real_work() {
         "expected the prompt to land in the codex queue"
     );
     let prompt = &queued[0].prompt;
-    assert_eq!(
-        prompt, raw,
-        "intake disabled (default) → raw prompt verbatim, no FILE CHECKLIST"
-    );
+    assert_eq!(prompt, raw, "direct Codex prompt should stay verbatim");
     assert!(
         !prompt.contains("FILE CHECKLIST"),
-        "no augmentation when intake is off:\n{prompt}"
+        "no checklist on Codex turns:\n{prompt}"
     );
 
     let _ = fs::remove_dir_all(&cwd);
@@ -650,9 +644,8 @@ fn gate_bundle_detect_does_not_escape_workspace() {
 }
 
 // Empty / blank-only chat prompts must never reach the runner queue —
-// no agent message pushed, no codex / claude turn enqueued, no intake
-// turn spun up. The single submit path (`submit_chat_input_and_dispatch`)
-// already rejects `raw.trim().is_empty()` at line 1293; this matrix
+// no agent message pushed or provider turn enqueued.
+// The single submit path rejects `raw.trim().is_empty()`. This matrix
 // locks the invariant against future regressions and covers stripped-
 // prefix cases that could land on `push_chat_message` with an empty
 // body even though the raw input had non-whitespace.
@@ -698,11 +691,6 @@ fn assert_chat_dispatch_drops(state_label: &str, raw: &str) {
         "no operator AgentMessage should be pushed for input `{raw:?}`; got {:?}",
         state.agents.messages,
     );
-    assert!(
-        state.agents.pending_intake.is_none(),
-        "no intake turn should be enqueued for input `{raw:?}`",
-    );
-
     let _ = fs::remove_dir_all(&cwd);
 }
 
@@ -773,8 +761,8 @@ fn at_shadow_alone_does_not_dispatch() {
 }
 
 // `dispatch_agent_prompt` is the chokepoint every dispatch path funnels
-// through (chat, swarm, shadow, intake resume, agent
-// follow-ups). The empty-prompt guard there protects future callers from
+// through (chat, swarm, shadow, agent follow-ups).
+// The empty-prompt guard there protects future callers from
 // silently spawning a no-op turn even if they skip the upstream
 // `is_empty()` check.
 #[test]

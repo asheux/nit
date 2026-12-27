@@ -131,6 +131,39 @@ fn late_swarm_source_reports_update_cache_without_queuing_writes() {
 }
 
 #[test]
+fn direct_dispatch_preserves_the_operator_prompt_on_both_providers() {
+    use crate::claude_runner::ClaudeCommand;
+    use crate::codex_runner::CodexCommand;
+    use nit_core::AgentLaneKind::{Claude, Codex};
+
+    let (_root, mut state) = isolated_test_state();
+    let mut vitals = VitalsState::default();
+    let (codex, codex_rx) = CodexRunner::test_channel();
+    let (claude, claude_rx) = ClaudeRunner::test_channel();
+    let text = "Review this diff\n  Keep the indentation.\n";
+    for (id, kind) in [("codex", Codex), ("claude", Claude)] {
+        state.agents.agents.push(fresh_lane(id, kind));
+        super::super::dispatch::dispatch_agent_prompt(
+            &mut state,
+            &mut vitals,
+            Some(&codex),
+            Some(&claude),
+            id.into(),
+            None,
+            text.into(),
+        );
+    }
+    let CodexCommand::RunTurn { prompt: codex, .. } = codex_rx.try_recv().unwrap() else {
+        panic!("expected a Codex turn");
+    };
+    let ClaudeCommand::RunTurn { prompt: claude, .. } = claude_rx.try_recv().unwrap() else {
+        panic!("expected a Claude turn");
+    };
+    assert_eq!(codex, text);
+    assert_eq!(claude, text);
+}
+
+#[test]
 fn agent_context_shows_source_ranges_without_presets_or_other_agents_results() {
     use crate::codex_runner::CodexCommand;
 
@@ -165,7 +198,13 @@ fn agent_context_shows_source_ranges_without_presets_or_other_agents_results() {
     assert!(prompt.contains("parser.rs"));
     assert!(prompt.contains("lines 1-1: 2 control-flow nodes, nesting-weighted count 3"));
     assert!(!prompt.to_ascii_lowercase().contains("simulation"));
-    assert!(prompt.contains("[/genome context]\n\nCheck parser"));
+    assert!(prompt.starts_with("\n[genome context]\n"));
+    assert!(prompt.ends_with("[/genome context]\n\nCheck parser"));
+    assert!(crate::steering::matches_chat_prompt(
+        &prompt,
+        "Check parser",
+        str::eq
+    ));
     assert!(prompt.contains("\"parser.rs\": 1 function"), "{prompt}");
     assert!(!prompt.contains("unrelated.rs"), "{prompt}");
 }

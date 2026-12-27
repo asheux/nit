@@ -32,7 +32,11 @@ def plan(prompt, turn):
     template = re.search(r"Template: `(\w+)`", prompt)[1]
     roster = prompt.split("Only assign tasks to these agent ids:")[1].split("\n- ")[0]
     lanes = re.findall(r"^  - (\S+)$", roster, re.MULTILINE)
-    writer = re.search(r"Single-writer integrator: `([^`]+)`", prompt)[1]
+    if turn == 2:
+        assert "This turn is read-only" in prompt and "Single-writer integrator:" not in prompt
+        writer = lanes[-1]  # Deliberately ignore read-only guidance in bulk below.
+    else:
+        writer = re.search(r"Single-writer integrator: `([^`]+)`", prompt)[1]
     a, b = [lane for lane in lanes if lane != writer]
 
     def job(key, agent, role, description, deps=()):

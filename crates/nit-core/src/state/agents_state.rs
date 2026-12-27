@@ -434,18 +434,6 @@ pub struct AgentsState {
     /// the Gemini backend.
     #[serde(skip)]
     pub gemini_models_loading: bool,
-    /// Intake decision deferred until `TurnCompleted` / `TurnFailed` lands
-    /// for the synthetic intake lane.
-    #[serde(skip)]
-    pub pending_intake: Option<PendingIntake>,
-    /// Operator override of the intake lane. `None` ⇒ `intake::start`
-    /// clones the dispatching agent's lane — but only when that lane is
-    /// claude-class, because the intake system prompt and 30 s timeout
-    /// are tuned for haiku-style classifiers. Setting this to a claude
-    /// lane id lets a future setup pre-classify with cheap claude even
-    /// when the writer is a non-claude backend.
-    #[serde(skip)]
-    pub intake_agent_id: Option<String>,
 }
 
 impl AgentsState {
@@ -663,8 +651,6 @@ impl Default for AgentsState {
             gemini_models: Vec::new(),
             gemini_models_error: None,
             gemini_models_loading: false,
-            pending_intake: None,
-            intake_agent_id: None,
         }
     }
 }

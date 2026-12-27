@@ -1288,6 +1288,23 @@ fn claude_access_modes_do_not_cross_turns_or_override_advisory_tools() {
 }
 
 #[test]
+fn cold_and_pooled_workers_leave_the_provider_system_prompt_unchanged() {
+    let cwd = Path::new("/project");
+    for (read_only, edits) in [(false, false), (false, true), (true, false)] {
+        let config = ClaudeRunnerConfig::default().for_turn(read_only, edits, false);
+        let key = WorkerKey::new("claude", cwd, read_only);
+        for args in [
+            build_claude_args("claude", cwd, true, None, None, read_only, None, &config),
+            build_pool_worker_args(&key, &config),
+        ] {
+            assert!(!args
+                .iter()
+                .any(|arg| arg.starts_with("--") && arg.contains("system-prompt")));
+        }
+    }
+}
+
+#[test]
 fn workspace_edits_never_add_the_shared_skill_cache_as_a_writable_directory() {
     let config = ClaudeRunnerConfig::default().for_turn(false, true, false);
     let cwd = Path::new("/project");
@@ -1296,7 +1313,6 @@ fn workspace_edits_never_add_the_shared_skill_cache_as_a_writable_directory() {
         build_claude_args("sonnet", cwd, true, None, None, false, None, &config),
         build_pool_worker_args(&key, &config),
     ] {
-        assert!(has_arg(&args, "--append-system-prompt"));
         assert!(has_arg(&args, "acceptEdits"));
         let dirs: Vec<_> = args
             .windows(2)

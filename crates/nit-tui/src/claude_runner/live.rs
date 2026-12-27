@@ -21,7 +21,7 @@ pub struct ClaudeLiveTurn {
 }
 impl ClaudeLiveTurn {
     pub fn matches_chat_prompt(&self, text: &str) -> bool {
-        crate::steering::matches_chat_prompt(&self.prompt, text)
+        crate::steering::matches_chat_prompt(&self.prompt, text, crate::intake::matches_prompt)
     }
 }
 #[derive(Clone, Default)]

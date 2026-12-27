@@ -483,13 +483,6 @@ fn finalize_main_dispatch(run: &mut ShadowRun, state: &AppState) -> ShadowDispat
     // metric data even when the shadows' digests don't cite numbers.
     let landscape = landscape_for_main(state);
     let prompt = build_final_prompt(run, landscape.as_deref());
-    // FILE CHECKLIST gating moved to the intake agent (see
-    // `crates/nit-tui/src/intake.rs`). The shadow pipeline's main writer
-    // already receives the judge's binding plan — including any file
-    // paths the judge identified — so a separate FILE CHECKLIST here
-    // would duplicate the contract. Operators who want the explicit
-    // checklist should run a non-shadow chat dispatch with
-    // `intake_enabled = true`.
     let agent_id = run.main_agent_id.clone();
     let mission_id = run.mission_id.clone();
     let prompt_msg_idx = run.prompt_msg_idx;

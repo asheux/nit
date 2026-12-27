@@ -243,7 +243,7 @@ pub(super) fn build_gate_retry_prompt(
     push_failing_gates_section(&mut out, &failing);
     push_verifier_output_section(&mut out, run);
     out.push_str(&format!(
-        "\nBriefly describe the edits. Omit JSON and end your reply with {}.\n",
+        "\nBriefly describe the edits. Omit JSON. Put {} exactly once, alone on the final line of your reply.\n",
         super::prompts::TASK_COMPLETE_SENTINEL
     ));
     out.push_str(&super::delivery::blocked_instruction());

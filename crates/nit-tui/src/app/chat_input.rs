@@ -15,7 +15,6 @@ pub(crate) use recipient::{
 
 use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
 use crate::codex_runner::{CodexCommand, CodexRunner, CodexRunnerConfig};
-use crate::intake::{self, IntakeStartContext};
 use crate::multiway::dispatch as multiway_dispatch;
 use crate::shadow::{parse_shadow_command, should_auto_enable_shadows, ShadowRuntime};
 use crate::swarm::{
@@ -256,66 +255,6 @@ fn try_dispatch_shadow_pipeline(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_dispatch_intake(
-    state: &mut AppState,
-    vitals: &mut VitalsState,
-    codex: Option<&CodexRunner>,
-    claude: Option<&ClaudeRunner>,
-    selected_agent: Option<&str>,
-    prompt: &str,
-    mission_id: &Option<String>,
-    prompt_msg_idx: usize,
-    channel: AgentChannel,
-    force_new: bool,
-) -> bool {
-    let Some(target_agent_id) = selected_agent else {
-        return false;
-    };
-    let target_cwd = crate::app::resolve_dispatch_cwd(state, target_agent_id);
-    let ctx = IntakeStartContext {
-        mission_id: mission_id.clone(),
-        prompt_msg_idx,
-        channel,
-        force_new,
-        target_agent_id: target_agent_id.to_string(),
-    };
-    let Some(dispatch) = intake::start(state, prompt, target_cwd.as_path(), &ctx) else {
-        return false;
-    };
-    let intake_agent_id = dispatch.agent_id.clone();
-    dispatch_agent_prompt(
-        state,
-        vitals,
-        codex,
-        claude,
-        dispatch.agent_id,
-        dispatch.mission_id,
-        dispatch.prompt,
-    );
-    // Set-after-enqueue: stash pending state ONLY after the dispatch
-    // landed in `active_turns`. A dead runner channel emits a Warn diag
-    // from `dispatch_agent_prompt`'s send-failure path and removes the
-    // optimistic active-turns entry; in that case we must NOT stash a
-    // `pending_intake` that would block every subsequent chat submit
-    // for 30s waiting on a `TurnCompleted` that will never arrive. The
-    // caller falls through to `dispatch_to_selected_targets` and the
-    // operator's prompt lands raw.
-    if !state.agents.active_turns.contains_key(&intake_agent_id) {
-        // Tear down the synthetic intake lane the dispatch path
-        // inserted — `pending_intake` is not yet set so
-        // `cancel_pending_intake` would no-op. Without this cleanup the
-        // lane lingers as a phantom row in the agent ops view until the
-        // next chat submit.
-        intake::cleanup_intake_lane_after_failed_dispatch(state, &intake_agent_id);
-        return false;
-    }
-    intake::stash_pending_intake(state, intake_agent_id, prompt, target_cwd.as_path(), &ctx);
-    maybe_dispatch_next_queued_codex_turn(state, vitals, codex);
-    maybe_dispatch_next_queued_claude_turn(state, vitals, claude);
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
 fn dispatch_to_selected_targets(
     state: &mut AppState,
     vitals: &mut VitalsState,
@@ -341,10 +280,6 @@ fn dispatch_to_selected_targets(
             continue;
         }
 
-        // The intake agent (when `state.settings.intake_enabled`) owns
-        // the FILE CHECKLIST decision now; chat dispatch hands the
-        // operator's prompt to the runner verbatim. The legacy
-        // `is_real_work` heuristic was deleted along with this branch.
         let target_prompt = if force_new {
             TurnPrompt::fresh(prompt.to_owned())
         } else {
@@ -1099,12 +1034,8 @@ pub(crate) fn handle_abort(
         })
         .and_then(|id| shadow.run_id_for_agent(id))
     {
-        let mut targets = shadow.abort_run(state, &main);
+        let targets = shadow.abort_run(state, &main);
         state.status = Some(format!("Aborted shadow run for {main}."));
-        targets.extend(cancel_pending_intake_for_scope(
-            state,
-            &AbortScope::Agent(main),
-        ));
         return cancel_targets(codex, claude, swarm, &targets);
     }
     // Route a mission-wide `/abort` (or `/abort all`) to any in-flight multiway
@@ -1114,10 +1045,6 @@ pub(crate) fn handle_abort(
     if state.agents.multiway_enabled && matches!(scope, AbortScope::Current | AbortScope::All) {
         state.agents.pending_multiway_abort = true;
     }
-    // Cancel any in-flight intake before resolving mission scopes — a
-    // stranded `pending_intake` would still drive the deferred dispatch
-    // even after the operator aborted.
-    let intake_lane = cancel_pending_intake_for_scope(state, &scope);
     let abort_pane = multipane_focus.is_some() && scope == AbortScope::All;
     let agents_to_cancel = match scope {
         AbortScope::Current => resolve_current_abort(state, swarm, multipane_focus),
@@ -1132,12 +1059,7 @@ pub(crate) fn handle_abort(
         }
         AbortScope::Agent(agent_id) => resolve_agent_abort(state, agent_id, multipane_focus),
     };
-    let mut targets = agents_to_cancel.unwrap_or_default();
-    if let Some(lane) = intake_lane {
-        if !targets.iter().any(|id| id == &lane) {
-            targets.push(lane);
-        }
-    }
+    let targets = agents_to_cancel.unwrap_or_default();
     if abort_pane && targets.is_empty() {
         state.status = Some("/abort all: no active work for this pane.".into());
     }
@@ -1174,23 +1096,6 @@ pub(super) fn cancel_targets(
         }
     }
     !targets.is_empty()
-}
-
-fn cancel_pending_intake_for_scope(state: &mut AppState, scope: &AbortScope) -> Option<String> {
-    let pending = state.agents.pending_intake.as_ref()?;
-    if state.multipane.as_ref().is_some_and(|mp| {
-        !crate::multipane::agent_id::pane_owns_agent(&pending.target_agent_id, mp.focused)
-    }) {
-        return None;
-    }
-    let should_cancel = match scope {
-        AbortScope::Current | AbortScope::All => true,
-        AbortScope::Agent(id) => id == &pending.intake_agent_id || id == &pending.target_agent_id,
-    };
-    if !should_cancel {
-        return None;
-    }
-    intake::cancel_pending_intake(state)
 }
 
 /// Resolve `AbortScope::Current` to the list of agent ids whose runners
@@ -1338,15 +1243,6 @@ fn abort_all_for_pane(
         .agents
         .iter()
         .filter(|lane| pane_owns_agent(&lane.id, pane_idx))
-        // An intake override may clone this pane's backend for another
-        // pane. Intake ownership was already resolved using its target.
-        .filter(|lane| {
-            state
-                .agents
-                .pending_intake
-                .as_ref()
-                .is_none_or(|pending| pending.intake_agent_id != lane.id)
-        })
         .map(|lane| lane.id.clone())
         .collect();
     for lane_id in pane_lanes {
@@ -1889,8 +1785,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
                 prompt_msg_idx,
             );
         }
-        // Both shadow review and intake can add provider calls. An explicit
-        // single-agent turn must reach only the selected model.
+        // Explicit single-agent turns bypass automatic routing and local intake.
         let pipeline_eligible = !single
             && !direct_address
             && !completed_team
@@ -1912,31 +1807,15 @@ pub(crate) fn submit_chat_input_and_dispatch(
                 prompt_msg_idx,
             );
 
-        // Intake gate: when enabled, an LLM-based classifier runs
-        // before the real dispatch and may append a FILE CHECKLIST.
-        // The deferred dispatch resumes via
-        // `event_drain::drain_intake_outcome` on the intake turn's
-        // `TurnCompleted` / `TurnFailed`.
-        let intake_handled = pipeline_eligible
-            && !shadow_handled
-            && selected_agent.is_some()
-            && try_dispatch_intake(
-                state,
-                vitals,
-                codex,
-                claude,
-                selected_agent.as_deref(),
-                &prompt,
-                &mission_id,
-                prompt_msg_idx,
-                channel,
-                force_new,
-            );
-
-        let targets = if completed_team || shadow_handled || intake_handled {
+        let targets = if completed_team || shadow_handled {
             Vec::new()
         } else {
             targets
+        };
+        // Keep the operator's original words in the transcript and history.
+        let scoped = match targets.as_slice() {
+            [agent] if pipeline_eligible => crate::intake::prepare(state, agent, &prompt),
+            _ => None,
         };
         // An idle @new reuses the lane. Give it a distinct synthetic chat
         // so replies to older artifacts still resume their original thread.
@@ -1960,13 +1839,13 @@ pub(crate) fn submit_chat_input_and_dispatch(
             codex,
             claude,
             targets,
-            &prompt,
+            scoped.as_deref().unwrap_or(&prompt),
             &dispatch_mission,
             prompt_msg_idx,
             force_new,
         );
         if !completed_team {
-            if !shadow_handled && !intake_handled && !recipient::accepted(state, prompt_msg_idx) {
+            if !shadow_handled && !recipient::accepted(state, prompt_msg_idx) {
                 state.status =
                     Some("Draft kept. The selected agent did not accept this turn.".into());
                 return false;
@@ -2008,42 +1887,6 @@ pub(crate) fn chat_history_remember(state: &mut AppState, raw: &str) {
         let excess = state.agents.chat_prompt_history.len() - CHAT_PROMPT_HISTORY_MAX;
         state.agents.chat_prompt_history.drain(0..excess);
     }
-}
-
-// Append a per-file refactor checklist when the operator's prompt names a
-// directory the agent should sweep. Chat-dispatch gating moved to the
-// intake agent (`crates/nit-tui/src/intake.rs`); the helper is retained
-// as a `pub(crate)` API for swarm prompt builders that may need to
-// stitch a checklist onto a downstream task without round-tripping
-// through the LLM. Returns the prompt unchanged when no scope files
-// resolve, so callers don't need a separate gate.
-#[allow(dead_code)]
-pub(crate) fn augment_with_module_file_checklist(cwd: &std::path::Path, prompt: String) -> String {
-    let scope = crate::swarm::enumerate_scope_files(cwd, &prompt);
-    if scope.is_empty() {
-        return prompt;
-    }
-    let mut out = prompt;
-    out.push_str("\n\n## FILE CHECKLIST (non-negotiable)\n");
-    out.push_str("\"Refactor module\" = refactor EVERY file below. No exceptions, no skipping.\n");
-    out.push_str(
-        "Process this checklist in order. Open each file, read it, refactor it, then move to the next.\n",
-    );
-    out.push_str("Even if a file looks clean, improve naming, docs, structure, or consistency.\n");
-    out.push_str(
-        "COMMENTS: Trim doc comments that restate the type/function name, \
-         echo visible type signatures, or describe obvious behavior (e.g. \
-         \"/// Returns the value\" on fn value()). Keep comments that explain \
-         WHY something is done, document non-obvious constraints, safety \
-         invariants, or algorithmic choices. A comment worth keeping tells \
-         the reader something the code alone cannot.\n",
-    );
-    out.push_str("Your task is NOT complete until every file has been modified.\n\n");
-    for (i, path) in scope.iter().enumerate() {
-        out.push_str(&format!("{}. {path}\n", i + 1));
-    }
-    out.push_str("\nAfter finishing, list every file and what you changed in each.\n");
-    out
 }
 
 pub(crate) fn chat_input_byte_index(input: &str, char_idx: usize) -> usize {

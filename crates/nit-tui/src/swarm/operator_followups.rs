@@ -1,9 +1,7 @@
 //! Each live DAG owns its operator receipts. Archived receipts are inspectable,
 //! but a reused task or mission name can never implicitly replay them.
 use super::{
-    graph_exec::{
-        build_task_prompt, collect_dependency_payload, collect_integrate_scope, collect_shard_files,
-    },
+    graph_exec::{build_task_prompt, collect_integrate_scope, collect_shard_files},
     push_system_alert_to_mission, timestamp_label, SwarmDispatch, SwarmRuntime, SwarmStage,
     SwarmTaskState,
 };
@@ -614,7 +612,7 @@ impl SwarmRuntime {
                 return None;
             }
         }
-        let mut prompt = build_task_prompt(run, task, &collect_dependency_payload(run, task));
+        let mut prompt = build_task_prompt(run, task);
         prompt.push_str("\n\nContinue this same task with the operator follow-up. Preserve prior work and return the required final handoff. Previous turn output:\n");
         prompt.push_str(&super::truncate_chars(message, 8000));
         let dispatch = SwarmDispatch {

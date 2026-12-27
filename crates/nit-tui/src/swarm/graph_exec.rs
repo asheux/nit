@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use nit_core::AppState;
 
-use super::budgets::apply_prompt_budget;
+use super::budgets::{Dependency, DependencyContext};
 use super::{
     dependency_payload_text, dependency_payload_text_full, find_swarm_cycle_path,
     merge_task_artifacts, normalize_role_label, parse_task_artifacts, partition_files_for_shard,
@@ -634,8 +634,7 @@ pub(super) fn dispatch_ready_tasks(run: &mut SwarmRun) -> Vec<SwarmDispatch> {
     let mut dispatches = Vec::new();
     for idx in indices {
         let task = &run.tasks[idx];
-        let deps_payload = collect_dependency_payload(run, task);
-        let prompt = build_task_prompt(run, task, &deps_payload);
+        let prompt = build_task_prompt(run, task);
         let agent_id = task.agent_id.clone();
         let task_role = task.role.clone();
         // Snapshot pre-edit file state for write-role tasks the FIRST time
@@ -703,15 +702,19 @@ fn capture_pre_dispatch_file_state(
 
 #[cfg(test)]
 pub(super) fn build_task_prompt_for_test(run: &SwarmRun, task: &SwarmTask) -> String {
-    build_task_prompt(run, task, &[])
+    build_task_prompt(run, task)
 }
 
-pub(super) fn build_task_prompt(
-    run: &SwarmRun,
-    task: &SwarmTask,
-    deps_payload: &[(String, String)],
-) -> String {
-    let payload: Option<&[(String, String)]> = (!deps_payload.is_empty()).then_some(deps_payload);
+pub(super) fn build_task_prompt(run: &SwarmRun, task: &SwarmTask) -> String {
+    let entries = collect_dependency_payload(run, task);
+    let payload = (!entries.is_empty()).then(|| DependencyContext {
+        entries,
+        budget: run.prompt_budget_defaults.effective_budget(
+            task.role.as_deref(),
+            task.writes,
+            &run.prompt_budgets,
+        ),
+    });
     let shard_files = collect_shard_files(run, task);
     let shard_slice: Option<&[String]> = shard_files.as_deref();
     // For integrate tasks, prefer the propose/judge declared file list as
@@ -731,7 +734,7 @@ pub(super) fn build_task_prompt(
         _ => run.scope_files.clone(),
     };
     let proposers_skipped = integrate_proposers_skipped(run, task);
-    let mut prompt = wrap_task_prompt(
+    wrap_task_prompt(
         &run.root_prompt,
         run.mission_kind,
         task,
@@ -740,24 +743,7 @@ pub(super) fn build_task_prompt(
         run.spawn_cwd.as_path(),
         shard_slice,
         proposers_skipped,
-    );
-    enforce_prompt_budget(run, task, &mut prompt);
-    prompt
-}
-
-// Shorten dependency output while preserving checklists, role contracts,
-// operator requests and the sign-off sentinel. The bounded source context
-// is appended separately at dispatch.
-fn enforce_prompt_budget(run: &SwarmRun, task: &SwarmTask, prompt: &mut String) {
-    let role = task.role.as_deref();
-    let budget =
-        run.prompt_budget_defaults
-            .effective_budget(role, task.writes, &run.prompt_budgets);
-    if budget == usize::MAX {
-        return;
-    }
-    let effective_dep_count = effective_dep_count_for_payload(run, task);
-    apply_prompt_budget(prompt, budget, task, effective_dep_count);
+    )
 }
 
 pub(super) fn effective_dep_count_for_payload(run: &SwarmRun, task: &SwarmTask) -> usize {
@@ -950,10 +936,7 @@ pub(crate) fn task_uses_full_output_budget(role: Option<&str>, writes: bool) -> 
 // they're the only source. The skip is signalled to the agent by a
 // breadcrumb in the dependency-outputs section so it knows where the
 // proposer detail lives if it needs to consult the on-disk artifacts.
-pub(super) fn collect_dependency_payload(
-    run: &SwarmRun,
-    task: &SwarmTask,
-) -> Vec<(String, String)> {
+fn collect_dependency_payload(run: &SwarmRun, task: &SwarmTask) -> Vec<Dependency> {
     let needs_full_output = task_uses_full_output_budget(task.role.as_deref(), task.writes);
     let skip_proposers = needs_full_output && judge_with_artifacts_in_deps(run, task);
     let effective_dep_count = effective_dep_count_for_payload(run, task);
@@ -964,11 +947,9 @@ pub(super) fn collect_dependency_payload(
         let Some(dep) = run.tasks.iter().find(|t| t.id == *dep_id) else {
             continue;
         };
-        if skip_proposers {
-            let role = dep.role.as_deref().and_then(normalize_role_label);
-            if role.as_deref() == Some("propose") {
-                continue;
-            }
+        let role = dep.role.as_deref().and_then(normalize_role_label);
+        if skip_proposers && role.as_deref() == Some("propose") {
+            continue;
         }
         let status = match dep.state {
             SwarmTaskState::Done => "DONE",
@@ -982,7 +963,11 @@ pub(super) fn collect_dependency_payload(
         } else {
             dependency_payload_text(run, dep)
         };
-        out.push((label, truncate_chars(&text, per_dep_cap)));
+        out.push(Dependency {
+            label,
+            role,
+            text: truncate_chars(&text, per_dep_cap),
+        });
     }
     out
 }

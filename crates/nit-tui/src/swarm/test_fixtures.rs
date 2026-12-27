@@ -269,3 +269,134 @@ fn make_task(idx: usize, agent_id: &str, role: &str, state: SwarmTaskState) -> S
         pre_dispatch_file_state: std::collections::HashMap::new(),
     }
 }
+#[test]
+fn compact_prompt_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids: Vec<String> = (0..4).map(|n| format!("worker-{n}")).collect();
+    let task_line = "Check the parser boundary.";
+    for req in [
+        "Fix the parser boundary.",
+        "Inspect the parser. Report the result without changing files.",
+    ] {
+        for template in [
+            SwarmTemplate::Lab,
+            SwarmTemplate::Parallel,
+            SwarmTemplate::Bulk,
+        ] {
+            let p = super::prompts::build_planner_prompt(
+                req,
+                template,
+                SwarmMissionKind::General,
+                &ids[0],
+                &ids,
+                Some(&ids[1]),
+                &[],
+                &[],
+                dir.path(),
+                &[],
+                None,
+                &[],
+            );
+            assert!(p.len() < 2048);
+            println!(
+                "SIZE planner {template:?} original={} assembled={} words={}",
+                req.len(),
+                p.len(),
+                p.split_whitespace().count()
+            );
+        }
+    }
+    for r in [
+        "propose",
+        "judge",
+        "integrate",
+        "review",
+        "test",
+        "research",
+    ] {
+        let mut t = make_task(1, &ids[1], r, SwarmTaskState::Dispatched);
+        t.writes = r == "integrate";
+        t.task_prompt = task_line.into();
+        let req = "Fix the parser boundary.";
+        let p = super::prompts::wrap_task_prompt(
+            req,
+            SwarmMissionKind::General,
+            &t,
+            None,
+            &[],
+            dir.path(),
+            None,
+            false,
+        );
+        assert!(p.len() < 2048);
+        println!(
+            "SIZE {r}: combined={} assembled={} words={} contract={}",
+            req.len() + task_line.len(),
+            p.len(),
+            p.split_whitespace().count(),
+            p.matches("ROLE CONTRACT:").count()
+        );
+    }
+}
+
+#[test]
+fn planner_routes_work_and_preserves_unicode_across_rosters() {
+    let dir = tempfile::tempdir().unwrap();
+    for count in [2, 3, 4, 8, 16, 32, 150, 256] {
+        let ids: Vec<_> = (0..count).map(|i| format!("worker-{i}")).collect();
+        for template in [
+            SwarmTemplate::Lab,
+            SwarmTemplate::Parallel,
+            SwarmTemplate::Bulk,
+        ] {
+            for kind in [
+                SwarmMissionKind::General,
+                SwarmMissionKind::Research,
+                SwarmMissionKind::ComputationalResearch,
+            ] {
+                for (req, read_only) in [
+                    ("Build a playable game — café", false),
+                    ("Review these only. No edits.\n- 調\n- 🌙\n- café", true),
+                ] {
+                    let prompt = super::prompts::build_scoped_planner_prompt(
+                        req,
+                        template,
+                        kind,
+                        &ids[0],
+                        &ids,
+                        Some(&ids[1]),
+                        &[],
+                        &[],
+                        dir.path(),
+                        &[],
+                        None,
+                        &[],
+                        &["engine.c".into()],
+                    );
+                    assert!(prompt.trim_end().ends_with(req));
+                    assert_eq!(prompt.matches("engine.c").count(), 1);
+                    assert!(prompt.contains(&format!("  - worker-{}\n", count - 1)));
+                    assert!(!prompt.contains("  - worker-0\n"));
+                    assert_eq!(prompt.contains("writes=false on every task"), read_only);
+                    if read_only {
+                        for marker in [
+                            "writes=true",
+                            "PARALLEL FANOUT",
+                            "writer integrator:",
+                            "RESEARCH PIPELINE",
+                        ] {
+                            assert!(!prompt.contains(marker), "{template:?} {kind:?} {marker}");
+                        }
+                    } else {
+                        assert!(prompt.contains("writes=true"));
+                        assert_eq!(
+                            prompt.contains("PARALLEL FANOUT"),
+                            template == SwarmTemplate::Parallel
+                                && kind == SwarmMissionKind::General
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

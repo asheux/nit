@@ -11,7 +11,6 @@ fn busy(state: &AppState, swarm: &SwarmRuntime) -> bool {
     !agents.active_turns.is_empty()
         || !agents.queued_codex_turns.is_empty()
         || !agents.queued_claude_turns.is_empty()
-        || agents.pending_intake.is_some()
         || agents.pending_multiway.is_some()
         || agents
             .multiway_view

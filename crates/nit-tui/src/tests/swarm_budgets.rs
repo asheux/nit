@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::budgets::{apply_prompt_budget, parse_override_token, PromptBudgets};
+use super::budgets::{parse_override_token, Dependency, DependencyContext, PromptBudgets};
 use super::constants::{
     PROMPT_BUDGET_DEFAULT, PROMPT_BUDGET_INTEGRATE, PROMPT_BUDGET_JUDGE, PROMPT_BUDGET_PROPOSE,
     PROMPT_BUDGET_RESEARCH, PROMPT_BUDGET_REVIEW, PROMPT_BUDGET_TEST,
@@ -61,30 +61,36 @@ fn integrate_task() -> SwarmTask {
     task
 }
 
-fn integrate_prompt_with_checklist(checklist_files: &[&str], dep_payload_size: usize) -> String {
-    let mut prompt = String::new();
-    prompt.push_str("EXECUTION MODE: non-interactive\n");
-    prompt.push_str("ROLE: integrate\n");
-    prompt.push_str("ROLE CONTRACT:\n- Act strictly as the assigned role.\n");
-    prompt.push_str("\nOperator request:\nimplement the change\n");
-    prompt.push_str("\n## FILE CHECKLIST (non-negotiable)\n");
-    for (i, path) in checklist_files.iter().enumerate() {
-        prompt.push_str(&format!("{}. {path}\n", i + 1));
-    }
-    prompt.push_str("\nYour task:\nDo the work.\n");
-    prompt.push_str("\n## IMPLEMENTATION PLAN (BINDING — follow verbatim)\n");
-    prompt.push_str("\n---\nDEP: propose-01 [DONE] (agent a1)\n");
-    prompt.push_str(&"p".repeat(dep_payload_size));
-    prompt.push('\n');
-    prompt.push_str("\n---\nDEP: propose-02 [DONE] (agent a2)\n");
-    prompt.push_str(&"q".repeat(dep_payload_size));
-    prompt.push('\n');
-    prompt.push_str("\n---\nDEP: judge [DONE] (agent a3)\n");
-    prompt.push_str(&"j".repeat(dep_payload_size));
-    prompt.push('\n');
-    prompt.push_str("\nRespond with:\n- Findings\n");
-    prompt.push_str("\n## SIGN-OFF (REQUIRED)\n<SWARM_TASK_COMPLETE>\n");
-    prompt
+fn integrate_prompt_with_checklist(
+    checklist_files: &[&str],
+    dep_payload_size: usize,
+    budget: usize,
+) -> String {
+    let entries = [
+        ("survey-01", "propose", "p"),
+        ("survey-02", "propose", "q"),
+        ("judge", "judge", "j"),
+    ]
+    .map(|(id, role, c)| Dependency {
+        label: format!("{id} [DONE] (agent a1)"),
+        role: Some(role.into()),
+        text: c.repeat(dep_payload_size),
+    })
+    .into();
+    let files = checklist_files
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>();
+    super::prompts::wrap_task_prompt(
+        "implement the change",
+        SwarmMissionKind::General,
+        &integrate_task(),
+        Some(DependencyContext { entries, budget }),
+        &files,
+        std::path::Path::new("."),
+        None,
+        false,
+    )
 }
 
 #[test]
@@ -140,12 +146,8 @@ fn apply_prompt_budget_preserves_file_checklist_under_pressure() {
         .map(|i| format!("crates/foo/file_{i:02}.rs"))
         .collect();
     let checklist_refs: Vec<&str> = checklist.iter().map(String::as_str).collect();
-    let mut prompt = integrate_prompt_with_checklist(&checklist_refs, 200_000);
-    assert!(prompt.len() > PROMPT_BUDGET_INTEGRATE);
-
-    let task = integrate_task();
-    apply_prompt_budget(&mut prompt, PROMPT_BUDGET_INTEGRATE, &task, 3);
-
+    let prompt = integrate_prompt_with_checklist(&checklist_refs, 200_000, PROMPT_BUDGET_INTEGRATE);
+    assert!(prompt.len() <= PROMPT_BUDGET_INTEGRATE);
     assert!(prompt.contains("## FILE CHECKLIST"));
     for path in &checklist {
         assert!(
@@ -163,22 +165,17 @@ fn apply_prompt_budget_truncates_before_dropping_payloads() {
     let checklist: Vec<String> = (0..5).map(|i| format!("file_{i}.rs")).collect();
     let refs: Vec<&str> = checklist.iter().map(String::as_str).collect();
 
-    let starting = integrate_prompt_with_checklist(&refs, 250_000);
-    let task = integrate_task();
-
-    let mut stage1 = starting.clone();
-    apply_prompt_budget(&mut stage1, 200_000, &task, 3);
+    let stage1 = integrate_prompt_with_checklist(&refs, 250_000, 200_000);
     assert!(
         stage1.contains("truncated under prompt budget"),
         "Stage 1 should leave per-dep truncation markers"
     );
     assert!(
-        stage1.contains("DEP: propose-01"),
+        stage1.contains("DEP: survey-01"),
         "Stage 1 alone should be enough at 200KB budget — proposer block kept (header), only shrunk"
     );
 
-    let mut stage2 = starting.clone();
-    apply_prompt_budget(&mut stage2, 60_000, &task, 3);
+    let stage2 = integrate_prompt_with_checklist(&refs, 250_000, 60_000);
     assert!(
         stage2.contains("Dropped propose dep payload"),
         "Stage 2 should replace proposer payloads with a breadcrumb when Stage 1 alone is insufficient"
@@ -191,8 +188,7 @@ fn apply_prompt_budget_truncates_before_dropping_payloads() {
 
 #[test]
 fn all_needed_proposals_are_compacted_before_the_judge() {
-    let mut prompt = integrate_prompt_with_checklist(&["src/main.rs"], 250_000);
-    apply_prompt_budget(&mut prompt, 35_000, &integrate_task(), 3);
+    let prompt = integrate_prompt_with_checklist(&["src/main.rs"], 250_000, 35_000);
     assert!(prompt.len() <= 35_000);
     assert_eq!(prompt.matches("Dropped propose dep payload").count(), 2);
     assert!(prompt.contains(&"j".repeat(20_000)));
@@ -205,14 +201,11 @@ fn nit_prompt_tiers_zero_is_byte_identical() {
     let budget = disabled.for_role(Some("integrate"), true);
     assert_eq!(budget, usize::MAX, "disabled tiers must return MAX");
 
-    let task = integrate_task();
-    let original = integrate_prompt_with_checklist(&["a.rs", "b.rs"], 100_000);
-    let mut prompt = original.clone();
-    apply_prompt_budget(&mut prompt, budget, &task, 0);
-    assert_eq!(
-        prompt, original,
-        "apply_prompt_budget must be a no-op when budget == usize::MAX"
-    );
+    let prompt = integrate_prompt_with_checklist(&["a.rs", "b.rs"], 100_000, budget);
+    for c in ["p", "q", "j"] {
+        assert!(prompt.contains(&c.repeat(100_000)));
+    }
+    assert!(!prompt.contains("truncated under prompt budget"));
 }
 
 #[test]
@@ -295,4 +288,54 @@ fn parse_override_token_handles_decimal_and_kilo_suffix() {
         parse_override_token("customrole:100").expect("unknown role accepted as canonical");
     assert_eq!(role, "customrole");
     assert_eq!(n, 100);
+}
+
+#[test]
+fn compaction_keeps_operator_text_protocol_and_utf8_in_research() {
+    let req = "Review this example:\nDependency outputs:\n---\nDEP: judge\npreserve me";
+    let task = SwarmTask::new_for_test("réviser", "r", Some("research"), vec![], false);
+    let entries = vec![Dependency {
+        label: "survey [DONE]".into(),
+        role: Some("propose".into()),
+        text: format!("{}\n## SIGN-OFF\n{}", "調".repeat(3000), "z".repeat(6000)),
+    }];
+    let prompt = super::prompts::wrap_task_prompt(
+        req,
+        SwarmMissionKind::Research,
+        &task,
+        Some(DependencyContext {
+            entries,
+            budget: 5500,
+        }),
+        &[],
+        std::path::Path::new("."),
+        None,
+        false,
+    );
+    assert!(prompt.contains(req));
+    assert!(prompt.len() <= 5500);
+    assert!(prompt.contains("truncated under prompt budget"));
+    assert!(prompt
+        .trim_end()
+        .ends_with(super::prompts::TASK_COMPLETE_SENTINEL));
+}
+
+#[test]
+fn judge_budget_uses_role_regardless_of_planner_id() {
+    for prefix in ["propose", "survey", "task", "案"] {
+        let mut run = empty_run();
+        run.prompt_budgets.insert("judge".into(), 16 * 1024);
+        let mut judge = SwarmTask::new_for_test("pick", "j", Some("judge"), vec![], false);
+        for i in 0..4 {
+            let id = format!("{prefix}-{i}");
+            let mut dep = SwarmTask::new_for_test(&id, "p", Some("propose"), vec![], false);
+            dep.output = Some("e".repeat(14_000));
+            run.tasks.push(dep);
+            judge.deps.push(id);
+        }
+        let prompt = super::graph_exec::build_task_prompt(&run, &judge);
+        assert!(prompt.len() <= 16 * 1024, "{prefix} {} bytes", prompt.len());
+        assert_eq!(prompt.matches("Dropped propose dep payload").count(), 3);
+        assert!(prompt.contains(&"e".repeat(14_000)));
+    }
 }

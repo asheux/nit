@@ -1198,7 +1198,8 @@ fn prepare_claude_command(
     cmd
 }
 
-fn add_skill_references(args: &mut Vec<String>, config: &ClaudeRunnerConfig) {
+fn add_skill_directory(args: &mut Vec<String>, config: &ClaudeRunnerConfig) {
+    // Read-only workers can open playbooks without a shell or MCP server.
     // --add-dir would also allow automatic edits to the shared skills cache.
     if config.approvals.is_none()
         && config.permission_mode.as_deref().map(str::trim) != Some("acceptEdits")
@@ -1207,10 +1208,6 @@ fn add_skill_references(args: &mut Vec<String>, config: &ClaudeRunnerConfig) {
             args.extend(["--add-dir".into(), dir.display().to_string()]);
         }
     }
-    args.extend([
-        "--append-system-prompt".into(),
-        nit_core::skills::reference_hint(),
-    ]);
 }
 
 fn add_tool_permissions(args: &mut Vec<String>, read_only: bool, config: &ClaudeRunnerConfig) {
@@ -1270,7 +1267,7 @@ fn build_claude_args(
         args.extend(["--model".into(), model.into()]);
     }
 
-    add_skill_references(&mut args, config);
+    add_skill_directory(&mut args, config);
 
     // Effort level.
     if let Some(effort) = effort.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1650,7 +1647,7 @@ fn build_pool_worker_args(key: &WorkerKey, config: &ClaudeRunnerConfig) -> Vec<S
     } else {
         args.push("--no-session-persistence".into());
     }
-    add_skill_references(&mut args, config);
+    add_skill_directory(&mut args, config);
     add_tool_permissions(&mut args, key.read_only, config);
     args.push("--max-turns".into());
     args.push(

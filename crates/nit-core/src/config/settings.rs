@@ -17,9 +17,8 @@ pub struct Settings {
     pub swarm: SwarmConfig,
     #[serde(default)]
     pub power: PowerConfig,
-    /// LLM intake classifier — runs before each chat dispatch to decide
-    /// whether a FILE CHECKLIST is appended. Override at runtime with
-    /// `NIT_INTAKE_DISABLED=1`, or persist `intake_enabled = false`.
+    /// Include local source path hints for explicit directory edits in Claude chats.
+    /// Set `NIT_INTAKE_DISABLED=1` to skip hints for a single launch.
     #[serde(default = "super::default_true")]
     pub intake_enabled: bool,
 }

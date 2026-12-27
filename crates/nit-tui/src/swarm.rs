@@ -209,15 +209,15 @@ pub use command::{parse_swarm_command, SwarmCommand};
 use config::{
     read_workspace_custom_gates, read_workspace_dag_validation_mode, read_workspace_gate_default,
 };
-pub(crate) use constants::{
-    code_hygiene_preamble, DEFAULT_SWARM_SIZE, FINDINGS_RETRY_CLAUSE, LARGE_SWARM_WARN_THRESHOLD,
-    NO_PADDING_CLAUSE, NO_REVERT_CLAUSE,
-    SWARM_DEP_OUTPUT_MAX_CHARS_FULL as DEP_BUDGET_PER_DEP_CEILING, TEST_DISCIPLINE_CLAUSE,
-};
 use constants::{
     COMPUTATIONAL_RESEARCH_ROLE, COMPUTATIONAL_RESEARCH_ROLE_LEGACY, MAX_SWARM_SIZE,
     REPAIR_RETRY_LIMIT, SWARM_DEP_OUTPUT_MAX_CHARS, SWARM_DEP_OUTPUT_MAX_CHARS_FULL,
     SWARM_DEP_OUTPUT_TOTAL_MAX_CHARS_FULL, SWARM_VERIFY_MAX_CHARS,
+};
+pub(crate) use constants::{
+    DEFAULT_SWARM_SIZE, FINDINGS_RETRY_CLAUSE, LARGE_SWARM_WARN_THRESHOLD, NO_PADDING_CLAUSE,
+    NO_REVERT_CLAUSE, SWARM_DEP_OUTPUT_MAX_CHARS_FULL as DEP_BUDGET_PER_DEP_CEILING,
+    TEST_DISCIPLINE_CLAUSE,
 };
 use dag::{analyze_swarm_dag, ensure_deps_resolve, find_swarm_cycle_path, repair_swarm_dag};
 use dashboard::{
@@ -263,13 +263,13 @@ use plan_parser::{
 pub(crate) use plan_parser::{detect_swarm_mission_kind_from_prompt, normalize_role_label};
 #[cfg(test)]
 use prompts::append_task_continuation_preamble;
+#[cfg(test)]
+use prompts::build_planner_prompt;
 pub(crate) use prompts::role_contract_lines;
-use prompts::{
-    build_planner_prompt, build_synthesis_prompt, detect_incomplete_signoff, wrap_task_prompt,
-};
+use prompts::{build_synthesis_prompt, detect_incomplete_signoff, wrap_task_prompt};
 pub(crate) use prompts::{is_provider_quota_exhausted_in_result, is_provider_rate_limit_failure};
-pub(crate) use scope::enumerate_scope_files;
 use scope::sanitize_for_filename;
+pub(crate) use scope::{enumerate_scope_files, intake_directory_files};
 #[cfg(all(test, unix))]
 use scope::{
     enumerate_scope_files_with_deadline, scope_walk_timeout, SCOPE_WALK_DEFAULT_TIMEOUT_MS,
@@ -305,7 +305,5 @@ pub(crate) use types::SwarmTemplate as SwarmTemplateForTests;
 
 #[cfg(test)]
 use capacity::NIT_BASELINE_FDS;
-#[cfg(test)]
-use constants::CODE_HYGIENE_OPEN_MARKER;
 #[cfg(test)]
 use limits::{compute_effective_max_swarm_size, compute_large_swarm_warn_threshold};

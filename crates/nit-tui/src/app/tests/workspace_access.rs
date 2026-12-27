@@ -417,8 +417,6 @@ fn auto_switch_and_choices_match_rendered_cells_and_preserve_the_draft() {
 #[test]
 fn a_plain_write_request_to_claude_requires_workspace_consent() {
     let mut chat = Chat::new("Please write README.md");
-    // Exercise the writer directly, bypassing the separate read-only intake turn.
-    chat.state.settings.intake_enabled = false;
     chat.state.agents.claude_cli_available = true;
     chat.state.agents.agents[0].kind = nit_core::AgentLaneKind::Claude;
     let (runner, commands) = ClaudeRunner::test_channel();

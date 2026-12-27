@@ -531,7 +531,7 @@ fn read_workspace_role_deps(
     }
 }
 
-fn would_create_cycle(
+pub(super) fn would_create_cycle(
     tasks: &[SwarmTask],
     idx_by_id: &HashMap<String, usize>,
     task_id: &str,
@@ -982,15 +982,19 @@ pub(super) fn parse_plan_from_planner(
             integrator_locked,
             multi_integrator,
         ) {
-            if matches!(template, SwarmTemplate::Bulk) {
+            // The producer -> judge -> writer contract is for writable
+            // missions. Enforcing it on a review replaces the requested
+            // tasks and their dependency IDs with the fallback workflow.
+            if template == SwarmTemplate::Bulk && !super::intent::read_only_request(root_prompt) {
                 let integrator = parsed
                     .integrator_agent_id
                     .as_deref()
                     .or(integrator_hint)
                     .or_else(|| available_agents.first().map(String::as_str));
-                let mut warnings = normalize_bulk_plan(&mut parsed.tasks, integrator);
+                let mut warnings = normalize_bulk_plan(&mut parsed.tasks, integrator, mission_kind);
                 parsed.warnings.append(&mut warnings);
-                if let Err(issue) = validate_bulk_plan(&parsed.tasks, available_agents, integrator)
+                if let Err(issue) =
+                    validate_bulk_plan(&parsed.tasks, available_agents, integrator, mission_kind)
                 {
                     let mut fallback = fallback_tasks(
                         template,

@@ -80,6 +80,12 @@ A parallel research plan can assign separate topic files to research workers, ha
 
 The planner supplies a directed acyclic graph. The validator can ask for bounded repairs. Execution starts when tasks have valid prerequisites. A judge typically depends on proposals or research, an integrator on the judge, and review and testing on integration. Tasks assigned to one agent run in sequence. nit requests fresh read-only sessions for planning, tasks marked `writes=false` and final synthesis. A writing task uses the provider permissions for that session. [Agent permissions](SECURITY.md)
 
+nit sends the operator request and task-specific context through the provider's ordinary input. It leaves the provider's own system instructions in place. Direct messages skip the global coding checklist. A planner receives the roster, the current request and the applicable plan rules. For an explicit no-edit request, nit asks for analysis and restricts dispatch to read-only tasks.
+
+A task handoff carries the assignment, relevant dependencies and a reference to the role's NitSkill. Under size pressure nit shortens dependency text first, then replaces proposal bodies before judge verdicts. It uses each producer's role even when task IDs are arbitrary. The operator request, scope and completion instructions stay intact, so the budget is a target rather than a hard limit.
+
+A worker signals completion with a single `<SWARM_TASK_COMPLETE>` on its own final line. A draft does not count as a handoff. After two unsuccessful continuations nit fails the task and blocks dependents. Independent tasks can still finish. A completion marker does not certify correctness. Review the test and proof results separately.
+
 Strict dependency validation rejects missing IDs and cycles. To allow nit to drop invalid dependencies with a warning, configure the workspace explicitly. The optional role mapping below changes the inferred order.
 
 ```toml

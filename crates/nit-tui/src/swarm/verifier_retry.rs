@@ -213,7 +213,7 @@ fn build_verifier_retry_prompt(
         "\nWhen done, reply briefly describing the edits you made — do not include a swarm_artifacts JSON block (this is a fix turn, not a verification turn).\n",
     );
     out.push_str(&format!(
-        "End your reply with {}.\n",
+        "Put {} exactly once, alone on the final line of your reply.\n",
         super::prompts::TASK_COMPLETE_SENTINEL
     ));
     out.push_str(&super::delivery::blocked_instruction());

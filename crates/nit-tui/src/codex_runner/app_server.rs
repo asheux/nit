@@ -43,7 +43,7 @@ impl CodexLiveTurn {
             }) == Some(nonce)
     }
     pub fn matches_chat_prompt(&self, text: &str) -> bool {
-        crate::steering::matches_chat_prompt(&self.origin, text)
+        crate::steering::matches_chat_prompt(&self.origin, text, str::eq)
     }
 }
 struct Request {

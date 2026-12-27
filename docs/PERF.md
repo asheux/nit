@@ -35,9 +35,15 @@ On small Rust and Python files, the editor could have the colors ready and still
 
 On a generated 12.9 MB Rust file, an in-editor open also had to wait for the whole file to parse. With immediate redraw alone, the first screen took about 1.46 seconds to show colors in one run. After adding a preview of the opening lines, that same screen showed colors in 54, 54 and 55 ms across three opens. The full parse continues in the background. This measurement covers opening at the top of the file.
 
+## How much text does nit add to direct chat?
+
+nit leaves provider system prompts alone. A plain chat request reaches the runner with the original text. Optional source context and explicit skill references can still add information to a request.
+
+We sent a 41-byte request through both dispatch paths with in-memory runners and no source context. At `d2dd879`, Codex received 577 bytes and Claude received 442 bytes. Both now receive 41 bytes. The difference includes a 401-byte coding preamble on both paths and a 135-byte skill lookup hint on Codex. Claude also previously received 134 bytes of system text at worker startup. The hint lengths depend on the local skill directory path, which was 84 bytes in this fixture. These figures measure text size before provider framing and tokenization.
+
 ## How much text do NitSkills save?
 
-nit puts required instructions in each request and lets agents fetch detailed references when needed. We counted four representative prompt bodies from the initial six-playbook rollout at `3b82579` against the earlier implementation at `69657d0`, using the `o200k_base` tokenizer. The NitSkills counts include the Codex hint pointing to the local skills directory. The catalog now includes 17 playbooks. These figures describe the original measurement.
+We counted four representative prompt bodies from the initial six-playbook rollout at `3b82579` against the earlier implementation at `69657d0`, using the `o200k_base` tokenizer. Those historical NitSkills counts include the Codex hint pointing to the local skills directory. The catalog now includes 17 playbooks.
 
 | Prompt | Earlier input tokens | With NitSkills |
 | --- | ---: | ---: |

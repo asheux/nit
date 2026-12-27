@@ -2,14 +2,14 @@ use nit_core::{AgentMessage, AppState, MissionPhase, MissionRecord};
 
 use super::types::{FollowupContext, FollowupMessage, FollowupTaskSnapshot};
 use super::{
-    assign_clone_roles_for_parallel_coverage, blocked_on, build_planner_prompt,
-    classify_swarm_mission_kind, dashboard_gate_rows, deduplicate_inherited_role_hints,
-    direct_role_hint_for_agent, ensure_size_clones, enumerate_scope_files,
-    explicit_swarm_mission_kind_from_prompt, gate_bundle_label, is_priority_agent, next_mission_id,
-    planner_role_hint_for_agent, push_system_message_to_mission, read_workspace_custom_gates,
-    run_gates_label, stage_label, swarm_mission_title, task_state_dashboard_label, timestamp_label,
-    Gate, GateBundle, SwarmDashboardView, SwarmDispatch, SwarmMissionKind, SwarmPersistenceView,
-    SwarmRun, SwarmRuntime, SwarmSessionConfig, SwarmSize, SwarmStage, SwarmTaskDashboardRow,
+    assign_clone_roles_for_parallel_coverage, blocked_on, classify_swarm_mission_kind,
+    dashboard_gate_rows, deduplicate_inherited_role_hints, direct_role_hint_for_agent,
+    ensure_size_clones, enumerate_scope_files, explicit_swarm_mission_kind_from_prompt,
+    gate_bundle_label, is_priority_agent, next_mission_id, planner_role_hint_for_agent,
+    push_system_message_to_mission, read_workspace_custom_gates, run_gates_label, stage_label,
+    swarm_mission_title, task_state_dashboard_label, timestamp_label, Gate, GateBundle,
+    SwarmDashboardView, SwarmDispatch, SwarmMissionKind, SwarmPersistenceView, SwarmRun,
+    SwarmRuntime, SwarmSessionConfig, SwarmSize, SwarmStage, SwarmTaskDashboardRow,
     SwarmTaskPersistenceView, SwarmTaskState, SwarmTemplate, SYSTEM_ALERT_KIND,
 };
 use super::{SwarmCommand, SwarmLaunch};
@@ -112,9 +112,14 @@ impl SwarmRuntime {
         // here so the subsequent `.take()` on prior_followup_snapshot can
         // mutably borrow `run` without conflicting with a shared borrow.
         let spawn_cwd = run.spawn_cwd.clone();
-        let memory_hits = load_memory_hits(spawn_cwd.as_path(), user_prompt, &[mission_id]);
+        let memory_hits = load_memory_hits(
+            spawn_cwd.as_path(),
+            user_prompt,
+            &run.scope_files,
+            &[mission_id],
+        );
         let prior_context = run.prior_followup_snapshot.take();
-        let mut prompt = build_planner_prompt(
+        let mut prompt = super::prompts::build_scoped_planner_prompt(
             user_prompt,
             run.template,
             run.mission_kind,
@@ -127,6 +132,7 @@ impl SwarmRuntime {
             &memory_hits,
             prior_context.as_ref(),
             &recent_messages,
+            &run.scope_files,
         );
         if let Some(plan) = &self.proof {
             prompt.push_str(&format!("\n\n{}", super::proof::guidance(plan)));
@@ -456,10 +462,14 @@ impl SwarmRuntime {
         // Every prompt builder, scope walk, gate detector and mission-memory
         // load is keyed off this — never `state.workspace_root` directly —
         // so a non-Rust pane doesn't inherit Rust gates from the harness.
-        let memory_hits =
-            load_memory_hits(spawn_cwd.as_path(), &root_prompt, &[mission_id.as_str()]);
-
-        let mut plan_prompt = build_planner_prompt(
+        let scope_files = enumerate_scope_files(spawn_cwd.as_path(), &root_prompt);
+        let memory_hits = load_memory_hits(
+            spawn_cwd.as_path(),
+            &root_prompt,
+            &scope_files,
+            &[mission_id.as_str()],
+        );
+        let mut plan_prompt = super::prompts::build_scoped_planner_prompt(
             &root_prompt,
             template_kind,
             mission_kind,
@@ -472,6 +482,7 @@ impl SwarmRuntime {
             &memory_hits,
             None,
             &[],
+            &scope_files,
         );
 
         if let Some(proof) = &self.proof {
@@ -481,7 +492,6 @@ impl SwarmRuntime {
                 "\n\n{notice} Include these constraints in the writing and review tasks."
             ));
         }
-        let scope_files = enumerate_scope_files(spawn_cwd.as_path(), &root_prompt);
         if let SwarmLaunch::Inferred(reason) = launch {
             super::push_system_alert_to_mission(
                     state,
@@ -989,10 +999,10 @@ fn priority_agents_for_followup(state: &AppState, run: &SwarmRun) -> Vec<String>
 fn load_memory_hits(
     spawn_cwd: &std::path::Path,
     prompt: &str,
+    scope_files: &[String],
     exclude_mission_ids: &[&str],
 ) -> Vec<nit_core::MissionHit> {
-    let scope_files = enumerate_scope_files(spawn_cwd, prompt);
-    let scope_tokens = nit_core::mission_memory::path_tokens(&scope_files);
+    let scope_tokens = nit_core::mission_memory::path_tokens(scope_files);
     let index = nit_core::mission_memory::load_or_build(spawn_cwd);
     nit_core::mission_memory::retrieve_similar(
         &index,

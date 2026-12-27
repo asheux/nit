@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use super::validator::is_proposer;
 use super::{
     normalize_role_label, SwarmMissionKind, SwarmTask, SwarmTaskState, SwarmTemplate,
     COMPUTATIONAL_RESEARCH_ROLE,
@@ -73,7 +74,7 @@ fn task_normalized_role_is(task: &SwarmTask, want: &str) -> bool {
 }
 
 fn bulk_is_proposer(task: &SwarmTask) -> bool {
-    task_role_is(task, "propose") || task.id.to_ascii_lowercase().starts_with("propose-")
+    is_proposer(task, SwarmMissionKind::General)
 }
 
 fn bulk_is_judge(task: &SwarmTask) -> bool {
@@ -156,7 +157,7 @@ const LAB_DEFAULT_LENSES: &[&str] = &[
 ];
 
 /// Detect whether the planner already baked a LENS framing into any of
-/// the proposer prompts. Case-insensitive substring match on "LENS "
+/// the proposer titles or prompts. Case-insensitive substring match on "LENS "
 /// followed by A-E — matches the default lens template above and also
 /// any planner-authored lens using the same convention.
 fn proposer_has_lens_marker(prompt: &str) -> bool {
@@ -198,9 +199,9 @@ pub(super) fn apply_lab_lenses(tasks: &mut [SwarmTask]) -> Vec<String> {
         return warnings;
     }
 
-    let any_lens = proposer_indices
-        .iter()
-        .any(|&i| proposer_has_lens_marker(&tasks[i].task_prompt));
+    let any_lens = proposer_indices.iter().any(|&i| {
+        proposer_has_lens_marker(&tasks[i].title) || proposer_has_lens_marker(&tasks[i].task_prompt)
+    });
     if any_lens {
         return warnings;
     }
@@ -227,11 +228,12 @@ pub(super) fn apply_lab_lenses(tasks: &mut [SwarmTask]) -> Vec<String> {
 pub(super) fn normalize_bulk_plan(
     tasks: &mut [SwarmTask],
     integrator_agent_id: Option<&str>,
+    mission_kind: SwarmMissionKind,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let proposer_ids = tasks
         .iter()
-        .filter(|task| bulk_is_proposer(task))
+        .filter(|task| is_proposer(task, mission_kind))
         .map(|task| task.id.clone())
         .collect::<Vec<_>>();
     let judge_idx = tasks.iter().position(bulk_is_judge);
@@ -288,6 +290,16 @@ pub(super) fn normalize_bulk_plan(
     warnings
 }
 
+fn unused_task_id(tasks: &[SwarmTask], name: &str) -> String {
+    let mut id = name.to_owned();
+    let mut suffix = 1;
+    while tasks.iter().any(|t| t.id == id) {
+        id = format!("{name}-{suffix}");
+        suffix += 1;
+    }
+    id
+}
+
 /// Safety net: if the planner omitted an integrate task for a General mission,
 /// inject one so the swarm can actually write to the workspace.
 pub(super) fn ensure_integrate_task(
@@ -324,15 +336,25 @@ pub(super) fn ensure_integrate_task(
         return warnings;
     }
 
-    // No promotable task — inject a new integrate task that depends on all others.
-    let all_deps: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+    // Reviewers and testers run after integration. Making them inputs
+    // here would create a cycle when the runtime wires verifier deps.
+    let inputs = tasks
+        .iter()
+        .filter(|t| {
+            !matches!(
+                t.role.as_deref().and_then(normalize_role_label).as_deref(),
+                Some("review" | "test")
+            )
+        })
+        .map(|t| t.id.clone())
+        .collect();
     tasks.push(SwarmTask {
-        id: "integrate".into(),
+        id: unused_task_id(tasks, "integrate"),
         agent_id: integrator.to_string(),
         role: Some("integrate".into()),
         title: "Integrate + implement".into(),
         task_prompt: "Implement the changes using the dependency outputs. You are the only agent allowed to make workspace edits. Process the FILE CHECKLIST above in order — open each file, refactor it, then move to the next. Prefer small, safe diffs. Follow the TEST DISCIPLINE in the role contract above for verification — do not run workspace-wide tests unless the operator explicitly asked.".into(),
-        deps: all_deps,
+        deps: inputs,
         writes: true,
         artifacts: Vec::new(),
         done_when: Some("Changes are implemented cleanly with validations to run.".into()),
@@ -403,7 +425,7 @@ pub(super) fn ensure_judge_task_for_multi_proposer(
         return warnings;
     };
 
-    let task_id = "judge-merge-proposals".to_string();
+    let task_id = unused_task_id(tasks, "judge-merge-proposals");
     let judge_task = SwarmTask {
         id: task_id.clone(),
         agent_id: judge_agent.clone(),
@@ -654,11 +676,12 @@ pub(super) fn validate_bulk_plan(
     tasks: &[SwarmTask],
     available_agents: &[String],
     integrator_agent_id: Option<&str>,
+    mission_kind: SwarmMissionKind,
 ) -> Result<(), String> {
     let mut issues = Vec::new();
     let proposer_tasks = tasks
         .iter()
-        .filter(|task| bulk_is_proposer(task))
+        .filter(|task| is_proposer(task, mission_kind))
         .collect::<Vec<_>>();
     let judge_task = tasks.iter().find(|task| bulk_is_judge(task));
     let integrate_task = tasks.iter().find(|task| bulk_is_integrate(task));

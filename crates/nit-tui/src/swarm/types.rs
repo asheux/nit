@@ -986,16 +986,16 @@ pub(super) struct SwarmRun {
 }
 
 impl SwarmRun {
-    pub(super) fn delivery_failed(&self) -> bool {
-        self.tasks
-            .iter()
-            .any(|task| task.writes && task.failed && task.expected_artifacts_missing)
+    pub(super) fn handoff_failed(&self) -> bool {
+        // Only a delivery or sign-off failure records a report during
+        // execution. Keep it until independent tasks finish.
+        self.stage == SwarmStage::Executing && self.report_output.is_some()
     }
 
     /// A diagnostic cannot grant write access to a read-only lane.
     pub(super) fn retry_writer(&self) -> Option<String> {
         // An independent reviewer can finish after delivery has failed.
-        if self.delivery_failed() {
+        if self.handoff_failed() {
             return None;
         }
         let id = self.integrator_agent_id.as_ref()?;

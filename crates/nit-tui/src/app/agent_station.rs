@@ -233,15 +233,7 @@ pub(super) fn handle_agent_ops_key(
             modifiers: KeyModifiers::NONE,
             ..
         } if state.agents.dock_tab == AgentOpsTab::Roster => {
-            let intake = state
-                .agents
-                .pending_intake
-                .as_ref()
-                .map(|p| p.intake_agent_id.clone());
             changed = reset_roster_context(state, swarm, shadow);
-            if let Some(lane) = intake.filter(|_| state.agents.pending_intake.is_none()) {
-                chat_input::cancel_targets(codex, claude, swarm, &[lane]);
-            }
         }
         // Missions tab: `x` aborts the highlighted mission. Targeted
         // counterpart to `/abort` and Ctrl+C — kills only the selected
@@ -1307,13 +1299,6 @@ fn clear_context_messages(
         .filter_map(remap)
         .collect();
     agents.console_rows_cache.key = None;
-    if let Some(pending) = &mut agents.pending_intake {
-        if let Some(new) = remap(pending.prompt_msg_idx) {
-            pending.prompt_msg_idx = new;
-        } else {
-            crate::intake::cancel_pending_intake(state);
-        }
-    }
     shadow.remap_prompts(remap);
     swarm.remap_followup_notices(remap);
     swarm.chat_steers.remap_prompts(state, remap);

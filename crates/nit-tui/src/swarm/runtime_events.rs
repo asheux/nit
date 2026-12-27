@@ -22,9 +22,20 @@ use super::{
     DEFAULT_DAG_VALIDATION_MODE, REPAIR_RETRY_LIMIT,
 };
 
-// Cap on re-dispatches when an output fails the sign-off check. Past this
-// we accept the partial result and move on.
+// An unsigned reply gets bounded continuation attempts, then fails.
 const MAX_CONTINUATION_RETRIES: u8 = 2;
+
+/// Accept the marker exactly once, alone on the final nonblank line.
+pub(super) fn has_final_signoff(message: &str) -> bool {
+    let Some((before, after)) = message.split_once(super::prompts::TASK_COMPLETE_SENTINEL) else {
+        return false;
+    };
+    after.trim().is_empty()
+        && before
+            .rsplit('\n')
+            .next()
+            .is_some_and(|s| s.trim().is_empty())
+}
 
 impl SwarmRuntime {
     pub fn handle_event(
@@ -204,12 +215,11 @@ fn event_agent_id(event: &AgentBusEvent) -> Option<&str> {
     }
 }
 
-// Inferred teams have one writer regardless of scope. Enforce that at
-// parse time, including when repair is exhausted or the legacy planner
-// bypasses validation. Explicit Parallel runs may shard even small scopes.
+// Only explicitly requested Parallel runs can grant multiple agents
+// write access. A large file count does not change the role policy.
 fn allows_multiple_integrators(run: &SwarmRun) -> bool {
     matches!(run.launch, super::SwarmLaunch::Requested)
-        && (run.scope_files.len() > 15 || matches!(run.template, super::SwarmTemplate::Parallel))
+        && matches!(run.template, super::SwarmTemplate::Parallel)
 }
 
 fn handle_completed_planning(
@@ -476,8 +486,28 @@ fn finalize_plan(
     available: &[String],
     multi_integrator: bool,
 ) -> RunFate {
-    enrich_plan_with_required_tasks(state, run, &mut parsed, available, multi_integrator);
-    if validate_plan_dag(state, run, &mut parsed) == DagValidationOutcome::Abort {
+    let read_only = super::intent::read_only_request(&run.root_prompt);
+    enrich_plan_with_required_tasks(
+        state,
+        run,
+        &mut parsed,
+        available,
+        multi_integrator,
+        read_only,
+    );
+    let missing_writer = !read_only
+        && run.mission_kind == super::SwarmMissionKind::General
+        && !super::validator::has_implementation_writer(&parsed.tasks)
+        && super::validator::explicit_edit_request(&run.root_prompt);
+    if missing_writer {
+        let reason =
+            "The requested edits require an integrator with write access. No tasks started.";
+        mark_unfinished_tasks_skipped(&mut parsed, reason);
+        super::push_system_alert_to_mission(state, &run.mission_id, reason.into());
+        run.report_status = Some("FAILED".into());
+        run.report_output = Some(reason.into());
+    }
+    if missing_writer || validate_plan_dag(state, run, &mut parsed) == DagValidationOutcome::Abort {
         for warning in parsed.warnings.iter() {
             push_system_message_to_mission(
                 state,
@@ -515,14 +545,33 @@ fn enrich_plan_with_required_tasks(
     parsed: &mut ParsedSwarmPlan,
     available: &[String],
     multi_integrator: bool,
+    read_only: bool,
 ) {
     // Synthesize integrate / proposer / judge BEFORE role-dep ordering so
     // downstream roles see them as producers and get the correct deps
     // wired. If synthesis ran after role-deps, test/review would have no
     // integrate dep when the planner omitted the task and would dispatch
     // in parallel with proposers.
-    let read_only = super::intent::read_only_request(&run.root_prompt);
     if !read_only {
+        // Legacy and exhausted repair paths can bypass INV-06. Reject
+        // unauthorized writes before role inference can turn a writes flag
+        // into an integrator assignment. Preserve the advisory task and deps.
+        for task in parsed.tasks.iter_mut().filter(|task| task.writes) {
+            let role = task.role.as_deref().and_then(super::normalize_role_label);
+            if !super::validator::role_can_write(run.template, run.mission_kind, role.as_deref()) {
+                task.writes = false;
+                // Do not let ensure_integrate_task promote the rejected
+                // assignment as an unlabelled legacy task.
+                if role.is_none() {
+                    task.role = Some("review".into());
+                }
+                parsed.warnings.push(format!(
+                    "Task '{}' with role '{}' must run read-only. Ignoring writes=true.",
+                    task.id,
+                    role.as_deref().unwrap_or("<none>")
+                ));
+            }
+        }
         parsed.warnings.extend(ensure_integrate_task(
             &mut parsed.tasks,
             run.mission_kind,
@@ -790,6 +839,7 @@ fn handle_completed_executing(
         report_structural_compliance(state, run, &completed.task_id);
         if let Some(reason) = detect_incomplete_signoff(message) {
             handle_incomplete_signoff(state, run, &completed.task_id, reason);
+            return advance_execution(state, outcome, run);
         }
         handle_structural_compliance_gap(state, run, &completed.task_id);
         // Verifier-findings retry: when a test/review task lands with
@@ -985,6 +1035,9 @@ fn handle_incomplete_signoff(
     let Some(task) = run.tasks.iter_mut().find(|t| t.id == task_id) else {
         return;
     };
+    // Retain the raw draft for the continuation, but never publish draft
+    // findings or merge them into a later signed handoff.
+    task.parsed_artifacts = None;
     if task.retries < MAX_CONTINUATION_RETRIES {
         task.retries = task.retries.saturating_add(1);
         task.state = SwarmTaskState::Ready;
@@ -999,14 +1052,16 @@ fn handle_incomplete_signoff(
                 "SIGN-OFF: task '{task_id_owned}' output flagged as incomplete ({reason}). Re-dispatching with continuation (attempt {attempt}/{MAX_CONTINUATION_RETRIES})."
             ),
         );
+        handle_structural_compliance_gap(state, run, task_id);
     } else {
-        push_system_message_to_mission(
-            state,
-            &run.mission_id,
-            format!(
-                "SIGN-OFF: task '{task_id}' output flagged as incomplete ({reason}), retry budget exhausted — accepting partial result."
-            ),
+        task.failed = true;
+        task.state = SwarmTaskState::Failed;
+        let report = format!(
+            "Task '{task_id}' failed sign-off after {MAX_CONTINUATION_RETRIES} continuations ({reason})."
         );
+        super::push_system_alert_to_mission(state, &run.mission_id, report.clone());
+        run.report_output = Some(report);
+        super::delivery::skip_dependents(run, task_id);
     }
 }
 
@@ -1318,9 +1373,8 @@ fn transition_after_tasks(
     if done != run.tasks.len() {
         return RunFate::Active;
     }
-    if run.delivery_failed() {
-        // No verification retries or model-generated success summary for
-        // files that could not be delivered to the mission workspace.
+    if run.handoff_failed() {
+        // A failed handoff must not trigger retries or a success summary.
         run.report_status = Some("FAILED".into());
         update_mission_final(state, &run.mission_id, "FAILED");
         cleanup_swarm_clones_for_mission(state, &run.mission_id);

@@ -607,23 +607,6 @@ pub struct QueuedClaudeTurn {
     pub operator_workspace: Option<PathBuf>,
 }
 
-/// Operator chat-state stashed while an intake turn is in flight. The
-/// bus-event handler resumes the deferred dispatch using this snapshot
-/// once the intake decision lands (or on parse-fail / timeout / abort).
-/// Runtime-only — `started_at` is an `Instant`, so this is never persisted.
-#[derive(Clone, Debug)]
-pub struct PendingIntake {
-    pub mission_id: Option<String>,
-    pub prompt_msg_idx: usize,
-    pub channel: AgentChannel,
-    pub force_new: bool,
-    pub raw_prompt: String,
-    pub target_cwd: PathBuf,
-    pub target_agent_id: String,
-    pub intake_agent_id: String,
-    pub started_at: std::time::Instant,
-}
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RosterTreeBranch {
     Size,

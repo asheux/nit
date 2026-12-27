@@ -43,7 +43,7 @@ nit supplies `NIT_MCP_AGENT_ID` and the connection address (`NIT_MCP_BACKCHANNEL
 | Variable | Default | Effect |
 |---|---|---|
 | `NIT_AUTO_SWARM` | Enabled | Set to `0`, `false`, `no` or `off` to disable task-based team selection in single-pane chat. Explicit commands and roster choices still apply. |
-| `NIT_INTAKE_DISABLED` | Unset | Set to `1` or `true` to send prompts without the preliminary file-checklist step. The config equivalent is `intake_enabled = false`. See [Prompt intake](INTAKE.md). |
+| `NIT_INTAKE_DISABLED` | Unset | Set to `1` or `true` to skip local directory hints in direct Claude chat. The config equivalent is `intake_enabled = false`. See [Prompt intake](INTAKE.md). |
 | `NIT_SCOPE_WALK_TIMEOUT_MS` | 200 ms | Set how long a dispatch waits to identify source files mentioned by directory in the prompt. `0` proceeds immediately. |
 | `NIT_PROMPT_TIERS` | Enabled | Set to `0`, `false`, `no`, or `off` to disable role-specific prompt size limits. |
 | `NIT_PROMPT_BUDGET_<ROLE>` | See below | Set one role's maximum prompt size in decimal bytes. For example, `NIT_PROMPT_BUDGET_INTEGRATE=600000`. |

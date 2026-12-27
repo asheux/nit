@@ -20,7 +20,6 @@ pub(super) fn infer(
     if state.multipane.is_some()
         || state.agents.selected_context_mission().is_some()
         || state.agents.swarm_draft_target.is_some()
-        || state.agents.pending_intake.is_some()
         || state.agents.swarm_default_template != "lab"
         || !enabled(std::env::var("NIT_AUTO_SWARM").ok().as_deref())
     {
