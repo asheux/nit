@@ -7,14 +7,13 @@ use super::validator::{must_fix, validate_plan, Severity, ValidationContext, Vio
 use super::{
     abort_swarm_plan_preflight, analyze_swarm_dag, apply_role_dependency_ordering,
     build_synthesis_prompt, build_verify_prompt, cleanup_swarm_clones_for_mission,
-    detect_incomplete_signoff, dispatch_ready_tasks, drain_queued_turns_for_agent,
-    emit_parallel_deps_auto_repair_signals, emit_unresolved_dep_signals, ensure_agent_coverage,
-    ensure_deps_resolve, ensure_integrate_task, ensure_judge_task_for_multi_proposer,
-    ensure_proposer_task, fallback_tasks, gate_bundle_label, initialize_task_graph,
-    is_chat_clone_agent_id, is_provider_rate_limit_failure, mark_task_finished, mark_task_running,
-    maybe_resolve_deadlock, parse_gate_report, parse_plan_from_planner,
-    push_system_message_to_mission, read_workspace_dag_validation_mode, refresh_task_readiness,
-    repair_swarm_dag, run_gates_label, shard_integrate_for_large_scope,
+    dispatch_ready_tasks, drain_queued_turns_for_agent, emit_parallel_deps_auto_repair_signals,
+    emit_unresolved_dep_signals, ensure_agent_coverage, ensure_deps_resolve, ensure_integrate_task,
+    ensure_judge_task_for_multi_proposer, ensure_proposer_task, fallback_tasks, gate_bundle_label,
+    initialize_task_graph, is_chat_clone_agent_id, is_provider_rate_limit_failure,
+    mark_task_finished, mark_task_running, maybe_resolve_deadlock, parse_gate_report,
+    parse_plan_from_planner, push_system_message_to_mission, read_workspace_dag_validation_mode,
+    refresh_task_readiness, repair_swarm_dag, run_gates_label, shard_integrate_for_large_scope,
     structural_compliance_missing_files, structural_split_gaps, tag_last_agent_message_kind,
     tasks_terminal_count, try_dispatch_gate_retry, update_mission_final, update_mission_phase,
     update_mission_status, ParsedSwarmPlan, SwarmArtifactFocus, SwarmDagValidationMode,
@@ -748,7 +747,29 @@ fn apply_post_plan_integrator_and_verifier(
 ) {
     let prev_integrator = run.integrator_agent_id.clone();
     let prev_verifier = run.verifier_agent_id.clone();
-    if parsed.integrator_agent_id.is_some() {
+    // A planner's inferred writer may have lost write access in preflight.
+    // Resolve retry ownership from the actual graph. Don't route repairs
+    // through a demoted worker or a research producer.
+    let mut writers = parsed.tasks.iter().filter(|task| {
+        task.writes
+            && task
+                .role
+                .as_deref()
+                .and_then(super::normalize_role_label)
+                .as_deref()
+                == Some("integrate")
+    });
+    let preferred = parsed
+        .integrator_agent_id
+        .as_ref()
+        .or(prev_integrator.as_ref());
+    if let Some(first) = writers.next() {
+        let writer = std::iter::once(first)
+            .chain(writers)
+            .find(|t| Some(&t.agent_id) == preferred)
+            .unwrap_or(first);
+        run.integrator_agent_id = Some(writer.agent_id.clone());
+    } else if parsed.integrator_agent_id.is_some() {
         run.integrator_agent_id = parsed.integrator_agent_id.clone();
     }
     if run_gates_label(run).is_some() {
@@ -837,7 +858,7 @@ fn handle_completed_executing(
             );
         }
         report_structural_compliance(state, run, &completed.task_id);
-        if let Some(reason) = detect_incomplete_signoff(message) {
+        if let Some(reason) = completed.incomplete_signoff {
             handle_incomplete_signoff(state, run, &completed.task_id, reason);
             return advance_execution(state, outcome, run);
         }
@@ -1059,10 +1080,14 @@ fn handle_incomplete_signoff(
         let report = format!(
             "Task '{task_id}' failed sign-off after {MAX_CONTINUATION_RETRIES} continuations ({reason})."
         );
-        super::push_system_alert_to_mission(state, &run.mission_id, report.clone());
-        run.report_output = Some(report);
-        super::delivery::skip_dependents(run, task_id);
+        fail_signoff(state, run, task_id, report);
     }
+}
+
+fn fail_signoff(state: &mut AppState, run: &mut SwarmRun, task_id: &str, report: String) {
+    super::push_system_alert_to_mission(state, &run.mission_id, report.clone());
+    run.report_output = Some(report);
+    super::delivery::skip_dependents(run, task_id);
 }
 
 fn handle_completed_verifying(
@@ -1232,6 +1257,13 @@ fn handle_failed_executing(
             mission_id: run.mission_id.clone(),
             task_id: completed.task_id.clone(),
         });
+        if let Some(reason) = completed.incomplete_signoff {
+            let report = format!(
+                "Task '{}' failed sign-off because its continuation failed ({reason}).",
+                completed.task_id
+            );
+            fail_signoff(state, run, &completed.task_id, report);
+        }
         if completed.expected_artifacts_missing {
             push_system_message_to_mission(
                 state,

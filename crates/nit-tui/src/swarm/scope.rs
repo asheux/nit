@@ -142,11 +142,27 @@ pub(crate) fn intake_directory_files(workspace_root: &Path, relative: &str) -> V
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_WALK_TIMEOUT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+// Exercise the full dispatch path without changing other tests' environment.
+#[cfg(test)]
+pub(crate) fn with_walk_timeout<T>(timeout: Duration, run: impl FnOnce() -> T) -> T {
+    let previous = TEST_WALK_TIMEOUT.replace(Some(timeout));
+    let result = run();
+    TEST_WALK_TIMEOUT.set(previous);
+    result
+}
+
 fn walk_with_deadline(
     workspace_root: &Path,
     deadline: Duration,
     walk: impl FnOnce(&Path) -> Vec<String> + Send + 'static,
 ) -> Vec<String> {
+    #[cfg(test)]
+    let deadline = TEST_WALK_TIMEOUT.get().unwrap_or(deadline);
     // `recv_timeout(Duration::ZERO)` races with the worker on fast machines
     // (the walker can deliver before the timeout fires), so short-circuit
     // before spawning when callers explicitly request "skip the walk".

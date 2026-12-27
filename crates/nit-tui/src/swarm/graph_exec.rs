@@ -59,6 +59,7 @@ pub(super) fn mark_task_running(run: &mut SwarmRun, agent_id: &str) {
 
 pub(super) struct TaskCompletion {
     pub(super) delivery_failure: Option<String>,
+    pub(super) incomplete_signoff: Option<&'static str>,
     pub(super) task_id: String,
     pub(super) expected_artifacts_missing: bool,
     pub(super) writes_expected: bool,
@@ -416,7 +417,24 @@ pub(super) fn mark_task_finished(
     let pos = pos_active.or_else(|| find_finished_task_pos(run, agent_id))?;
     let already_finished = pos_active.is_none();
 
-    let parsed_artifacts = parse_task_artifacts(&run.tasks[pos].id, &message);
+    let task = &run.tasks[pos];
+    // A failed continuation replaces the saved draft in finalize_task.
+    // Check the draft first. Other failures retain the usual retry policy.
+    let incomplete_signoff = if failed {
+        task.output
+            .as_deref()
+            .filter(|_| task.retries > 0)
+            .and_then(super::detect_incomplete_signoff)
+    } else {
+        super::detect_incomplete_signoff(&message)
+    };
+    // Only a signed response can claim files. The explicit write-blocked
+    // marker is still checked below, independently of the artifacts.
+    let parsed_artifacts = if incomplete_signoff.is_none() {
+        parse_task_artifacts(&task.id, &message)
+    } else {
+        None
+    };
     let delivery_failure = if failed || already_finished {
         None
     } else {
@@ -431,7 +449,8 @@ pub(super) fn mark_task_finished(
     // A writer need not emit metadata for a no-op. Once it declares
     // local outputs, its own files must be present before review.
     let expected_artifacts_missing = delivery_failure.is_some()
-        || (!run.tasks[pos].artifacts.is_empty()
+        || (incomplete_signoff.is_none()
+            && !run.tasks[pos].artifacts.is_empty()
             && parsed_artifacts.is_none()
             && !run.tasks[pos].writes);
 
@@ -461,6 +480,7 @@ pub(super) fn mark_task_finished(
     }
     Some(TaskCompletion {
         delivery_failure,
+        incomplete_signoff,
         task_id: task.id.clone(),
         expected_artifacts_missing,
         writes_expected: task.writes,
@@ -727,6 +747,7 @@ pub(super) fn build_task_prompt(run: &SwarmRun, task: &SwarmTask) -> String {
     // fallback when no propose/judge artifacts are available yet.
     let role_kind = task.role.as_deref().and_then(normalize_role_label);
     let effective_scope = match role_kind.as_deref() {
+        Some("integrate") if shard_slice.is_some() => Vec::new(),
         Some("integrate") => {
             collect_integrate_scope(run, task).unwrap_or_else(|| run.scope_files.clone())
         }
@@ -827,31 +848,13 @@ fn collect_proposer_scope(run: &SwarmRun, task: &SwarmTask) -> Option<Vec<String
 // the prompt and the post-turn check agree on which files the shard owns.
 pub(super) fn collect_shard_files(run: &SwarmRun, task: &SwarmTask) -> Option<Vec<String>> {
     let (idx, total) = task.shard_index?;
-    let mut declared: Vec<String> = Vec::new();
-    for dep_id in task.deps.iter() {
-        let Some(dep) = run.tasks.iter().find(|t| &t.id == dep_id) else {
-            continue;
-        };
-        let role = dep.role.as_deref().and_then(normalize_role_label);
-        if !matches!(role.as_deref(), Some("propose") | Some("judge")) {
-            continue;
-        }
-        let Some(artifacts) = dep.parsed_artifacts.as_ref() else {
-            continue;
-        };
-        for entry in artifacts.files.iter() {
-            let rel = entry.path.trim();
-            if !rel.is_empty() {
-                declared.push(rel.to_string());
-            }
-        }
-    }
+    let declared = aggregate_judge_or_proposer_files(run, task);
     let source = if declared.is_empty() {
-        run.scope_files.clone()
+        &run.scope_files
     } else {
-        declared
+        &declared
     };
-    Some(partition_files_for_shard(&source, idx, total))
+    Some(partition_files_for_shard(source, idx, total))
 }
 
 // Lab and Bulk templates rely on a global single-writer invariant — only

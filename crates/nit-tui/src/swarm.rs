@@ -269,6 +269,8 @@ pub(crate) use prompts::role_contract_lines;
 use prompts::{build_synthesis_prompt, detect_incomplete_signoff, wrap_task_prompt};
 pub(crate) use prompts::{is_provider_quota_exhausted_in_result, is_provider_rate_limit_failure};
 use scope::sanitize_for_filename;
+#[cfg(test)]
+pub(crate) use scope::with_walk_timeout;
 pub(crate) use scope::{enumerate_scope_files, intake_directory_files};
 #[cfg(all(test, unix))]
 use scope::{

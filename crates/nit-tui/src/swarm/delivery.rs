@@ -83,9 +83,16 @@ pub(super) fn skip_dependents(run: &mut SwarmRun, failed: &str) {
     loop {
         let before = unavailable.len();
         for task in &mut run.tasks {
-            if matches!(task.state, SwarmTaskState::Pending | SwarmTaskState::Ready)
-                && task.deps.iter().any(|dep| unavailable.contains(dep))
+            if unavailable.contains(&task.id)
+                || !task.deps.iter().any(|dep| unavailable.contains(dep))
             {
+                continue;
+            }
+            // A cancelled lane may already have skipped an intermediate
+            // dependency. Propagate through it to tasks on other lanes.
+            if task.state == SwarmTaskState::Skipped {
+                unavailable.insert(task.id.clone());
+            } else if matches!(task.state, SwarmTaskState::Pending | SwarmTaskState::Ready) {
                 task.state = SwarmTaskState::Skipped;
                 task.failed = true;
                 task.output = Some("Skipped because a required task failed its handoff.".into());

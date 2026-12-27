@@ -648,20 +648,54 @@ pub(super) fn explicit_edit_request(prompt: &str) -> bool {
     };
     match verb {
         "save" => true,
-        // Writing prose in chat does not require workspace access.
+        // A filename can be the subject of an explanation. Only treat
+        // it as an output if it is the direct object or a destination.
         "write" => {
-            let object = words.find(|s| !matches!(*s, "me" | "a" | "an" | "the"));
-            !matches!(
-                object,
-                Some(
-                    "poem" | "response" | "reply" | "answer" | "summary" | "explanation" | "story"
-                )
-            ) || words.any(|s| matches!(s, "file" | "disk" | "save"))
-                || lower.split_whitespace().any(|s| {
-                    s.trim_end_matches(['.', ',', '!', '?'])
-                        .rsplit_once('.')
-                        .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
-                })
+            if lower.contains("in chat") || lower.contains("in the chat") {
+                return false;
+            }
+            let mut destination = false;
+            let mut direct = true;
+            for token in lower.split_whitespace() {
+                let word = token.trim_matches(['.', ',', '!', '?', '`', '"', '\'']);
+                match word {
+                    "to" | "into" | "as" | "under" => {
+                        destination = true;
+                        continue;
+                    }
+                    "please" | "just" | "write" | "a" | "an" | "me" | "the" | "new" | "unit"
+                    | "regression" => continue,
+                    _ => {}
+                }
+                if direct
+                    && matches!(
+                        word,
+                        "code"
+                            | "test"
+                            | "tests"
+                            | "function"
+                            | "class"
+                            | "script"
+                            | "module"
+                            | "implementation"
+                            | "patch"
+                            | "program"
+                    )
+                {
+                    return true;
+                }
+                if (direct || destination)
+                    && (matches!(word, "file" | "disk" | "readme" | "makefile")
+                        || word
+                            .rsplit_once('.')
+                            .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty()))
+                {
+                    return true;
+                }
+                destination = false;
+                direct = false;
+            }
+            false
         }
         _ => super::intent::write_verb(verb),
     }

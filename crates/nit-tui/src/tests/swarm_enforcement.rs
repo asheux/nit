@@ -162,6 +162,103 @@ fn unsigned_findings_cannot_schedule_a_repair_or_leak_into_a_signed_retry() {
 }
 
 #[test]
+fn unsigned_writer_files_are_checked_only_on_the_signed_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = make_state_for_retry();
+    let mut runtime = test_runtime_with_running_tasks(MID, &[("integ", "integrate")]);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.spawn_cwd = dir.path().into();
+    run.tasks[0].writes = true;
+    run.tasks.push(make_task(
+        "check",
+        "verify",
+        Some("review"),
+        vec!["task-00"],
+    ));
+    let draft = r#"{"type":"swarm_artifacts","artifacts":{"files":["pending.rs"]}}"#;
+    let retry = runtime.handle_event(&mut state, &completed("integ", draft));
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].agent_id, "integ");
+    assert!(retry[0].prompt.contains(draft));
+    let run = &runtime.runs[MID];
+    assert!(run.tasks[0].parsed_artifacts.is_none());
+    assert_eq!(run.tasks[1].state, SwarmTaskState::Pending);
+
+    std::fs::write(dir.path().join("done.rs"), "fn main() {}").unwrap();
+    let signed = format!("{}\n{DONE}", draft.replace("pending.rs", "done.rs"));
+    let review = runtime.handle_event(&mut state, &completed("integ", &signed));
+    assert_eq!(review.len(), 1);
+    assert_eq!(review[0].agent_id, "verify");
+    assert!(review[0].prompt.contains("done.rs"));
+    assert!(!review[0].prompt.contains("pending.rs"));
+}
+
+#[test]
+fn a_failed_unsigned_continuation_blocks_dependents_and_synthesis() {
+    for (writes, error) in [
+        (false, "provider offline"),
+        (true, "provider offline"),
+        (true, nit_core::OPERATOR_CANCEL_TURN_MESSAGE),
+    ] {
+        let mut state = make_state_for_retry();
+        let role = if writes { "integrate" } else { "propose" };
+        let mut runtime = test_runtime_with_running_tasks(MID, &[("integ", role)]);
+        let run = runtime.runs.get_mut(MID).unwrap();
+        run.tasks[0].writes = writes;
+        run.tasks
+            .push(make_task("next", "integ", Some("review"), vec!["task-00"]));
+        run.tasks
+            .push(make_task("check", "verify", Some("review"), vec!["next"]));
+        let retry = runtime.handle_event(&mut state, &completed("integ", "draft"));
+        assert_eq!(retry[0].agent_id, "integ");
+        let failure = AgentBusEvent::TurnFailed {
+            agent_id: "integ".into(),
+            mission_id: Some(MID.into()),
+            thread_id: None,
+            token_count: None,
+            message: error.into(),
+        };
+        assert!(runtime.handle_event(&mut state, &failure).is_empty());
+        let run = &runtime.completed_runs[MID];
+        assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+        assert_eq!(run.tasks[1].state, SwarmTaskState::Skipped);
+        assert_eq!(run.tasks[2].state, SwarmTaskState::Skipped);
+        assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+        assert!(run.report_output.as_deref().unwrap().contains("sign-off"));
+    }
+}
+
+#[test]
+fn ordinary_writer_retry_failure_keeps_the_existing_dependency_policy() {
+    let mut state = make_state_for_retry();
+    let mut runtime = test_runtime_with_running_tasks(MID, &[("integ", "integrate")]);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks[0].writes = true;
+    run.tasks.push(make_task(
+        "check",
+        "verify",
+        Some("review"),
+        vec!["task-00"],
+    ));
+    let failure = AgentBusEvent::TurnFailed {
+        agent_id: "integ".into(),
+        mission_id: Some(MID.into()),
+        thread_id: None,
+        token_count: None,
+        message: "provider offline".into(),
+    };
+    assert_eq!(
+        runtime.handle_event(&mut state, &failure)[0].agent_id,
+        "integ"
+    );
+    assert_eq!(
+        runtime.handle_event(&mut state, &failure)[0].agent_id,
+        "verify"
+    );
+    assert!(!runtime.runs[MID].handoff_failed());
+}
+
+#[test]
 fn exhausted_signoff_skips_dependents_and_fails_after_independent_work() {
     let mut state = make_state_for_retry();
     let mut runtime =
@@ -272,18 +369,21 @@ fn large_lab_plans_do_not_gain_a_second_writer() {
 
 #[test]
 fn unlabelled_writes_never_become_writers_or_loop_back_to_integration() {
-    for legacy in [false, true] {
+    for (legacy, explicit) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut state = make_state_for_retry();
         let mut runtime = planning("Write the new parser to src/parser.rs", legacy);
-        let plan = completed(
-            "planner",
-            r#"```json
+        let plan = r#"```json
 {"version":2,"integrator_agent_id":"integ","tasks":[
   {"id":"integrate","agent_id":"s1","title":"Parser","prompt":"Edit parser","writes":true},
   {"id":"integrate-1","agent_id":"verify","role":"test","title":"Check","prompt":"Check parser"}
 ]}
-```"#,
-        );
+```"#;
+        let plan = if explicit {
+            plan.into()
+        } else {
+            plan.replace(r#""integrator_agent_id":"integ","#, "")
+        };
+        let plan = completed("planner", &plan);
         if !legacy {
             let repair = runtime.handle_event(&mut state, &plan);
             assert!(repair[0].read_only && repair[0].prompt.contains("INV-06"));
@@ -292,6 +392,7 @@ fn unlabelled_writes_never_become_writers_or_loop_back_to_integration() {
         assert_eq!(work.len(), 1);
         assert_eq!(work[0].agent_id, "integ");
         assert!(!work[0].read_only);
+        assert_eq!(runtime.runs[MID].retry_writer().as_deref(), Some("integ"));
         let tasks = &runtime.runs[MID].tasks;
         assert_eq!(tasks.len(), 3);
         assert!(analyze_swarm_dag(tasks).is_empty());
@@ -380,6 +481,9 @@ fn bulk_research_surveys_feed_the_judge_without_a_fallback() {
 fn writing_to_a_file_and_writing_in_chat_have_different_requirements() {
     for text in [
         "Write tests for the parser",
+        "Write README.md",
+        "Write a short summary of src/main.rs to notes.txt",
+        "Write a new regression test for the parser",
         "Please save the result",
         "Write a poem to sonnet.txt",
         "Just write a response to a file",
@@ -390,6 +494,10 @@ fn writing_to_a_file_and_writing_in_chat_have_different_requirements() {
         "Write me a poem.",
         "Please write a response.",
         "Write an explanation",
+        "Write a short summary of this function in chat",
+        "Write an explanation of src/lib.rs",
+        "Write a detailed review of the tests in src/lib.rs",
+        "Write the test results in chat",
         "How do I save the file?",
     ] {
         assert!(!validator::explicit_edit_request(text), "{text}");
@@ -418,4 +526,20 @@ fn verifier_repair_does_not_reverse_an_existing_transitive_dependency() {
     assert!(ensure_deps_resolve(&mut tasks, SwarmTemplate::Parallel).is_empty());
     assert!(tasks[0].deps.is_empty());
     assert!(analyze_swarm_dag(&tasks).is_empty());
+}
+
+#[test]
+fn shard_scope_drops_paths_rejected_by_the_judge() {
+    let propose = propose_with_files("survey", &["a.rs", "b.rs"]);
+    let judge = judge_with_files("pick", vec!["survey"], &["b.rs"]);
+    let mut task = make_writer_task("edit", "integ", Some("integrate"), true);
+    task.deps = vec!["survey".into(), "pick".into()];
+    let run = make_run_with_tasks(SwarmTemplate::Parallel, vec![propose, judge]);
+    for (idx, expected) in [(1, vec!["b.rs".to_string()]), (2, vec![])] {
+        task.shard_index = Some((idx, 2));
+        assert_eq!(
+            super::super::graph_exec::collect_shard_files(&run, &task),
+            Some(expected)
+        );
+    }
 }

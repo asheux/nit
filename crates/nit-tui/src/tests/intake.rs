@@ -1,8 +1,9 @@
 //! Local intake and direct dispatch, with in-memory providers only.
 use super::*;
 use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
+use crate::swarm::with_walk_timeout;
 use nit_core::{AgentLane, AgentLaneKind, AgentStatus, Buffer, MultipaneState, PaneSession};
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 use tempfile::tempdir;
 
 const LANE: &str = "claude-test";
@@ -32,6 +33,10 @@ fn chat(cwd: &Path, agent: &str) -> AppState {
     state
 }
 
+fn fixture_hint(state: &AppState, agent: &str, raw: &str) -> Option<String> {
+    with_walk_timeout(Duration::from_secs(10), || prepare(state, agent, raw))
+}
+
 fn fixture(root: &Path, filename: &str) {
     let folder = root.join("crates/foo/src");
     fs::create_dir_all(&folder).unwrap();
@@ -51,14 +56,16 @@ fn direct_chat_reaches_only_the_selected_agent_and_preserves_history() {
         let mut state = chat(cwd.path(), LANE);
         state.agents.chat_input = raw.to_owned();
         let (runner, commands) = ClaudeRunner::test_channel();
-        assert!(crate::app::submit_chat_input_and_dispatch(
-            &mut state,
-            &mut Default::default(),
-            None,
-            Some(&runner),
-            &mut Default::default(),
-            &mut Default::default(),
-        ));
+        assert!(with_walk_timeout(Duration::from_secs(10), || {
+            crate::app::submit_chat_input_and_dispatch(
+                &mut state,
+                &mut Default::default(),
+                None,
+                Some(&runner),
+                &mut Default::default(),
+                &mut Default::default(),
+            )
+        }));
         let ClaudeCommand::RunTurn { model, prompt, .. } = commands.try_recv().unwrap() else {
             panic!("expected a direct turn");
         };
@@ -81,8 +88,9 @@ fn scope_is_local_sorted_and_optional() {
     }
     let mut state = chat(root.path(), LANE);
     let raw = "  Please update `./crates/foo/` with tests.  ";
-    let provider = prepare(&state, LANE, raw).unwrap();
-    let expected = ["a.py", "z.rs"].map(|name| Path::new("crates/foo/src").join(name));
+    let provider = fixture_hint(&state, LANE, raw).unwrap();
+    let expected =
+        ["a.py", "z.rs"].map(|name| Path::new("crates").join("foo").join("src").join(name));
     assert_eq!(
         provider,
         format!(
@@ -92,12 +100,21 @@ fn scope_is_local_sorted_and_optional() {
     );
     assert!(matches_prompt(raw, &provider));
     state.settings.intake_enabled = false;
-    assert!(prepare(&state, LANE, raw).is_none());
+    assert!(fixture_hint(&state, LANE, raw).is_none());
     state.settings.intake_enabled = true;
     state.agents.agents[0].kind = AgentLaneKind::Codex;
-    assert!(prepare(&state, LANE, raw).is_none());
+    assert!(fixture_hint(&state, LANE, raw).is_none());
     assert!(disabled(Some("1")) && disabled(Some("TRUE")));
     assert!(!disabled(None) && !disabled(Some("0")));
+}
+
+#[test]
+fn zero_timeout_omits_the_hint_for_an_existing_directory() {
+    let root = tempdir().unwrap();
+    fixture(root.path(), "lib.rs");
+    let state = chat(root.path(), LANE);
+    let hint = with_walk_timeout(Duration::ZERO, || prepare(&state, LANE, REQUEST));
+    assert!(hint.is_none());
 }
 
 #[test]
@@ -127,7 +144,7 @@ fn ignore_unclear_reads_exclusions_and_unresolved_paths() {
         "Hi",
         "Update foo",
     ] {
-        assert!(prepare(&state, LANE, raw).is_none(), "{raw}");
+        assert!(fixture_hint(&state, LANE, raw).is_none(), "{raw}");
     }
 }
 
@@ -164,7 +181,7 @@ fn local_intake_uses_the_selected_panes_directory() {
         }],
         ..Default::default()
     });
-    let text = prepare(&state, agent, REQUEST).unwrap();
+    let text = fixture_hint(&state, agent, REQUEST).unwrap();
     assert!(text.contains("mine.rs"));
     assert!(!text.contains("other.rs"));
 }
@@ -177,14 +194,14 @@ fn skip_large_scopes_and_ignored_subtrees() {
     let skip = root.path().join("crates/foo/node_modules");
     fs::create_dir_all(&skip).unwrap();
     fs::write(skip.join("ignored.js"), "").unwrap();
-    assert!(!prepare(&state, LANE, REQUEST)
+    assert!(!fixture_hint(&state, LANE, REQUEST)
         .unwrap()
         .contains("ignored.js"));
-    assert!(prepare(&state, LANE, "Update crates/foo/node_modules").is_none());
+    assert!(fixture_hint(&state, LANE, "Update crates/foo/node_modules").is_none());
     for n in 0..MAX_HINT_FILES {
         fixture(root.path(), &format!("module_{n}.rs"));
     }
-    assert!(prepare(&state, LANE, REQUEST).is_none());
+    assert!(fixture_hint(&state, LANE, REQUEST).is_none());
 }
 
 #[test]
@@ -194,7 +211,7 @@ fn omit_partial_directory_results_when_the_entry_budget_is_used() {
     for index in 0..256 {
         fixture(root.path(), &format!("note_{index}.txt"));
     }
-    assert!(prepare(&chat(root.path(), LANE), LANE, REQUEST).is_none());
+    assert!(fixture_hint(&chat(root.path(), LANE), LANE, REQUEST).is_none());
 }
 
 #[cfg(unix)]
@@ -204,7 +221,7 @@ fn ignore_symlinks_in_the_named_directory_and_its_contents() {
     let other = tempdir().unwrap();
     fixture(other.path(), "external.rs");
     std::os::unix::fs::symlink(other.path().join("crates"), root.path().join("crates")).unwrap();
-    assert!(prepare(&chat(root.path(), LANE), LANE, REQUEST).is_none());
+    assert!(fixture_hint(&chat(root.path(), LANE), LANE, REQUEST).is_none());
 }
 
 #[test]

@@ -7932,7 +7932,7 @@ mod scope_tests {
     #[test]
     fn returns_empty_when_no_token_resolves_to_dir() {
         let root = fresh_root("no_match");
-        let scope = enumerate_scope_files(&root, "rewrite Myproject/foo/myproject1/ to do X");
+        let scope = fixture_scope(&root, "rewrite Myproject/foo/myproject1/ to do X");
         assert!(scope.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
@@ -7943,7 +7943,7 @@ mod scope_tests {
         fs::create_dir_all(root.join("crates/foo/src")).unwrap();
         fs::write(root.join("crates/foo/src/lib.rs"), "// lib").unwrap();
         fs::write(root.join("crates/foo/src/notes.txt"), "skip me").unwrap();
-        let scope = enumerate_scope_files(&root, "edit crates/foo/");
+        let scope = fixture_scope(&root, "edit crates/foo/");
         assert!(scope.iter().any(|p| p.ends_with("lib.rs")));
         assert!(!scope.iter().any(|p| p.ends_with("notes.txt")));
         let _ = fs::remove_dir_all(&root);
@@ -8001,7 +8001,7 @@ mod scope_tests {
             .success());
         fs::write(root.join("plugins/a.py"), "# changed\n").unwrap();
 
-        let scope = enumerate_scope_files(&root, "refactor nonexistent/*");
+        let scope = fixture_scope(&root, "refactor nonexistent/*");
         assert!(
             scope.is_empty(),
             "unresolved path token must skip git-diff fallback, got {scope:?}"
@@ -8020,7 +8020,7 @@ mod scope_tests {
         fs::write(root.join("crates/foo/node_modules/dep/keep.rs"), "x").unwrap();
         fs::write(root.join("crates/foo/.cache/keep.rs"), "x").unwrap();
         fs::write(root.join("crates/foo/src/keep.rs"), "x").unwrap();
-        let scope = enumerate_scope_files(&root, "look at crates/foo/");
+        let scope = fixture_scope(&root, "look at crates/foo/");
         assert!(scope.iter().any(|p| p.ends_with("src/keep.rs")));
         for path in &scope {
             assert!(!path.contains("target/"), "leaked target/: {path}");
@@ -8058,7 +8058,7 @@ mod scope_tests {
         }
         fs::create_dir_all(&p).unwrap();
         fs::write(p.join("buried.rs"), "x").unwrap();
-        let scope = enumerate_scope_files(&root, "trace crates/deep/");
+        let scope = fixture_scope(&root, "trace crates/deep/");
         assert!(!scope.iter().any(|p| p.ends_with("buried.rs")));
         let _ = fs::remove_dir_all(&root);
     }
@@ -8071,7 +8071,7 @@ mod scope_tests {
         for i in 0..(SCOPE_WALK_MAX_FILES + 50) {
             fs::write(dir.join(format!("f{i}.rs")), "x").unwrap();
         }
-        let scope = enumerate_scope_files(&root, "process crates/many/");
+        let scope = fixture_scope(&root, "process crates/many/");
         assert_eq!(scope.len(), SCOPE_WALK_MAX_FILES);
         let _ = fs::remove_dir_all(&root);
     }
@@ -8104,9 +8104,9 @@ mod scope_tests {
         );
     }
 
-    // These assertions concern the contents of the result. The UI's
-    // 200 ms budget is independent of the speed of Git on a busy runner.
-    fn git_scope(root: &std::path::Path, prompt: &str) -> Vec<String> {
+    // Test the resulting paths independently of the user's timeout and
+    // the speed of directory walks or Git on a busy runner.
+    fn fixture_scope(root: &std::path::Path, prompt: &str) -> Vec<String> {
         enumerate_scope_files_with_deadline(root, prompt, Duration::from_secs(10))
     }
 
@@ -8139,7 +8139,7 @@ mod scope_tests {
             .success());
         fs::write(root.join("crates/foo/src/lib.rs"), "// changed\n").unwrap();
 
-        let scope = git_scope(&root, "fix the bug");
+        let scope = fixture_scope(&root, "fix the bug");
         assert!(
             scope.iter().any(|p| p.ends_with("crates/foo/src/lib.rs")),
             "expected git fallback to include the modified .rs file, got {scope:?}"
@@ -8171,7 +8171,7 @@ mod scope_tests {
         for path in &files {
             fs::write(path, "modified\n").unwrap();
         }
-        let actual = git_scope(&project, "review changes");
+        let actual = fixture_scope(&project, "review changes");
         let _ = fs::remove_dir_all(&root);
         assert_eq!(actual, paths);
     }
@@ -8203,7 +8203,7 @@ mod scope_tests {
         fs::write(root.join("crates/foo/src/keep.rs"), "changed").unwrap();
         fs::write(root.join("notes.txt"), "changed").unwrap();
 
-        let scope = git_scope(&root, "general cleanup");
+        let scope = fixture_scope(&root, "general cleanup");
         assert!(scope.iter().any(|p| p.ends_with("src/keep.rs")));
         for path in &scope {
             assert!(!path.contains("target/"), "leaked target/: {path}");
@@ -8237,7 +8237,7 @@ mod scope_tests {
         fs::write(root.join(".tmux.conf"), "set -g mouse off\n").unwrap();
         fs::write(root.join("README.md"), "# dotfiles updated\n").unwrap();
 
-        let scope = git_scope(&root, "general cleanup");
+        let scope = fixture_scope(&root, "general cleanup");
         assert!(scope.iter().any(|p| p.ends_with(".zshrc")));
         assert!(scope.iter().any(|p| p.ends_with("tmux-gpu.sh")));
         assert!(scope.iter().any(|p| p.ends_with(".tmux.conf")));
@@ -8248,7 +8248,7 @@ mod scope_tests {
     #[test]
     fn git_fallback_returns_empty_when_not_a_git_repo() {
         let root = fresh_root("not_a_repo");
-        let scope = git_scope(&root, "do something");
+        let scope = fixture_scope(&root, "do something");
         assert!(scope.is_empty(), "expected empty scope, got {scope:?}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -8410,10 +8410,11 @@ mod local_proof_tests {
         std::fs::write(new_dir.join("lib.rs"), "pub fn parser() {}").unwrap();
         runtime.runs.get_mut(ID).unwrap().scope_files = vec!["crates/first/src/lib.rs".into()];
         runtime.abort_mission(&mut state, ID);
-        assert!(runtime.reactivate_for_followup(
-            &mut state,
-            ID,
-            Some("Now fix crates/second/src/"),
+        assert!(with_walk_timeout(
+            std::time::Duration::from_secs(10),
+            || {
+                runtime.reactivate_for_followup(&mut state, ID, Some("Now fix crates/second/src/"))
+            }
         ));
         let run = &runtime.runs[ID];
         assert_eq!(run.scope_files.len(), 1);
