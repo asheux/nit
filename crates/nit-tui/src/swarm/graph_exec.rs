@@ -457,16 +457,18 @@ pub(super) fn mark_task_finished(
             && !run.tasks[pos].writes);
 
     if already_finished {
+        // Keep late prose visible but never alter signed structured evidence
+        // that has already been addressed to the repair mailbox.
         append_late_task_output(&mut run.tasks[pos], message);
-    } else {
-        finalize_task(
+        return None;
+    }
+    finalize_task(
             &mut run.tasks[pos],
             message,
             failed,
             agent_has_file_writes,
             expected_artifacts_missing,
         );
-    }
 
     let task = &mut run.tasks[pos];
     match (task.parsed_artifacts.as_mut(), parsed_artifacts) {
@@ -475,11 +477,6 @@ pub(super) fn mark_task_finished(
         _ => {}
     }
 
-    // Retain late output for inspection without replaying sign-off,
-    // compliance or repair logic for a terminal task.
-    if already_finished {
-        return None;
-    }
     Some(TaskCompletion {
         delivery_failure,
         incomplete_signoff,
@@ -541,6 +538,17 @@ fn finalize_task(
 }
 
 pub(super) fn refresh_task_readiness(run: &mut SwarmRun) {
+    if run.handoff_failed() {
+        if let Some(mail) = &run.review_mail {
+            if let Some(repair) = run.tasks.iter_mut().find(|t| t.id == mail.repair_id
+                && matches!(t.state, SwarmTaskState::Pending | SwarmTaskState::Ready)) {
+                repair.state = SwarmTaskState::Skipped;
+                repair.failed = true;
+                let id = repair.id.clone();
+                super::delivery::skip_dependents(run, &id);
+            }
+        }
+    }
     let all_ids = run
         .tasks
         .iter()
@@ -760,7 +768,7 @@ fn render_task_prompt(
         .as_ref()
         .filter(|mail| mail.repair_id == task.id)
     {
-        return mail.render(run, dispatch);
+        return mail.render(run, task, dispatch);
     }
     let mut handoffs = Vec::with_capacity(task.deps.len());
     let entries = collect_dependency_payload(run, task, dispatch, &mut handoffs);

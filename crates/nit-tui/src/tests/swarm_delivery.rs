@@ -160,7 +160,7 @@ fn reviewer_finishing_first_defers_repair_until_the_writer_delivers() {
         let repair = &rt.runs[MID].tasks[2];
         assert_eq!(repair.id, "verifier-retry-task-01");
         assert_eq!(repair.state, SwarmTaskState::Pending);
-        assert_eq!(repair.deps, ["task-00"]);
+        assert_eq!(repair.deps, ["task-00", "task-01"]);
 
         if blocked {
             assert!(rt

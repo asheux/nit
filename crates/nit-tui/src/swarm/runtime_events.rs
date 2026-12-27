@@ -1223,10 +1223,9 @@ fn handle_failed_executing(
             run.verifier_agent_id = None;
         }
     } else if try_retry_failed_task(state, run, agent_id, message) {
-        refresh_task_readiness(run);
-        emit_unresolved_dep_signals(state, run);
-        outcome.dispatches.extend(dispatch_ready_tasks(run));
-        return RunFate::Active;
+        // Another writer may have blocked the handoff while this task was
+        // running. Readiness can then skip the retry and finish the graph.
+        return advance_execution(state, outcome, run);
     }
 
     if let Some(completed) =

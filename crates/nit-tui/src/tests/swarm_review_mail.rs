@@ -256,3 +256,145 @@ fn ineligible_findings_never_request_a_writer() {
         assert!(run.handoffs.is_empty());
     }
 }
+
+fn writer_reply(agent: &str, message: &str) -> AgentBusEvent {
+    AgentBusEvent::TurnCompleted {
+        agent_id: agent.into(),
+        mission_id: Some(MID.into()),
+        message: message.into(),
+        thread_id: None,
+        token_count: None,
+    }
+}
+
+#[test]
+fn late_failure_cannot_replace_a_signed_finding_waiting_for_a_peer() {
+    let (mut state, mut runtime) = reviewing(2);
+    let signed = review(
+        0,
+        json!([{"file":"engine.c","issue":"signed finding"}]),
+        false,
+    );
+    let late = review(
+        0,
+        json!([{"file":"engine.c","issue":"late failed finding"}]),
+        true,
+    );
+    assert!(runtime.handle_event(&mut state, &signed).is_empty());
+    assert!(runtime.handle_event(&mut state, &late).is_empty());
+    let dispatches = runtime.handle_event(&mut state, &review(1, json!([]), false));
+    assert_eq!(dispatches.len(), 1);
+    let repair = &dispatches[0];
+    assert_eq!(repair.agent_id, WRITER);
+    assert!(!repair.prompt.contains("late failed finding"));
+    assert_eq!(repair.prompt.matches("signed finding").count(), 1);
+}
+
+#[test]
+fn unsigned_repair_continues_with_its_latest_draft_and_the_findings() {
+    let (mut state, mut runtime) = reviewing(1);
+    let signed = review(
+        0,
+        json!([{"file":"engine.c","issue":"escort unavailable"}]),
+        false,
+    );
+    let dispatches = runtime.handle_event(&mut state, &signed);
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].agent_id, WRITER);
+    for (attempt, draft) in [
+        (2, "Changed the escort label."),
+        (3, "Added the replay check."),
+    ] {
+        let dispatches = runtime.handle_event(&mut state, &writer_reply(WRITER, draft));
+        assert_eq!(dispatches.len(), 1);
+        let continuation = &dispatches[0];
+        assert_eq!(continuation.agent_id, WRITER);
+        assert!(continuation
+            .prompt
+            .contains(&format!("CONTINUATION (attempt {attempt})")));
+        assert!(continuation.prompt.contains(draft));
+        assert!(continuation.prompt.contains("escort unavailable"));
+        assert!(continuation.prompt.contains("<SWARM_TASK_COMPLETE>"));
+        let run = &runtime.runs[MID];
+        assert_eq!(run.tasks.len(), 3);
+        assert_eq!(run.verifier_retry_budget, 0);
+    }
+}
+
+#[test]
+fn blocked_independent_parallel_writer_cancels_pending_repair() {
+    let (mut state, mut runtime) = reviewing(2);
+    let peer = "gpt-6.3-astra";
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.template = SwarmTemplate::Parallel;
+    run.agent_ids.push(peer.into());
+    state
+        .agents
+        .agents
+        .push(make_lane_for_intended_size(peer, AgentLaneKind::Codex));
+    let mut independent = make_writer_task("docs", peer, Some("integrate"), true);
+    independent.state = SwarmTaskState::Running;
+    run.tasks.push(independent);
+
+    let signed = review(
+        0,
+        json!([{"file":"engine.c","issue":"missing escort"}]),
+        false,
+    );
+    assert!(runtime.handle_event(&mut state, &signed).is_empty());
+    let repair = &runtime.runs[MID].tasks[4];
+    assert_eq!(repair.agent_id, WRITER);
+    assert_eq!(repair.state, SwarmTaskState::Pending);
+    let blocked = writer_reply(peer, "Write denied.\n<SWARM_WRITE_BLOCKED>");
+    assert!(runtime.handle_event(&mut state, &blocked).is_empty());
+    let last = review(1, json!([]), false);
+    assert!(runtime.handle_event(&mut state, &last).is_empty());
+    let run = &runtime.completed_runs[MID];
+    assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+    assert_eq!(run.tasks[3].state, SwarmTaskState::Failed);
+    assert_eq!(run.tasks[4].state, SwarmTaskState::Skipped);
+    assert!(!run.handoffs.contains_key(&run.tasks[4].id));
+}
+
+#[test]
+fn failed_repair_after_parallel_writer_block_finishes_without_retrying() {
+    let (mut state, mut runtime) = reviewing(1);
+    let peer = "gpt-6.3-astra";
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.template = SwarmTemplate::Parallel;
+    run.agent_ids.push(peer.into());
+    state
+        .agents
+        .agents
+        .push(make_lane_for_intended_size(peer, AgentLaneKind::Codex));
+    let mut independent = make_writer_task("docs", peer, Some("integrate"), true);
+    // The same report releases both writers, so the repair is already
+    // in flight when the independent writer reports a blocked handoff.
+    independent.deps.push("r0".into());
+    run.tasks.push(independent);
+    let signed = review(
+        0,
+        json!([{"file":"engine.c","issue":"missing escort"}]),
+        false,
+    );
+    let dispatches = runtime.handle_event(&mut state, &signed);
+    assert_eq!(dispatches.len(), 2);
+    assert!(dispatches.iter().any(|d| d.agent_id == peer));
+    assert!(dispatches.iter().any(|d| d.agent_id == WRITER));
+
+    let blocked = writer_reply(peer, "Write denied.\n<SWARM_WRITE_BLOCKED>");
+    assert!(runtime.handle_event(&mut state, &blocked).is_empty());
+    assert_eq!(runtime.runs[MID].tasks[2].state, SwarmTaskState::Failed);
+    let failure = AgentBusEvent::TurnFailed {
+        agent_id: WRITER.into(),
+        mission_id: Some(MID.into()),
+        message: "transient provider error".into(),
+        thread_id: None,
+        token_count: None,
+    };
+    assert!(runtime.handle_event(&mut state, &failure).is_empty());
+    assert!(!runtime.runs.contains_key(MID), "stuck with no live tasks");
+    let run = &runtime.completed_runs[MID];
+    assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+    assert!(run.tasks[3].state.is_terminal());
+}

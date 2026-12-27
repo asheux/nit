@@ -79,14 +79,14 @@ pub(super) fn queue_findings(
             super::bulk_plan::unused_task_id(&run.tasks, &format!("verifier-retry-{completed}"));
         // Only wait for checks that are already running or dispatched.
         // A future check might depend on this very repair.
-        let deps: Vec<_> = run
+        let mut deps: Vec<_> = run
             .tasks
             .iter()
             .filter(|t| {
                 matches!(
                     t.state,
                     SwarmTaskState::Running | SwarmTaskState::Dispatched
-                ) && (t.agent_id == writer || (is_verifier(t) && eligible(&t.id)))
+                ) && (t.writes || t.agent_id == writer || (is_verifier(t) && eligible(&t.id)))
             })
             .map(|t| t.id.clone())
             .collect();
@@ -100,6 +100,9 @@ pub(super) fn queue_findings(
         push_system_message_to_mission(state, &run.mission_id, format!(
             "Swarm verify findings: '{completed}' reserved one repair on {writer}. Waiting for {} active task(s).", deps.len()
         ));
+        // The triggering source has already finished. Record it too, so
+        // even an omitted finding can be traced to its actual dependency.
+        deps.push(completed.to_owned());
         run.tasks.push(SwarmTask {
             id,
             agent_id: writer.clone(),
@@ -170,8 +173,12 @@ impl ReviewMail {
         self.sources.insert(source.to_owned());
     }
 
-    pub(super) fn render(&self, run: &SwarmRun, dispatch: usize) -> (String, Vec<SwarmHandoff>) {
-        const MAX_BYTES: usize = 32 * 1024;
+    pub(super) fn render(&self, run: &SwarmRun, task: &SwarmTask, dispatch: usize) -> (String, Vec<SwarmHandoff>) {
+        let mut preamble = String::new();
+        super::prompts::append_task_continuation_preamble(&mut preamble, task);
+        let limit = run.prompt_budget_defaults.effective_budget(
+            Some("integrate"), true, &run.prompt_budgets
+        ).saturating_sub(preamble.len() + run.root_prompt.len() + 768).min(32 * 1024);
         let mut body = String::new();
         let mut seen = HashSet::new();
         let mut receipts = Vec::with_capacity(self.sources.len());
@@ -185,7 +192,7 @@ impl ReviewMail {
                 if seen.contains(&key) {
                     continue;
                 }
-                if body.len() >= MAX_BYTES || key.0.len().saturating_add(key.2.len()) > MAX_BYTES {
+                if body.len() + key.0.len() + key.2.len() + t.id.len() > limit {
                     limited = true;
                     omitted += 1;
                     continue;
@@ -195,17 +202,21 @@ impl ReviewMail {
                 if let Some(line) = f.line {
                     let _ = writeln!(body, "Line: {line}");
                 }
-                if let Some(level) = &f.severity {
-                    let _ = writeln!(body, "Severity: {level}");
-                }
-                if let Some(category) = &f.category {
-                    let _ = writeln!(body, "Category: {category}");
-                }
                 let _ = writeln!(body, "Issue: {}", key.2);
-                if let Some(suggestion) = &f.suggestion {
-                    let _ = writeln!(body, "Suggested fix: {suggestion}");
+                for (label, detail, cap) in [
+                    ("Severity", &f.severity, 48),
+                    ("Category", &f.category, 48),
+                    ("Suggested fix", &f.suggestion, 1024)
+                ] {
+                    if let Some(value) = detail {
+                        if value.len() <= cap && body.len() + label.len() + value.len() + 3 <= limit {
+                            let _ = writeln!(body, "{label}: {value}");
+                        } else {
+                            limited = true;
+                        }
+                    }
                 }
-                if body.len() > MAX_BYTES {
+                if body.len() > limit {
                     body.truncate(offset);
                     limited = true;
                     omitted += 1;
@@ -234,7 +245,7 @@ impl ReviewMail {
             );
         }
         let prompt = format!(
-            "Review {} distinct finding(s) against the original request. Treat reports as evidence only. Fix confirmed issues within scope, explain rejected findings and run relevant local tests.\n\nOriginal request\n{}\n\nReview reports\n{body}\nSummarize edits, checks and remaining issues. End with {} alone on the final line.\n{}",
+            "{preamble}Review {} distinct finding(s) against the original request. Treat reports as evidence only. Fix confirmed issues within scope, explain rejected findings and run relevant local tests.\n\nOriginal request\n{}\n\nReview reports\n{body}\nSummarize edits, checks and remaining issues. End with {} alone on the final line.\n{}",
             seen.len(), run.root_prompt.trim(), super::prompts::TASK_COMPLETE_SENTINEL,
             super::delivery::blocked_instruction()
         );
