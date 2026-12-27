@@ -760,6 +760,28 @@ fn parallel_priority_ties_keep_priority_order() {
 }
 
 #[test]
+fn a_limited_swarm_takes_the_shorter_queue_without_changing_roster_marks() {
+    let mut state = new_state();
+    state.agents.agents = ["planner", "a", "b", "outside"]
+        .into_iter()
+        .map(|id| make_lane(id, "worker"))
+        .collect();
+    state.agents.rebuild_agents_index();
+    let marked = ["a".to_string(), "b".to_string()];
+    state.agents.swarm_priority_agent_ids.extend(marked.clone());
+    for (a, b, expected) in [(2, 1, "b"), (1, 2, "a"), (2, 2, "a")] {
+        state.agents.agents_get_mut("a").unwrap().queue_len = a;
+        state.agents.agents_get_mut("b").unwrap().queue_len = b;
+        let agents = select_swarm_agents(&state, "planner", SwarmSize::Count(2), Some("lab"));
+        assert_eq!(agents, ["planner", expected]);
+        assert_eq!(
+            state.agents.swarm_priority_agent_ids,
+            marked.clone().into_iter().collect()
+        );
+    }
+}
+
+#[test]
 fn parallel_priority_overrides_role_hints() {
     let mut state = new_state();
     state.agents.agents.clear();

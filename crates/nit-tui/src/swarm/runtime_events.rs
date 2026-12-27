@@ -314,7 +314,8 @@ fn dispatch_repair_or_finalize(
     parsed: &ParsedSwarmPlan,
     available: &[String],
 ) -> RepairDecision {
-    let role_hints = collect_role_hints(state, available);
+    let integrator = planned_integrator(run, parsed);
+    let role_hints = collect_role_hints(state, available, integrator);
     // Detect operator-intent (ticket count, structured-list flag) so
     // the parallel-template fanout invariant has something to check
     // against. Heuristic only — see `swarm/intent.rs`. Recomputed per
@@ -323,7 +324,7 @@ fn dispatch_repair_or_finalize(
     let ctx = ValidationContext {
         tasks: parsed.tasks.as_slice(),
         available_agents: available,
-        integrator_agent_id: planned_integrator(run, parsed),
+        integrator_agent_id: integrator,
         role_hints: &role_hints,
         template: run.template,
         mission_kind: run.mission_kind,
@@ -365,17 +366,24 @@ fn dispatch_repair_or_finalize(
     RepairDecision::DispatchRepair(repair_prompt)
 }
 
-fn collect_role_hints(state: &AppState, available: &[String]) -> HashMap<String, String> {
-    let mut hints: HashMap<String, String> = HashMap::new();
-    for agent_id in available.iter() {
-        let Some(raw) = state.agents.swarm_role_by_agent_id.get(agent_id) else {
+fn collect_role_hints(
+    state: &AppState,
+    available: &[String],
+    integrator: Option<&str>,
+) -> HashMap<String, String> {
+    let mut hints = HashMap::new();
+    for agent_id in available {
+        let Some(role) =
+            super::direct_role_hint_for_agent(&state.agents.swarm_role_by_agent_id, agent_id)
+        else {
             continue;
         };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        // Other integrate hints become flexible once a writer is chosen.
+        // Asking for them in repair would contradict the writer assignment.
+        if role == "integrate" && integrator.is_some_and(|id| id != agent_id) {
             continue;
         }
-        hints.insert(agent_id.clone(), trimmed.to_string());
+        hints.insert(agent_id.clone(), role);
     }
     hints
 }
