@@ -754,7 +754,7 @@ fn render_task_prompt(
     dispatch: usize,
 ) -> (String, Vec<SwarmHandoff>) {
     let mut handoffs = Vec::with_capacity(task.deps.len());
-    let entries = collect_dependency_payload(run, task, dispatch, &mut handoffs);
+    let (entries, judges) = collect_dependency_payload(run, task, dispatch, &mut handoffs);
     let payload = (!entries.is_empty()).then(|| DependencyContext {
         handoffs: &mut handoffs,
         entries,
@@ -794,7 +794,45 @@ fn render_task_prompt(
         shard_slice,
         proposers_skipped,
     );
+    if proposers_skipped {
+        confirm_judge_handoffs(run, &judges, &mut handoffs);
+    }
     (prompt, handoffs)
+}
+
+// A skipped proposal only has an indirect route if both prompts retained
+// payload bytes. Match each surviving judge to its own latest dispatch,
+// never to another judge's inputs or an earlier attempt.
+fn confirm_judge_handoffs(run: &SwarmRun, judges: &[usize], handoffs: &mut [SwarmHandoff]) {
+    let mut routed = HashSet::new();
+    for &index in judges {
+        let judge = &handoffs[index];
+        if judge.bytes == 0 {
+            continue;
+        }
+        let Some(history) = run.handoffs.get(&judge.from_task) else {
+            continue;
+        };
+        let Some(latest) = history.last() else {
+            continue;
+        };
+        for input in history
+            .iter()
+            .rev()
+            .take_while(|h| h.dispatch == latest.dispatch)
+        {
+            if input.bytes > 0 {
+                routed.insert(input.from_task.as_str());
+            }
+        }
+    }
+    for receipt in handoffs {
+        if receipt.mode == HandoffMode::SummarizedViaJudge
+            && !routed.contains(receipt.from_task.as_str())
+        {
+            receipt.mode = HandoffMode::Omitted;
+        }
+    }
 }
 
 pub(super) fn effective_dep_count_for_payload(run: &SwarmRun, task: &SwarmTask) -> usize {
@@ -974,13 +1012,14 @@ fn collect_dependency_payload(
     task: &SwarmTask,
     dispatch: usize,
     handoffs: &mut Vec<SwarmHandoff>,
-) -> Vec<Dependency> {
+) -> (Vec<Dependency>, Vec<usize>) {
     let needs_full_output = task_uses_full_output_budget(task.role.as_deref(), task.writes);
     let skip_proposers = needs_full_output && judge_with_artifacts_in_deps(run, task);
     let effective_dep_count = effective_dep_count_for_payload(run, task);
     let per_dep_cap = per_dep_budget(task.role.as_deref(), task.writes, effective_dep_count);
 
     let mut out = Vec::new();
+    let mut judges = Vec::new();
     for (index, dep_id) in task.deps.iter().enumerate() {
         handoffs.push(SwarmHandoff {
             from_task: dep_id.clone(),
@@ -996,6 +1035,9 @@ fn collect_dependency_payload(
         if skip_proposers && role.as_deref() == Some("propose") {
             receipt.mode = HandoffMode::SummarizedViaJudge;
             continue;
+        }
+        if skip_proposers && role.as_deref() == Some("judge") && dep.parsed_artifacts.is_some() {
+            judges.push(index);
         }
         let status = match dep.state {
             SwarmTaskState::Done => "DONE",
@@ -1021,7 +1063,7 @@ fn collect_dependency_payload(
             text,
         });
     }
-    out
+    (out, judges)
 }
 
 // True when at least one judge dep has parsed_artifacts populated. Used by
