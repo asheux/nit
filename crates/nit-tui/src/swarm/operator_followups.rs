@@ -1,7 +1,7 @@
 //! Each live DAG owns its operator receipts. Archived receipts are inspectable,
 //! but a reused task or mission name can never implicitly replay them.
 use super::{
-    graph_exec::{build_task_prompt, collect_integrate_scope, collect_shard_files},
+    graph_exec::{collect_integrate_scope, collect_shard_files, dispatch_task_prompt},
     push_system_alert_to_mission, timestamp_label, SwarmDispatch, SwarmRuntime, SwarmStage,
     SwarmTaskState,
 };
@@ -563,13 +563,14 @@ impl SwarmRuntime {
         if run.stage != SwarmStage::Executing {
             return None;
         }
-        let task = run.tasks.iter().find(|t| {
+        let index = run.tasks.iter().position(|t| {
             t.agent_id == agent
                 && matches!(
                     t.state,
                     SwarmTaskState::Dispatched | SwarmTaskState::Running
                 )
         })?;
+        let task = &run.tasks[index];
         let mut pending = false;
         for r in inbox
             .entries
@@ -612,7 +613,8 @@ impl SwarmRuntime {
                 return None;
             }
         }
-        let mut prompt = build_task_prompt(run, task);
+        let mut prompt = dispatch_task_prompt(run, index);
+        let task = &run.tasks[index];
         prompt.push_str("\n\nContinue this same task with the operator follow-up. Preserve prior work and return the required final handoff. Previous turn output:\n");
         prompt.push_str(&super::truncate_chars(message, 8000));
         let dispatch = SwarmDispatch {
@@ -622,16 +624,7 @@ impl SwarmRuntime {
             task_role: task.role.clone(),
             prompt,
         };
-        run.tasks
-            .iter_mut()
-            .find(|t| {
-                t.agent_id == agent
-                    && matches!(
-                        t.state,
-                        SwarmTaskState::Dispatched | SwarmTaskState::Running
-                    )
-            })?
-            .state = SwarmTaskState::Dispatched;
+        run.tasks[index].state = SwarmTaskState::Dispatched;
         Some(dispatch)
     }
 

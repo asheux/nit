@@ -4,6 +4,7 @@ use super::constants::{
     NIT_PROMPT_TIERS_ENV, PROMPT_BUDGET_DEFAULT, PROMPT_BUDGET_INTEGRATE, PROMPT_BUDGET_JUDGE,
     PROMPT_BUDGET_PROPOSE, PROMPT_BUDGET_RESEARCH, PROMPT_BUDGET_REVIEW, PROMPT_BUDGET_TEST,
 };
+use super::types::{HandoffMode, SwarmHandoff};
 use super::{normalize_role_label, per_dep_budget, SwarmTask};
 
 #[derive(Clone, Debug)]
@@ -142,17 +143,20 @@ pub(crate) fn parse_override_token(token: &str) -> Result<(String, usize), Strin
 /// protocol fields. Neither arbitrary task IDs nor headings inside a reply
 /// can change which bytes get trimmed.
 pub(super) struct Dependency {
+    /// Position in task.deps, independent of omitted entries and label formatting.
+    pub index: usize,
     pub label: String,
     pub role: Option<String>,
     pub text: String,
 }
 
-pub(super) struct DependencyContext {
+pub(super) struct DependencyContext<'a> {
+    pub handoffs: &'a mut [SwarmHandoff],
     pub entries: Vec<Dependency>,
     pub budget: usize,
 }
 
-impl DependencyContext {
+impl DependencyContext<'_> {
     pub fn append(mut self, out: &mut String, task: &SwarmTask, footer_len: usize) {
         const SEP: &str = "\n---\nDEP: ";
         let fixed = out.len()
@@ -167,12 +171,33 @@ impl DependencyContext {
         if size > available {
             self.compact(task, available);
         }
+        let mut judge_included = false;
         for entry in self.entries {
+            let body = entry.text.trim();
+            let receipt = &mut self.handoffs[entry.index];
+            // Track the surviving UTF-8 payload, excluding our own markers
+            // and the surrounding whitespace removed when emitting the body.
+            receipt.bytes = entry.text[..receipt.bytes]
+                .trim_start()
+                .len()
+                .min(body.len());
+            if receipt.bytes == 0 {
+                receipt.mode = HandoffMode::Omitted;
+            } else if entry.role.as_deref() == Some("judge") {
+                judge_included = true;
+            }
             out.push_str(SEP);
             out.push_str(&entry.label);
             out.push('\n');
-            out.push_str(entry.text.trim());
+            out.push_str(body);
             out.push('\n');
+        }
+        if !judge_included {
+            for receipt in self.handoffs.iter_mut() {
+                if receipt.mode == HandoffMode::SummarizedViaJudge {
+                    receipt.mode = HandoffMode::Omitted;
+                }
+            }
         }
     }
 
@@ -186,6 +211,9 @@ impl DependencyContext {
                 while !text.is_char_boundary(end) {
                     end -= 1;
                 }
+                let receipt = &mut self.handoffs[entry.index];
+                receipt.bytes = receipt.bytes.min(end);
+                receipt.mode = HandoffMode::Truncated;
                 text.truncate(end);
                 text.push_str("\n[…truncated under prompt budget…]");
             }
@@ -206,6 +234,7 @@ impl DependencyContext {
                 if entry.role.as_deref() == Some(role) && entry.text.len() > marker.len() {
                     size -= entry.text.len() - marker.len();
                     entry.text.clone_from(&marker);
+                    self.handoffs[entry.index].bytes = 0;
                 }
             }
         }

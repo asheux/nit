@@ -313,6 +313,7 @@ pub(super) fn write_swarm_run_provenance(
                 "title": task.title,
                 "state": task.state,
                 "deps": task.deps,
+                "handoffs": task.handoffs,
                 "blocked_on": task.blocked_on,
                 "writes": task.writes,
                 "expected_artifacts": task.expected_artifacts,

@@ -224,6 +224,7 @@ impl SwarmRuntime {
         self.proof_reports.remove(mission_id);
         run.stage = SwarmStage::Planning;
         run.tasks.clear();
+        run.handoffs.clear();
         run.synthesis_prompt = None;
         run.gate_output = None;
         run.gate_report = None;
@@ -292,6 +293,7 @@ impl SwarmRuntime {
             .tasks
             .iter()
             .map(|task| SwarmTaskPersistenceView {
+                handoffs: run.handoffs.get(&task.id).cloned().unwrap_or_default(),
                 id: task.id.clone(),
                 title: task.title.clone(),
                 role: task.role.clone(),
@@ -578,6 +580,7 @@ impl SwarmRuntime {
                 repair_round: 0,
                 last_plan_json: None,
                 prior_violations: Vec::new(),
+                handoffs: Default::default(),
                 prompt_budget_defaults: self.prompt_budgets.clone(),
                 prompt_budgets,
                 prior_followup_snapshot: None,

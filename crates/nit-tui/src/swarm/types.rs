@@ -657,8 +657,29 @@ pub struct SwarmDashboardView {
     pub gates: Vec<SwarmGateDashboardRow>,
 }
 
+/// Measures only the upstream payload inserted into a local worker prompt.
+/// No provider acknowledgement or claim about what the agent read.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SwarmHandoff {
+    pub from_task: String,
+    pub dispatch: usize,
+    pub mode: HandoffMode,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HandoffMode {
+    Full,
+    Summary,
+    Truncated,
+    SummarizedViaJudge,
+    Omitted,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SwarmTaskPersistenceView {
+    pub handoffs: Vec<SwarmHandoff>,
     pub id: String,
     pub title: String,
     pub role: Option<String>,
@@ -917,6 +938,8 @@ pub(super) struct FollowupMessage {
 }
 
 pub(super) struct SwarmRun {
+    /// Per-receiver dispatch history, scoped to this task graph.
+    pub(super) handoffs: HashMap<String, Vec<SwarmHandoff>>,
     pub(super) launch: super::SwarmLaunch,
     pub(super) mission_id: String,
     pub(super) root_prompt: String,

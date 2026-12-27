@@ -179,6 +179,7 @@ fn artifact_lines_include_task_and_verify_paths() {
         report_output: Some("# Final Report\n\nShip it.\n".into()),
         tasks: vec![
             SwarmTaskPersistenceView {
+                handoffs: Vec::new(),
                 id: "integrate".into(),
                 title: "Integrate artifacts tab".into(),
                 role: Some("integrate".into()),
@@ -209,6 +210,7 @@ fn artifact_lines_include_task_and_verify_paths() {
                 }),
             },
             SwarmTaskPersistenceView {
+                handoffs: Vec::new(),
                 id: "review".into(),
                 title: "Review artifacts output".into(),
                 role: Some("review".into()),

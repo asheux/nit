@@ -5,21 +5,21 @@ use super::{
     SwarmArtifactFinding, SwarmArtifactRisk, SwarmRun, SwarmTask, SwarmTaskArtifacts,
 };
 
-pub(super) fn dependency_payload_text(run: &SwarmRun, task: &SwarmTask) -> String {
-    if let Some(summary) = task_artifacts_summary_for_prompt(task, &run.mission_id) {
-        return summary;
+pub(super) fn dependency_payload_text(
+    run: &SwarmRun,
+    task: &SwarmTask,
+    full: bool,
+) -> (String, super::types::HandoffMode) {
+    use super::types::HandoffMode;
+    if !full {
+        if let Some(summary) = task_artifacts_summary_for_prompt(task, &run.mission_id) {
+            return (summary, HandoffMode::Summary);
+        }
     }
-    task.output
-        .as_deref()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "(no output)".into())
-}
-
-pub(super) fn dependency_payload_text_full(task: &SwarmTask) -> String {
-    task.output
-        .as_deref()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "(no output)".into())
+    match &task.output {
+        Some(output) => (output.clone(), HandoffMode::Full),
+        None => ("(no output)".into(), HandoffMode::Omitted),
+    }
 }
 
 pub(super) fn task_artifacts_summary_for_prompt(

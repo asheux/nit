@@ -3,12 +3,12 @@ use std::collections::HashSet;
 use nit_core::AppState;
 
 use super::budgets::{Dependency, DependencyContext};
+use super::types::{HandoffMode, SwarmHandoff};
 use super::{
-    dependency_payload_text, dependency_payload_text_full, find_swarm_cycle_path,
-    merge_task_artifacts, normalize_role_label, parse_task_artifacts, partition_files_for_shard,
-    truncate_chars, wrap_task_prompt, FilePreState, SwarmDispatch, SwarmRun, SwarmStage, SwarmTask,
-    SwarmTaskState, SwarmTemplate, SWARM_DEP_OUTPUT_MAX_CHARS, SWARM_DEP_OUTPUT_MAX_CHARS_FULL,
-    SWARM_DEP_OUTPUT_TOTAL_MAX_CHARS_FULL,
+    dependency_payload_text, find_swarm_cycle_path, merge_task_artifacts, normalize_role_label,
+    parse_task_artifacts, partition_files_for_shard, wrap_task_prompt, FilePreState, SwarmDispatch,
+    SwarmRun, SwarmStage, SwarmTask, SwarmTaskState, SwarmTemplate, SWARM_DEP_OUTPUT_MAX_CHARS,
+    SWARM_DEP_OUTPUT_MAX_CHARS_FULL, SWARM_DEP_OUTPUT_TOTAL_MAX_CHARS_FULL,
 };
 use std::collections::HashMap;
 
@@ -653,8 +653,8 @@ pub(super) fn dispatch_ready_tasks(run: &mut SwarmRun) -> Vec<SwarmDispatch> {
     let indices = select_dispatchable_ready_task_indices(run);
     let mut dispatches = Vec::new();
     for idx in indices {
+        let prompt = dispatch_task_prompt(run, idx);
         let task = &run.tasks[idx];
-        let prompt = build_task_prompt(run, task);
         let agent_id = task.agent_id.clone();
         let task_role = task.role.clone();
         // Snapshot pre-edit file state for write-role tasks the FIRST time
@@ -725,9 +725,38 @@ pub(super) fn build_task_prompt_for_test(run: &SwarmRun, task: &SwarmTask) -> St
     build_task_prompt(run, task)
 }
 
+#[cfg(test)]
 pub(super) fn build_task_prompt(run: &SwarmRun, task: &SwarmTask) -> String {
-    let entries = collect_dependency_payload(run, task);
+    render_task_prompt(run, task, 1).0
+}
+
+/// Record only local dispatches. Previewing a prompt must not mint a receipt.
+pub(super) fn dispatch_task_prompt(run: &mut SwarmRun, index: usize) -> String {
+    let task = &run.tasks[index];
+    let dispatch = run
+        .handoffs
+        .get(&task.id)
+        .and_then(|h| h.last())
+        .map_or(1, |h| h.dispatch + 1);
+    let (prompt, receipts) = render_task_prompt(run, task, dispatch);
+    if !receipts.is_empty() {
+        run.handoffs
+            .entry(task.id.clone())
+            .or_default()
+            .extend(receipts);
+    }
+    prompt
+}
+
+fn render_task_prompt(
+    run: &SwarmRun,
+    task: &SwarmTask,
+    dispatch: usize,
+) -> (String, Vec<SwarmHandoff>) {
+    let mut handoffs = Vec::with_capacity(task.deps.len());
+    let entries = collect_dependency_payload(run, task, dispatch, &mut handoffs);
     let payload = (!entries.is_empty()).then(|| DependencyContext {
+        handoffs: &mut handoffs,
         entries,
         budget: run.prompt_budget_defaults.effective_budget(
             task.role.as_deref(),
@@ -755,7 +784,7 @@ pub(super) fn build_task_prompt(run: &SwarmRun, task: &SwarmTask) -> String {
         _ => run.scope_files.clone(),
     };
     let proposers_skipped = integrate_proposers_skipped(run, task);
-    wrap_task_prompt(
+    let prompt = wrap_task_prompt(
         &run.root_prompt,
         run.mission_kind,
         task,
@@ -764,7 +793,8 @@ pub(super) fn build_task_prompt(run: &SwarmRun, task: &SwarmTask) -> String {
         run.spawn_cwd.as_path(),
         shard_slice,
         proposers_skipped,
-    )
+    );
+    (prompt, handoffs)
 }
 
 pub(super) fn effective_dep_count_for_payload(run: &SwarmRun, task: &SwarmTask) -> usize {
@@ -939,19 +969,32 @@ pub(crate) fn task_uses_full_output_budget(role: Option<&str>, writes: bool) -> 
 // they're the only source. The skip is signalled to the agent by a
 // breadcrumb in the dependency-outputs section so it knows where the
 // proposer detail lives if it needs to consult the on-disk artifacts.
-fn collect_dependency_payload(run: &SwarmRun, task: &SwarmTask) -> Vec<Dependency> {
+fn collect_dependency_payload(
+    run: &SwarmRun,
+    task: &SwarmTask,
+    dispatch: usize,
+    handoffs: &mut Vec<SwarmHandoff>,
+) -> Vec<Dependency> {
     let needs_full_output = task_uses_full_output_budget(task.role.as_deref(), task.writes);
     let skip_proposers = needs_full_output && judge_with_artifacts_in_deps(run, task);
     let effective_dep_count = effective_dep_count_for_payload(run, task);
     let per_dep_cap = per_dep_budget(task.role.as_deref(), task.writes, effective_dep_count);
 
     let mut out = Vec::new();
-    for dep_id in task.deps.iter() {
+    for (index, dep_id) in task.deps.iter().enumerate() {
+        handoffs.push(SwarmHandoff {
+            from_task: dep_id.clone(),
+            dispatch,
+            mode: HandoffMode::Omitted,
+            bytes: 0,
+        });
+        let receipt = &mut handoffs[index];
         let Some(dep) = run.tasks.iter().find(|t| t.id == *dep_id) else {
             continue;
         };
         let role = dep.role.as_deref().and_then(normalize_role_label);
         if skip_proposers && role.as_deref() == Some("propose") {
+            receipt.mode = HandoffMode::SummarizedViaJudge;
             continue;
         }
         let status = match dep.state {
@@ -961,15 +1004,21 @@ fn collect_dependency_payload(run: &SwarmRun, task: &SwarmTask) -> Vec<Dependenc
             _ => "PENDING",
         };
         let label = format!("{} [{}] (agent {})", dep.id, status, dep.agent_id);
-        let text = if needs_full_output {
-            dependency_payload_text_full(dep)
-        } else {
-            dependency_payload_text(run, dep)
-        };
+        let (mut text, mode) = dependency_payload_text(run, dep, needs_full_output);
+        receipt.mode = mode;
+        if let Some((end, _)) = text.char_indices().nth(per_dep_cap) {
+            receipt.bytes = end;
+            receipt.mode = HandoffMode::Truncated;
+            text.truncate(end);
+            text.push_str("\n... (truncated)");
+        } else if mode != HandoffMode::Omitted {
+            receipt.bytes = text.len();
+        }
         out.push(Dependency {
+            index,
             label,
             role,
-            text: truncate_chars(&text, per_dep_cap),
+            text,
         });
     }
     out

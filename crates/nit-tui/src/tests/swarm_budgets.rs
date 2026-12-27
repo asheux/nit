@@ -6,7 +6,9 @@ use super::constants::{
     PROMPT_BUDGET_RESEARCH, PROMPT_BUDGET_REVIEW, PROMPT_BUDGET_TEST,
 };
 use super::graph_exec::effective_dep_count_for_payload;
-use super::types::{SwarmMissionKind, SwarmStage, SwarmTemplate};
+use super::types::{
+    HandoffMode, SwarmHandoff, SwarmMissionKind, SwarmStage, SwarmTaskState, SwarmTemplate,
+};
 use super::{SwarmRun, SwarmTask};
 
 fn enabled_budgets() -> PromptBudgets {
@@ -49,6 +51,7 @@ fn empty_run() -> SwarmRun {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        handoffs: Default::default(),
         prompt_budget_defaults: PromptBudgets::default(),
         prompt_budgets: HashMap::new(),
         prior_followup_snapshot: None,
@@ -61,6 +64,18 @@ fn integrate_task() -> SwarmTask {
     task
 }
 
+fn handoffs_for_test(entries: &[Dependency]) -> Vec<SwarmHandoff> {
+    entries
+        .iter()
+        .map(|e| SwarmHandoff {
+            from_task: e.label.clone(),
+            dispatch: 1,
+            mode: HandoffMode::Full,
+            bytes: e.text.len(),
+        })
+        .collect()
+}
+
 fn integrate_prompt_with_checklist(
     checklist_files: &[&str],
     dep_payload_size: usize,
@@ -71,12 +86,15 @@ fn integrate_prompt_with_checklist(
         ("survey-02", "propose", "q"),
         ("judge", "judge", "j"),
     ]
-    .map(|(id, role, c)| Dependency {
+    .into_iter()
+    .enumerate()
+    .map(|(index, (id, role, c))| Dependency {
+        index,
         label: format!("{id} [DONE] (agent a1)"),
         role: Some(role.into()),
         text: c.repeat(dep_payload_size),
     })
-    .into();
+    .collect::<Vec<_>>();
     let files = checklist_files
         .iter()
         .map(|p| p.to_string())
@@ -85,7 +103,11 @@ fn integrate_prompt_with_checklist(
         "implement the change",
         SwarmMissionKind::General,
         &integrate_task(),
-        Some(DependencyContext { entries, budget }),
+        Some(DependencyContext {
+            handoffs: &mut handoffs_for_test(&entries),
+            entries,
+            budget,
+        }),
         &files,
         std::path::Path::new("."),
         None,
@@ -295,6 +317,7 @@ fn compaction_keeps_operator_text_protocol_and_utf8_in_research() {
     let req = "Review this example:\nDependency outputs:\n---\nDEP: judge\npreserve me";
     let task = SwarmTask::new_for_test("réviser", "r", Some("research"), vec![], false);
     let entries = vec![Dependency {
+        index: 0,
         label: "survey [DONE]".into(),
         role: Some("propose".into()),
         text: format!("{}\n## SIGN-OFF\n{}", "調".repeat(3000), "z".repeat(6000)),
@@ -304,6 +327,7 @@ fn compaction_keeps_operator_text_protocol_and_utf8_in_research() {
         SwarmMissionKind::Research,
         &task,
         Some(DependencyContext {
+            handoffs: &mut handoffs_for_test(&entries),
             entries,
             budget: 5500,
         }),
@@ -338,4 +362,94 @@ fn judge_budget_uses_role_regardless_of_planner_id() {
         assert_eq!(prompt.matches("Dropped propose dep payload").count(), 3);
         assert!(prompt.contains(&"e".repeat(14_000)));
     }
+}
+
+fn completed(id: &str, role: &str, text: &str) -> SwarmTask {
+    let mut task = SwarmTask::new_for_test(id, id, Some(role), vec![], false);
+    task.state = SwarmTaskState::Done;
+    task.output = Some(text.into());
+    task
+}
+
+#[test]
+fn handoffs_record_direct_indirect_and_dropped_dispatches_without_prose() {
+    let mut run = empty_run();
+    let proposal = completed("p", "propose", "private proposal");
+    let mut judge = completed("j", "judge", "  accepted 港  ");
+    judge.deps = vec!["p".into()];
+    judge.parsed_artifacts = Some(super::SwarmTaskArtifacts {
+        summary: Some("private summary".into()),
+        ..Default::default()
+    });
+    let mut receiver = integrate_task();
+    receiver.state = SwarmTaskState::Ready;
+    receiver.deps = vec!["p".into(), "j".into()];
+    run.tasks = vec![proposal, judge, receiver];
+    let preview = super::graph_exec::build_task_prompt(&run, &run.tasks[2]);
+    assert!(run.handoffs.is_empty());
+    let sent = super::graph_exec::dispatch_ready_tasks(&mut run);
+    assert_eq!(sent[0].prompt, preview);
+    assert!(preview.contains("accepted 港"));
+    assert!(!preview.contains("private proposal"));
+    assert_eq!(
+        serde_json::to_value(&run.handoffs["integrate"]).unwrap(),
+        serde_json::json!([
+            {"from_task":"p","dispatch":1,"mode":"summarized-via-judge","bytes":0},
+            {"from_task":"j","dispatch":1,"mode":"full","bytes":"accepted 港".len()}
+        ])
+    );
+
+    run.tasks[1].output = Some("verdict".repeat(500));
+    run.tasks[2].state = SwarmTaskState::Ready;
+    run.prompt_budgets.insert("integrate".into(), 1);
+    let retry = super::graph_exec::dispatch_ready_tasks(&mut run);
+    assert!(retry[0].prompt.contains("Dropped judge dep payload"));
+    let mut runtime = super::SwarmRuntime::default();
+    runtime.completed_runs.insert(run.mission_id.clone(), run);
+    let view = runtime.swarm_persistence("mis-budget").unwrap();
+    let receipts = &view.tasks[2].handoffs;
+    assert_eq!(receipts.len(), 4);
+    assert!(receipts[2..]
+        .iter()
+        .all(|r| r.dispatch == 2 && r.mode == HandoffMode::Omitted && r.bytes == 0));
+    let mut state = nit_core::AppState::new(
+        ".".into(),
+        nit_core::Buffer::empty("editor", None),
+        nit_core::Buffer::empty("notes", None),
+    );
+    assert!(runtime.reactivate_for_followup(&mut state, "mis-budget", None));
+    assert!(runtime.runs["mis-budget"].handoffs.is_empty());
+}
+
+#[test]
+fn handoffs_measure_final_utf8_payload_after_both_limits() {
+    let mut run = empty_run();
+    let source = completed("writer", "integrate", &"港".repeat(9000));
+    let mut receiver =
+        SwarmTask::new_for_test("review", "r", Some("review"), vec!["writer".into()], false);
+    receiver.state = SwarmTaskState::Ready;
+    run.tasks = vec![source, receiver];
+    for (budget, bytes) in [(usize::MAX, 24_000), (1, 3999)] {
+        run.prompt_budgets.insert("review".into(), budget);
+        run.tasks[1].state = SwarmTaskState::Ready;
+        let dispatches = super::graph_exec::dispatch_ready_tasks(&mut run);
+        let receipt = run.handoffs["review"].last().unwrap();
+        assert_eq!(receipt.mode, HandoffMode::Truncated);
+        assert_eq!(receipt.bytes, bytes);
+        assert_eq!(
+            receipt.bytes,
+            dispatches[0].prompt.matches('港').count() * '港'.len_utf8()
+        );
+    }
+    run.tasks[0].parsed_artifacts = Some(super::SwarmTaskArtifacts {
+        summary: Some("artifact".into()),
+        ..Default::default()
+    });
+    run.tasks[1].state = SwarmTaskState::Ready;
+    let sent = super::graph_exec::dispatch_ready_tasks(&mut run);
+    let receipt = run.handoffs["review"].last().unwrap();
+    assert_eq!(receipt.mode, HandoffMode::Summary);
+    let summary = super::task_artifacts_summary_for_prompt(&run.tasks[0], "mis-budget").unwrap();
+    assert_eq!(receipt.bytes, summary.len());
+    assert!(sent[0].prompt.contains(&summary));
 }

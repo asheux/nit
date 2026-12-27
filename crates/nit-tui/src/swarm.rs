@@ -196,8 +196,8 @@ pub use limits::effective_max_swarm_size;
 pub use multiway::swarm_multiway_policy;
 
 use artifacts::{
-    dependency_payload_text, dependency_payload_text_full, merge_task_artifacts,
-    parse_task_artifacts, task_artifacts_summary_for_prompt,
+    dependency_payload_text, merge_task_artifacts, parse_task_artifacts,
+    task_artifacts_summary_for_prompt,
 };
 use bulk_plan::{
     apply_lab_lenses, ensure_agent_coverage, ensure_integrate_task,

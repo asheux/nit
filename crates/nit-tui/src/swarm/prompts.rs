@@ -563,7 +563,7 @@ pub(super) fn wrap_task_prompt(
     root_prompt: &str,
     mission_kind: SwarmMissionKind,
     task: &SwarmTask,
-    deps: Option<super::budgets::DependencyContext>,
+    deps: Option<super::budgets::DependencyContext<'_>>,
     scope_files: &[String],
     spawn_cwd: &Path,
     shard_files: Option<&[String]>,

@@ -497,9 +497,8 @@ fn roster_enter_toggles_selected_backend() {
     );
 }
 
-#[test]
-fn write_swarm_run_provenance_persists_final_report_markdown() {
-    let mut state = state_for_test_in_workspace("swarm-final-report");
+fn provenance_run(name: &str) -> (AppState, SwarmRuntime, String, String) {
+    let mut state = state_for_test_in_workspace(name);
     fs::write(state.workspace_root.join("Cargo.toml"), "[workspace]\n").unwrap();
     state.agents.messages.clear();
     state.agents.missions.clear();
@@ -530,7 +529,53 @@ fn write_swarm_run_provenance_persists_final_report_markdown() {
         )
         .expect("swarm start");
     let clone_id = format!("planner#swarm-{mission_id}-clone-01");
+    (state, swarm, mission_id, clone_id)
+}
 
+#[test]
+fn write_swarm_run_provenance_records_dispatched_dependency_bytes_only() {
+    let (mut state, mut swarm, mission_id, clone_id) = provenance_run("swarm-handoffs");
+    let plan = serde_json::json!({
+        "version": 2,
+        "template": "parallel",
+        "tasks": [
+            {"id":"t1","agent_id":clone_id,"title":"Survey","prompt":"Survey"},
+            {"id":"t2","agent_id":clone_id,"title":"Check","prompt":"Check","deps":["t1"]}
+        ]
+    });
+    for (agent, message) in [
+        ("planner", plan.to_string()),
+        (
+            clone_id.as_str(),
+            "private 港\n<SWARM_TASK_COMPLETE>".into(),
+        ),
+    ] {
+        let event = AgentBusEvent::TurnCompleted {
+            agent_id: agent.into(),
+            mission_id: Some(mission_id.clone()),
+            thread_id: None,
+            token_count: None,
+            message,
+        };
+        event.apply(&mut state);
+        swarm.handle_event_outcome(&mut state, &event);
+    }
+    write_swarm_run_provenance(&state, &swarm, &mission_id).unwrap();
+    let run = state.workspace_root.join(".nit/swarm").join(mission_id);
+    let data = fs::read_to_string(run.join("run.json")).unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert!(!data.contains("private 港"));
+    let payload = fs::read_to_string(run.join("tasks/t1/output.md")).unwrap();
+    assert_eq!(metadata["tasks"][0]["handoffs"], serde_json::json!([]));
+    assert_eq!(
+        metadata["tasks"][1]["handoffs"],
+        serde_json::json!([{"from_task":"t1","dispatch":1,"mode":"full","bytes":payload.trim().len()}])
+    );
+}
+
+#[test]
+fn write_swarm_run_provenance_persists_final_report_markdown() {
+    let (mut state, mut swarm, mission_id, clone_id) = provenance_run("swarm-final-report");
     let planner_message = format!(
         r#"
 ```json
