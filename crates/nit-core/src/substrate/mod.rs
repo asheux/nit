@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub mod assumptions;
+pub mod board;
 pub mod claims;
 pub mod signals;
 
