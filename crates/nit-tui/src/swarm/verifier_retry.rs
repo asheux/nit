@@ -173,12 +173,19 @@ impl ReviewMail {
         self.sources.insert(source.to_owned());
     }
 
-    pub(super) fn render(&self, run: &SwarmRun, task: &SwarmTask, dispatch: usize) -> (String, Vec<SwarmHandoff>) {
+    pub(super) fn render(
+        &self,
+        run: &SwarmRun,
+        task: &SwarmTask,
+        dispatch: usize,
+    ) -> (String, Vec<SwarmHandoff>) {
         let mut preamble = String::new();
         super::prompts::append_task_continuation_preamble(&mut preamble, task);
-        let limit = run.prompt_budget_defaults.effective_budget(
-            Some("integrate"), true, &run.prompt_budgets
-        ).saturating_sub(preamble.len() + run.root_prompt.len() + 768).min(32 * 1024);
+        let limit = run
+            .prompt_budget_defaults
+            .effective_budget(Some("integrate"), true, &run.prompt_budgets)
+            .saturating_sub(preamble.len() + run.root_prompt.len() + 768)
+            .min(32 * 1024);
         let mut body = String::new();
         let mut seen = HashSet::new();
         let mut receipts = Vec::with_capacity(self.sources.len());
@@ -206,10 +213,11 @@ impl ReviewMail {
                 for (label, detail, cap) in [
                     ("Severity", &f.severity, 48),
                     ("Category", &f.category, 48),
-                    ("Suggested fix", &f.suggestion, 1024)
+                    ("Suggested fix", &f.suggestion, 1024),
                 ] {
                     if let Some(value) = detail {
-                        if value.len() <= cap && body.len() + label.len() + value.len() + 3 <= limit {
+                        if value.len() <= cap && body.len() + label.len() + value.len() + 3 <= limit
+                        {
                             let _ = writeln!(body, "{label}: {value}");
                         } else {
                             limited = true;

@@ -463,12 +463,12 @@ pub(super) fn mark_task_finished(
         return None;
     }
     finalize_task(
-            &mut run.tasks[pos],
-            message,
-            failed,
-            agent_has_file_writes,
-            expected_artifacts_missing,
-        );
+        &mut run.tasks[pos],
+        message,
+        failed,
+        agent_has_file_writes,
+        expected_artifacts_missing,
+    );
 
     let task = &mut run.tasks[pos];
     match (task.parsed_artifacts.as_mut(), parsed_artifacts) {
@@ -540,8 +540,10 @@ fn finalize_task(
 pub(super) fn refresh_task_readiness(run: &mut SwarmRun) {
     if run.handoff_failed() {
         if let Some(mail) = &run.review_mail {
-            if let Some(repair) = run.tasks.iter_mut().find(|t| t.id == mail.repair_id
-                && matches!(t.state, SwarmTaskState::Pending | SwarmTaskState::Ready)) {
+            if let Some(repair) = run.tasks.iter_mut().find(|t| {
+                t.id == mail.repair_id
+                    && matches!(t.state, SwarmTaskState::Pending | SwarmTaskState::Ready)
+            }) {
                 repair.state = SwarmTaskState::Skipped;
                 repair.failed = true;
                 let id = repair.id.clone();

@@ -4719,7 +4719,12 @@ fn assert_retry_handoffs(id: &str, mut run: SwarmRun, message: &str) {
     assert_eq!(planned.handoffs[0].from_task, "integrate");
     let retry = &view.tasks[planned_index + 1];
     assert_ne!(retry.id, planned.id);
-    assert!(retry.handoffs.is_empty());
+    if id.starts_with("verifier-retry-") {
+        assert_eq!(retry.handoffs.len(), 1);
+        assert_eq!(retry.handoffs[0].from_task, "verify-1");
+    } else {
+        assert!(retry.handoffs.is_empty());
+    }
 }
 
 #[test]
