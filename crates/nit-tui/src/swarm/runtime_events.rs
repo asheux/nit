@@ -293,7 +293,7 @@ fn dispatch_repair_or_finalize(
     parsed: &ParsedSwarmPlan,
     available: &[String],
 ) -> RepairDecision {
-    let role_hints = collect_role_hints(state, available, run);
+    let role_hints = collect_role_hints(state, available);
     // Detect operator-intent (ticket count, structured-list flag) so
     // the parallel-template fanout invariant has something to check
     // against. Heuristic only — see `swarm/intent.rs`. Recomputed per
@@ -344,24 +344,14 @@ fn dispatch_repair_or_finalize(
     RepairDecision::DispatchRepair(repair_prompt)
 }
 
-fn collect_role_hints(
-    state: &AppState,
-    available: &[String],
-    run: &SwarmRun,
-) -> HashMap<String, String> {
-    let pinned = run
-        .integrator_agent_id
-        .as_deref()
-        .filter(|id| run.integrator_locked && super::runtime::astra_version(id).is_some());
+fn collect_role_hints(state: &AppState, available: &[String]) -> HashMap<String, String> {
     let mut hints: HashMap<String, String> = HashMap::new();
     for agent_id in available.iter() {
         let Some(raw) = state.agents.swarm_role_by_agent_id.get(agent_id) else {
             continue;
         };
         let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || pinned.is_some_and(|id| id == agent_id || trimmed.eq_ignore_ascii_case("integrate"))
-        {
+        if trimmed.is_empty() {
             continue;
         }
         hints.insert(agent_id.clone(), trimmed.to_string());

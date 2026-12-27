@@ -179,29 +179,6 @@ impl SwarmRuntime {
 
         let prior_snapshot = build_prior_followup_snapshot(&run, kind_switch.map(|(p, _)| p));
 
-        // Follow-up setup replaces vanished workers with planner clones.
-        // Never keep a writer or verifier bound to the missing lane.
-        if let Some(mission) = state.agents.missions.iter().find(|mission| {
-            mission.id == mission_id
-                && mission.assigned_agents != run.agent_ids
-                && mission.assigned_agents.contains(&run.planner_agent_id)
-        }) {
-            run.agent_ids.clone_from(&mission.assigned_agents);
-            (run.integrator_agent_id, run.integrator_locked) =
-                select_integrator(state, run.template, &run.planner_agent_id, &run.agent_ids);
-            run.verifier_agent_id = select_verifier(
-                state,
-                &run.planner_agent_id,
-                run.integrator_agent_id.as_deref(),
-                &run.agent_ids,
-                run.gate_bundle.is_some() || run.gate_custom.is_some(),
-            );
-        } else if let Some(astra) = preferred_astra_worker(&run.planner_agent_id, &run.agent_ids) {
-            // A prior plan may not have used an integrator (e.g. read-only).
-            run.integrator_agent_id = Some(astra);
-            run.integrator_locked = true;
-        }
-
         push_system_message_to_mission(
             state,
             mission_id,
@@ -859,36 +836,12 @@ fn record_mission_in_state(
     });
 }
 
-/// The first '#' separates a Codex model slug from any pane or clone suffixes.
-/// Compare versions numerically so e.g. 6.10 outranks 6.3.
-pub(super) fn astra_version(agent_id: &str) -> Option<(u32, u32)> {
-    let slug = agent_id.split('#').next()?.to_ascii_lowercase();
-    if slug == "astra" {
-        return Some((0, 0));
-    }
-    let version = slug.strip_prefix("gpt-")?.strip_suffix("-astra")?;
-    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
-    Some((major.parse().ok()?, minor.parse().ok()?))
-}
-
-pub(super) fn preferred_astra_worker(planner_id: &str, agents: &[String]) -> Option<String> {
-    agents
-        .iter()
-        .filter(|id| id.as_str() != planner_id)
-        .filter_map(|id| astra_version(id).map(|version| (id, version)))
-        .min_by_key(|(_, version)| std::cmp::Reverse(*version))
-        .map(|(id, _)| id.clone())
-}
-
 fn select_integrator(
     state: &AppState,
     template: SwarmTemplate,
     planner_agent_id: &str,
     agents: &[String],
 ) -> (Option<String>, bool) {
-    if let Some(astra) = preferred_astra_worker(planner_agent_id, agents) {
-        return (Some(astra), true);
-    }
     let mut integrator_locked = false;
     let mut integrator: Option<String> = None;
 
@@ -999,11 +952,6 @@ fn compute_role_hints(
         .iter()
         .filter(|id| id.as_str() != planner_agent_id)
         .map(|id| {
-            // The planner already sees the designated integrator on writable
-            // runs. Don't also demand a conflicting role or imply write access.
-            if integrator_agent_id == Some(id.as_str()) && astra_version(id).is_some() {
-                return (id.clone(), "all".into());
-            }
             (
                 id.clone(),
                 planner_role_hint_for_agent(

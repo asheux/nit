@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use nit_core::{AgentMessage, AgentStatus, AppState, MissionPhase};
 
 use super::{
@@ -151,8 +153,16 @@ pub fn select_swarm_agents(
         return agents;
     }
 
-    let planner_astra = super::runtime::astra_version(planner);
-    let mut priority: Vec<_> = state
+    let roster_index = state
+        .agents
+        .agents
+        .iter()
+        .filter(|lane| !is_any_clone_lane(lane.id.as_str()))
+        .enumerate()
+        .map(|(idx, lane)| (lane.id.clone(), idx))
+        .collect::<HashMap<_, _>>();
+
+    let mut priority: Vec<(u8, usize, String)> = state
         .agents
         .agents
         .iter()
@@ -162,33 +172,19 @@ pub fn select_swarm_agents(
         .filter(|lane| !crate::multipane::agent_id::is_multipane_pane_id(&lane.id))
         .filter(|lane| is_priority_agent(state, lane.id.as_str()))
         .map(|lane| {
-            let busy = is_agent_busy(state, &lane.id);
-            let astra = if lane.is_codex() && state.agents.codex_cli_available {
-                // A stronger planner will already reserve its own clone.
-                super::runtime::astra_version(&lane.id).filter(|v| Some(*v) >= planner_astra)
-            } else {
-                None
-            };
-            (busy, &lane.id, astra)
+            let id = lane.id.clone();
+            let busy = is_agent_busy(state, id.as_str()) as u8;
+            let roster_idx = *roster_index.get(&id).unwrap_or(&usize::MAX);
+            (busy, roster_idx, id)
         })
         .collect();
     if priority.is_empty() {
         return agents;
     }
 
-    priority.sort_by_key(|(busy, _, _)| *busy);
-    // Reserve one slot before truncation. Other marked lanes retain their
-    // normal busy/roster order, including any remaining Astra versions.
-    if let Some((index, _)) = priority
-        .iter()
-        .enumerate()
-        .filter_map(|(index, (_, _, version))| version.map(|v| (index, v)))
-        .min_by_key(|(_, version)| std::cmp::Reverse(*version))
-    {
-        priority[..=index].rotate_right(1);
-    }
+    priority.sort();
     priority.truncate(take);
-    agents.extend(priority.into_iter().map(|(_, id, _)| id.clone()));
+    agents.extend(priority.into_iter().map(|(_, _, id)| id));
     agents
 }
 

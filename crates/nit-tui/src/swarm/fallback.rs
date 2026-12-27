@@ -37,22 +37,7 @@ pub(super) fn fallback_tasks(
             lab_fallback(mission_kind, available_agents, plan_error, integrator_hint)
         }
         SwarmTemplate::Parallel => {
-            let mut plan = parallel_fallback(template, mission_kind, available_agents, plan_error);
-            // Leave testing and reviewing to other workers when preflight
-            // will add the general implementation task on this lane.
-            if mission_kind == SwarmMissionKind::General {
-                if let Some(id) =
-                    integrator_hint.filter(|id| super::runtime::astra_version(id).is_some())
-                {
-                    if let Some(index) = plan.tasks.iter().position(|t| t.agent_id == id) {
-                        if index >= 2 {
-                            let (before, after) = plan.tasks.split_at_mut(index);
-                            std::mem::swap(&mut before[0].agent_id, &mut after[0].agent_id);
-                        }
-                    }
-                }
-            }
-            plan
+            parallel_fallback(template, mission_kind, available_agents, plan_error)
         }
     }
 }

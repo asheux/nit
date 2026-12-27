@@ -981,7 +981,6 @@ pub(super) fn parse_plan_from_planner(
             integrator_hint,
             integrator_locked,
             multi_integrator,
-            super::intent::read_only_request(root_prompt),
         ) {
             // The producer -> judge -> writer contract is for writable
             // missions. Enforcing it on a review replaces the requested
@@ -1134,7 +1133,6 @@ fn parse_v2_plan(
     integrator_hint: Option<&str>,
     integrator_locked: bool,
     multi_integrator: bool,
-    read_only: bool,
 ) -> Option<ParsedSwarmPlan> {
     if plan.tasks.is_empty() {
         return None;
@@ -1159,9 +1157,15 @@ fn parse_v2_plan(
     let mut tasks = Vec::new();
     let mut seen_ids = HashSet::new();
     for (idx, task) in plan.tasks.into_iter().enumerate() {
-        if let Some(parsed) =
-            parse_v2_task(task, idx, available_agents, &mut seen_ids, &mut warnings)
-        {
+        if let Some(parsed) = parse_v2_task(
+            task,
+            idx,
+            available_agents,
+            integrator.as_deref(),
+            multi_integrator,
+            &mut seen_ids,
+            &mut warnings,
+        ) {
             tasks.push(parsed);
         }
     }
@@ -1170,56 +1174,12 @@ fn parse_v2_plan(
         return None;
     }
 
-    if integrator_locked && !read_only {
-        if let Some(preferred) = integrator
-            .as_deref()
-            .filter(|id| super::runtime::astra_version(id).is_some())
-        {
-            pin_primary_writer(&mut tasks, preferred, &mut warnings);
-        }
-    }
-    for task in tasks.iter_mut().filter(|t| t.writes) {
-        if !multi_integrator && integrator.as_deref() != Some(task.agent_id.as_str()) {
-            task.writes = false;
-            warnings.push(format!(
-                "Planner marked task '{}' as writes=true but agent '{}' is not the integrator; forcing read-only.",
-                task.id, task.agent_id
-            ));
-        } else {
-            // A writer's output is the edit. Requiring JSON artifacts instead
-            // can leave the implementation unfinished.
-            task.artifacts.clear();
-        }
-    }
-
     Some(ParsedSwarmPlan {
         tasks,
         synthesis_prompt: plan.synthesis_prompt,
         integrator_agent_id: integrator,
         warnings,
     })
-}
-
-// Swap worker assignments only after validating task identities and before
-// limiting writes. Keep the DAG and its permissions intact, including the
-// independence of a reviewer originally assigned to the preferred worker.
-fn pin_primary_writer(tasks: &mut [SwarmTask], preferred: &str, warnings: &mut Vec<String>) {
-    let mut writers = tasks.iter().filter(|task| task.is_implementation_writer());
-    let Some(first) = writers.next() else { return };
-    if first.agent_id == preferred || writers.any(|task| task.agent_id == preferred) {
-        return;
-    }
-    let previous = first.agent_id.clone();
-    for task in tasks {
-        if task.agent_id == previous {
-            task.agent_id = preferred.to_owned();
-        } else if task.agent_id == preferred {
-            task.agent_id.clone_from(&previous);
-        }
-    }
-    warnings.push(format!(
-        "Assigned integration to '{preferred}' and exchanged roles with '{previous}'."
-    ));
 }
 
 fn resolve_v2_integrator(
@@ -1291,6 +1251,8 @@ fn parse_v2_task(
     task: SwarmPlanTaskV2,
     idx: usize,
     available_agents: &[String],
+    integrator: Option<&str>,
+    multi_integrator: bool,
     seen_ids: &mut HashSet<String>,
     warnings: &mut Vec<String>,
 ) -> Option<SwarmTask> {
@@ -1319,18 +1281,37 @@ fn parse_v2_task(
         return None;
     }
 
+    let mut writes = task.writes;
+    if writes && !multi_integrator {
+        let allowed = integrator.is_some_and(|integrator| integrator == agent_id.as_str());
+        if !allowed {
+            writes = false;
+            warnings.push(format!(
+                "Planner marked task '{id}' as writes=true but agent '{agent_id}' is not the integrator; forcing read-only."
+            ));
+        }
+    }
+
     let deps = task
         .deps
         .into_iter()
         .map(|dep| dep.trim().to_string())
         .filter(|dep| !dep.is_empty() && dep != &id)
         .collect::<Vec<_>>();
-    let artifacts = task
-        .artifacts
-        .into_iter()
-        .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty())
-        .collect();
+    // Write-role (integrate) tasks produce file modifications as output —
+    // don't declare artifacts for them. Declaring artifacts injects a
+    // STRUCTURED ARTIFACTS section that forces the agent to produce a JSON
+    // block instead of focusing on code edits; when it doesn't, downstream
+    // tasks see a misleading "artifacts missing" error.
+    let artifacts = if writes {
+        Vec::new()
+    } else {
+        task.artifacts
+            .into_iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect::<Vec<_>>()
+    };
 
     Some(SwarmTask {
         id,
@@ -1342,7 +1323,7 @@ fn parse_v2_task(
         title,
         task_prompt: prompt,
         deps,
-        writes: task.writes,
+        writes,
         artifacts,
         done_when: task
             .done_when

@@ -119,9 +119,7 @@ fn try_dispatch_swarm_command(
             let fd_limit = current_fd_soft_limit();
             let final_size = match size {
                 SwarmSize::Default => DEFAULT_SWARM_SIZE.min(ceiling).max(1),
-                SwarmSize::All => swarm
-                    .session_config(&mission_id)
-                    .map_or(agent_count, |config| config.size),
+                SwarmSize::All => agent_count,
                 SwarmSize::Count(n) => n.clamp(1, ceiling),
             };
             let was_clamped = intended_count > final_size;
