@@ -17,6 +17,27 @@ jq '{generation, signals: (.signals | length), claims: (.claims | length), assum
 
 The snapshot can lag the live view. Expiry uses completed-turn generations. The wall-clock sweep alone will not consume additional generations while the workspace is idle.
 
+## Watch a swarm on the local board
+
+From the nit source checkout on macOS or Linux, build nit and the replay example. Use Python 3 and set `GAME` to a trusted local workspace containing a saved mission.
+
+```sh
+cargo build --locked -p nit
+cargo build --locked -p nit-core --example agent_board
+GAME=/absolute/path/to/game
+python3 -B scripts/agent_board/serve.py \
+  --mission "Game=$GAME/.nit/swarm/mis-001/run.json" \
+  --without-proofs
+```
+
+Open [localhost:4178](http://localhost:4178/). Repeat `--mission` to compare runs. One reader checks for changes every 250 ms and streams snapshots to the open tabs. The board follows the saved run and cannot launch agents or approve edits. Select a task to inspect its inputs and dependents. A handoff byte count measures UTF-8 text nit included when building the prompt. It cannot establish that a provider read or used the text. Older snapshots may lack this detail.
+
+- Add `--include-outputs` for saved messages and filtered excerpts of completed work. Treat them as private workspace data. Filtering cannot remove every sensitive detail.
+- To show heartbeat and approval status, use `--terminal "Game=/path/to/screen.txt"` with a regularly refreshed plain-text snapshot of the matching single-pane nit screen. Status expires after five seconds.
+- Omit `--mission` for the scripted replay. It runs 160 simulated agents in 32 teams without provider calls. With CBMC installed, omit `--without-proofs` to check four example cooldown functions against failing controls. This flag affects only the replay. Live missions display their own recorded checks.
+
+To test the board, run `python3 -B -m unittest discover -s scripts/agent_board`. Run `cargo test --locked -p nit-tui --lib review_mail` to exercise concurrent findings, deduplication, late replies and blocked repairs.
+
 ## Reproduce a specific behavior
 
 From the nit source checkout, these tests exercise the event handlers and the MCP server.

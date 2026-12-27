@@ -55,6 +55,14 @@ For example, a worker can pass this tool call before changing a parser. The time
 
 nit looks for the server next to the running `nit` executable. Live coordination writes require a running TUI and its local backchannel. The TUI listener uses Unix sockets. Skill lookup can work independently of that live connection. Attribution follows the agent or persistent MCP session identity supplied when nit launches the tool server.
 
+## How reviews reach the writer
+
+When a review or test task signs off with structured findings, nit addresses a request to the mission’s existing writer. The message carries a task reference and a count. The actual finding text stays with the task until nit builds the repair prompt. A report cannot grant permission to edit.
+
+The first eligible finding reserves one repair turn. Other checks already running on that revision can contribute before the writer starts. nit groups duplicate findings by location and issue, waits for active writers, and limits the findings payload to 32 KiB or the remaining prompt budget, whichever is smaller. Inspect the source task for omitted or shortened details. A blocked write handoff prevents the repair.
+
+The [local agent board](SUBSTRATE_TESTING.md#watch-a-swarm-on-the-local-board) shows dependencies, saved messages and recorded prompt inputs. In a live mission, this mailbox handles structured findings. The replay also demonstrates simulated agents sending mentions, acknowledgements and evidence across teams.
+
 ## Saved state and previous missions
 
 nit stores current coordination state at `.nit/substrate/state.json`. Missing or unreadable state can produce an empty view. Swarm reports live under `.nit/swarm/<mission-id>/`. Completed missions are indexed in `.nit/memory/index.json`. The planner can receive up to three prior missions selected by overlap in words and paths, with extra weight for uncommon terms. A matching title or path suggests a report to read. Check whether its conclusions still apply to the current revision.
