@@ -1171,3 +1171,79 @@ fn a_pending_start_cannot_overwrite_the_final_pane_report() {
     );
     assert!(!state.workspace_root.join(".nit/swarm/mis-001").exists());
 }
+
+#[test]
+fn task_evidence_skips_identical_files_and_replaces_reused_followup_ids() {
+    let (_root, mut state) = isolated_test_state();
+    let mid = "mis-001";
+    state.agents.missions = vec![MissionRecord {
+        assigned_agents: vec!["planner".into(), "worker".into()],
+        ..verifying_swarm()
+    }];
+    let mut swarm = crate::swarm::test_runtime_with_running_tasks(
+        mid,
+        &[("planner", "propose"), ("worker", "propose")],
+    );
+    swarm.set_test_workspace(mid, &state.workspace_root);
+    let complete = |agent: &str, message: &str| AgentBusEvent::TurnCompleted {
+        agent_id: agent.into(),
+        mission_id: Some(mid.into()),
+        thread_id: None,
+        token_count: None,
+        message: message.into(),
+    };
+    let first = "{\"type\":\"swarm_artifacts\",\"summary\":\"first\"}\n<SWARM_TASK_COMPLETE>";
+    apply_swarm_event(&mut state, &mut swarm, complete("worker", first));
+    write_swarm_run_provenance(&state, &swarm, mid).unwrap();
+    let dir = state
+        .workspace_root
+        .join(".nit/swarm/mis-001/tasks/task-01");
+    let paths = [dir.join("output.md"), dir.join("artifacts.json")];
+    let original = paths.each_ref().map(|p| fs::read(p).unwrap());
+    let old = UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    for path in &paths {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    // Completing a different task saves the run but leaves both files alone.
+    apply_swarm_event(
+        &mut state,
+        &mut swarm,
+        complete("planner", "Proposal\n<SWARM_TASK_COMPLETE>"),
+    );
+    write_swarm_run_provenance(&state, &swarm, mid).unwrap();
+    for path in &paths {
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), old);
+        fs::write(path, vec![b'x'; path.metadata().unwrap().len() as usize]).unwrap();
+    }
+    apply_swarm_event(&mut state, &mut swarm, complete("planner", "Report"));
+    write_swarm_run_provenance(&state, &swarm, mid).unwrap();
+    assert_eq!(paths.each_ref().map(|p| fs::read(p).unwrap()), original);
+
+    #[cfg(unix)]
+    {
+        // A symlink to identical bytes must be replaced, never trusted.
+        let target = state.workspace_root.join("elsewhere");
+        fs::rename(&paths[0], &target).unwrap();
+        std::os::unix::fs::symlink(&target, &paths[0]).unwrap();
+        write_swarm_run_provenance(&state, &swarm, mid).unwrap();
+        assert!(paths[0].symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read(target).unwrap(), original[0]);
+    }
+
+    assert!(swarm.reactivate_for_followup(&mut state, mid, Some("Review again")));
+    let plan = r#"{"version":2,"template":"parallel","tasks":[{"id":"task-01","agent_id":"worker","title":"Review","prompt":"Review again"}]}"#;
+    apply_swarm_event(&mut state, &mut swarm, complete("planner", plan));
+    write_swarm_run_provenance(&state, &swarm, mid).unwrap();
+    assert!(paths.iter().all(|path| !path.exists()));
+    let second = first.replace("first", "later");
+    apply_swarm_event(&mut state, &mut swarm, complete("worker", &second));
+    write_swarm_run_provenance(&state, &swarm, mid).unwrap();
+    assert_eq!(fs::read_to_string(&paths[0]).unwrap(), second);
+    assert!(fs::read_to_string(&paths[1]).unwrap().contains("later"));
+}

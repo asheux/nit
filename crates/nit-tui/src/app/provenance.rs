@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -334,14 +334,26 @@ pub(crate) fn write_swarm_run_provenance(
     }
 
     let run_json = swarm_run_json(mission, swarm, &view, final_report)?;
+    // A follow-up can reuse task IDs. Clear absent evidence before publishing
+    // any current payload so a pending task cannot erase a sibling's write
+    // if their IDs happen to map to the same filename.
+    let mut dirs = Vec::with_capacity(view.tasks.len());
+    for task in &view.tasks {
+        let dir = ensure_directory(&tasks_dir, &[&sanitize_for_filename(&task.id)])?;
+        if task.artifacts.is_none() {
+            remove_if_present(&dir.join("artifacts.json"))?;
+        }
+        if task.output.is_none() {
+            remove_if_present(&dir.join("output.md"))?;
+        }
+        dirs.push(dir);
+    }
     let mut summary_entries = Vec::new();
-    for task in view.tasks.iter() {
-        let task_dir = ensure_directory(&tasks_dir, &[&sanitize_for_filename(&task.id)])?;
-
+    for (task, task_dir) in view.tasks.iter().zip(dirs) {
         if let Some(artifacts) = task.artifacts.as_ref() {
             let artifacts_json = serde_json::to_vec_pretty(artifacts)
                 .map_err(|err| io::Error::other(format!("serde artifacts.json: {err}")))?;
-            write_file_atomic(&task_dir.join("artifacts.json"), &artifacts_json)?;
+            save_task_evidence(&task_dir.join("artifacts.json"), &artifacts_json)?;
             if let Some(summary) = artifacts.summary.as_deref().map(str::trim) {
                 if !summary.is_empty() {
                     summary_entries.push(serde_json::json!({
@@ -353,7 +365,7 @@ pub(crate) fn write_swarm_run_provenance(
         }
 
         if let Some(output) = task.output.as_deref() {
-            write_file_atomic(&task_dir.join("output.md"), output.as_bytes())?;
+            save_task_evidence(&task_dir.join("output.md"), output.as_bytes())?;
         }
     }
 
@@ -400,6 +412,31 @@ pub(crate) fn write_swarm_run_provenance(
     write_file_atomic(&run_dir.join("run.json"), &run_json)?;
     let _ = nit_core::mission_memory::upsert_mission(&view.workspace, mission_id);
     Ok(())
+}
+
+/// A task ID and an unchanged file size do not establish content equality.
+/// Compare at most the expected payload plus one byte, using fixed scratch
+/// space. Fall back to atomic replacement on missing, symlinked or unreadable files.
+fn save_task_evidence(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let matches = || -> io::Result<bool> {
+        let mut file = crate::file_watcher::open_regular(path)?;
+        if file.metadata()?.len() != contents.len() as u64 {
+            return Ok(false);
+        }
+        let mut buffer = [0; 8192];
+        for chunk in contents.chunks(buffer.len()) {
+            let part = &mut buffer[..chunk.len()];
+            file.read_exact(part)?;
+            if part != chunk {
+                return Ok(false);
+            }
+        }
+        Ok(file.read(&mut buffer[..1])? == 0)
+    };
+    if matches().unwrap_or(false) {
+        return Ok(());
+    }
+    write_file_atomic(path, contents)
 }
 
 fn swarm_run_json(
