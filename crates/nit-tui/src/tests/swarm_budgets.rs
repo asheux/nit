@@ -388,6 +388,8 @@ fn handoffs_record_direct_indirect_and_dropped_dispatches_without_prose() {
     run.tasks = vec![proposal, judge, receiver];
     let preview = super::graph_exec::build_task_prompt(&run, &run.tasks[2]);
     assert!(run.handoffs.is_empty());
+    let judged = super::graph_exec::dispatch_task_prompt(&mut run, 1);
+    assert!(judged.contains("private proposal"));
     let sent = super::graph_exec::dispatch_ready_tasks(&mut run);
     assert_eq!(sent[0].prompt, preview);
     assert!(preview.contains("accepted 港"));
@@ -420,6 +422,64 @@ fn handoffs_record_direct_indirect_and_dropped_dispatches_without_prose() {
     );
     assert!(runtime.reactivate_for_followup(&mut state, "mis-budget", None));
     assert!(runtime.runs["mis-budget"].handoffs.is_empty());
+}
+
+#[test]
+fn handoffs_require_both_legs_of_the_same_judges_latest_dispatch() {
+    use super::graph_exec::dispatch_task_prompt;
+    use HandoffMode::{Full, Omitted, SummarizedViaJudge};
+
+    let mut run = empty_run();
+    let judge = |id: &str, inputs: &[&str], verdict: &str| {
+        let mut task = completed(id, "judge", verdict);
+        task.deps = inputs.iter().map(|s| s.to_string()).collect();
+        task.parsed_artifacts = Some(super::SwarmTaskArtifacts {
+            summary: Some("Decision".into()),
+            ..Default::default()
+        });
+        task
+    };
+    let mut receiver = integrate_task();
+    receiver.deps = ["p1", "p2", "p3", "p4", "j1", "j2", "j3"]
+        .map(String::from)
+        .into();
+    run.tasks = vec![
+        completed("p1", "propose", "first"),
+        completed("p2", "propose", &"second".repeat(500)),
+        completed("p3", "propose", "third"),
+        completed("p4", "propose", "fourth"),
+        judge("j1", &["p1"], &"first verdict".repeat(500)),
+        judge("j2", &["p2", "p3"], "second verdict"),
+        judge("j3", &["p4"], "third verdict"),
+        receiver,
+    ];
+    assert!(dispatch_task_prompt(&mut run, 4).contains("first"));
+    assert!(dispatch_task_prompt(&mut run, 5).contains("second"));
+    run.prompt_budgets.insert("judge".into(), 1);
+    let retry = dispatch_task_prompt(&mut run, 5);
+    assert!(retry.contains("Dropped propose dep payload"));
+    assert!(retry.contains("third"));
+
+    // j1 was dropped, j2's retry dropped p2, and j3 has no dispatch record.
+    // Only p3 has a surviving route through a judge that reached this prompt.
+    run.prompt_budgets.insert("integrate".into(), 1);
+    let prompt = dispatch_task_prompt(&mut run, 7);
+    assert!(prompt.contains("Dropped judge dep payload"));
+    assert!(prompt.contains("second verdict"));
+    assert!(prompt.contains("third verdict"));
+    let modes: Vec<_> = run.handoffs["integrate"].iter().map(|h| h.mode).collect();
+    assert_eq!(
+        modes,
+        [
+            Omitted,
+            Omitted,
+            SummarizedViaJudge,
+            Omitted,
+            Omitted,
+            Full,
+            Full
+        ]
+    );
 }
 
 #[test]

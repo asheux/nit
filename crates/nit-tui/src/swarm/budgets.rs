@@ -171,7 +171,6 @@ impl DependencyContext<'_> {
         if size > available {
             self.compact(task, available);
         }
-        let mut judge_included = false;
         for entry in self.entries {
             let body = entry.text.trim();
             let receipt = &mut self.handoffs[entry.index];
@@ -183,21 +182,12 @@ impl DependencyContext<'_> {
                 .min(body.len());
             if receipt.bytes == 0 {
                 receipt.mode = HandoffMode::Omitted;
-            } else if entry.role.as_deref() == Some("judge") {
-                judge_included = true;
             }
             out.push_str(SEP);
             out.push_str(&entry.label);
             out.push('\n');
             out.push_str(body);
             out.push('\n');
-        }
-        if !judge_included {
-            for receipt in self.handoffs.iter_mut() {
-                if receipt.mode == HandoffMode::SummarizedViaJudge {
-                    receipt.mode = HandoffMode::Omitted;
-                }
-            }
         }
     }
 
