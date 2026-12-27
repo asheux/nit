@@ -95,6 +95,37 @@ fn only_integrators_and_authorized_parallel_researchers_can_write() {
 }
 
 #[test]
+fn a_research_writer_cannot_become_the_repair_integrator() {
+    let mut state = make_state_for_retry();
+    let mut runtime = planning("Save the research findings to topic.md", false);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.mission_kind = SwarmMissionKind::Research;
+    run.agent_ids.retain(|id| id != "integ");
+    run.integrator_agent_id = Some("s1".into());
+    let plan = completed(
+        "planner",
+        r#"```json
+{"version":2,"tasks":[
+  {"id":"topic","agent_id":"s1","role":"research","title":"Topic","prompt":"Write topic.md","writes":true},
+  {"id":"verify-1","agent_id":"verify","role":"review","title":"Review","prompt":"Check sources","deps":["topic"]}
+]}
+```"#,
+    );
+    let work = runtime.handle_event(&mut state, &plan);
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].task_role.as_deref(), Some("research"));
+    assert!(!work[0].read_only);
+    let review = runtime.handle_event(&mut state, &completed("s1", DONE));
+    assert_eq!(review[0].agent_id, "verify");
+    let findings = format!("{FINDINGS_MESSAGE}\n{DONE}");
+    let next = runtime.handle_event(&mut state, &completed("verify", &findings));
+    assert_eq!(next[0].agent_id, "planner");
+    assert!(next[0].read_only);
+    assert!(runtime.runs[MID].retry_writer().is_none());
+    assert_eq!(runtime.runs[MID].verifier_retry_budget, 1);
+}
+
+#[test]
 fn a_read_only_checklist_does_not_request_writers_from_the_planner() {
     let mut state = make_state_for_retry();
     state
@@ -229,6 +260,56 @@ fn a_failed_unsigned_continuation_blocks_dependents_and_synthesis() {
 }
 
 #[test]
+fn queued_followups_cannot_bypass_signoff_or_its_retry_limit() {
+    for prior_retries in [0, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = make_state_for_retry();
+        let mut runtime = test_runtime_with_running_tasks(MID, &[("s1", "propose")]);
+        runtime.set_test_workspace(MID, dir.path());
+        let run = runtime.runs.get_mut(MID).unwrap();
+        let mut writer = make_writer_task("main", "integ", Some("integrate"), true);
+        writer.deps.push("task-00".into());
+        run.tasks.push(writer);
+        let draft = completed("s1", "Partial proposal");
+        for _ in 0..prior_retries {
+            assert_eq!(runtime.handle_event(&mut state, &draft)[0].agent_id, "s1");
+        }
+        let note = "Include the parser too";
+        runtime
+            .queue_operator_followup(&state, MID, Some("task-00"), note, None)
+            .unwrap();
+        let receipt = runtime.followups[MID].entries[0].id.clone();
+        let next = runtime.handle_event(&mut state, &draft);
+        if prior_retries == 0 {
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].agent_id, "s1");
+            assert!(next[0].prompt.contains(note));
+            assert!(next[0].prompt.contains("Partial proposal"));
+            let failure = AgentBusEvent::TurnFailed {
+                agent_id: "s1".into(),
+                mission_id: Some(MID.into()),
+                thread_id: None,
+                token_count: None,
+                message: "provider offline".into(),
+            };
+            assert!(runtime.handle_event(&mut state, &failure).is_empty());
+        } else {
+            assert!(next.is_empty());
+        }
+        let run = &runtime.completed_runs[MID];
+        assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+        assert_eq!(run.tasks[1].state, SwarmTaskState::Skipped);
+        assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+        assert_eq!(
+            nit_core::followups::find(dir.path(), &receipt)
+                .unwrap()
+                .status,
+            nit_core::followups::Status::Failed
+        );
+    }
+}
+
+#[test]
 fn ordinary_writer_retry_failure_keeps_the_existing_dependency_policy() {
     let mut state = make_state_for_retry();
     let mut runtime = test_runtime_with_running_tasks(MID, &[("integ", "integrate")]);
@@ -296,14 +377,20 @@ fn an_integration_label_alone_cannot_satisfy_a_request_for_edits() {
   {"id":"main","agent_id":"integ","role":"integrate","title":"Main","prompt":"Edit parser","writes":false,"deps":["survey"]}
 ]}
 ```"#;
-    for corrected in [true, false] {
+    for (request, corrected) in [
+        ("Please implement a parser fix", true),
+        ("Please implement a parser fix", false),
+        ("Delete src/obsolete.rs", false),
+        ("Rename src/a.rs to src/b.rs", false),
+        ("Write the final report in docs/report.md", false),
+    ] {
         let mut state = make_state_for_retry();
-        let mut runtime = planning("Please implement a parser fix", false);
+        let mut runtime = planning(request, false);
         let run = runtime.runs.get_mut(MID).unwrap();
         run.template = SwarmTemplate::Lab;
         run.agent_ids.retain(|id| id != "s1");
         let repair = runtime.handle_event(&mut state, &completed("planner", plan));
-        assert!(repair[0].prompt.contains("INV-12"));
+        assert!(repair[0].prompt.contains("INV-12"), "{request}");
         if corrected {
             let fixed = plan.replace("false", "true");
             let work = runtime.handle_event(&mut state, &completed("planner", &fixed));
@@ -311,9 +398,12 @@ fn an_integration_label_alone_cannot_satisfy_a_request_for_edits() {
             let writer = runtime.handle_event(&mut state, &completed("verify", DONE));
             assert!(!writer[0].read_only);
         } else {
-            assert!(runtime
-                .handle_event(&mut state, &completed("planner", plan))
-                .is_empty());
+            assert!(
+                runtime
+                    .handle_event(&mut state, &completed("planner", plan))
+                    .is_empty(),
+                "{request}"
+            );
             let failed = &runtime.completed_runs[MID];
             assert_eq!(failed.report_status.as_deref(), Some("FAILED"));
             assert!(failed
@@ -483,6 +573,8 @@ fn writing_to_a_file_and_writing_in_chat_have_different_requirements() {
         "Write tests for the parser",
         "Write README.md",
         "Write a short summary of src/main.rs to notes.txt",
+        "Write the final report in `docs/report.md`.",
+        "Write the final report in chat.md",
         "Write a new regression test for the parser",
         "Please save the result",
         "Write a poem to sonnet.txt",
@@ -495,6 +587,7 @@ fn writing_to_a_file_and_writing_in_chat_have_different_requirements() {
         "Please write a response.",
         "Write an explanation",
         "Write a short summary of this function in chat",
+        "Write the final report in the chat.",
         "Write an explanation of src/lib.rs",
         "Write a detailed review of the tests in src/lib.rs",
         "Write the test results in chat",

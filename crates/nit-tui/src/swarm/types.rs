@@ -771,6 +771,16 @@ pub struct SwarmTask {
 }
 
 impl SwarmTask {
+    pub(super) fn is_implementation_writer(&self) -> bool {
+        self.writes
+            && self
+                .role
+                .as_deref()
+                .and_then(normalize_role_label)
+                .as_deref()
+                == Some("integrate")
+    }
+
     #[doc(hidden)]
     pub fn set_parsed_artifacts_for_test(&mut self, artifacts: SwarmTaskArtifacts) {
         self.parsed_artifacts = Some(artifacts);
@@ -992,7 +1002,7 @@ impl SwarmRun {
         self.stage == SwarmStage::Executing && self.report_output.is_some()
     }
 
-    /// A diagnostic cannot grant write access to a read-only lane.
+    /// A diagnostic cannot turn a read-only worker or a topic writer into an integrator.
     pub(super) fn retry_writer(&self) -> Option<String> {
         // An independent reviewer can finish after delivery has failed.
         if self.handoff_failed() {
@@ -1001,7 +1011,7 @@ impl SwarmRun {
         let id = self.integrator_agent_id.as_ref()?;
         self.tasks
             .iter()
-            .any(|task| task.writes && &task.agent_id == id)
+            .any(|task| &task.agent_id == id && task.is_implementation_writer())
             .then(|| id.clone())
     }
 }

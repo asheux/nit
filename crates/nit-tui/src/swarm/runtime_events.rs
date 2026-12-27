@@ -750,15 +750,10 @@ fn apply_post_plan_integrator_and_verifier(
     // A planner's inferred writer may have lost write access in preflight.
     // Resolve retry ownership from the actual graph. Don't route repairs
     // through a demoted worker or a research producer.
-    let mut writers = parsed.tasks.iter().filter(|task| {
-        task.writes
-            && task
-                .role
-                .as_deref()
-                .and_then(super::normalize_role_label)
-                .as_deref()
-                == Some("integrate")
-    });
+    let mut writers = parsed
+        .tasks
+        .iter()
+        .filter(|task| task.is_implementation_writer());
     let preferred = parsed
         .integrator_agent_id
         .as_ref()

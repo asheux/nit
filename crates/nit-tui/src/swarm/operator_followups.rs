@@ -599,12 +599,12 @@ impl SwarmRuntime {
             }
             pending |= r.status == Status::Pending;
         }
-        if !pending || !success {
+        // Let the normal sign-off path retain drafts and enforce the retry
+        // limit. attach_followups includes pending notes on any continuation.
+        if !pending || !success || super::detect_incomplete_signoff(message).is_some() {
             return None;
         }
-        // A queued correction normally consumes the completion here.
-        // Let the normal failure path finish a blocked writer instead,
-        // so close_undelivered can retain the unsent receipt for recovery.
+        // A signed writer must deliver its files before taking the note.
         if task.writes {
             let artifacts = super::parse_task_artifacts(&task.id, message);
             if super::delivery::failure(&run.spawn_cwd, task, message, artifacts.as_ref()).is_some()

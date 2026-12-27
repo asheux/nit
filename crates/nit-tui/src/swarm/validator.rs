@@ -633,7 +633,7 @@ fn invariant_acyclic(ctx: &ValidationContext<'_>) -> Vec<Violation> {
 }
 
 pub(super) fn has_implementation_writer(tasks: &[SwarmTask]) -> bool {
-    tasks.iter().any(|t| t.writes && is_role(t, "integrate"))
+    tasks.iter().any(SwarmTask::is_implementation_writer)
 }
 
 /// Broad keyword matches are useful for planner feedback. Only a direct
@@ -647,18 +647,32 @@ pub(super) fn explicit_edit_request(prompt: &str) -> bool {
         return false;
     };
     match verb {
-        "save" => true,
+        "save" | "delete" | "rename" => true,
         // A filename can be the subject of an explanation. Only treat
         // it as an output if it is the direct object or a destination.
         "write" => {
-            if lower.contains("in chat") || lower.contains("in the chat") {
-                return false;
+            let words = lower
+                .split_whitespace()
+                .map(|token| token.trim_matches(['.', ',', '!', '?', '`', '"', '\'']));
+            let mut after_in = false;
+            for word in words.clone().filter(|word| *word != "the") {
+                if after_in && word == "chat" {
+                    return false;
+                }
+                after_in = word == "in";
             }
             let mut destination = false;
             let mut direct = true;
-            for token in lower.split_whitespace() {
-                let word = token.trim_matches(['.', ',', '!', '?', '`', '"', '\'']);
+            let mut subject = false;
+            for word in words {
                 match word {
+                    // "Report in notes.md" names a destination. "Review
+                    // of the tests in src/lib.rs" identifies the subject.
+                    "in" if !subject => {
+                        destination = true;
+                        continue;
+                    }
+                    "of" | "about" | "from" | "for" | "on" => subject = true,
                     "to" | "into" | "as" | "under" => {
                         destination = true;
                         continue;
