@@ -40,6 +40,11 @@ def check(root):
         if not filecmp.cmp(dest / executable, Path("dist") / name / executable, shallow=False):
             raise RuntimeError(f"Installed {binary} differs from the staged binary")
     subprocess.run([dest / ("nit" + suffix), "--version"], check=True, env=env, timeout=30)
+    # Starting on a closed input stream exercises the second binary's runtime
+    # dependencies without connecting to an editor or opening a real socket.
+    env.update(NIT_MCP_BACKCHANNEL_PORT="1", NIT_MCP_BACKCHANNEL_SOCKET=str(root / "unused"))
+    subprocess.run([dest / ("nit-mcp-server" + suffix)], stdin=subprocess.DEVNULL,
+                   check=True, env=env, timeout=30)
 
 
 if __name__ == "__main__":

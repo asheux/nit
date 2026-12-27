@@ -31,10 +31,10 @@ A proof covers the named property under its assumptions and bounds. The verifica
 | Platform | Prebuilt binaries |
 | --- | --- |
 | macOS | Apple silicon and Intel in one universal download |
-| Linux and WSL | x86-64 and ARM64 (glibc) |
+| Linux and WSL | x86-64 and ARM64 with glibc 2.36 or newer (Debian 12 or equivalent) |
 | Windows | x86-64 and ARM64 |
 
-Linux and Windows ARM64 downloads require v0.2.24 or later.
+On Linux or WSL, run `getconf GNU_LIBC_VERSION` to check compatibility. For an older distribution, [build from source](docs/REPO_HEALTH.md#build-the-editor-you-will-test).
 
 The scripts install `nit` and `nit-mcp-server` in `~/.nit/bin`. Starting with v0.2.24, the scripts require a matching release checksum before replacing either executable. With v0.2.23, check the output for warnings about skipped verification. To inspect the shell installer first, run these commands in a temporary directory.
 
