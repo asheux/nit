@@ -1,11 +1,9 @@
-use std::collections::HashMap;
-
 use nit_core::{AgentMessage, AgentStatus, AppState, MissionPhase};
 
 use super::{
     chat_clone_base_id, effective_max_swarm_size, is_chat_clone_agent_id, is_swarm_clone_agent_id,
-    parse_swarm_template, swarm_clone_base_id, tasks_terminal_count, ParsedSwarmPlan,
-    SwarmMissionKind, SwarmRun, SwarmSize, SwarmStage, SwarmTemplate, DEFAULT_SWARM_SIZE,
+    swarm_clone_base_id, tasks_terminal_count, ParsedSwarmPlan, SwarmMissionKind, SwarmRun,
+    SwarmSize, SwarmStage, SwarmTemplate, DEFAULT_SWARM_SIZE,
 };
 
 pub(crate) fn next_mission_id(
@@ -137,9 +135,8 @@ pub fn select_swarm_agents(
     state: &AppState,
     planner: &str,
     size: SwarmSize,
-    template: Option<&str>,
+    _template: Option<&str>,
 ) -> Vec<String> {
-    let _template_kind = parse_swarm_template(template);
     let mut agents = vec![planner.to_string()];
 
     let target = match size {
@@ -153,16 +150,9 @@ pub fn select_swarm_agents(
         return agents;
     }
 
-    let roster_index = state
-        .agents
-        .agents
-        .iter()
-        .filter(|lane| !is_any_clone_lane(lane.id.as_str()))
-        .enumerate()
-        .map(|(idx, lane)| (lane.id.clone(), idx))
-        .collect::<HashMap<_, _>>();
-
-    let mut priority: Vec<(u8, usize, String)> = state
+    // The roster marks belong to the operator. Only rank the eligible
+    // lanes, and preserve their order when their workloads are equal.
+    let mut candidates: Vec<_> = state
         .agents
         .agents
         .iter()
@@ -171,20 +161,10 @@ pub fn select_swarm_agents(
         .filter(|lane| !is_any_clone_lane(lane.id.as_str()))
         .filter(|lane| !crate::multipane::agent_id::is_multipane_pane_id(&lane.id))
         .filter(|lane| is_priority_agent(state, lane.id.as_str()))
-        .map(|lane| {
-            let id = lane.id.clone();
-            let busy = is_agent_busy(state, id.as_str()) as u8;
-            let roster_idx = *roster_index.get(&id).unwrap_or(&usize::MAX);
-            (busy, roster_idx, id)
-        })
+        .map(|lane| (agent_workload(state, &lane.id), &lane.id))
         .collect();
-    if priority.is_empty() {
-        return agents;
-    }
-
-    priority.sort();
-    priority.truncate(take);
-    agents.extend(priority.into_iter().map(|(_, _, id)| id));
+    candidates.sort_by_key(|&(workload, _)| workload);
+    agents.extend(candidates.into_iter().take(take).map(|(_, id)| id.clone()));
     agents
 }
 

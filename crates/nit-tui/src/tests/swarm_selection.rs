@@ -157,6 +157,66 @@ fn valid_single_writer_plan_replaces_an_unlocked_suggestion_and_guides_verificat
 }
 
 #[test]
+fn repair_checks_only_the_effective_integrator_hint() {
+    for [first, second] in ORDERS {
+        for template in ["lab", "bulk"] {
+            let workers = [first, second, "peer"];
+            let mut state = team(&workers);
+            state
+                .agents
+                .swarm_role_by_agent_id
+                .insert(first.into(), " Integrate ".into());
+            let locked = template == "bulk";
+            if locked {
+                // Both are designated. The idle worker wins the single slot.
+                state
+                    .agents
+                    .swarm_role_by_agent_id
+                    .insert(second.into(), "integrate".into());
+                state.agents.agents_get_mut(first).unwrap().status = AgentStatus::Running;
+            }
+            let (mut swarm, mid) = launch(&mut state, &workers, template);
+            swarm.legacy_planner = false;
+            let run = &swarm.runs[&mid];
+            assert_eq!(run.integrator_locked, locked);
+            assert_eq!(
+                run.integrator_agent_id.as_deref(),
+                Some(if locked { second } else { first })
+            );
+            swarm.handle_event(&mut state, &plan(&mid, first, second));
+            let run = &swarm.runs[&mid];
+            assert_eq!(
+                run.repair_round, 0,
+                "{template}: {:?}",
+                run.prior_violations
+            );
+            assert_eq!(run.integrator_agent_id.as_deref(), Some(second));
+            assert!(run.tasks.iter().any(|t| t.writes && t.agent_id == second));
+            assert!(run.tasks.iter().all(|t| !t.writes || t.agent_id == second));
+            remove_chat_workspace(state.workspace_root);
+        }
+    }
+}
+
+#[test]
+fn replacing_a_writer_suggestion_still_checks_other_roles() {
+    let workers = [CODEX, CLAUDE, "peer"];
+    let mut state = team(&workers);
+    state.agents.swarm_role_by_agent_id.extend([
+        (CODEX.into(), "integrate".into()),
+        ("peer".into(), "test".into()),
+    ]);
+    let (mut swarm, mid) = launch(&mut state, &workers, "lab");
+    swarm.legacy_planner = false;
+    swarm.handle_event(&mut state, &plan(&mid, CODEX, CLAUDE));
+    let violations = &swarm.runs[&mid].prior_violations;
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].id, "INV-14 role_hint_honored");
+    assert_eq!(violations[0].agent_id.as_deref(), Some("peer"));
+    remove_chat_workspace(state.workspace_root);
+}
+
+#[test]
 fn explicit_bulk_and_inferred_writer_constraints_survive_a_planner_override() {
     for [first, second] in ORDERS {
         for template in ["bulk", "lab"] {
