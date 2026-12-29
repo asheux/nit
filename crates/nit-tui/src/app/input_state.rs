@@ -37,10 +37,12 @@ pub(super) fn focus_by_direction(state: &AppState, dir: FocusDir) -> PaneId {
         (PaneId::Changes, Down) => PaneId::GateMonitor,
         (pane, dir) if pane == center => {
             let buffer = state.editor_buffer();
-            let cursor_row = buffer
-                .cursor
-                .line
-                .saturating_sub(buffer.viewport.offset_line);
+            let cursor_row = buffer.cursor_screen_row().unwrap_or_else(|| {
+                buffer
+                    .cursor
+                    .line
+                    .saturating_sub(buffer.viewport.offset_line)
+            });
             let top_half =
                 pane == PaneId::Notes || cursor_row < (buffer.viewport.height / 2).max(1);
             match dir {

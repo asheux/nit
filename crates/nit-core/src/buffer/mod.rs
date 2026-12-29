@@ -12,6 +12,7 @@ mod selection;
 mod types;
 mod undo;
 mod undo_log;
+mod wrap;
 
 pub use brackets::{find_matching_bracket, BracketMatch};
 pub use diff::ReloadOutcome;
@@ -26,3 +27,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/vim_semantics.rs"]
 mod vim_semantics;
+
+#[cfg(test)]
+#[path = "../tests/wrap.rs"]
+mod wrap_tests;

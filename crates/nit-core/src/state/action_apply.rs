@@ -155,6 +155,7 @@ fn switch_mode_with_buffer(state: &mut AppState, mode: Mode) {
             Mode::Normal => {
                 buf.exit_insert_mode();
                 buf.clear_selection();
+                buf.ensure_visible();
             }
             Mode::Visual => {
                 buf.set_selection_anchor();
@@ -609,16 +610,14 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
                 }
             }
         }
-        Action::ScrollUp => {
+        Action::ScrollUp | Action::ScrollDown => {
             if let Some(buf) = state.focused_buffer_mut() {
-                buf.viewport.offset_line = buf.viewport.offset_line.saturating_sub(1);
-            }
-        }
-        Action::ScrollDown => {
-            if let Some(buf) = state.focused_buffer_mut() {
-                let max_offset = buf.lines_len().saturating_sub(buf.viewport.height.max(1));
-                buf.viewport.offset_line =
-                    buf.viewport.offset_line.saturating_add(1).min(max_offset);
+                let delta = if matches!(action, Action::ScrollUp) {
+                    -1
+                } else {
+                    1
+                };
+                buf.scroll_rows(delta, buf.viewport.height);
             }
         }
         Action::ClearLogs => {

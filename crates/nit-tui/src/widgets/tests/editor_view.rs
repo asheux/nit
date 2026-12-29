@@ -112,3 +112,90 @@ fn clipping_tabs_and_wide_glyphs_preserves_visible_cell_alignment() {
     assert!(rendered.starts_with(" a cafe\u{301}T "));
     assert!(!rendered.contains('界'));
 }
+
+#[test]
+fn wrapped_gutter_cursor_and_highlights_follow_the_visible_source_range() {
+    use nit_syntax::{HighlightGroup, LineSegment};
+    use ratatui::{backend::TestBackend, Terminal};
+    let text = "hello world again\nnext";
+    let mut snapshot = HighlightSnapshot::plain(
+        1,
+        1,
+        LanguageId::PlainText,
+        EngineKind::Plain,
+        SyntaxStatus::Ok(EngineKind::Plain),
+        text,
+    );
+    snapshot.per_line[0].push(LineSegment {
+        start: 0,
+        end: 17,
+        group: HighlightGroup::Emphasis,
+    });
+    let mut buffer = Buffer::from_str("words.md", text, None);
+    let theme = Theme::default();
+    let mut term = Terminal::new(TestBackend::new(14, 5)).unwrap();
+    buffer.resize_editor_viewport(3, 5, 4, true);
+    buffer.cursor.col = 5;
+    buffer.set_selection_anchor();
+    buffer.cursor.col = 13;
+    for scroll in [0, 1] {
+        buffer.scroll_rows(scroll, 3);
+        let mut cursor = None;
+        term.draw(|frame| {
+            cursor = render_editor(
+                frame,
+                frame.size(),
+                &buffer,
+                Some(&snapshot),
+                None,
+                PaneId::Editor,
+                Mode::Visual,
+                &theme,
+                4,
+            );
+        })
+        .unwrap();
+        let screen = term.backend().buffer();
+        let row = |y| {
+            (1..13)
+                .map(|x| screen.get(x, y).symbol())
+                .collect::<String>()
+        };
+        let y = 2 - scroll as u16;
+        if scroll == 0 {
+            assert_eq!(row(1), "   1 │ hello");
+        } else {
+            assert_eq!(row(3), "   2 │ next ");
+        }
+        assert_eq!(row(y), "     │ world");
+        assert_eq!(row(y + 1), "     │ again");
+        assert!(screen.get(8, y).modifier.contains(Modifier::ITALIC));
+        assert_eq!(screen.get(7, y).bg, theme.selection_bg);
+        assert_eq!(screen.get(9, y + 1).bg, theme.selection_bg);
+        assert_ne!(screen.get(10, y + 1).bg, theme.selection_bg);
+        let caret = cursor.unwrap();
+        assert_eq!((caret.x, caret.y), (9, y + 1));
+    }
+}
+
+#[test]
+fn long_wrapped_paragraph_allocates_styles_only_for_visible_text() {
+    let mut buffer = Buffer::from_str("long.md", &"word ".repeat(20_000), None);
+    buffer.resize_editor_viewport(4, 20, 4, true);
+    let (data, err) = collect_line_data(
+        &buffer,
+        None,
+        None,
+        &Theme::default(),
+        Color::Black,
+        0,
+        4,
+        1,
+        &[],
+        false,
+    );
+    assert!(err.is_none());
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0].wrapped.len(), 4);
+    assert_eq!(VisibleStyles::new(&data[0]).cells.len(), 80);
+}

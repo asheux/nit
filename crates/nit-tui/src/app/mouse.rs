@@ -1618,6 +1618,7 @@ pub(super) fn handle_mouse_drag_with_swarm(
             }
             buffer.cursor.line = line;
             buffer.cursor.col = col;
+            buffer.cursor.desired_col = None;
             buffer.ensure_visible();
             state.mode = Mode::Visual;
             handle_selection_autocopy(state, clipboard, input_state);

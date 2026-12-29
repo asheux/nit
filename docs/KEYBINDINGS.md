@@ -30,6 +30,8 @@ In the search popup, `Tab` switches between filenames and contents. Up/Down or `
 
 The center pane shows the open file's path. A `●` beside it means the buffer has unsaved edits. The gutter marks additions with `+`, modifications with `~`, and a deletion above a line with `▔`. Saving clears the dot and resets the gutter. Use `:changes` to review the saved patch against Git.
 
+Long lines wrap to fit the editor by default. The arrow keys and `j`/`k` move through screen rows. Line numbers, jumps to a specific line and saved text still follow the original file. In Normal mode, use `:set nowrap` for horizontal scrolling or `:set wrap` to restore wrapping. The setting applies to all files for this session.
+
 Reopening an existing path, including through a directory alias, reuses its buffer. nit refreshes clean buffers when you return to them. If another program changes a file while you have unsaved edits, nit keeps those edits and refuses to overwrite different contents on disk. Atomic saves preserve supported extended attributes on macOS and user attributes on Linux.
 
 When reading unfamiliar code in the default theme, look for gold function and method names, blue types, lavender keywords, green strings and peach numbers. The current line has a shaded background. A Markdown code fence with a recognized language tag uses that language’s colors.

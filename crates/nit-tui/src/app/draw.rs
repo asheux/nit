@@ -69,6 +69,7 @@ pub(super) fn draw(
 
         // Update viewports (account for gutters)
         let tab_width = state.settings.editor.tab_width;
+        let soft_wrap = state.settings.editor.soft_wrap;
         let editor_total = state.editor_buffer().lines_len().max(1);
         let editor_line_width = editor_total.to_string().len().max(3) as u16;
         let editor_gutter = editor_line_width + 4;
@@ -80,9 +81,12 @@ pub(super) fn draw(
         let editor_height = layout.editor.height.saturating_sub(2) as usize;
         let editor_width = editor_text_width as usize;
         if !layout.editor.is_empty() {
-            state
-                .editor_buffer_mut()
-                .resize_viewport(editor_height, editor_width, tab_width);
+            state.editor_buffer_mut().resize_editor_viewport(
+                editor_height,
+                editor_width,
+                tab_width,
+                soft_wrap,
+            );
         }
         let editor_id = state.active_editor_buffer_id;
         let notes_id = state.notes_buffer_id;

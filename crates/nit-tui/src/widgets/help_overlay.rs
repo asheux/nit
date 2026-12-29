@@ -135,6 +135,7 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
                     " save + quit (file launch) or save + switch to last buffer / NITTree (dir launch)",
                 ),
                 (":e / :edit <path>", " open file at path (workspace-relative)"),
+                (":set wrap / :set nowrap", " turn editor wrapping on / off for this session"),
                 (":<N>", " jump to line N (e.g. `:56` jumps to line 56)"),
                 (":help / :commands", " open this help overlay"),
                 (":tree / :nittree / :explore", " focus NITTree or return to center"),
