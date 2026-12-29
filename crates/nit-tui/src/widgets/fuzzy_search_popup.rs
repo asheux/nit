@@ -294,7 +294,7 @@ fn render_file_row(item: &SearchResultFile, selected: bool, theme: &Theme) -> Li
     let mut hi_pos = 0usize;
     let mut cur_style = row_style;
     let mut buf = String::new();
-    for (pos, ch) in item.rel_path.chars().enumerate() {
+    for (pos, ch) in item.rel_path.char_indices() {
         let is_hit = highlight.get(hi_pos).copied().is_some_and(|v| v == pos);
         if is_hit {
             hi_pos += 1;
@@ -442,3 +442,7 @@ fn scroll_state(len: usize, scroll: usize, selected: usize, height: usize) -> (u
     scroll = scroll.min(max_scroll);
     (scroll, selected)
 }
+
+#[cfg(test)]
+#[path = "../tests/fuzzy_search_popup.rs"]
+mod tests;
