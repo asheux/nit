@@ -18,10 +18,13 @@ pub fn render(
     state: &AppState,
     theme: &Theme,
     stats: &SystemStats,
+    reader_position: Option<(usize, usize)>,
 ) {
+    let reader_position = reader_position.filter(|_| state.focus == PaneId::Editor);
     let pane_title = match state.focus {
         PaneId::FileTree => "NITTREE",
         PaneId::Editor if !state.station_chat_center() && state.file_tree.open => "NITTREE",
+        PaneId::Editor if reader_position.is_some() => "READ",
         PaneId::Changes => "CHANGES",
         PaneId::GateMonitor => match state.gate_monitor_sub_view {
             GateMonitorSubView::Verification => "VERIFICATION",
@@ -31,8 +34,9 @@ pub fn render(
         pane => pane.title(),
     };
     let focus = format!("FOCUS: {pane_title}");
-    let (line, col) = state.line_col();
-    let metrics = build_metrics_line(stats, theme, line, col);
+    let (line, col) =
+        reader_position.map_or_else(|| state.line_col(), |(line, col)| (line + 1, col + 1));
+    let metrics = build_metrics_line(stats, theme, line, col, reader_position.is_some());
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
@@ -83,6 +87,7 @@ fn build_metrics_line(
     theme: &Theme,
     line: usize,
     col: usize,
+    reading: bool,
 ) -> Line<'static> {
     let styles = BarStyles::from_theme(theme);
     let cpu = stats.cpu_percent().round().clamp(0.0, 100.0) as u8;
@@ -92,7 +97,7 @@ fn build_metrics_line(
 
     let mut spans = Vec::with_capacity(16);
     spans.extend([
-        Span::styled("Ln ", styles.label),
+        Span::styled(if reading { "Row " } else { "Ln " }, styles.label),
         Span::styled(format!("{line}, "), styles.value),
         Span::styled("Col ", styles.label),
         Span::styled(col.to_string(), styles.value),

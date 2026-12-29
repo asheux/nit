@@ -66,3 +66,55 @@ fn hint_never_covers_the_caret_in_short_panes() {
         }
     }
 }
+
+#[test]
+fn wide_and_narrow_layouts_keep_both_selection_endpoints() {
+    let text = "alpha left and right slightly longer **words** are here";
+    let buffer = sample(text);
+    let mut page = Page::default();
+    page.open(&buffer, Rect::new(0, 0, 90, 10), &Theme::default());
+    page.extend((0, 6));
+    page.place((0, 19));
+    for width in [12, 18, 28, 72, 100] {
+        page.reflow(&buffer, Rect::new(0, 0, width, 10), &Theme::default());
+        assert_eq!(
+            page.selected_text().as_deref(),
+            Some("left and right"),
+            "{width}"
+        );
+    }
+}
+
+#[test]
+fn one_stop_per_link_even_with_same_destination_or_wrapped_labels() {
+    let mut page = Page::default();
+    page.open(&sample("Go [a long label here](https://one.test) then [two](https://one.test) [end](https://end.test)"),Rect::new(0,0,12,6),&Theme::default());
+    page.seek_link(true);
+    let one = page.point();
+    assert_eq!(page.link(), Some("https://one.test"));
+    page.seek_link(true);
+    let two = page.point();
+    assert_ne!(one, two);
+    assert_eq!(page.link(), Some("https://one.test"));
+    page.seek_link(true);
+    assert_eq!(page.link(), Some("https://end.test"));
+    page.seek_link(false);
+    assert_eq!(page.point(), two);
+    page.seek_link(false);
+    assert_eq!(page.point(), one);
+}
+
+#[test]
+fn page_keys_never_move_the_cursor_in_the_opposite_direction() {
+    let mut page = Page::default();
+    page.open(
+        &sample("A\n\nB\n\nC\n\nD\n\nE"),
+        Rect::new(0, 0, 40, 8),
+        &Theme::default(),
+    );
+    page.place((5, 0));
+    page.page(1);
+    assert_eq!(page.point(), (8, 0));
+    page.page(-1);
+    assert_eq!(page.point(), (4, 0));
+}

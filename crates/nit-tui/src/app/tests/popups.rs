@@ -708,6 +708,7 @@ fn fuzzy_mode_switch_rejects_pending_results_and_preview() {
 
     let mut state = state_for_test();
     let mut runtime = FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+    let mut reader = markdown::Reader::default();
     let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
     state.fuzzy_search.open = true;
     state.fuzzy_search.mode = SearchMode::Files;
@@ -720,6 +721,7 @@ fn fuzzy_mode_switch_rejects_pending_results_and_preview() {
         &mut state,
         &mut syntax,
         &mut runtime,
+        &mut reader,
         screen
     ));
     state.fuzzy_search.selected = 3;
@@ -757,6 +759,7 @@ fn fuzzy_mode_switch_rejects_pending_results_and_preview() {
         &mut state,
         &mut syntax,
         &mut runtime,
+        &mut reader,
         screen
     ));
     file_tree_fuzzy::handle_fuzzy_content_event(
@@ -774,6 +777,7 @@ fn fuzzy_mode_switch_rejects_pending_results_and_preview() {
 fn fuzzy_missing_content_match_preserves_cursor_and_picker() {
     let mut state = state_for_test_in_workspace("missing-content-result");
     let mut runtime = FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+    let mut reader = markdown::Reader::default();
     let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
     state.fuzzy_search.open = true;
     state.fuzzy_search.mode = SearchMode::Content;
@@ -795,6 +799,7 @@ fn fuzzy_missing_content_match_preserves_cursor_and_picker() {
         &mut state,
         &mut syntax,
         &mut runtime,
+        &mut reader,
         ratatui::layout::Rect::new(0, 0, 100, 40),
     );
     assert_eq!(state.editor_buffer().cursor, cursor);
@@ -808,6 +813,7 @@ fn fuzzy_missing_content_match_preserves_cursor_and_picker() {
         &mut state,
         &mut syntax,
         &mut runtime,
+        &mut reader,
         ratatui::layout::Rect::new(0, 0, 100, 40),
     );
     assert!(!state.fuzzy_search.open);

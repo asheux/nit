@@ -1,22 +1,60 @@
 //! Keep source lines and styles separate from line breaking. A single word,
 //! or even one grapheme, can cross several inline markup boundaries.
+use super::super::LinkSpan;
+use super::{plain_row, width_of, Row};
 use ratatui::{
     style::Style,
     text::{Line, Span},
 };
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-#[derive(Default)]
-pub(super) struct Text {
+#[derive(Default, Clone)]
+pub(in super::super) struct Text {
+    pub(super) link: Option<Arc<str>>,
     value: String,
     runs: Vec<Run>,
 }
 
+#[derive(Clone)]
 struct Run {
+    link: Option<Arc<str>>,
     end: usize,
     style: Style,
     source: usize,
+}
+
+impl Run {
+    fn emit(&self, row: &mut Row, content: &str) {
+        let start = row.content.end;
+        let end = start + width_of(content);
+        if row.source_at(start) != self.source {
+            row.source_breaks.push((start, self.source));
+        }
+        row.content.end = end;
+        row.line
+            .push_span(Span::styled(content.to_owned(), self.style));
+
+        // One link can span several styles. Two adjacent links can also
+        // share the same destination. Only join fragments of the same link.
+        let Some(destination) = self.link.as_ref().filter(|_| start < end) else {
+            return;
+        };
+        if let Some(last) = row
+            .links
+            .last_mut()
+            .filter(|last| last.end == start && Arc::ptr_eq(&last.destination, destination))
+        {
+            last.end = end;
+        } else {
+            row.links.push(LinkSpan {
+                start,
+                end,
+                destination: destination.clone(),
+            });
+        }
+    }
 }
 
 impl Text {
@@ -37,14 +75,17 @@ impl Text {
             }
         }
         let end = self.value.len();
-        if let Some(run) = self
-            .runs
-            .last_mut()
-            .filter(|r| r.style == style && r.source == source)
-        {
+        if let Some(run) = self.runs.last_mut().filter(|r| {
+            r.style == style && r.source == source && r.link.is_none() && self.link.is_none()
+        }) {
             run.end = end;
         } else {
-            self.runs.push(Run { end, style, source });
+            self.runs.push(Run {
+                end,
+                style,
+                source,
+                link: self.link.clone(),
+            });
         }
     }
 
@@ -89,18 +130,27 @@ impl Text {
         self.push(code, style, source);
     }
 
-    pub fn line(&self) -> Line<'static> {
-        self.rows(usize::MAX, true)
-            .next()
-            .map(|(_, line)| line)
-            .unwrap_or_default()
+    pub fn width(&self) -> usize {
+        width_of(&self.value)
     }
 
-    pub fn rows(
-        &self,
-        width: usize,
-        literal: bool,
-    ) -> impl Iterator<Item = (usize, Line<'static>)> + '_ {
+    pub fn heap_bytes(&self) -> usize {
+        self.value.len() + std::mem::size_of_val(self.runs.as_slice())
+    }
+
+    pub fn append(&mut self, other: &Self, base: Style, source: usize) {
+        let offset = self.value.len();
+        self.value.push_str(&other.value);
+        self.runs.extend(other.runs.iter().map(|run| Run {
+            end: offset + run.end,
+            style: base.patch(run.style),
+            source,
+            ..run.clone()
+        }));
+    }
+
+    pub fn rows(&self, width: usize, literal: bool) -> impl Iterator<Item = Row> + '_ {
+        let mut continuation = None;
         let mut start = 0;
         let mut run = 0;
         std::iter::from_fn(move || {
@@ -114,10 +164,12 @@ impl Text {
                 run += 1;
             }
             let source = self.runs[run].source;
-            let mut line = Line::default();
+            let mut row = plain_row(source, Line::default());
+            row.continuation = continuation;
+            continuation = Some((0, next > len && len != 0));
             if len == 0 {
                 // A wide grapheme cannot be displayed in a one-cell pane.
-                line.push_span(Span::styled("�", self.runs[run].style));
+                self.runs[run].emit(&mut row, "�");
             }
             // ratatui measures each span separately, so a style change in
             // the middle of a joined emoji must wait for the next cluster.
@@ -126,10 +178,7 @@ impl Text {
                 for (offset, _) in self.value[start..end].grapheme_indices(true) {
                     let at = start + offset;
                     if self.runs[run].end <= at {
-                        line.push_span(Span::styled(
-                            self.value[chunk..at].to_owned(),
-                            self.runs[run].style,
-                        ));
+                        self.runs[run].emit(&mut row, &self.value[chunk..at]);
                         chunk = at;
                         while self.runs[run].end <= at {
                             run += 1;
@@ -138,13 +187,10 @@ impl Text {
                 }
             }
             if chunk < end {
-                line.push_span(Span::styled(
-                    self.value[chunk..end].to_owned(),
-                    self.runs[run].style,
-                ));
+                self.runs[run].emit(&mut row, &self.value[chunk..end]);
             }
             start += next;
-            Some((source, line))
+            Some(row)
         })
     }
 }

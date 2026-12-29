@@ -81,21 +81,31 @@ Hold **Ctrl** or **Alt** with **←** or **→** to move by word, or with **Back
 
 ### Read and edit Markdown
 
-Files ending in `.md` or `.markdown` open in **Edit**. Press **F7** or click **Read** in the header to preview your file, including unsaved changes. You can keep typing in Edit while the shortcut reminder is visible.
+Markdown files (`.md` and `.markdown`) open in **Read**. Press **F7** or click **Edit** to change the file. Press **F7** again to read your unsaved changes. Empty files, files larger than 1 MiB, and jumps to a specific source position open in **Edit**.
 
-**Read** shows headings, lists, checkboxes, quotes, emphasis, links, code blocks, and tables. nit formats the page on your computer without fetching linked content.
+**Copy text.** Drag across the words you want and release the mouse. nit copies the selection automatically. It joins text that wrapped to fit the pane and leaves out Markdown formatting and code borders. If your system clipboard is unavailable, you can still paste the selection in nit with `p` in Normal mode.
 
-You can open files up to 1 MiB (1,048,576 bytes) in **Read**. The preview stops after 50,000 rows, including wrapped lines. If you reach that limit, press **Enter** to continue in **Edit**.
+**Follow a link.** Click a web link to open it in your browser. To check the address first, use `n` or `N` to move to the link and look at the bottom of the pane. Press `o` to open it. Dragging across a link copies its label. Reading a file never downloads linked content.
 
 | In Read | Control |
 | --- | --- |
-| Scroll up or down | `k` or `j`, **↑** or **↓**, or the mouse wheel |
+| Move the cursor | Click, use the arrow keys, or press `h`, `j`, `k`, `l` |
+| Copy a word or a whole line | Double-click or triple-click |
+| Extend the selection and copy it | **Shift** with an arrow key or **Shift**+click |
+| Copy all displayed text | **Ctrl+A** or **Cmd+A** |
+| Copy the selection again | **Ctrl+C**, **Cmd+C**, or `y` |
+| Clear the selection | **Esc** |
+| Scroll | Mouse wheel |
 | Move forward a page | **Space**, **PageDown**, or **Ctrl+D** |
 | Move back a page | **PageUp** or **Ctrl+U** |
 | Jump to the start or end | **Home** or **End** |
 | Visit the previous or next heading | `[` or `]` |
-| Edit the selected heading or, after scrolling, the top of the page | **Enter** |
-| Return to the original cursor | **Esc**, **F7**, or **Edit** |
+| Visit the next or previous link | `n` or `N` |
+| Return after following a link to a heading in this file | **Backspace** |
+| Edit at the reading cursor | **Enter** |
+| Return to the original editing position | **F7**, **Edit**, or **Esc** with no selection |
+
+If nit can’t match a displayed word to a single place in the source, **Enter** takes you to the start of the line. Read shows up to 50,000 rows, including wrapped lines. Press **Enter** to continue in **Edit** if you reach that limit.
 
 With wrapping on, **Edit** lines up table columns and wraps long cells separately. Colons in the separator row set the alignment. Copying and saving keep the original spacing. Tables inside code blocks or too wide for the pane wrap like ordinary text.
 

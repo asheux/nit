@@ -1,6 +1,9 @@
 //! Read is a projection of the active buffer. It has its own viewport, so
 //! neither resizing nor browsing a document changes the editor's caret.
 mod document;
+mod interaction;
+mod source;
+pub(crate) use interaction::Point;
 mod table;
 
 use crate::theme::Theme;
@@ -20,8 +23,20 @@ use super::editor_view::source_block;
 
 pub(crate) const MAX_BYTES: usize = 1024 * 1024;
 
+struct LinkSpan {
+    start: usize,
+    end: usize,
+    destination: std::sync::Arc<str>,
+}
+
 struct Row {
+    links: Vec<LinkSpan>,
+    content: std::ops::Range<usize>,
+    // On a soft wrap, omit this many prefix cells and restore the word gap.
+    continuation: Option<(usize, bool)>,
     source: usize,
+    // (display cell, source line) only where prose folds another line into this row.
+    source_breaks: Vec<(usize, usize)>,
     line: Line<'static>,
     heading: bool,
 }
@@ -75,9 +90,9 @@ pub(crate) fn hint(
         return None;
     }
     let (width, label) = if area.width >= 36 {
-        (32, " Switch to reading view ")
+        (32, " Switch to editing view ")
     } else {
-        (20, " Read view ")
+        (20, " Edit text ")
     };
     let y = if cursor_y.is_some_and(|y| y >= area.bottom() - 4) {
         area.y + 1
@@ -124,6 +139,11 @@ pub(crate) struct Page {
     // Keep the anchor distinct from the viewport: the last several headings
     // can all fit on the same page.
     anchor: usize,
+    column: usize,
+    goal: usize,
+    selection: Option<Point>,
+    link_starts: Vec<Point>,
+    return_to: Option<Point>,
     // Multiple Markdown source lines may fold into a single paragraph row.
     original_line: Option<usize>,
     at_end: bool,
@@ -133,8 +153,18 @@ pub(crate) struct Page {
 }
 
 impl Page {
+    pub(crate) fn stale(&self, buffer: &Buffer) -> bool {
+        self.layout.is_some_and(|(v, _)| v != buffer.version())
+    }
+
+    pub(crate) fn room_for_hint(&self) -> bool {
+        self.rows.len() + 3 <= self.height
+    }
+
     pub(crate) fn open(&mut self, buffer: &Buffer, area: Rect, theme: &Theme) {
         self.at_end = false;
+        self.selection = None;
+        self.return_to = None;
         self.reflow(buffer, area, theme);
         let offset = buffer.viewport.offset_line;
         let part = buffer.wrap_offset().unwrap_or_default();
@@ -148,7 +178,7 @@ impl Page {
         // portion on screen when the user has scrolled away from it.
         if buffer.viewport.height > 0 && buffer.cursor_screen_row().is_none() {
             self.top = start.min(self.last_top());
-            self.anchor = start;
+            self.place((start, 0));
             self.original_line = Some(offset);
             return;
         }
@@ -159,7 +189,7 @@ impl Page {
             caret.saturating_sub(self.height / 3)
         }
         .min(self.last_top());
-        self.anchor = caret;
+        self.place((caret, 0));
         self.original_line = Some(buffer.cursor.line);
     }
 
@@ -215,14 +245,24 @@ impl Page {
         let key = (buffer.version(), width);
         if self.layout != Some(key) {
             let rows = document::render(&buffer.content_as_string(), width, theme);
+            if self.layout.is_some_and(|(version, _)| version != key.0) {
+                self.selection = None;
+                self.return_to = None;
+            } else {
+                self.selection = self.selection.map(|point| self.remap_point(point, &rows));
+                self.return_to = self.return_to.map(|point| self.remap_point(point, &rows));
+            }
             self.top = self.remap(self.top, &rows);
-            self.anchor = self.remap(self.anchor, &rows);
+            (self.anchor, self.column) = self.remap_point(self.point(), &rows);
+            self.goal = self.column;
+            self.link_starts = Self::index_links(&rows);
             self.rows = rows;
             self.layout = Some(key);
         }
         if self.at_end {
             self.top = self.last_top();
-            self.anchor = self.top;
+            self.anchor = self.rows.len() - 1;
+            self.column = self.rows[self.anchor].snap(self.goal);
             return;
         }
         self.top = self.top.min(self.last_top());
@@ -236,8 +276,11 @@ impl Page {
     }
 
     pub(crate) fn source(&self) -> usize {
-        self.original_line
-            .unwrap_or_else(|| self.rows.get(self.anchor).map_or(0, |row| row.source))
+        self.original_line.unwrap_or_else(|| {
+            self.rows
+                .get(self.anchor)
+                .map_or(0, |row| row.source_at(self.column))
+        })
     }
 
     pub(crate) fn scroll(&mut self, delta: isize) {
@@ -247,12 +290,26 @@ impl Page {
         }
         self.original_line = None;
         self.top = next;
-        self.at_end = delta > 0 && self.top == self.last_top();
-        self.anchor = self.top;
+        self.at_end = delta == isize::MAX;
+        self.anchor = if self.at_end {
+            self.rows.len() - 1
+        } else {
+            self.top
+        };
+        self.goal = if self.at_end { usize::MAX } else { 0 };
+        self.column = self.rows[self.anchor].snap(self.goal);
     }
 
     pub(crate) fn page(&mut self, direction: isize) {
-        self.scroll(direction * self.height.saturating_sub(2).max(1) as isize);
+        let delta = direction * self.height.saturating_sub(2).max(1) as isize;
+        let goal = self.goal;
+        self.top = self.top.saturating_add_signed(delta).min(self.last_top());
+        let row = self
+            .anchor
+            .saturating_add_signed(delta)
+            .min(self.rows.len() - 1);
+        self.place((row, goal));
+        self.goal = goal;
     }
 
     pub(crate) fn seek_heading(&mut self, forward: bool) {
@@ -264,7 +321,7 @@ impl Page {
         if let Some(i) = heading {
             self.at_end = false;
             self.original_line = None;
-            self.anchor = i;
+            self.place((i, 0));
             self.top = i.min(self.last_top());
         }
     }
@@ -293,14 +350,35 @@ impl Page {
         );
         let progress = (self.top + self.height).saturating_mul(100) / self.rows.len().max(1);
         let keys = match area.width {
-            72.. => " j/k Scroll   [ ] Headings   Enter Edit here   Esc Back ",
-            48..=71 => " [ ] Headings   Enter Edit here ",
+            78.. => " Drag to copy   [ ] Headings   n/N Links   Enter Edit here ",
+            48..=77 => " Drag to copy   Enter Edit here ",
             32..=47 => " Enter Edit here ",
             _ => "",
         };
+        let preview = self
+            .link()
+            .filter(|_| focused && area.width >= 32 && self.selection.is_none())
+            .map(|url| {
+                let mut text = String::from(" o Open  ");
+                let mut left = usize::from(area.width).saturating_sub(19);
+                for ch in url.chars().take(256).filter(|c| !c.is_control()) {
+                    let Some(next) =
+                        left.checked_sub(unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+                    else {
+                        text.push('…');
+                        break;
+                    };
+                    left = next;
+                    text.push(ch);
+                }
+                text
+            });
         if area.width >= 14 {
             let footer = Line::from(vec![
-                Span::styled(keys, Style::default().fg(theme.muted)),
+                Span::styled(
+                    preview.as_deref().unwrap_or(keys),
+                    Style::default().fg(theme.muted),
+                ),
                 Span::styled(
                     format!(" {}% ", progress.min(100)),
                     Style::default().fg(theme.accent),
@@ -322,8 +400,7 @@ impl Page {
             block.style(Style::default().fg(theme.foreground).bg(bg)),
             area,
         );
-        let width = self.layout.unwrap().1 as u16;
-        let x = inner.x + inner.width.saturating_sub(width) / 2;
+        let Rect { x, width, .. } = self.text_rect(area);
         for (offset, row) in self
             .rows
             .iter()
@@ -338,6 +415,14 @@ impl Page {
             frame
                 .buffer_mut()
                 .set_line(x, y, &row.line, width.min(inner.width));
+            if let Some(range) = self.highlight(self.top + offset) {
+                let start = range.start.min(usize::from(width)) as u16;
+                let end = range.end.min(usize::from(width)) as u16;
+                frame.buffer_mut().set_style(
+                    Rect::new(x + start, y, end - start, 1),
+                    Style::default().fg(theme.foreground).bg(theme.selection_bg),
+                );
+            }
             if row.heading && self.top + offset == self.anchor && x > inner.x {
                 frame
                     .buffer_mut()

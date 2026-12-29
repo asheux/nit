@@ -118,8 +118,10 @@ pub(super) fn draw(
                 layout.editor
             },
         );
-        let editor_cursor = if hidden || reader.draw_page(f, state, theme) {
+        let editor_cursor = if hidden {
             None
+        } else if reader.draw_page(f, state, theme) {
+            reader.cursor()
         } else {
             state.editor_buffer_mut().compute_diff_if_needed();
             let editor_render = syntax.render_snapshot_for(editor_id, state.editor_buffer());
@@ -151,7 +153,7 @@ pub(super) fn draw(
                         live: false,
                     })
             };
-            let cursor = editor_view::render_editor_with_search(
+            editor_view::render_editor_with_search(
                 f,
                 layout.editor,
                 state.editor_buffer(),
@@ -163,9 +165,7 @@ pub(super) fn draw(
                 theme,
                 state.settings.editor.tab_width as usize,
                 search,
-            );
-            reader.draw_hint(f, state, cursor.as_ref().map(|c| c.y), theme);
-            cursor
+            )
         };
         let mut terminal_cursor: Option<(u16, u16)> = None;
         let notes_cursor = match (state.terminal_pane_active, terminal_pane) {
@@ -294,7 +294,14 @@ pub(super) fn draw(
         state.syntax_status = syntax_status.clone();
         state.syntax_debug = Some(syntax_debug.clone());
         gate_monitor_view::render(f, layout.gate, state, workspace_scan, panel_theme);
-        bottom_bar::render(f, layout.bottom, state, panel_theme, system_stats);
+        bottom_bar::render(
+            f,
+            layout.bottom,
+            state,
+            panel_theme,
+            system_stats,
+            reader.position(),
+        );
 
         if state.agents.global_archive_open {
             let area = dynamic_popup_rect(screen, artifacts_history_popup::preferred_size(screen));
