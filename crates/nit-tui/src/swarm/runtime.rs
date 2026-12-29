@@ -1,6 +1,6 @@
 use nit_core::{AgentMessage, AppState, MissionPhase, MissionRecord};
 
-use super::mission::agent_workload;
+use super::mission::agent_workloads;
 use super::types::{FollowupContext, FollowupMessage, FollowupTaskSnapshot, SwarmTask};
 use super::{
     assign_clone_roles_for_parallel_coverage, blocked_on, classify_swarm_mission_kind,
@@ -213,6 +213,7 @@ impl SwarmRuntime {
         run.stage = SwarmStage::Planning;
         run.tasks.clear();
         run.handoffs.clear();
+        run.mail = Default::default();
         run.review_mail = None;
         run.synthesis_prompt = None;
         run.gate_output = None;
@@ -608,6 +609,7 @@ impl SwarmRuntime {
                 repair_round: 0,
                 last_plan_json: None,
                 prior_violations: Vec::new(),
+                mail: Default::default(),
                 review_mail: None,
                 handoffs: Default::default(),
                 prompt_budget_defaults: self.prompt_budgets.clone(),
@@ -914,10 +916,11 @@ fn select_integrator(
     // templates only suggest a writer, leaving the final plan in control.
     let bulk = template == SwarmTemplate::Bulk;
     let marked_only = bulk && workers.clone().any(|id| is_priority_agent(state, id));
+    let workload = agent_workloads(state);
     let best = workers
         .filter(|id| !marked_only || is_priority_agent(state, id))
         .map(|id| (id, role_fit(state, id, &["integrate"])))
-        .min_by_key(|(id, fit)| (*fit, agent_workload(state, id)));
+        .min_by_key(|(id, fit)| (*fit, workload(id)));
     match best {
         Some((id, fit)) => (Some(id.clone()), bulk && fit == RoleFit::Match),
         None => (None, false),
@@ -1072,7 +1075,11 @@ fn collect_recent_mission_messages(
         .take(cap)
         .map(|m| FollowupMessage {
             agent_id: m.agent_id.clone(),
-            text: m.text.clone(),
+            text: if m.agent_id.is_some() {
+                super::task_mail::ordinary(&m.text).into_owned()
+            } else {
+                m.text.clone()
+            },
             kind: m.kind.clone(),
         })
         .collect();
@@ -1126,19 +1133,26 @@ pub(super) fn select_verifier(
     }
     // Prefer an independent check. Once planned, actual assignments take
     // precedence over roster hints. Exact ties retain the supplied order.
+    let workload = agent_workloads(state);
+    let mut assignments = std::collections::HashMap::new();
+    for task in tasks {
+        let (writes, checks) = assignments
+            .entry(task.agent_id.as_str())
+            .or_insert((false, false));
+        *writes |= task.writes;
+        *checks |= matches!(task.role.as_deref(), Some("test" | "review"));
+    }
     agents
         .iter()
         .filter(|id| id.as_str() != planner_agent_id)
         .min_by_key(|id| {
-            let mut assigned = tasks.iter().filter(|t| t.agent_id == id.as_str());
-            let writes = assigned.clone().any(|t| t.writes);
-            let checks = assigned.any(|t| matches!(t.role.as_deref(), Some("test" | "review")));
+            let (writes, checks) = assignments.get(id.as_str()).copied().unwrap_or_default();
             (
                 integrator_agent_id == Some(id.as_str()),
                 writes,
                 !checks,
                 role_fit(state, id, &["test", "review"]),
-                agent_workload(state, id),
+                workload(id),
             )
         })
         .cloned()

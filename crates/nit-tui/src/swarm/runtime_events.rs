@@ -867,6 +867,7 @@ fn handle_completed_executing(
             return advance_execution(state, outcome, run);
         }
         handle_structural_compliance_gap(state, run, &completed.task_id);
+        super::task_mail::capture(run, &mut state.substrate, &completed.task_id);
         super::verifier_retry::queue_findings(run, state, &completed.task_id, inbox);
     }
     advance_execution(state, outcome, run)

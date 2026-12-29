@@ -17,7 +17,10 @@ pub(super) fn dependency_payload_text(
         }
     }
     match &task.output {
-        Some(output) => (output.clone(), HandoffMode::Full),
+        Some(output) => (
+            super::task_mail::ordinary(output).into_owned(),
+            HandoffMode::Full,
+        ),
         None => ("(no output)".into(), HandoffMode::Omitted),
     }
 }
@@ -126,7 +129,8 @@ pub(super) fn task_artifacts_summary_for_prompt(
 
 pub(super) fn parse_task_artifacts(task_id: &str, message: &str) -> Option<SwarmTaskArtifacts> {
     let mut merged = SwarmTaskArtifacts::default();
-    let mut rest = message;
+    let ordinary = super::task_mail::ordinary(message);
+    let mut rest = ordinary.as_ref();
     while let Some(start) = rest.find('{') {
         // Decode one whole object, including quoted braces and nested fields.
         // A reply may mix fenced and plain handoffs with ordinary prose.

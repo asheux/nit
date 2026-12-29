@@ -22,7 +22,7 @@ use crate::swarm::{
     drain_queued_turns_for_agent_pub, effective_max_swarm_size,
     explicit_swarm_mission_kind_from_prompt, is_agent_busy, is_agent_family_busy,
     is_chat_clone_agent_id, is_light_planner, large_swarm_warn_threshold, parse_swarm_command,
-    parse_swarm_mission_kind, push_system_alert_to_mission, select_swarm_agents,
+    parse_swarm_mission_kind, push_system_alert_to_mission, select_runnable_swarm_agents,
     swarm_intended_size, SwarmCommand, SwarmLaunch, SwarmMissionKind, SwarmRuntime, SwarmSize,
     BULK_PRACTICAL_MAX, DEFAULT_SWARM_SIZE, LARGE_SWARM_WARN_THRESHOLD,
     LIGHT_PLANNER_SWARM_THRESHOLD,
@@ -79,10 +79,11 @@ fn try_dispatch_swarm_command(
         let mut agents = match launch {
             SwarmLaunch::Inferred(_) => vec![planner.clone()],
             SwarmLaunch::Requested => {
-                select_swarm_agents(state, &planner, cmd.size, cmd.template.as_deref())
+                select_runnable_swarm_agents(state, &planner, cmd.size, |id| {
+                    recipient::runner_available(state, id, codex, claude)
+                })
             }
         };
-        agents.retain(|id| recipient::runner_available(state, id, codex, claude));
         if bulk_template && agents.len() > BULK_PRACTICAL_MAX {
             bulk_capped_from = Some(agents.len());
             agents.truncate(BULK_PRACTICAL_MAX);

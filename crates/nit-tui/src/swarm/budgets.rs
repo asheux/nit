@@ -156,6 +156,25 @@ pub(super) struct DependencyContext<'a> {
     pub budget: usize,
 }
 
+const TRUNCATED: &str = "\n[…truncated under prompt budget…]";
+
+impl Dependency {
+    fn truncate(&mut self, receipt: &mut SwarmHandoff, bytes: usize, marker: &str) {
+        // A previous pass may have appended its own marker. Never cut
+        // through it, duplicate it, or credit its bytes to the sender.
+        let mut end = bytes.min(receipt.bytes);
+        while !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.truncate(end);
+        if end > 0 {
+            self.text.push_str(marker);
+        }
+        receipt.bytes = end;
+        receipt.mode = HandoffMode::Truncated;
+    }
+}
+
 impl DependencyContext<'_> {
     pub fn append(mut self, out: &mut String, task: &SwarmTask, footer_len: usize) {
         const SEP: &str = "\n---\nDEP: ";
@@ -167,9 +186,12 @@ impl DependencyContext<'_> {
                 .map(|entry| SEP.len() + entry.label.len() + 2)
                 .sum::<usize>();
         let available = self.budget.saturating_sub(fixed);
+        let before = out.len();
+        super::task_mail::append(out, self.handoffs, available);
+        let fixed = fixed + (out.len() - before);
         let size: usize = self.entries.iter().map(|entry| entry.text.len()).sum();
-        if size > available {
-            self.compact(task, available);
+        if size > self.budget.saturating_sub(fixed) {
+            self.compact(task, fixed);
         }
         for entry in self.entries {
             let body = entry.text.trim();
@@ -191,23 +213,15 @@ impl DependencyContext<'_> {
         }
     }
 
-    fn compact(&mut self, task: &SwarmTask, available: usize) {
+    fn compact(&mut self, task: &SwarmTask, fixed: usize) {
+        let available = self.budget.saturating_sub(fixed);
         let limit = per_dep_budget(task.role.as_deref(), task.writes, self.entries.len()) / 2;
         let mut size = 0;
         for entry in &mut self.entries {
-            let text = &mut entry.text;
-            if text.len() > limit {
-                let mut end = limit;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let receipt = &mut self.handoffs[entry.index];
-                receipt.bytes = receipt.bytes.min(end);
-                receipt.mode = HandoffMode::Truncated;
-                text.truncate(end);
-                text.push_str("\n[…truncated under prompt budget…]");
+            if entry.text.len() > limit {
+                entry.truncate(&mut self.handoffs[entry.index], limit, TRUNCATED);
             }
-            size += text.len();
+            size += entry.text.len();
         }
         // Preserve the judge's verdict until all proposals have been compacted.
         for role in ["propose", "judge"] {
@@ -227,6 +241,40 @@ impl DependencyContext<'_> {
                     self.handoffs[entry.index].bytes = 0;
                 }
             }
+        }
+        // When the mandatory prompt alone exceeds an override, keep the
+        // legacy best-effort context, but bound it to one compacted payload.
+        let room = self
+            .budget
+            .checked_sub(fixed)
+            .unwrap_or(limit + TRUNCATED.len());
+        if size > room {
+            self.share_remaining(room);
+        }
+    }
+
+    fn share_remaining(&mut self, mut room: usize) {
+        // Short outputs give unused space to the larger ones. Sort only
+        // references so the prompt and receipts stay in dependency order.
+        let mut pending: Vec<_> = self.entries.iter_mut().collect();
+        pending.sort_unstable_by_key(|entry| entry.text.len());
+        let count = pending.len();
+        for (i, entry) in pending.into_iter().enumerate() {
+            let share = room / (count - i);
+            if entry.text.len() > share {
+                // Leave space for at least one Unicode scalar when possible.
+                let marker = if share >= TRUNCATED.len() + 4 {
+                    TRUNCATED
+                } else {
+                    ""
+                };
+                entry.truncate(
+                    &mut self.handoffs[entry.index],
+                    share - marker.len(),
+                    marker,
+                );
+            }
+            room -= entry.text.len();
         }
     }
 }

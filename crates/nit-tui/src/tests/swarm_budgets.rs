@@ -51,6 +51,7 @@ fn empty_run() -> SwarmRun {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: PromptBudgets::default(),
@@ -69,6 +70,7 @@ fn handoffs_for_test(entries: &[Dependency]) -> Vec<SwarmHandoff> {
     entries
         .iter()
         .map(|e| SwarmHandoff {
+            mail: Vec::new(),
             from_task: e.label.clone(),
             dispatch: 1,
             mode: HandoffMode::Full,
@@ -370,6 +372,95 @@ fn completed(id: &str, role: &str, text: &str) -> SwarmTask {
     task.state = SwarmTaskState::Done;
     task.output = Some(text.into());
     task
+}
+
+#[test]
+fn mixed_fan_in_shares_review_budget_after_mail_and_keeps_short_outputs() {
+    const N: usize = 160;
+    let mut run = empty_run();
+    let mut receiver = SwarmTask::new_for_test("review", "w", Some("review"), vec![], false);
+    receiver.state = SwarmTaskState::Ready;
+    let long = "港".repeat(9000);
+    for i in 0..N {
+        let id = format!("part-{i}");
+        let role = ["research", "test", "integrate", "custom"][i % 4];
+        let body = if i < N / 2 { long.as_str() } else { "Passed." };
+        let text = format!("{body}\n@review evidence: Δ{i}.\n<SWARM_TASK_COMPLETE>");
+        run.tasks.push(completed(&id, role, &text));
+        run.agent_ids.push(id.clone());
+        receiver.deps.push(id);
+    }
+    run.tasks.push(receiver);
+    let mut state = nit_core::substrate::SubstrateState::new();
+    for i in (0..N).rev() {
+        super::task_mail::capture(&mut run, &mut state, &format!("part-{i}"));
+    }
+
+    let prompt = super::graph_exec::dispatch_task_prompt(&mut run, N);
+    let receipts = &run.handoffs["review"];
+    assert!(
+        prompt.len() <= PROMPT_BUDGET_REVIEW,
+        "{} bytes",
+        prompt.len()
+    );
+    assert_eq!(
+        prompt.matches("truncated under prompt budget").count(),
+        N / 2
+    );
+    assert_eq!(prompt.matches("Passed.").count(), N / 2);
+    assert_eq!(prompt.matches(" evidence: Δ").count(), N);
+    assert!(!prompt.contains("@review evidence:"));
+    assert_eq!(receipts.len(), N);
+    let mut total = 0;
+    for (i, receipt) in receipts.iter().enumerate() {
+        assert_eq!(receipt.from_task, format!("part-{i}"));
+        assert_eq!(receipt.mail.len(), 1);
+        if i < N / 2 {
+            assert_eq!(receipt.mode, HandoffMode::Truncated);
+            // A fixed 1/N cut would lose half the room to short outputs.
+            assert!(receipt.bytes > PROMPT_BUDGET_REVIEW / N);
+            assert!(receipt.bytes.abs_diff(receipts[0].bytes) <= '港'.len_utf8());
+            assert!(long.is_char_boundary(receipt.bytes));
+            total += receipt.bytes;
+        } else {
+            assert_eq!(receipt.mode, HandoffMode::Full);
+        }
+    }
+    assert_eq!(total, prompt.matches('港').count() * '港'.len_utf8());
+}
+
+#[test]
+fn near_empty_budget_never_splits_utf8_or_credits_markers() {
+    let header = "instructions";
+    let footer = "required sign-off";
+    let fixed = header.len() + "\n---\nDEP: input\n\n".len() + footer.len();
+    for room in 0..100 {
+        let entries = vec![Dependency {
+            index: 0,
+            role: Some("test".into()),
+            label: "input".into(),
+            text: "🦀".repeat(2000),
+        }];
+        let mut receipts = handoffs_for_test(&entries);
+        let mut prompt = header.to_owned();
+        DependencyContext {
+            handoffs: &mut receipts,
+            entries,
+            budget: fixed + room,
+        }
+        .append(&mut prompt, &integrate_task(), footer.len());
+        assert!(prompt.len() + footer.len() <= fixed + room);
+        let bytes = prompt.matches('🦀').count() * '🦀'.len_utf8();
+        assert_eq!(receipts[0].bytes, bytes);
+        assert_eq!(
+            receipts[0].mode,
+            if room < 4 {
+                HandoffMode::Omitted
+            } else {
+                HandoffMode::Truncated
+            }
+        );
+    }
 }
 
 #[test]

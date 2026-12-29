@@ -145,16 +145,19 @@ pub(crate) fn insert_swarm_clone_lane(
     if state.agents.agents_get(clone_lane.id.as_str()).is_some() {
         return;
     }
+    let insert_pos = clone_insert_pos(state, base_id);
+    state.agents.agents.insert(insert_pos, clone_lane);
+    state.agents.rebuild_agents_index();
+}
 
+fn clone_insert_pos(state: &AppState, base_id: &str) -> usize {
     let Some(base_pos) = state
         .agents
         .agents
         .iter()
         .position(|lane| lane.id == base_id)
     else {
-        state.agents.agents.push(clone_lane);
-        state.agents.rebuild_agents_index();
-        return;
+        return state.agents.agents.len();
     };
 
     let mut insert_pos = base_pos.saturating_add(1);
@@ -168,8 +171,7 @@ pub(crate) fn insert_swarm_clone_lane(
             break;
         }
     }
-    state.agents.agents.insert(insert_pos, clone_lane);
-    state.agents.rebuild_agents_index();
+    insert_pos
 }
 
 /// Bulk version of `drain_queued_turns_for_agent` for the abort path —
@@ -397,6 +399,7 @@ fn remove_clones_and_restore_selection(state: &mut AppState, clone_ids: &HashSet
         .agents
         .agents
         .retain(|lane| !clone_ids.contains(&lane.id));
+    state.agents.rebuild_agents_index();
 
     if selected_was_clone {
         if let Some(ref base_id) = base_of_selected {
@@ -577,7 +580,7 @@ pub(super) fn ensure_size_clones(
     // Additional clones always come from the planner (the original
     // roster-selected agent), regardless of how many priority agents
     // were already picked.
-    let Some(base_lane) = state
+    let Some(mut base_lane) = state
         .agents
         .agents
         .iter()
@@ -588,36 +591,52 @@ pub(super) fn ensure_size_clones(
         return;
     };
 
-    let mut clone_num: usize = 0;
-    while agents.len() < target {
-        clone_num = clone_num.saturating_add(1);
-        let source_id = planner_agent_id;
-        let clone_id = format!("{source_id}#swarm-{mission_id}-clone-{clone_num:02}");
-
-        if agents.iter().any(|id| id == &clone_id) {
+    // Expand a whole team with one roster insertion and index rebuild.
+    // A resumed mission may already have some of these lanes.
+    base_lane.status = AgentStatus::Idle;
+    base_lane.heartbeat_age_secs = 0;
+    base_lane.queue_len = 0;
+    base_lane.current_mission = None;
+    base_lane.last_message.clear();
+    let base_role = base_lane.role.trim();
+    let assigned: HashSet<_> = agents.iter().map(String::as_str).collect();
+    let existing: HashSet<_> = state
+        .agents
+        .agents
+        .iter()
+        .map(|lane| lane.id.as_str())
+        .collect();
+    let needed = target - agents.len();
+    let mut new_ids = Vec::with_capacity(needed);
+    let mut new_lanes = Vec::with_capacity(needed);
+    for clone_num in 1.. {
+        let clone_id = format!("{planner_agent_id}#swarm-{mission_id}-clone-{clone_num:02}");
+        if assigned.contains(clone_id.as_str()) {
             continue;
         }
-
-        if state.agents.agents.iter().all(|lane| lane.id != clone_id) {
+        if !existing.contains(clone_id.as_str()) {
             let mut lane = base_lane.clone();
             lane.id = clone_id.clone();
-            let base_role = base_lane.role.trim();
-            let display_role = if base_role.is_empty() {
+            lane.role = if base_role.is_empty() {
                 format!("(clone {clone_num:02})")
             } else {
                 format!("{base_role} (clone {clone_num:02})")
             };
-            lane.role = display_role;
-            lane.status = AgentStatus::Idle;
-            lane.heartbeat_age_secs = 0;
-            lane.queue_len = 0;
-            lane.current_mission = None;
-            lane.last_message = String::new();
-            insert_swarm_clone_lane(state, source_id, lane);
+            new_lanes.push(lane);
         }
-
-        copy_codex_runtime_metadata(state, source_id, clone_id.as_str());
-        copy_claude_runtime_metadata(state, source_id, clone_id.as_str());
-        agents.push(clone_id);
+        new_ids.push(clone_id);
+        if new_ids.len() == needed {
+            break;
+        }
     }
+    if !new_lanes.is_empty() {
+        let pos = clone_insert_pos(state, planner_agent_id);
+        state.agents.agents.splice(pos..pos, new_lanes);
+        state.agents.rebuild_agents_index();
+    }
+    for id in &new_ids {
+        copy_codex_runtime_metadata(state, planner_agent_id, id);
+        copy_claude_runtime_metadata(state, planner_agent_id, id);
+    }
+    agents.extend(new_ids);
 }

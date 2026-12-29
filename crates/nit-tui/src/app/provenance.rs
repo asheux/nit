@@ -182,7 +182,7 @@ pub(super) fn write_agent_run_provenance(
     });
     let run_json = serde_json::to_string_pretty(&run_payload)
         .map_err(|err| io::Error::other(format!("serde run.json: {err}")))?;
-    fs::write(run_dir.join("run.json"), run_json)?;
+    write_file_atomic(&run_dir.join("run.json"), run_json.as_bytes())?;
 
     let mut thread_md = String::new();
     thread_md.push_str(&format!("# Mission {}\n\n", mission.id));

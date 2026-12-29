@@ -661,6 +661,8 @@ pub struct SwarmDashboardView {
 /// No provider acknowledgement or claim about what the agent read.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SwarmHandoff {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) mail: Vec<super::task_mail::Note>,
     pub from_task: String,
     pub dispatch: usize,
     pub mode: HandoffMode,
@@ -923,7 +925,8 @@ impl FollowupTaskSnapshot {
             }
         }
         if let Some(output) = task.output.as_deref() {
-            let trimmed = output.trim();
+            let ordinary = super::task_mail::ordinary(output);
+            let trimmed = ordinary.trim();
             if !trimmed.is_empty() {
                 return super::truncate_chars(trimmed, FOLLOWUP_TASK_HEADLINE_CHARS);
             }
@@ -940,6 +943,7 @@ pub(super) struct FollowupMessage {
 }
 
 pub(super) struct SwarmRun {
+    pub(super) mail: super::task_mail::TaskMail,
     pub(super) review_mail: Option<Box<super::verifier_retry::ReviewMail>>,
     /// Per-receiver dispatch history, scoped to this task graph.
     pub(super) handoffs: HashMap<String, Vec<SwarmHandoff>>,

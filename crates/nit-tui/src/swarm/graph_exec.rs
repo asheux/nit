@@ -774,14 +774,16 @@ fn render_task_prompt(
     }
     let mut handoffs = Vec::with_capacity(task.deps.len());
     let (entries, judges) = collect_dependency_payload(run, task, dispatch, &mut handoffs);
-    let payload = (!entries.is_empty()).then(|| DependencyContext {
-        handoffs: &mut handoffs,
-        entries,
-        budget: run.prompt_budget_defaults.effective_budget(
-            task.role.as_deref(),
-            task.writes,
-            &run.prompt_budgets,
-        ),
+    let hint = super::task_mail::hint(run, task);
+    let payload = (!entries.is_empty() || handoffs.iter().any(|h| !h.mail.is_empty())).then(|| {
+        DependencyContext {
+            handoffs: &mut handoffs,
+            entries,
+            budget: run
+                .prompt_budget_defaults
+                .effective_budget(task.role.as_deref(), task.writes, &run.prompt_budgets)
+                .saturating_sub(hint.len()),
+        }
     });
     let shard_files = collect_shard_files(run, task);
     let shard_slice: Option<&[String]> = shard_files.as_deref();
@@ -803,7 +805,7 @@ fn render_task_prompt(
         _ => run.scope_files.clone(),
     };
     let proposers_skipped = integrate_proposers_skipped(run, task);
-    let prompt = wrap_task_prompt(
+    let mut prompt = wrap_task_prompt(
         &run.root_prompt,
         run.mission_kind,
         task,
@@ -813,6 +815,9 @@ fn render_task_prompt(
         shard_slice,
         proposers_skipped,
     );
+    if !hint.is_empty() {
+        prompt.push_str(&hint);
+    }
     if proposers_skipped {
         confirm_judge_handoffs(run, &judges, &mut handoffs);
     }
@@ -1041,6 +1046,7 @@ fn collect_dependency_payload(
     let mut judges = Vec::new();
     for (index, dep_id) in task.deps.iter().enumerate() {
         handoffs.push(SwarmHandoff {
+            mail: run.mail.addressed(dep_id, &task.id),
             from_task: dep_id.clone(),
             dispatch,
             mode: HandoffMode::Omitted,

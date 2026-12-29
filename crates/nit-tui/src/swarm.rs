@@ -36,6 +36,7 @@ mod runtime;
 mod runtime_events;
 mod scope;
 mod signals;
+mod task_mail;
 mod types;
 pub mod validator;
 mod verifier_retry;
@@ -258,7 +259,7 @@ pub use mission::{
     push_system_message_to_mission, resolve_base_agent_id, select_swarm_agents,
     swarm_intended_size, SYSTEM_ALERT_KIND,
 };
-pub(crate) use mission::{is_agent_in_flight, push_system_alert};
+pub(crate) use mission::{is_agent_in_flight, push_system_alert, select_runnable_swarm_agents};
 #[cfg(test)]
 use plan_parser::recommended_writer_count;
 use plan_parser::{

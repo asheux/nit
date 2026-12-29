@@ -153,6 +153,52 @@ fn mixed_review_wave_releases_one_writer_after_the_last_terminal_event() {
 }
 
 #[test]
+fn repair_waits_for_ready_and_just_unblocked_checks_on_this_revision() {
+    let (mut state, mut runtime) = reviewing(5);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    // r1 queued behind r0 on one lane. r2 becomes runnable when r0 finishes,
+    // before the scheduler has changed its state from Pending to Ready.
+    run.tasks[2].agent_id = reviewer(0);
+    run.tasks[2].state = SwarmTaskState::Ready;
+    run.tasks[3].deps.push("r0".into());
+    run.tasks[3].state = SwarmTaskState::Pending;
+    // Independent work and a future check of that work must not hold up the fix.
+    run.tasks[4].role = Some("research".into());
+    run.tasks[5].deps.push("r3".into());
+    run.tasks[5].state = SwarmTaskState::Pending;
+
+    let finding = |n| {
+        review(
+            n,
+            json!([{"file":"engine.c","issue":format!("issue-{n}")}]),
+            false,
+        )
+    };
+    let checks = runtime.handle_event(&mut state, &finding(0));
+    assert_eq!(checks.len(), 2);
+    assert!(checks.iter().all(|d| d.read_only));
+    assert_eq!(
+        runtime.runs[MID].tasks.last().unwrap().state,
+        SwarmTaskState::Pending
+    );
+    assert!(runtime.handle_event(&mut state, &finding(2)).is_empty());
+    let mut queued = finding(1);
+    if let AgentBusEvent::TurnCompleted { agent_id, .. } = &mut queued {
+        *agent_id = reviewer(0);
+    }
+    let dispatches = runtime.handle_event(&mut state, &queued);
+    assert_eq!(dispatches.len(), 1);
+    let repair = &dispatches[0];
+    assert_eq!(repair.agent_id, WRITER);
+    for i in 0..3 {
+        assert_eq!(repair.prompt.matches(&format!("issue-{i}")).count(), 1);
+    }
+    let run = &runtime.runs[MID];
+    assert_eq!(run.verifier_retry_budget, 0);
+    assert_eq!(run.handoffs[&run.tasks.last().unwrap().id].len(), 3);
+}
+
+#[test]
 fn repair_limits_utf8_bytes_and_keeps_whole_records() {
     const N: usize = 48;
     let (mut state, mut runtime) = reviewing(N);

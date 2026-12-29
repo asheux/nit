@@ -8,6 +8,8 @@ mod enforcement;
 mod review_mail;
 #[path = "swarm_selection.rs"]
 mod selection;
+#[path = "swarm_task_mail.rs"]
+mod task_mail_tests;
 
 fn new_state() -> AppState {
     let root = make_temp_workspace("swarm");
@@ -1625,6 +1627,7 @@ fn dag_scheduler_dispatches_after_deps() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
@@ -1749,6 +1752,7 @@ fn single_writer_limits_concurrent_write_tasks() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
@@ -1868,6 +1872,7 @@ fn parallel_template_dispatches_multiple_writers_concurrently() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
@@ -2718,6 +2723,7 @@ fn deadlock_detection_skips_pending_tasks() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
@@ -3183,6 +3189,7 @@ fn dashboard_distinguishes_pending_queued_and_skipped() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
@@ -3532,6 +3539,7 @@ fn test_run(mission_id: &str, spawn_cwd: std::path::PathBuf) -> SwarmRun {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
@@ -4609,6 +4617,7 @@ fn make_verifying_run_with_fail_report() -> SwarmRun {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
@@ -5218,6 +5227,7 @@ fn make_run_with_tasks(template: SwarmTemplate, tasks: Vec<SwarmTask>) -> SwarmR
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),

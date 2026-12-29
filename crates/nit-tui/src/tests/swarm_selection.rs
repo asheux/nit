@@ -111,6 +111,125 @@ fn excluded_workers_and_role_hints_do_not_expand_the_marked_roster() {
     }
 }
 
+#[test]
+fn a_missing_runner_cannot_displace_an_available_marked_worker() {
+    let mut state = new_state();
+    state.settings.intake_enabled = false;
+    // The CLI was found but the Claude runner is unavailable at dispatch.
+    state.agents.claude_cli_available = true;
+    state.agents.agents.extend([
+        make_lane_for_intended_size(CLAUDE, AgentLaneKind::Claude),
+        make_lane_for_intended_size(CODEX, AgentLaneKind::Codex),
+    ]);
+    state
+        .agents
+        .swarm_priority_agent_ids
+        .extend([CLAUDE.into(), CODEX.into()]);
+    state.agents.rebuild_agents_index();
+    let mut swarm = SwarmRuntime::default();
+    let _commands = submit_from_chat(&mut state, &mut swarm, "@swarm 2 Fix the parser");
+    assert_eq!(state.agents.missions[0].assigned_agents, ["planner", CODEX]);
+    remove_chat_workspace(state.workspace_root);
+}
+
+fn queue_claude(state: &mut AppState, id: &str) {
+    state
+        .agents
+        .queued_claude_turns
+        .push_back(nit_core::QueuedClaudeTurn {
+            session: Default::default(),
+            operator_workspace: None,
+            agent_id: id.into(),
+            mission_id: None,
+            prompt: "queued work".into(),
+            prompt_msg_idx: None,
+        });
+}
+
+#[test]
+fn a_queued_claude_clone_keeps_only_its_own_family_busy() {
+    let mut state = team(&[CODEX, CLAUDE]);
+    let clone_id = create_chat_clone(&mut state, CLAUDE).unwrap();
+    queue_claude(&mut state, &clone_id);
+    assert!(is_agent_family_busy(&state, CLAUDE));
+    assert!(is_agent_family_busy(&state, &clone_id));
+    assert!(!is_agent_family_busy(&state, CODEX));
+    state.agents.queued_claude_turns.clear();
+    assert!(!is_agent_family_busy(&state, CLAUDE));
+    remove_chat_workspace(state.workspace_root);
+}
+
+#[test]
+fn a_large_roster_keeps_distinct_workers_with_the_same_display_label() {
+    let mut state = team(&[]);
+    for n in 0..160 {
+        let id = format!("worker-{n:03}");
+        let mut worker = make_lane(&id, "worker");
+        if n % 2 == 1 {
+            worker.kind = AgentLaneKind::Claude;
+        }
+        state.agents.swarm_priority_agent_ids.insert(id);
+        if n == 2 {
+            // A repeated roster entry must not consume two assignment slots.
+            state.agents.agents.push(worker.clone());
+        }
+        state.agents.agents.push(worker);
+    }
+    let mut shadow = make_lane("worker-000#shadow-propose-a", "shadow");
+    shadow.shadow = true;
+    shadow.status = AgentStatus::Running;
+    state.agents.agents.push(shadow);
+    state.agents.rebuild_agents_index();
+    state.agents.selected_agent = Some("planner".into());
+    assert_eq!(swarm_intended_size(&state, SwarmSize::All), 161);
+    queue_claude(&mut state, "worker-001");
+    let selected = select_swarm_agents(&state, "planner", SwarmSize::Count(4), None);
+    assert_eq!(
+        selected,
+        ["planner", "worker-002", "worker-003", "worker-004"]
+    );
+    remove_chat_workspace(state.workspace_root);
+}
+
+#[test]
+fn expanding_then_removing_a_team_reuses_lanes_and_reindexes_the_roster() {
+    let mut state = team(&[CLAUDE]);
+    let mut agents = vec!["planner".into(), CLAUDE.into()];
+    ensure_size_clones(
+        &mut state,
+        "mis-001",
+        SwarmTemplate::Parallel,
+        SwarmSize::Count(4),
+        "planner",
+        &mut agents,
+    );
+    let reused = agents.pop().unwrap();
+    state.agents.agents_get_mut(&reused).unwrap().last_message = "keep".into();
+    ensure_size_clones(
+        &mut state,
+        "mis-001",
+        SwarmTemplate::Parallel,
+        SwarmSize::Count(160),
+        "planner",
+        &mut agents,
+    );
+    assert_eq!(agents.len(), 160.min(effective_max_swarm_size()));
+    assert_eq!(agents[3], reused);
+    assert_eq!(
+        state.agents.agents_get(&reused).unwrap().last_message,
+        "keep"
+    );
+    assert_eq!(state.agents.agents.len(), agents.len());
+    for (index, lane) in state.agents.agents.iter().enumerate() {
+        assert_eq!(state.agents.agents_index[&lane.id], index);
+    }
+    assert_eq!(state.agents.agents.last().unwrap().id, CLAUDE);
+    cleanup_swarm_clones_for_mission(&mut state, "mis-001");
+    assert_eq!(state.agents.agents_index.len(), 2);
+    assert_eq!(state.agents.agents_index[CLAUDE], 1);
+    remove_chat_workspace(state.workspace_root);
+}
+
 fn plan(mid: &str, first: &str, second: &str) -> AgentBusEvent {
     AgentBusEvent::TurnCompleted {
         mission_id: Some(mid.into()),

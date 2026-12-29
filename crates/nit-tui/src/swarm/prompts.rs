@@ -980,7 +980,7 @@ fn append_synthesis_agent_output(out: &mut String, run: &SwarmRun, task: &SwarmT
         out.push_str("ARTIFACTS: expected but missing parseable swarm_artifacts JSON block\n");
     }
     if let Some(output) = task.output.as_deref() {
-        out.push_str(output.trim());
+        out.push_str(super::task_mail::ordinary(output).trim());
         out.push('\n');
     } else {
         out.push_str("(no output)\n");

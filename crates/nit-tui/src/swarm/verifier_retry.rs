@@ -77,16 +77,30 @@ pub(super) fn queue_findings(
     } else {
         let id =
             super::bulk_plan::unused_task_id(&run.tasks, &format!("verifier-retry-{completed}"));
-        // Only wait for checks that are already running or dispatched.
-        // A future check might depend on this very repair.
+        // Findings are processed before the scheduler refreshes readiness.
+        // Include checks that can now start, even on a previously busy lane.
+        // Future checks may depend on a writer queued behind this repair.
+        let terminal: HashSet<_> = run
+            .tasks
+            .iter()
+            .filter(|t| t.state.is_terminal())
+            .map(|t| t.id.as_str())
+            .collect();
         let mut deps: Vec<_> = run
             .tasks
             .iter()
-            .filter(|t| {
-                matches!(
-                    t.state,
-                    SwarmTaskState::Running | SwarmTaskState::Dispatched
-                ) && (t.writes || t.agent_id == writer || (is_verifier(t) && eligible(&t.id)))
+            .filter(|t| match t.state {
+                SwarmTaskState::Running | SwarmTaskState::Dispatched => {
+                    t.writes || t.agent_id == writer || (is_verifier(t) && eligible(&t.id))
+                }
+                SwarmTaskState::Ready | SwarmTaskState::Pending => {
+                    !t.writes
+                        && is_verifier(t)
+                        && eligible(&t.id)
+                        && (t.state == SwarmTaskState::Ready
+                            || t.deps.iter().all(|dep| terminal.contains(dep.as_str())))
+                }
+                _ => false,
             })
             .map(|t| t.id.clone())
             .collect();
@@ -98,7 +112,7 @@ pub(super) fn queue_findings(
         }));
         run.verifier_retry_budget -= 1;
         push_system_message_to_mission(state, &run.mission_id, format!(
-            "Swarm verify findings: '{completed}' reserved one repair on {writer}. Waiting for {} active task(s).", deps.len()
+            "Swarm verify findings: '{completed}' reserved one repair on {writer}. Waiting for {} task(s).", deps.len()
         ));
         // The triggering source has already finished. Record it too, so
         // even an omitted finding can be traced to its actual dependency.
@@ -240,6 +254,7 @@ impl ReviewMail {
                 _ => HandoffMode::Findings,
             };
             receipts.push(SwarmHandoff {
+                mail: Vec::new(),
                 from_task: t.id.clone(),
                 dispatch,
                 mode,
