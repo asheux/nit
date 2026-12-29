@@ -1,8 +1,6 @@
 # nit
 
-nit is a terminal editor for working with AI coding agents. Write code yourself or give a task to Codex or Claude Code, then review the changes and run your tests in the same terminal.
-
-You can also use [formal verification](docs/VERIFICATION.md) to check rules your tests might miss. In the [order example](docs/PORTABLE_VERIFICATION.md#one-specification-for-multiple-implementations), nit catches a bug that lets the same order ship twice.
+nit is a terminal editor for orchestrating AI coding agents. You can see what agents changed and catch bugs your tests might miss. It uses bounded model checking to find counterexamples, such as inputs that trigger integer overflow and Lean’s kernel to check proofs using dependent type theory.
 
 [Documentation](https://nit.tools/docs) · [Keyboard shortcuts](docs/KEYBINDINGS.md) · [Release notes](https://github.com/asheux/nit/releases)
 
