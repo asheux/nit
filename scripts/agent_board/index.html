@@ -211,6 +211,8 @@
                         Tasks <span id="total"></span></button
                     ><button id="messages" aria-pressed="true">
                         Messages <span id="outputs"></span></button
+                    ><button id="claims" aria-pressed="false" hidden>
+                        Claims <span id="attention" hidden></span></button
                     ><button id="checks" aria-pressed="false">
                         Verification
                     </button>
@@ -228,12 +230,23 @@
                         <option value="">All messages</option>
                         <option value="mail">Task mail</option>
                         <option value="included">In prompt</option>
+                        <option id="summaries" value="aggregated" hidden>
+                            In summary
+                        </option>
                         <option value="omitted">Omitted</option>
                         <option value="question">Questions</option>
                         <option value="evidence">Evidence</option>
                         <option value="risk">Risks</option>
                         <option value="note">Notes</option>
                         <option value="saved">Saved replies</option>
+                    </select>
+                    <select id="claimFilter" aria-label="Filter claims" hidden>
+                        <option value="">All claims</option>
+                        <option value="contested">Contested</option>
+                        <option value="refuted">Refuted</option>
+                        <option value="unresolved">Unresolved</option>
+                        <option value="supported">Supported</option>
+                        <option value="stale">Has stale checks</option>
                     </select>
                 </div>
                 <button id="newPosts" hidden>Show new messages</button>

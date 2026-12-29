@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 pub mod assumptions;
 pub mod board;
 pub mod claims;
+pub mod evidence;
 pub mod signals;
 
 pub use assumptions::{

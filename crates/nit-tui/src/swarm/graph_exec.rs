@@ -662,7 +662,39 @@ fn build_deadlock_message(pending: &[String], pending_tasks: &[SwarmTask]) -> St
 }
 
 pub(super) fn dispatch_ready_tasks(run: &mut SwarmRun) -> Vec<SwarmDispatch> {
-    let indices = select_dispatchable_ready_task_indices(run);
+    let mut indices = select_dispatchable_ready_task_indices(run);
+    // Sample once per wave. A ready but occupied lane isn't a dispatch.
+    if !indices.is_empty()
+        || run.mail.writer_finished
+        || run.tasks.iter().all(|t| t.state.is_terminal())
+    {
+        run.mail.writer_finished = false;
+        super::evidence::refresh(run);
+    }
+    if !indices.is_empty() {
+        let mut slots = HashMap::new();
+        for idx in &mut indices {
+            let task = &run.tasks[*idx];
+            if !task.writes {
+                slots.insert(task.agent_id.as_str(), (idx, None));
+            }
+        }
+        for (idx, task) in run.tasks.iter().enumerate() {
+            if task.state == SwarmTaskState::Ready && !task.writes {
+                if let Some((slot, best)) = slots.get_mut(task.agent_id.as_str()) {
+                    if **slot == idx {
+                        continue;
+                    }
+                    let score = best.get_or_insert_with(|| run.mail.urgency(&run.tasks[**slot]));
+                    let candidate = run.mail.urgency(task);
+                    if candidate > *score {
+                        **slot = idx;
+                        *score = candidate;
+                    }
+                }
+            }
+        }
+    }
     let mut dispatches = Vec::new();
     for idx in indices {
         let prompt = dispatch_task_prompt(run, idx);
@@ -744,6 +776,7 @@ pub(super) fn build_task_prompt(run: &SwarmRun, task: &SwarmTask) -> String {
 
 /// Record only local dispatches. Previewing a prompt must not mint a receipt.
 pub(super) fn dispatch_task_prompt(run: &mut SwarmRun, index: usize) -> String {
+    super::evidence::start(run, index);
     let task = &run.tasks[index];
     let dispatch = run
         .handoffs
@@ -777,6 +810,10 @@ fn render_task_prompt(
     let hint = super::task_mail::hint(run, task);
     let payload = (!entries.is_empty() || handoffs.iter().any(|h| !h.mail.is_empty())).then(|| {
         DependencyContext {
+            claims: run
+                .mail
+                .evidence
+                .summaries(handoffs.iter().flat_map(|r| &r.mail), Some(&task.id)),
             handoffs: &mut handoffs,
             entries,
             budget: run
@@ -997,9 +1034,7 @@ fn select_dispatchable_ready_task_indices(run: &SwarmRun) -> Vec<usize> {
     indices
 }
 
-// Same formula as `collect_dependency_payload` — extracted so the DAG
-// dashboard can show the operator what budget each task is operating
-// under, and so any future change to the rule lives in one place.
+// Used only when an operator has opted into a bounded prompt.
 pub(crate) fn per_dep_budget(role: Option<&str>, writes: bool, dep_count: usize) -> usize {
     let n = dep_count.max(1);
     if task_uses_full_output_budget(role, writes) {
@@ -1040,7 +1075,12 @@ fn collect_dependency_payload(
     let needs_full_output = task_uses_full_output_budget(task.role.as_deref(), task.writes);
     let skip_proposers = needs_full_output && judge_with_artifacts_in_deps(run, task);
     let effective_dep_count = effective_dep_count_for_payload(run, task);
-    let per_dep_cap = per_dep_budget(task.role.as_deref(), task.writes, effective_dep_count);
+    let per_dep_cap = (run.prompt_budget_defaults.effective_budget(
+        task.role.as_deref(),
+        task.writes,
+        &run.prompt_budgets,
+    ) != usize::MAX)
+        .then(|| per_dep_budget(task.role.as_deref(), task.writes, effective_dep_count));
 
     let mut out = Vec::new();
     let mut judges = Vec::new();
@@ -1073,7 +1113,7 @@ fn collect_dependency_payload(
         let label = format!("{} [{}] (agent {})", dep.id, status, dep.agent_id);
         let (mut text, mode) = dependency_payload_text(run, dep, needs_full_output);
         receipt.mode = mode;
-        if let Some((end, _)) = text.char_indices().nth(per_dep_cap) {
+        if let Some((end, _)) = per_dep_cap.and_then(|cap| text.char_indices().nth(cap)) {
             receipt.bytes = end;
             receipt.mode = HandoffMode::Truncated;
             text.truncate(end);

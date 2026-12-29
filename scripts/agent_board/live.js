@@ -39,8 +39,41 @@ function taskRoutes(tasks) {
 function matchesMail(m, filter, focus) {
     if (focus && m.from.id !== focus && m.to.id !== focus) return false;
     if (filter === "included") return m.bytes > 0;
-    if (filter === "omitted") return m.bytes === 0;
+    if (filter === "aggregated") return !!m.aggregated;
+    if (filter === "omitted") return m.bytes === 0 && !m.aggregated;
     return !filter || filter === "mail" || filter === m.kind;
+}
+
+const claimActions = {
+    contested: "Compare the conflicting results on the same revision.",
+    refuted: "Reproduce the reported failure.",
+    unresolved: "Run a fresh check on the current revision.",
+    supported: "",
+};
+
+function selectClaims(evidence, filter, focus, query) {
+    const urgency = Object.keys(claimActions);
+    return evidence
+        .filter((c) => {
+            if (focus && !c.sources.includes(focus)) return false;
+            if (filter && (filter === "stale" ? !c.stale : c.state !== filter))
+                return false;
+            return (
+                !query ||
+                [
+                    c.claim,
+                    c.file,
+                    c.state,
+                    c.failure_case,
+                    ...c.sources,
+                    ...(c.methods || []),
+                ]
+                    .join(" ")
+                    .toLowerCase()
+                    .includes(query)
+            );
+        })
+        .sort((a, b) => urgency.indexOf(a.state) - urgency.indexOf(b.state));
 }
 
 function layoutTasks(tasks, w, h) {
@@ -115,7 +148,13 @@ function layoutTasks(tasks, w, h) {
 }
 
 if (typeof module !== "undefined")
-    module.exports = { taskRoutes, matchesMail, selectedBytes, layoutTasks };
+    module.exports = {
+        taskRoutes,
+        matchesMail,
+        selectedBytes,
+        layoutTasks,
+        selectClaims,
+    };
 
 function startBoard() {
     let current,
@@ -147,6 +186,7 @@ function startBoard() {
         active = id;
         if (id) detail = "tasks";
         $("look").value = $("phase").value = $("mailFilter").value = "";
+        $("claimFilter").value = "";
         messageRows.clear();
         $("newPosts").hidden = true;
         render();
@@ -602,17 +642,23 @@ function startBoard() {
     const mailSummary = (m) =>
         m.kind[0].toUpperCase() +
         m.kind.slice(1) +
-        (m.bytes ? " · In prompt · " + bytes(m.bytes) : " · Omitted");
+        (m.aggregated
+            ? " · In summary"
+            : m.bytes
+              ? " · In prompt · " + bytes(m.bytes)
+              : " · Omitted");
 
     function mailContent(parent, m) {
         const meta = el(
             "span",
             mailSummary(m),
-            m.bytes ? "included" : "omitted",
+            m.aggregated ? "running" : m.bytes ? "included" : "omitted",
         );
-        meta.title = m.bytes
-            ? "Selected for the prompt. Reading is unknown."
-            : "No room in this prompt.";
+        meta.title = m.aggregated
+            ? "Counted in a shared summary. Original text omitted."
+            : m.bytes
+              ? "Selected for the prompt. Reading is unknown."
+              : "Omitted from this prompt.";
         parent.append(meta);
         if (m.text) parent.append(el("p", m.text, "mailText"));
     }
@@ -741,9 +787,11 @@ function startBoard() {
         return row;
     }
 
-    // Reuse matching rows across updates. The saved log is a sliding window:
-    // an incoming message and an expired one can leave its length unchanged.
+    // Reuse matching rows across updates. Search the complete snapshot and
+    // add more cards as requested instead of mounting every message at once.
+    const messagePage = 128;
     let messageRows = new Map(),
+        messageLimit = messagePage,
         unread;
     function renderMessages(pane, q, focused) {
         const filter = $("mailFilter").value;
@@ -764,8 +812,10 @@ function startBoard() {
             const id = n + key;
             rows.set(id, messageRows.get(id) || build());
         };
-        let count = 0;
+        let count = 0,
+            shown = 0;
         for (const m of mail) {
+            if (shown > messageLimit) break;
             if (!matchesMail(m, filter, active)) continue;
             const fields = [
                 ...route(m.from),
@@ -773,14 +823,20 @@ function startBoard() {
                 m.dispatch,
                 m.kind,
                 m.bytes,
+                m.aggregated,
                 m.text,
             ];
             if (!matches(...fields)) continue;
+            if (++shown > messageLimit) break;
             if (!count++)
                 add(["mail"], () => el("h3", "Task mail", "messageGroup"));
             add(fields, () => mailRow(m));
         }
-        if ((!filter || filter === "saved") && current.messages) {
+        if (
+            shown <= messageLimit &&
+            (!filter || filter === "saved") &&
+            current.messages
+        ) {
             let saved = 0;
             for (const m of [...current.messages].reverse()) {
                 if (active && !focused.has(m.task_id)) continue;
@@ -795,6 +851,7 @@ function startBoard() {
                     short(m.agent_id),
                 ];
                 if (!matches(...fields)) continue;
+                if (++shown > messageLimit) break;
                 if (!saved++ && count)
                     add(["saved"], () =>
                         el("h3", "Saved messages", "messageGroup"),
@@ -802,6 +859,17 @@ function startBoard() {
                 add(fields, () => savedRow(m, task));
             }
         }
+        if (shown > messageLimit)
+            add(["more"], () =>
+                action(
+                    "Show more messages",
+                    () => {
+                        messageLimit += messagePage;
+                        renderList();
+                    },
+                    "showMore",
+                ),
+            );
         if (!rows.size) {
             const empty =
                 !current.messages && filter === "saved"
@@ -849,11 +917,118 @@ function startBoard() {
         messageRows = rows;
     }
 
+    let claimLimit = 64,
+        previousClaims;
+    function renderClaims(pane, query) {
+        const evidence = current.evidence;
+        const filter = $("claimFilter").value;
+        const key = JSON.stringify([
+            evidence,
+            filter,
+            active,
+            query,
+            claimLimit,
+        ]);
+        if (key === previousClaims) return;
+        previousClaims = key;
+        if (!evidence) {
+            pane.replaceChildren(
+                el(
+                    "p",
+                    "Claim details unavailable for this snapshot.",
+                    "empty",
+                ),
+            );
+            return;
+        }
+        const claims = selectClaims(evidence, filter, active, query);
+        const intro = el(
+            "p",
+            "Agent reports only. Counts reflect distinct checks on the current revision. Forwarding a result adds no votes.",
+            "intro",
+        );
+        const rows = [intro];
+        if (!claims.length) rows.push(el("p", "No matching claims.", "empty"));
+        for (const c of claims.slice(0, claimLimit)) {
+            const row = el("article", null, "claim");
+            const header = el("div", null, "line");
+            const rating =
+                c.state !== "supported"
+                    ? c.state
+                    : !c.corroborated
+                      ? "Supported · tentative"
+                      : "Supported · corroborated";
+            header.append(
+                el("strong", c.claim),
+                el("span", rating, "tag " + c.state),
+            );
+            row.append(header);
+            if (c.file || c.methods?.length)
+                row.append(
+                    el(
+                        "div",
+                        [c.file, c.methods?.join(", ")]
+                            .filter(Boolean)
+                            .join(" · "),
+                        "line",
+                    ),
+                );
+            row.append(
+                el(
+                    "p",
+                    [
+                        c.support + " passed",
+                        c.against + " failed",
+                        c.stale + " stale",
+                        c.forwards + " forwarded",
+                    ].join(" · "),
+                ),
+            );
+            if (claimActions[c.state])
+                row.append(
+                    el(
+                        "p",
+                        claimActions[c.state] +
+                            (c.failure_case
+                                ? " Failing case · " + c.failure_case
+                                : ""),
+                        "nextCheck",
+                    ),
+                );
+            const sources = el("div", null, "line");
+            sources.append(el("em", "Sources"));
+            for (const id of c.sources)
+                sources.append(action(id, goToTask(id)));
+            if (c.sources.length > 6) {
+                const more = el("details");
+                more.append(
+                    el("summary", c.sources.length + " source tasks"),
+                    sources,
+                );
+                row.append(more);
+            } else row.append(sources);
+            rows.push(row);
+        }
+        if (claims.length > claimLimit)
+            rows.push(
+                action(
+                    "Show more claims",
+                    () => {
+                        claimLimit += 64;
+                        renderList();
+                    },
+                    "showMore",
+                ),
+            );
+        pane.replaceChildren(...rows);
+    }
+
     function renderList() {
         if (!current) return;
         const stream = $("stream");
         const q = $("look").value.toLowerCase().trim().replace(/^@/, "");
         const focused = neighbors(active);
+        if (detail === "claims") return renderClaims(stream, q);
         if (detail === "messages") return renderMessages(stream, q, focused);
         const rows = [];
         const priority = (t) =>
@@ -1021,12 +1196,21 @@ function startBoard() {
                 .toLocaleString();
             if (mail.length) {
                 stats.mail_in_prompts = mail.filter((m) => m.bytes > 0).length;
-                stats.mail_omitted = mail.length - stats.mail_in_prompts;
+                const summaries = mail.filter((m) => m.aggregated).length;
+                if (summaries) stats.mail_in_summaries = summaries;
+                stats.mail_omitted =
+                    mail.length - stats.mail_in_prompts - summaries;
             }
             for (const [mode, name] of modes) {
                 const count = history.filter((h) => h.mode === mode).length;
                 if (count) stats["Output · " + name] = count;
             }
+        }
+        if (current.evidence?.length) {
+            stats.agent_claims = current.evidence.length;
+            stats.contested_claims = current.evidence.filter(
+                (c) => c.state === "contested",
+            ).length;
         }
         const caption = recorded
             ? "Handoffs measure output and mail selected for local prompts, including repeat dispatches. Provider receipt and reading are unknown."
@@ -1057,6 +1241,25 @@ function startBoard() {
         $("total").textContent = ts.length;
         $("outputs").textContent =
             (current.messages?.length || 0) + mail.length;
+        $("summaries").hidden = !mail.some((m) => m.aggregated);
+        if ($("summaries").hidden && $("mailFilter").value === "aggregated")
+            $("mailFilter").value = "";
+        const claims = current.evidence;
+        $("claims").hidden = !claims?.length && claims !== null;
+        if ($("claims").hidden && detail === "claims") detail = "messages";
+        const needsReview = claims?.filter(
+            (c) => c.state !== "supported",
+        ).length;
+        $("attention").hidden = !needsReview && claims !== null;
+        $("attention").textContent = needsReview || "!";
+        $("attention").title = claims
+            ? needsReview + " need review"
+            : "Claim details unavailable";
+        $("attention").setAttribute("aria-label", $("attention").title);
+        if (detail !== "claims") {
+            previousClaims = undefined;
+            claimLimit = 64;
+        }
         activity();
         $("reset").hidden = !active;
 
@@ -1072,19 +1275,23 @@ function startBoard() {
               ? "Live mission"
               : "Mission snapshot";
         $("sim").className = "observed";
-        for (const id of ["tasks", "messages", "checks"])
+        for (const id of ["tasks", "messages", "claims", "checks"])
             $(id).setAttribute("aria-pressed", id === detail);
         if (detail !== "messages") {
+            messageLimit = messagePage;
             $("newPosts").hidden = true;
             messageRows.clear();
         }
         $("find").hidden = detail === "checks";
-        $("phase").hidden = detail === "messages";
+        $("phase").hidden = detail !== "tasks";
         $("mailFilter").hidden = detail !== "messages";
+        $("claimFilter").hidden = detail !== "claims";
         $("look").placeholder =
             detail === "messages"
                 ? "Search messages or @agent"
-                : "Search tasks, agents or roles";
+                : detail === "claims"
+                  ? "Search claims or source tasks"
+                  : "Search tasks, agents or roles";
         $("look").setAttribute("aria-label", $("look").placeholder);
         for (const state of new Set(ts.map(display)))
             if (!Array.from($("phase").options).some((o) => o.value === state))
@@ -1115,6 +1322,8 @@ function startBoard() {
         simulation?.then((sim) => sim?.hide());
         if (!current) {
             messageRows.clear();
+            previousClaims = undefined;
+            $("claims").hidden = $("claimFilter").hidden = true;
             lastDrawing = undefined;
             $("dense").hidden = $("newPosts").hidden = true;
             $("now").hidden = true;
@@ -1136,6 +1345,7 @@ function startBoard() {
     }
     selector.onchange = () => {
         chooseFirst = false;
+        messageLimit = messagePage;
         previous = null;
         messageRows.clear();
         $("stream").scrollTop = 0;
@@ -1143,12 +1353,13 @@ function startBoard() {
         detail = "messages";
         active = "";
         $("look").value = $("mailFilter").value = "";
+        $("claimFilter").value = "";
         $("phase").replaceChildren(new Option("All states", ""));
         reset();
         select();
     };
     $("reset").onclick = () => focus("");
-    for (const id of ["tasks", "messages", "checks"])
+    for (const id of ["tasks", "messages", "claims", "checks"])
         $(id).onclick = () => {
             detail = id;
             render();
@@ -1156,8 +1367,11 @@ function startBoard() {
         };
     $("look").oninput =
         $("phase").onchange =
+        $("claimFilter").onchange =
         $("mailFilter").onchange =
             () => {
+                claimLimit = 64;
+                messageLimit = messagePage;
                 $("newPosts").hidden = true;
                 messageRows.clear();
                 $("stream").scrollTop = 0;

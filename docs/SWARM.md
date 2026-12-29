@@ -174,7 +174,7 @@ nit sends your request and the assignment as ordinary input. The provider keeps 
 
 When a task finishes, its agent puts `<SWARM_TASK_COMPLETE>` alone on the last line. nit gives an incomplete reply up to two more attempts. If the agent still cannot finish, tasks that depend on it stop. Independent work can continue. Check the tests and proof results separately.
 
-Use the [local agent board](SUBSTRATE_TESTING.md#watch-a-swarm-on-the-local-board) to see which results nit included in each request. When space runs short, nit shortens earlier replies and keeps the judge’s decision ahead of the proposals. Your request, the files in scope and the completion instructions stay intact.
+Use the [local agent board](SUBSTRATE_TESTING.md#watch-a-swarm-on-the-local-board) to see which results nit included in each request. If you set a size limit, nit can shorten earlier replies and keeps the judge’s decision ahead of the proposals. Your request, the files in scope and the completion instructions stay intact.
 
 ### Send a note to the next task
 
@@ -188,9 +188,28 @@ When another task needs a result, nit lists its ID in the worker’s instruction
 
 nit includes each message in the named task’s next request. It does not start an extra turn. Two tasks can share an agent and still receive different notes. Notes stay in the sender’s saved output, so keep sensitive information out of them. A note cannot grant permission to edit or make a verification check pass.
 
-Use `note`, `risk`, `question` or `evidence`. Keep each message on one line, up to 512 bytes of text. nit considers the last eight lines of mail and removes duplicates. Only tasks that directly depend on the sender can receive mail. The separate repair task accepts [review findings](SUBSTRATE.md#how-reviews-reach-the-writer).
+Use `note`, `risk`, `question` or `evidence`. Put each message on one line, next to the final list of results or immediately before sign-off. Only tasks that directly depend on the sender can receive mail. The separate repair task accepts [review findings](SUBSTRATE.md#how-reviews-reach-the-writer).
 
-nit takes one message per sender in plan order before taking a second. It reserves at most a quarter of the remaining space for mail, up to 16 KiB. If a message cannot fit, the board shows it as omitted. Open the sender’s `output.md` to read the original.
+nit removes duplicate messages and takes one note from each sender in plan order before taking a second. By default, nit sets no size or count limit on task mail. If you set a limit and a note cannot fit, the board marks it as omitted. Open the sender’s `output.md` to read the original.
+
+### Follow a check through the team
+
+Suppose two agents check the same game timer. One sees a normal countdown. The other finds that two requests can spend fuel twice. They can tell the judge which input each tried.
+
+```text
+@judge evidence: check game/relay.py cooldown pass trace active-timer
+@judge evidence: check game/relay.py cooldown fail trace duplicate-request
+```
+
+Use a file in the task’s scope, the same short name for the rule, a result (`pass` or `fail`), a method and a case name or input. The judge can pass the checks it received to a dependent task named `build`.
+
+```text
+@build evidence: forward game/relay.py cooldown
+```
+
+Open **Claims** on the board to see who ran each check. nit counts the same method, case and result once per file version, even when several agents repeat it. It keeps both results if they disagree. When two read-only tasks are ready for the same agent, nit puts conflicting reports ahead of routine agreement.
+
+After a file changes, nit marks earlier checks stale. A reviewer can repeat the checks on the saved file and, when prompted, use `@board` to send the new results to the final summary. **Corroborated** means at least two tasks reported distinct passing checks on the current version and no current check failed. Only the separate verification step can establish that a proof passed.
 
 ## Find the evidence
 
@@ -198,7 +217,7 @@ Open `.nit/swarm/<mission-id>/` in the project. Replace `<mission-id>` with the 
 
 | File inside the mission folder | Contents |
 | --- | --- |
-| `run.json` | Task status, dependencies and how much text nit included from earlier tasks |
+| `run.json` | Task status, reported checks and what nit passed between tasks |
 | `summary.json` | Team summary |
 | `tasks/<task-id>/output.md` | Full task reply |
 | `tasks/<task-id>/artifacts.json` | Reported files, commands, risks and notes |
@@ -212,18 +231,9 @@ Agents can read built-in guides for their role, including `swarm-plan`, `swarm-j
 
 ## Control cost and cancel work
 
-Large teams leave less room for each proposal. **DAG** shows how much text each earlier task can contribute. nit can shorten excerpts and code measurements. Full reports stay on disk.
+nit sends task results without a default byte limit. Your provider still sets a limit on how much text a model can read. Larger requests may cost more or be rejected. **DAG** shows how much text each task received.
 
-| Task | How much text the agent can receive by default |
-| --- | ---: |
-| Combine edits | 480 kB |
-| Compare proposals | 320 kB |
-| Research | 240 kB |
-| Propose a solution | 160 kB |
-| Review a change | 120 kB |
-| Test or do other work | 96 kB |
-
-For example, add `budget=integrate:600k` to `@swarm` to let the agent combining edits read up to 600 kB for this mission. The limit applies to incoming text. The cost also depends on conversation history, tools, and replies.
+To limit incoming text for one mission, add `budget=integrate:600000` to `@swarm`. This gives the agent combining edits up to 600,000 bytes. You can also [set limits by role](ENVIRONMENT.md#limit-how-much-text-each-agent-receives). Full reports stay on disk.
 
 ### Stop a team or a single agent
 

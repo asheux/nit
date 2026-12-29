@@ -47,7 +47,6 @@ pub(super) fn task_artifacts_summary_for_prompt(
         let files = artifacts
             .files
             .iter()
-            .take(8)
             .map(|entry| match entry.notes.as_deref().map(str::trim) {
                 Some(notes) if !notes.is_empty() => format!("{} ({notes})", entry.path),
                 _ => entry.path.clone(),
@@ -60,7 +59,6 @@ pub(super) fn task_artifacts_summary_for_prompt(
         let diffs = artifacts
             .diffs
             .iter()
-            .take(8)
             .map(|entry| match entry.path.as_deref().map(str::trim) {
                 Some(path) if !path.is_empty() => format!("{path}: {}", entry.summary),
                 _ => entry.summary.clone(),
@@ -73,7 +71,6 @@ pub(super) fn task_artifacts_summary_for_prompt(
         let commands = artifacts
             .commands
             .iter()
-            .take(8)
             .map(|entry| match entry.purpose.as_deref().map(str::trim) {
                 Some(purpose) if !purpose.is_empty() => format!("{} ({purpose})", entry.cmd),
                 _ => entry.cmd.clone(),
@@ -86,7 +83,6 @@ pub(super) fn task_artifacts_summary_for_prompt(
         let risks = artifacts
             .risks
             .iter()
-            .take(8)
             .map(|entry| {
                 let prefix = entry
                     .level
@@ -109,16 +105,7 @@ pub(super) fn task_artifacts_summary_for_prompt(
         lines.push(format!("risks: {risks}"));
     }
     if !artifacts.notes.is_empty() {
-        lines.push(format!(
-            "notes: {}",
-            artifacts
-                .notes
-                .iter()
-                .take(8)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("; ")
-        ));
+        lines.push(format!("notes: {}", artifacts.notes.join("; ")));
     }
     lines.push(format!(
         "artifact_path: .nit/swarm/{mission_id}/tasks/{}/artifacts.json",

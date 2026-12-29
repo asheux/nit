@@ -140,9 +140,9 @@ nit sets `NIT_MCP_AGENT_ID` and the connection address (`NIT_MCP_BACKCHANNEL_SOC
 
 ### Limit how much text each agent receives
 
-nit measures requests in bytes. Set `NIT_PROMPT_TIERS` to `0`, `false`, `no`, or `off` to turn off the limits for all roles. Otherwise, replace `<ROLE>` in `NIT_PROMPT_BUDGET_<ROLE>` with a name from the table.
+By default, nit sets no byte limit on task requests. Set `NIT_PROMPT_TIERS=1` to use the limits below. To limit just one role, set `NIT_PROMPT_BUDGET_<ROLE>` with a role from the table. An explicit role limit works even when tiers are off.
 
-| Role | Default bytes |
+| Role | Bytes with tiers enabled |
 | --- | ---: |
 | `INTEGRATE` | 480,000 |
 | `JUDGE` | 320,000 |

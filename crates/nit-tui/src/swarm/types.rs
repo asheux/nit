@@ -712,6 +712,7 @@ impl SwarmTaskPersistenceView {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SwarmPersistenceView {
+    pub evidence: Vec<nit_core::substrate::evidence::Summary>,
     pub proof: Option<SwarmGateDashboardRow>,
     pub workspace: std::path::PathBuf,
     pub mission_id: String,

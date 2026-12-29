@@ -878,39 +878,43 @@ fn swarm_all_without_marks_uses_only_the_selected_provider_and_excludes_helpers(
 }
 
 #[test]
-fn swarm_all_honors_marks_and_bounds_unmarked_fanout_on_a_large_roster() {
-    use crate::swarm::{effective_max_swarm_size, BULK_PRACTICAL_MAX, DEFAULT_SWARM_SIZE};
+fn swarm_bulk_honors_explicit_sizes_and_marks_and_bounds_unmarked_fanout() {
+    use crate::swarm::{effective_max_swarm_size, DEFAULT_SWARM_SIZE};
     use nit_core::AgentLaneKind::{Claude, Codex};
-    for marked in [false, true] {
+    let ceiling = effective_max_swarm_size();
+    for (request, marked, expected) in [
+        ("template=bulk", 0, DEFAULT_SWARM_SIZE),
+        ("all template=bulk", 0, DEFAULT_SWARM_SIZE),
+        ("all template=bulk", 1, 2),
+        ("all template=bulk", 16, 17),
+        ("24 template=bulk", 0, 24),
+        ("999 template=bo", 0, ceiling),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state_for_test();
         state.workspace_root = dir.path().to_owned();
         state.agents.agents = vec![
             routing_lane("planner", Codex),
             routing_lane("missing-runner", Claude),
-            routing_lane("preferred", Codex),
         ];
-        for index in 0..=BULK_PRACTICAL_MAX {
-            state
-                .agents
-                .agents
-                .push(routing_lane(&format!("other-{index}"), Codex));
+        for index in 0..20 {
+            let id = format!("worker-{index}");
+            state.agents.agents.push(routing_lane(&id, Codex));
+            if index < marked {
+                state.agents.swarm_priority_agent_ids.insert(id);
+            }
         }
         state.agents.rebuild_agents_index();
         state.agents.codex_cli_available = true;
         state.agents.claude_cli_available = true;
-        if marked {
-            state
-                .agents
-                .swarm_priority_agent_ids
-                .insert("preferred".into());
+        if marked > 0 {
             state
                 .agents
                 .swarm_priority_agent_ids
                 .insert("missing-runner".into());
         }
         state.agents.selected_agent = Some("planner".into());
-        state.agents.chat_input = "@swarm all template=bulk review the parser".into();
+        state.agents.chat_input = format!("@swarm {request} review the parser");
         let (runner, _commands) = crate::codex_runner::CodexRunner::test_channel();
         submit_chat_input_and_dispatch(
             &mut state,
@@ -921,14 +925,13 @@ fn swarm_all_honors_marks_and_bounds_unmarked_fanout_on_a_large_roster() {
             &mut crate::shadow::ShadowRuntime::default(),
         );
         let agents = &state.agents.missions.first().unwrap().assigned_agents;
-        if marked {
-            assert_eq!(agents, &["planner", "preferred"]);
+        assert_eq!(agents.len(), expected.min(ceiling), "{request}");
+        assert_eq!(agents[0], "planner");
+        if marked > 0 {
+            for (index, id) in agents[1..].iter().enumerate() {
+                assert_eq!(id, &format!("worker-{index}"));
+            }
         } else {
-            assert_eq!(
-                agents.len(),
-                DEFAULT_SWARM_SIZE.min(effective_max_swarm_size())
-            );
-            assert_eq!(agents[0], "planner");
             assert!(agents[1..]
                 .iter()
                 .all(|id| id.starts_with("planner#swarm-")));

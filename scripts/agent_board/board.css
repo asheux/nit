@@ -970,9 +970,8 @@ footer button {
     color: var(--ink);
 }
 @media (max-width: 895px) {
-    .missionMap {
-        height: 60dvh;
-        min-height: 360px;
+    #monitor {
+        position: static;
     }
     #annotation {
         display: none;
@@ -1142,6 +1141,9 @@ footer button {
     .missionMap {
         height: clamp(435px, 70dvh, 630px);
     }
+    .missionMap:has(#now[hidden]) {
+        height: clamp(310px, 45dvh, 510px);
+    }
 }
 #newPosts {
     background: #153841;
@@ -1162,6 +1164,53 @@ footer button {
 }
 #live .tabs {
     gap: clamp(11px, 1.4vw, 24px);
+}
+#live .tabs:has(#claims:not([hidden])) {
+    justify-content: space-between;
+    gap: 8px;
+}
+#claims #attention {
+    color: var(--amber);
+    background: #38291d;
+}
+#stream .claim .line strong {
+    color: var(--ink);
+    font-size: 14px;
+}
+#stream .claim .tag {
+    color: var(--amber);
+}
+#stream .claim .supported {
+    color: var(--cyan);
+}
+#stream .claim .refuted {
+    color: #ff977b;
+}
+#stream .claim .nextCheck {
+    margin: 5px 0 10px;
+    font-size: 13px;
+    color: #afbece;
+}
+#stream .claim details {
+    margin: 6px 0;
+    font-size: 12px;
+}
+#stream .claim button {
+    overflow-wrap: anywhere;
+    padding: 4px 8px;
+    font-size: 12px;
+    background: #152934;
+    border-radius: 5px;
+}
+#stream .showMore {
+    width: 100%;
+    padding: 14px;
+    color: var(--cyan);
+}
+@media (max-width: 460px), (min-width: 896px) and (max-width: 1390px) {
+    #live .tabs:has(#claims:not([hidden])) :is(#total, #outputs) {
+        display: none;
+    }
 }
 #stream article .line:first-child span:last-child {
     font-size: 11px;

@@ -57,8 +57,6 @@ pub struct ValidationContext<'a> {
     pub intent: OperatorIntent,
 }
 
-const BULK_PROPOSER_HARD_CAP: usize = 12;
-
 /// Runs every invariant once and concatenates their `Violation`s. The order
 /// of invariants matches the judge's plan — keep new ones at the bottom of
 /// the list so existing field traces remain interpretable.
@@ -91,7 +89,6 @@ pub fn validate_plan(ctx: &ValidationContext<'_>) -> Vec<Violation> {
     violations.extend(invariant_role_hint_honored(ctx, read_only));
     violations.extend(invariant_no_proposer_to_proposer_dep(ctx));
     violations.extend(invariant_artifacts_field_shape(ctx));
-    violations.extend(invariant_bulk_max_proposers(ctx));
     if !read_only {
         violations.extend(invariant_parallel_min_integrators(ctx));
     }
@@ -99,10 +96,7 @@ pub fn validate_plan(ctx: &ValidationContext<'_>) -> Vec<Violation> {
     violations
 }
 
-/// Hard upper bound on parallel integrate-task count. Matches
-/// `BULK_PROPOSER_HARD_CAP` — beyond ~12 simultaneous writers we hit
-/// file-descriptor / prompt-budget ceilings and the marginal value of
-/// each additional integrator drops below the dispatch overhead.
+/// Upper bound on the number of parallel writers the planner must assign.
 /// When operator intent exceeds this, the planner is told to GROUP
 /// related tickets into fewer integrators (each handling a bundle).
 const PARALLEL_INTEGRATE_HARD_CAP: usize = 12;
@@ -888,29 +882,6 @@ fn invariant_artifacts_field_shape(ctx: &ValidationContext<'_>) -> Vec<Violation
     violations
 }
 
-fn invariant_bulk_max_proposers(ctx: &ValidationContext<'_>) -> Vec<Violation> {
-    if !matches!(ctx.template, SwarmTemplate::Bulk) {
-        return Vec::new();
-    }
-    let proposers = proposer_tasks(ctx);
-    if proposers.len() <= BULK_PROPOSER_HARD_CAP {
-        return Vec::new();
-    }
-    vec![Violation {
-        id: "INV-17 bulk_max_proposers",
-        task_id: None,
-        agent_id: None,
-        severity: Severity::MustFix,
-        human: format!(
-            "Bulk plan has {} proposers; per-dep budget collapses past {BULK_PROPOSER_HARD_CAP}.",
-            proposers.len()
-        ),
-        hint: format!(
-            "Reduce proposers to at most {BULK_PROPOSER_HARD_CAP}; pick the most differentiated lenses."
-        ),
-    }]
-}
-
 const CODE_CHANGE_HINTS: &[&str] = &[
     "implement",
     "refactor",
@@ -956,7 +927,7 @@ pub(super) fn planner_invariants_for_prompt(
         }
         (SwarmTemplate::Parallel, _) => "Give each writer a distinct path.",
         (SwarmTemplate::Lab, _) => "Review and test after integration.",
-        (SwarmTemplate::Bulk, _) => "Use 2-12 producers when at least two other agents are available.",
+        (SwarmTemplate::Bulk, _) => "Give every listed worker a task. Use at least two producers when two or more workers besides the integrator are available.",
     };
     [writer_rule(template, mission_kind), workflow]
 }

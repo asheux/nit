@@ -17,11 +17,35 @@ const PROPOSER_LENSES: [&str; 7] = [
     "security & failure modes",
 ];
 
-// Soft cap on bulk fallback proposers. The runtime hard cap in
-// `swarm/limits.rs` is `BULK_PRACTICAL_MAX = 12`; this lower number leaves
-// per-dep budget headroom so the judge sees thicker proposals on the
-// emergency path than on the LLM-planner happy path.
-const BULK_PROPOSER_CAP: usize = 8;
+// Give each additional group a concrete scenario and a way to check it.
+// Even a full roster gets distinct assignments when planning fails.
+fn bulk_lens(index: usize) -> String {
+    let lens = PROPOSER_LENSES[index % PROPOSER_LENSES.len()];
+    let group = index / PROPOSER_LENSES.len();
+    if group == 0 {
+        return lens.into();
+    }
+    const CASES: &[&str] = &[
+        "typical use",
+        "boundary values",
+        "invalid input",
+        "repeated requests",
+        "concurrent use",
+        "interrupted work",
+        "limited resources",
+    ];
+    const METHODS: &[&str] = &[
+        "trace the current behavior",
+        "give a minimal example",
+        "design a regression test",
+        "compare two alternatives",
+        "check compatibility",
+        "identify assumptions",
+    ];
+    let case = CASES[(group - 1) % CASES.len()];
+    let method = METHODS[(group - 1) / CASES.len() % METHODS.len()];
+    format!("{lens} — {method} for {case}")
+}
 
 pub(super) fn fallback_tasks(
     template: SwarmTemplate,
@@ -123,14 +147,13 @@ fn bulk_fallback(
         .filter(|id| judge_agent.as_ref() != Some(*id))
         .cloned()
         .collect();
-    if proposer_ids.is_empty() {
+    // Keep the judge independent when possible. On small teams the judge
+    // can propose first, then compare all proposals after they finish.
+    if proposer_ids.len() < 2 {
         if let Some(judge) = judge_agent.clone() {
             proposer_ids.push(judge);
-        } else if let Some(integrator) = integrator.clone() {
-            proposer_ids.push(integrator);
         }
     }
-    proposer_ids.truncate(BULK_PROPOSER_CAP);
 
     let mut tasks = Vec::new();
     let proposer_task_ids = push_bulk_proposer_tasks(&mut tasks, &proposer_ids);
@@ -150,10 +173,7 @@ fn push_bulk_proposer_tasks(tasks: &mut Vec<SwarmTask>, proposer_ids: &[String])
     let mut proposer_task_ids = Vec::new();
     for (idx, agent_id) in proposer_ids.iter().enumerate() {
         let id = format!("propose-{:02}", idx + 1);
-        let lens = PROPOSER_LENSES
-            .get(idx)
-            .copied()
-            .unwrap_or("alternative approach");
+        let lens = bulk_lens(idx);
         proposer_task_ids.push(id.clone());
         tasks.push(pending_task(
             id,

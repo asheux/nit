@@ -83,11 +83,38 @@ class MissionTests(unittest.TestCase):
         path.write_text(head + "@t2 evidence: /private/example\n")
         note["bytes"] = len("/private/example")
         self.assertNotIn("text", view(True)[0])
-        note["bytes"] = 513
+        note["bytes"] = 2**53
         self.path.write_text(json.dumps(self.run))
         self.assertEqual(missions.collect(self.sources, True), {"missions": []})
 
-    def test_saved_thread_keeps_latest_visible_messages_in_order(self):
+    def test_long_task_mail_and_dispatch_history_keep_metadata_beyond_previews(self):
+        self.task.update(state="Done", output_present=True)
+        path = self.path.parent / "tasks" / "t1" / "output.md"
+        path.parent.mkdir(parents=True)
+        output, notes = bytearray(), []
+        for i in range(20):
+            body = (f"Check {i} Δ. " * (200 if i < 19 else 30000)).strip()
+            notes.append(dict(kind="note", offset=len(output), bytes=len(body.encode())))
+            output.extend(f"@t2 note: {body}\n".encode())
+        path.write_bytes(output)
+        histories = [dict(from_task="t1", dispatch=i, mode="full", bytes=12)
+                     for i in range(65536, 65536 + 4100)]
+        histories[-1]["mail"] = notes
+        self.run["tasks"].append(dict(self.task, id="t2", deps=["t1"], handoffs=histories))
+        self.path.write_text(json.dumps(self.run))
+        for enabled in (False, True):
+            rows = missions.collect(self.sources, enabled)["missions"][0]["tasks"]
+            self.assertEqual(len(rows[1]["handoffs"]), len(histories))
+            seen = rows[1]["handoffs"][-1]["mail"]
+            self.assertEqual([item["bytes"] for item in seen], [note["bytes"] for note in notes])
+            self.assertNotIn("text", seen[-1])
+            if enabled:
+                self.assertTrue(seen[18]["text"].startswith("Check 18 Δ."))
+                self.assertEqual(len(seen[18]["text"]), 600)
+            else:
+                self.assertNotIn("text", seen[18])
+
+    def test_saved_thread_keeps_all_visible_messages_in_order(self):
         log = self.path.parents[2] / "agents" / "runs" / "mis-001" / "run.json"
         log.parent.mkdir(parents=True)
         agent = self.task["agent_id"]
@@ -97,7 +124,70 @@ class MissionTests(unittest.TestCase):
         log.write_text(json.dumps(dict(id="mis-001", assigned_agents=[agent], messages=records)))
         self.path.write_text(json.dumps(self.run))
         data = missions.collect(self.sources, True)["missions"][0]
-        self.assertEqual([m["text"] for m in data["messages"]], [f"Page {i}." for i in range(8, 520)])
+        self.assertEqual([m["text"] for m in data["messages"]], [f"Page {i}." for i in range(520)])
+
+    def test_claims_are_advisory_and_redact_agent_labels_and_paths(self):
+        counts = dict(state="contested", support=1, against=1, stale=0, forwards=256, sources=["t1"])
+        record = dict(counts, file="private/game.lua", claim="timer", methods=["lua", "api_key"],
+                      example_failure="lua/boundary", text="private", verdict="verified")
+        self.run.update(evidence=[record], proof_verdict="inconclusive")
+
+        def view(enabled=False):
+            self.path.write_text(json.dumps(self.run))
+            return missions.collect(self.sources, enabled)["missions"][0]
+
+        anonymous = view()["evidence"][0]
+        label = anonymous.pop("claim")
+        self.assertRegex(label, r"^Claim [0-9a-f]{8}$")
+        self.assertEqual(anonymous, counts)
+        record.update(against=0, state="supported")
+        self.assertEqual(view()["evidence"][0]["claim"], label)
+        record.update(against=1, state="contested")
+        opt_in = view(True)
+        self.assertEqual(opt_in["proof_verdict"], "inconclusive")
+        self.assertEqual(opt_in["evidence"], [dict(counts, file="game.lua", claim="timer",
+                                                   methods=["lua"], failure_case="boundary")])
+        self.assertNotIn("private", json.dumps(opt_in))
+        for bad in [dict(sources=["absent"]), dict(sources=["t1", "t1"]), dict(claim="x" * 65),
+                    dict(state="supported"), dict(support=True), dict(stale=-1), dict(forwards=2**53),
+                    dict(file="../source"), dict(file="/private/x"), dict(methods=["hello!"])]:
+            self.run["evidence"] = [dict(record, **bad)]
+            self.assertIsNone(view(True)["evidence"])
+        for bad in [None, [record, record], [{}], "malformed"]:
+            self.run["evidence"] = bad
+            self.assertIsNone(view()["evidence"])
+            self.assertEqual(view()["proof_verdict"], "inconclusive")
+
+    def test_claim_totals_do_not_depend_on_task_or_note_limits(self):
+        self.run["evidence"] = [dict(state="supported", claim=f"timer{i}", file="game.lua",
+                                     support=1, against=0, stale=0, forwards=2**34,
+                                     sources=["t1"], methods=["lua"]) for i in range(4100)]
+        self.path.write_text(json.dumps(self.run))
+        evidence = missions.collect(self.sources)["missions"][0]["evidence"]
+        self.assertEqual(len(evidence), 4100)
+        self.assertEqual(evidence[-1]["forwards"], 2**34)
+
+    def test_corroboration_requires_distinct_checks_and_multiple_tasks(self):
+        record = dict(state="supported", file="game.lua", claim="timer", methods=["lua"],
+                      support=2, against=0, stale=1, forwards=20, sources=["t1", "t2"])
+
+        def seen(**values):
+            row = missions.evidence_summaries([dict(record, **values)], {"t1", "t2"}, False)[0]
+            return row.get("corroborated", False)
+
+        self.assertFalse(seen())
+        self.assertFalse(seen(corroborated=True, sources=["t1"]))
+        self.assertFalse(seen(corroborated=True, support=1))
+        self.assertTrue(seen(corroborated=True))
+
+    def test_aggregated_notes_never_publish_the_raw_line(self):
+        note = dict(kind="evidence", offset=0, bytes=0, aggregated=True, text="private")
+        raw = b"@t2 evidence: private\n"
+        self.assertEqual(missions.task_mail([note], "t2", raw),
+                         [dict(kind="evidence", bytes=0, aggregated=True)])
+        for bad in [dict(bytes=7), dict(kind="note"), dict(aggregated=1)]:
+            with self.assertRaises(ValueError):
+                missions.task_mail([dict(note, **bad)], "t2", raw)
 
     def test_optional_and_reload(self):
         server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Board)

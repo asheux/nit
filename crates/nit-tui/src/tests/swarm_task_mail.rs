@@ -50,13 +50,183 @@ fn fan_in(n: usize) -> (AppState, SwarmRuntime) {
 }
 
 fn finish(index: usize, body: &str) -> AgentBusEvent {
+    complete(&format!("gpt-fixture-{index}"), body)
+}
+
+fn complete(agent: &str, body: &str) -> AgentBusEvent {
     AgentBusEvent::TurnCompleted {
-        agent_id: format!("gpt-fixture-{index}"),
+        agent_id: agent.into(),
         mission_id: Some(MID.into()),
         message: body.into(),
         thread_id: None,
         token_count: None,
     }
+}
+
+fn dispatch_sources(run: &mut SwarmRun, count: usize) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("relay.py"), "COOLDOWN = 1\n").unwrap();
+    run.spawn_cwd = dir.path().into();
+    run.scope_files = vec!["relay.py".into()];
+    for task in &mut run.tasks[..count] {
+        task.state = SwarmTaskState::Ready;
+    }
+    assert_eq!(graph_exec::dispatch_ready_tasks(run).len(), count);
+    dir
+}
+
+#[test]
+fn checks_around_an_artifact_reach_only_their_addressed_task() {
+    let (mut state, mut runtime) = fan_in(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    // Both judges see the original prose and artifact, but only one gets the checks.
+    run.tasks[1].role = Some("judge".into());
+    run.tasks.push(make_task(
+        "peer",
+        "gpt-fixture-0",
+        Some("judge"),
+        vec!["part0"],
+    ));
+    let _dir = dispatch_sources(run, 1);
+    let output = r#"Shared analysis Δ
+@check evidence: check ./relay.py cooldown fail python tick([1],1,[0,0])
+```json
+{"type":"swarm_artifacts","version":1,"task_id":"part0","artifacts":{"notes":["Shared artifact"]}}
+```
+@check evidence: check relay.py cooldown pass python tick([2], 1, [0, 0])
+<SWARM_TASK_COMPLETE>"#;
+    let turns = runtime.handle_event(&mut state, &finish(0, output));
+    assert_eq!(turns.len(), 2);
+    for turn in turns {
+        let prompt = &turn.prompt;
+        assert!(prompt.contains("Shared analysis Δ") && prompt.contains("Shared artifact"));
+        assert!(!prompt.contains("@check evidence:"));
+        if turn.agent_id == RECEIVER {
+            assert!(prompt.contains("relay.py cooldown Contested pass=1 fail=1"));
+            assert_eq!(prompt.matches("tick([1],1,[0,0])").count(), 1);
+            assert_eq!(prompt.matches("tick([2], 1, [0, 0])").count(), 1);
+        } else {
+            assert!(!prompt.contains("tick([") && !prompt.contains("cooldown"));
+        }
+    }
+    let notes = &runtime.runs[MID].handoffs["check"][0].mail;
+    assert_eq!(notes.len(), 2);
+    let saved = serde_json::to_value(notes).unwrap();
+    for (index, (offset, _)) in output.match_indices("@check").enumerate() {
+        assert_eq!(saved[index]["offset"], offset);
+        assert_eq!(saved[index]["aggregated"], true);
+    }
+}
+
+#[test]
+fn forwarding_requires_a_check_delivered_to_the_relay() {
+    let (mut state, mut runtime) = fan_in(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks.push(make_task(
+        "audit",
+        "gpt-fixture-0",
+        Some("judge"),
+        vec!["check"],
+    ));
+    run.prompt_budgets.insert("review".into(), 8192);
+    let _dir = dispatch_sources(run, 1);
+    let output = format!(
+        "@check evidence: check relay.py cooldown fail python timer-0\n\
+         @check evidence: check relay.py omitted pass python {}\n\
+         <SWARM_TASK_COMPLETE>",
+        "x".repeat(9000)
+    );
+    let relay = runtime.handle_event(&mut state, &finish(0, &output));
+    assert_eq!(relay.len(), 1);
+    assert!(relay[0].prompt.contains("fail python/timer-0"));
+    assert!(!relay[0].prompt.contains("relay.py omitted"));
+    let response = "@audit evidence: forward relay.py cooldown\n\
+                    @audit evidence: forward relay.py omitted\n\
+                    @audit evidence: forward relay.py invented\n\
+                    <SWARM_TASK_COMPLETE>";
+    let turns = runtime.handle_event(&mut state, &complete(RECEIVER, response));
+    assert_eq!(turns.len(), 1);
+    let prompt = &turns[0].prompt;
+    assert_eq!(prompt.matches("fail python/timer-0").count(), 1);
+    assert!(!prompt.contains("relay.py omitted") && !prompt.contains("invented"));
+    let run = &runtime.runs[MID];
+    assert_eq!(run.handoffs["audit"][0].mail.len(), 1);
+    let claims = run.mail.summaries();
+    assert_eq!(claims.len(), 2);
+    let omitted = claims.iter().find(|c| c.topic.claim == "omitted").unwrap();
+    assert_eq!((omitted.support, omitted.forwards), (1, 0));
+    let claim = claims.iter().find(|c| c.topic.claim == "cooldown").unwrap();
+    assert_eq!((claim.against, claim.forwards), (1, 1));
+    assert_eq!(claim.sources, ["part0".to_string()].into());
+}
+
+#[test]
+fn contested_checks_go_first_on_a_shared_read_only_lane() {
+    for first in [0, 1] {
+        let (mut state, mut runtime) = fan_in(2);
+        let run = runtime.runs.get_mut(MID).unwrap();
+        run.tasks.push(make_task(
+            "dispute",
+            RECEIVER,
+            Some("review"),
+            vec!["part0", "part1"],
+        ));
+        let _dir = dispatch_sources(run, 2);
+        let outputs = [
+            "@check evidence: check relay.py score fail python empty\n\
+             @dispute evidence: check relay.py cooldown pass python timer-1\n\
+             <SWARM_TASK_COMPLETE>",
+            "@dispute evidence: check relay.py cooldown fail python timer-0\n\
+             <SWARM_TASK_COMPLETE>",
+        ];
+        assert!(runtime
+            .handle_event(&mut state, &finish(first, outputs[first]))
+            .is_empty());
+        let last = 1 - first;
+        let turns = runtime.handle_event(&mut state, &finish(last, outputs[last]));
+        assert_eq!(turns.len(), 1);
+        assert!(turns[0].read_only && turns[0].prompt.contains("cooldown Contested"));
+        assert!(!turns[0].prompt.contains("score Refuted"));
+        let next = runtime.handle_event(
+            &mut state,
+            &complete(RECEIVER, "Reviewed.\n<SWARM_TASK_COMPLETE>"),
+        );
+        assert_eq!(next.len(), 1);
+        assert!(next[0].read_only && next[0].prompt.contains("score Refuted"));
+        assert!(!next[0].prompt.contains("cooldown Contested"));
+    }
+}
+
+#[test]
+fn default_mail_preserves_long_unicode_and_many_notes_for_a_late_recipient() {
+    let (mut state, mut runtime) = fan_in(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    for n in 1..=14 {
+        run.tasks.push(make_task(
+            &format!("peer{n}"),
+            RECEIVER,
+            Some("review"),
+            vec!["part0"],
+        ));
+    }
+    assert!(graph_exec::build_task_prompt(run, &run.tasks[0]).contains("@peer14"));
+    let long = "港".repeat(6000);
+    let mut output = format!("@peer14 note: {long}\n");
+    for n in 1..=12 {
+        output.push_str(&format!("@peer14 note: Step {n} ✓\n"));
+    }
+    output.push_str("<SWARM_TASK_COMPLETE>");
+    let turns = runtime.handle_event(&mut state, &finish(0, &output));
+    assert_eq!(turns.len(), 1);
+    assert!(!turns[0].prompt.contains('港'));
+    let run = runtime.runs.get_mut(MID).unwrap();
+    let last = run.tasks.len() - 1;
+    let prompt = dispatch_task_prompt(run, last);
+    assert!(prompt.contains(&long));
+    assert_eq!(prompt.matches("@part0 note: Step ").count(), 12);
+    let notes = serde_json::to_value(&run.handoffs["peer14"][0].mail).unwrap();
+    assert_eq!(notes[0]["bytes"], long.len());
+    assert_eq!(notes[12]["bytes"], "Step 12 ✓".len());
 }
 
 #[test]
@@ -155,8 +325,51 @@ fn task_mail_ignores_drafts_late_replies_and_invalid_addresses() {
     );
     let prompt = &turns[0].prompt;
     assert!(prompt.contains("@part0 note: safe"));
-    for excluded in ["stale", "obsolete", "港", "no reverse route"] {
+    assert!(prompt.contains(&"港".repeat(171)));
+    for excluded in ["stale", "obsolete", "no reverse route"] {
         assert!(!prompt.contains(excluded), "{excluded}");
     }
-    assert_eq!(runtime.runs[MID].handoffs["check"][0].mail.len(), 1);
+    assert_eq!(runtime.runs[MID].handoffs["check"][0].mail.len(), 2);
+}
+
+#[test]
+fn a_check_across_an_edit_stays_stale_even_after_a_rollback() {
+    let (mut state, mut runtime) = fan_in(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    let dir = dispatch_sources(run, 1);
+    let path = dir.path().join("relay.py");
+    std::fs::write(&path, "COOLDOWN = 2\n").unwrap();
+    let reply =
+        "@check evidence: check relay.py cooldown pass trace changed\n<SWARM_TASK_COMPLETE>";
+    let turns = runtime.handle_event(&mut state, &finish(0, reply));
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].prompt.contains("old-pass trace/changed"));
+    std::fs::write(&path, "COOLDOWN = 1\n").unwrap();
+    let run = runtime.runs.get_mut(MID).unwrap();
+    evidence::refresh(run);
+    let claims = run.mail.summaries();
+    assert_eq!(claims.len(), 1);
+    assert!(claims[0].checks[0].revision.is_none());
+    assert_eq!((claims[0].support, claims[0].stale), (0, 1));
+}
+
+#[test]
+fn synthesis_receives_public_checks_but_respects_a_task_named_board() {
+    for named_task in [false, true] {
+        let (mut state, mut runtime) = fan_in(1);
+        let run = runtime.runs.get_mut(MID).unwrap();
+        if named_task {
+            run.tasks[1].id = "board".into();
+        }
+        let _dir = dispatch_sources(run, 1);
+        let reply = "Done\n@board evidence: check relay.py cooldown fail trace expiry\n\
+                     @check evidence: check relay.py cooldown pass trace private-case\n\
+                     <SWARM_TASK_COMPLETE>";
+        let turns = runtime.handle_event(&mut state, &finish(0, reply));
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].prompt.contains("fail trace/expiry"), named_task);
+        let synthesis = build_synthesis_prompt(&state, &runtime.runs[MID]);
+        assert_eq!(synthesis.contains("fail trace/expiry"), !named_task);
+        assert!(!synthesis.contains("private-case") && !synthesis.contains("@board evidence:"));
+    }
 }

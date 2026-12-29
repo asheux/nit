@@ -343,6 +343,7 @@ impl SwarmRuntime {
             .as_ref()
             .filter(|_| run.report_status.is_some());
         Some(SwarmPersistenceView {
+            evidence: run.mail.summaries(),
             proof: self.proof.as_ref().map(|p| self.proof_row(mission_id, p)),
             workspace: run.spawn_cwd.clone(),
             mission_id: run.mission_id.clone(),
@@ -693,6 +694,7 @@ impl SwarmRuntime {
                 task.state = SwarmTaskState::Skipped;
             }
         }
+        super::evidence::refresh(&mut run);
         self.completed_runs.insert(mission_id.to_string(), run);
 
         self.close_undelivered(state, mission_id);

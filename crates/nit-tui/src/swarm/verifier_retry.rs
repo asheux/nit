@@ -198,8 +198,7 @@ impl ReviewMail {
         let limit = run
             .prompt_budget_defaults
             .effective_budget(Some("integrate"), true, &run.prompt_budgets)
-            .saturating_sub(preamble.len() + run.root_prompt.len() + 768)
-            .min(32 * 1024);
+            .saturating_sub(preamble.len() + run.root_prompt.len() + 768);
         let mut body = String::new();
         let mut seen = HashSet::new();
         let mut receipts = Vec::with_capacity(self.sources.len());
@@ -224,14 +223,13 @@ impl ReviewMail {
                     let _ = writeln!(body, "Line: {line}");
                 }
                 let _ = writeln!(body, "Issue: {}", key.2);
-                for (label, detail, cap) in [
-                    ("Severity", &f.severity, 48),
-                    ("Category", &f.category, 48),
-                    ("Suggested fix", &f.suggestion, 1024),
+                for (label, detail) in [
+                    ("Severity", &f.severity),
+                    ("Category", &f.category),
+                    ("Suggested fix", &f.suggestion),
                 ] {
                     if let Some(value) = detail {
-                        if value.len() <= cap && body.len() + label.len() + value.len() + 3 <= limit
-                        {
+                        if body.len() + label.len() + value.len() + 3 <= limit {
                             let _ = writeln!(body, "{label}: {value}");
                         } else {
                             limited = true;

@@ -74,8 +74,8 @@ the quick version; keep the two in sync.
 | `NIT_CLAUDE_TURN_IDLE_TIMEOUT_SECS` | `900` | Kills a Claude turn that has produced no stream-json for N seconds and recovers the last message. Only fires on turns that have not used a write tool. `0` disables. |
 | `NIT_SCOPE_WALK_TIMEOUT_MS` | `200` | How long chat dispatch waits for the background scope walk before sending empty `scope_files`. `0` skips the walk. |
 | `NIT_PLANNER_LEGACY` | unset | Truthy disables the plan validator and repair loop (`swarm/validator.rs`, `repair.rs`). Read once when `SwarmRuntime` is built. |
-| `NIT_PROMPT_TIERS` | enabled | Role-based prompt byte ceilings with three-stage truncation (`swarm/budgets.rs`). `0` / `false` / `no` / `off` disables. Ceilings: integrate 480K, judge 320K, research 240K, propose 160K, review 120K, test 96K, default 96K. Per mission: `@swarm budget=ROLE:N` (`k` suffix allowed). |
-| `NIT_PROMPT_BUDGET_<ROLE>` | per role | Byte ceiling override for `INTEGRATE`, `JUDGE`, `PROPOSE`, `REVIEW`, `TEST`, `RESEARCH`, or `DEFAULT`. Decimal bytes only. |
+| `NIT_PROMPT_TIERS` | unset | Set to `1` to enable the [role limits](docs/ENVIRONMENT.md#limit-how-much-text-each-agent-receives). Use `@swarm budget=ROLE:N` for one mission. |
+| `NIT_PROMPT_BUDGET_<ROLE>` | unset | Byte ceiling override for `INTEGRATE`, `JUDGE`, `PROPOSE`, `REVIEW`, `TEST`, `RESEARCH`, or `DEFAULT`. Decimal bytes only. |
 | `NIT_STRICT_CHECKLIST` | unset | `1` makes a missed checklist file on an integrate turn emit a Warning signal and re-dispatch, instead of an Info diag. |
 | `NIT_NO_COMPILE_GATE` | unset | Skips the `cargo check` nit runs on each crate an integrator touched (`app/compile_gate.rs`). |
 | `NIT_MULTIWAY` | `0` | `1` enables the multiway engine, `@multiway`, `mode=multiway`, the graph view, and the roster controls. Read once in `MultiwayRuntime::from_env`. Claude-only, single-pane. See `docs/MULTIWAY.md`. |
@@ -96,7 +96,6 @@ The user-facing ceiling table is in `docs/SWARM.md` under "Static and effective 
   `ulimit -n 4096` and restart to lift it.
 - `NIT_CLAUDE_POOL=1` parks `default_claude_pool_size()` workers at 4 fds each, so the
   ceiling drops by the pool size (56 to 48 on the macOS default).
-- Bulk proposers cap at `BULK_PRACTICAL_MAX = 12`.
 
 ## Agent chat commands
 

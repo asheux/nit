@@ -15,6 +15,8 @@ mod constants;
 mod dag;
 mod dashboard;
 mod delivery;
+mod evidence;
+mod evidence_files;
 mod fallback;
 mod finished_followup;
 mod followup_route;
@@ -224,8 +226,7 @@ use constants::{
 };
 pub(crate) use constants::{
     DEFAULT_SWARM_SIZE, FINDINGS_RETRY_CLAUSE, LARGE_SWARM_WARN_THRESHOLD, NO_PADDING_CLAUSE,
-    NO_REVERT_CLAUSE, SWARM_DEP_OUTPUT_MAX_CHARS_FULL as DEP_BUDGET_PER_DEP_CEILING,
-    TEST_DISCIPLINE_CLAUSE,
+    NO_REVERT_CLAUSE, TEST_DISCIPLINE_CLAUSE,
 };
 use dag::{analyze_swarm_dag, ensure_deps_resolve, find_swarm_cycle_path, repair_swarm_dag};
 use dashboard::{
@@ -236,16 +237,15 @@ use dashboard::{
 use fallback::fallback_tasks;
 use gate_retry::{build_verify_prompt, parse_gate_report, truncate_chars, try_dispatch_gate_retry};
 #[cfg(test)]
-use graph_exec::build_task_prompt_for_test;
+use graph_exec::{build_task_prompt_for_test, task_uses_full_output_budget};
 use graph_exec::{
     dispatch_ready_tasks, initialize_task_graph, mark_task_finished, mark_task_running,
-    maybe_resolve_deadlock, refresh_task_readiness, structural_compliance_missing_files,
-    structural_split_gaps, tasks_terminal_count,
+    maybe_resolve_deadlock, per_dep_budget, refresh_task_readiness,
+    structural_compliance_missing_files, structural_split_gaps, tasks_terminal_count,
 };
-pub(crate) use graph_exec::{per_dep_budget, task_uses_full_output_budget};
 use json::{extract_json_code_block, extract_json_code_blocks};
 pub(crate) use limits::{
-    current_fd_soft_limit, is_light_planner, large_swarm_warn_threshold, BULK_PRACTICAL_MAX,
+    current_fd_soft_limit, is_light_planner, large_swarm_warn_threshold,
     LIGHT_PLANNER_SWARM_THRESHOLD,
 };
 pub(crate) use mission::next_mission_id;

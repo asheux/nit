@@ -225,6 +225,7 @@ pub(super) fn build_scoped_planner_prompt(
             out.push_str(path);
             out.push('\n');
         }
+        out.push_str("For related checks give all tasks the same short claim label and file. Have workers send structured evidence to direct dependents and forward received checks when relevant.\n");
         out.push_str("Cover the requested scope. Treat the list as context, not a mandate to change every file.\n");
     }
     append_planner_memory_hits(&mut out, memory_hits, workspace_root);
@@ -919,6 +920,13 @@ pub(super) fn build_synthesis_prompt(state: &AppState, run: &SwarmRun) -> String
     out.push_str("\n\nAgent outputs:\n");
     for task in run.tasks.iter() {
         append_synthesis_agent_output(&mut out, run, task);
+    }
+    // Only checks explicitly addressed to the board may reach this
+    // prompt. Direct task mail is private to its designated successor.
+    if !run.tasks.iter().any(|t| t.id == "board") {
+        let checks = run.mail.board_checks();
+        let mut space = usize::MAX;
+        super::evidence::append(&mut out, &mut [], &checks, &mut space);
     }
     append_synthesis_gates(&mut out, state, run);
     if let Some(extra) = run.synthesis_prompt.as_deref() {

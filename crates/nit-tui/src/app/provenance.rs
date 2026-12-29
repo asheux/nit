@@ -460,6 +460,7 @@ fn swarm_run_json(
         "report_status": view.report_status,
         "report_agent_id": final_report.and(view.report_agent_id.as_ref()),
         "report_present": final_report.is_some(),
+        "evidence": view.evidence,
         "task_count": view.tasks.len(),
         "tasks": view.tasks.iter().map(|task| {
             serde_json::json!({
@@ -478,7 +479,7 @@ fn swarm_run_json(
             })
         }).collect::<Vec<_>>()
     });
-    serde_json::to_vec_pretty(&run_payload)
+    serde_json::to_vec(&run_payload)
         .map_err(|err| io::Error::other(format!("serde swarm run.json: {err}")))
 }
 

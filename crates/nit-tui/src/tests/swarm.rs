@@ -1419,6 +1419,45 @@ Plan:
 }
 
 #[test]
+fn bulk_fallback_uses_the_whole_worker_roster_with_one_writer() {
+    use std::collections::HashSet;
+    for count in [1, 2, 3, 4, 16, 159, MAX_SWARM_SIZE - 1] {
+        let workers: Vec<_> = (0..count).map(|i| format!("worker-{i}")).collect();
+        let writer = workers.last().unwrap();
+        let parsed = fallback_tasks(
+            SwarmTemplate::Bulk,
+            SwarmMissionKind::General,
+            "Fix the parser",
+            &workers,
+            Some("planner unavailable"),
+            Some(writer),
+        );
+        let tasks = &parsed.tasks;
+        let assigned: HashSet<_> = tasks.iter().map(|task| &task.agent_id).collect();
+        assert_eq!(assigned, workers.iter().collect(), "{count} workers");
+        let writers: Vec<_> = tasks.iter().filter(|task| task.writes).collect();
+        assert_eq!(writers.len(), 1);
+        assert_eq!(&writers[0].agent_id, writer);
+        let proposals = tasks
+            .iter()
+            .filter(|task| task.role.as_deref() == Some("propose"));
+        let prompts: HashSet<_> = proposals.clone().map(|task| &task.task_prompt).collect();
+        assert_eq!(prompts.len(), proposals.count(), "duplicate proposals");
+        let violations = validator::validate_plan(&validator::ValidationContext {
+            tasks,
+            available_agents: &workers,
+            integrator_agent_id: Some(writer),
+            role_hints: &Default::default(),
+            template: SwarmTemplate::Bulk,
+            mission_kind: SwarmMissionKind::General,
+            root_prompt: "Fix the parser",
+            intent: Default::default(),
+        });
+        assert!(violations.is_empty(), "{count} workers: {violations:?}");
+    }
+}
+
+#[test]
 fn bulk_template_normalizes_missing_deps_and_writes() {
     let planner_message = r#"
 Plan:
@@ -2580,10 +2619,8 @@ fn normalize_lab_plan_is_noop_for_single_proposer() {
     );
 }
 
-// Lab-specific "PROPOSER PARALLELISM" text must not leak into bulk —
-// bulk has its own orchestration rules (distinct lens + judge fan-in).
 #[test]
-fn bulk_planner_prompt_keeps_bulk_producer_bounds() {
+fn bulk_planner_asks_for_every_worker_and_a_minimum_of_two_proposals() {
     let prompt = build_planner_prompt(
         "root",
         SwarmTemplate::Bulk,
@@ -2599,10 +2636,8 @@ fn bulk_planner_prompt_keeps_bulk_producer_bounds() {
         &[],
     );
 
-    assert!(
-        prompt.contains("Use 2-12 producers"),
-        "bulk should retain the validator's producer bounds"
-    );
+    assert!(prompt.contains("Give every listed worker a task"));
+    assert!(prompt.contains("Use at least two producers"));
 }
 
 // Shadow prompts (single-agent pipeline) have no planner and share no
@@ -5433,10 +5468,8 @@ fn intended_size_all_clamps_empty_roster_to_one() {
 
 // --- per_dep_budget --------------------------------------------------------
 //
-// The DAG dashboard surfaces the per-dep character budget so operators see
-// when their bulk proposers are getting truncated. These tests pin the
-// formula so any tweak to the underlying constants surfaces in every
-// consumer that depends on them.
+// When an operator opts into a budget, preserve the per-dependency
+// allocation under pressure. Unlimited prompts bypass this helper.
 
 #[test]
 fn per_dep_budget_caps_at_full_ceiling_for_few_deps() {

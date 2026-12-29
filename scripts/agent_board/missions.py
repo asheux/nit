@@ -9,7 +9,9 @@ role, title, state, deps (recorded task IDs), output_present and writes
 (booleans). Role, report status and proof verdict can be null.
 Newer missions include handoffs with source task ID, dispatch index,
 selection mode and UTF-8 payload bytes. For addressed notes only the type and
-included byte count are public by default. Commands and raw prompts are omitted.
+inclusion metadata are public by default. Claim summaries include counts and
+source task IDs. Only --include-outputs can expose filtered claim names, file
+basenames and methods. Commands and raw prompts are omitted.
 Missing, invalid or oversized runs are omitted
 until a later read succeeds. No directory discovery. When a verdict is recorded,
 a matching gates/proof.json supplies proof.{verdict,checker,unwind,check_count,
@@ -17,7 +19,7 @@ checks}. Only up to 32 property IDs, statuses and harness flags are shown.
 Proof details are null if the file is unavailable or inconsistent.
 --include-outputs enables an optional excerpt (up to 600 characters)
 from tasks/<safe-id>/output.md for Done tasks with output_present set.
-It also reads .nit/agents/runs/<id>/run.json for roster_count and the latest 512
+It also reads .nit/agents/runs/<id>/run.json for roster_count and filtered
 saved messages (at, agent_id, channel, text, task_id). Only a unique matching
 task output receives a task_id. Missing logs return null and [] respectively.
 Use only trusted local runs. Filtering paths and sensitive-looking lines
@@ -37,6 +39,7 @@ MAX_BYTES = 8 * 1024 * 1024
 MAX_LOG_BYTES = MAX_BYTES
 MAX_GATE_BYTES = 1024 * 1024
 MAX_TASKS = 512
+JS_SAFE_INT = 2**53 - 1
 VERDICTS = ("verified", "counterexample", "inconclusive")
 PRIVATE = re.compile(r"[/\\]|(?i:password|api[_-]?key|secret|token|bearer\s|\bsk-\w{12})")
 
@@ -90,53 +93,115 @@ MAIL_KINDS = ("note", "risk", "evidence", "question")
 MAIL_LINE = re.compile(r"^@\S+ (?:note|risk|evidence|question): ")
 
 
-def task_mail(records, receiver, output):
+def task_mail(records, receiver, output, previews=None):
     """An offset is meaningful only in a completed task's matching evidence."""
-    if not isinstance(records, list) or len(records) > 8:
+    if not isinstance(records, list):
         raise ValueError
+    if previews is None:
+        previews = {}
     notes = []
     for record in records:
         kind, size, offset = record["kind"], record["bytes"], record["offset"]
-        if (kind not in MAIL_KINDS or type(size) is not int or not 0 <= size <= 512
+        if (kind not in MAIL_KINDS or type(size) is not int or not 0 <= size <= JS_SAFE_INT
                 or type(offset) is not int or offset < 0):
             raise ValueError
         note = dict(kind=kind, bytes=size)
+        if "aggregated" in record:
+            if type(record["aggregated"]) is not bool:
+                raise ValueError
+            if record["aggregated"]:
+                if size or kind != "evidence":
+                    raise ValueError
+                note["aggregated"] = True
         notes.append(note)
         if not size or offset >= len(output) or (offset and output[offset - 1] != 10):
             continue
-        # Read only from the declared line. Refuse incomplete prefixes and
-        # stale offsets from an output replaced during a mission follow-up.
-        end = output.find(b"\n", offset, offset + 1024)
+        # The output prefix is already bounded. Inspect each line only once
+        # even when many dispatches reference the same long message.
         prefix = f"@{receiver} {kind}: ".encode()
-        if end >= 0 and output.startswith(prefix, offset):
-            raw = output[offset + len(prefix):end].strip()
-            if len(raw) == size:
-                text = excerpt(raw.decode("utf-8", errors="replace"))
-                if text:
-                    note["text"] = text
+        if not output.startswith(prefix, offset):
+            continue
+        if offset not in previews:
+            end = output.find(b"\n", offset)
+            raw = output[offset + len(prefix):end].strip() if end >= 0 else b""
+            previews[offset] = (len(raw), excerpt(raw.decode("utf-8", errors="replace")))
+        length, text = previews[offset]
+        if length == size and text:
+            note["text"] = text
     return notes
 
 
 def handoffs(records, receiver, deps, ids, outputs):
-    if not isinstance(records, list) or len(records) > MAX_TASKS * 8:
+    if not isinstance(records, list):
         raise ValueError
-    result = []
+    result, previews = [], {}
     for row in records:
         sender, mode = field(row["from_task"]), field(row["mode"])
         dispatch, size = row["dispatch"], row["bytes"]
         if (sender == receiver or sender not in ids or mode not in HANDOFF_MODES
                 or (sender not in deps and mode not in {"findings", "duplicate"})
-                or type(dispatch) is not int or not 1 <= dispatch <= 65535
-                or type(size) is not int or not 0 <= size <= 2**32
+                or type(dispatch) is not int or not 1 <= dispatch <= JS_SAFE_INT
+                or type(size) is not int or not 0 <= size <= JS_SAFE_INT
                 or (mode in {"omitted", "summarized-via-judge", "duplicate"} and size)):
             raise ValueError
         item = dict(from_task=sender, mode=mode, dispatch=dispatch, bytes=size)
         if "mail" in row:
             if sender not in deps:
                 raise ValueError
-            item["mail"] = task_mail(row["mail"], receiver, outputs.get(sender, b""))
+            item["mail"] = task_mail(row["mail"], receiver, outputs.get(sender, b""),
+                                     previews.setdefault(sender, {}))
         result.append(item)
     return result
+
+
+def evidence_summaries(records, ids, include_outputs):
+    """Reports describe agent observations, independent of the checker's verdict."""
+    if not isinstance(records, list):
+        raise ValueError
+    rows, seen = [], set()
+    key = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
+    for record in records:
+        claim, path = record["claim"], record["file"]
+        sources, methods = record["sources"], record["methods"]
+        if (not key.fullmatch(claim) or not re.fullmatch(r"[A-Za-z0-9_./-]{1,200}", path)
+                or any(p in ("", ".", "..") for p in path.split("/")) or (path, claim) in seen
+                or not isinstance(sources, list) or not 1 <= len(sources) <= MAX_TASKS
+                or not set(sources) <= ids or len(set(sources)) != len(sources)
+                or not isinstance(methods, list) or not methods
+                or not all(key.fullmatch(m) for m in methods)):
+            raise ValueError
+        seen.add((path, claim))
+        counts = {k: record[k] for k in ("support", "against", "stale", "forwards")}
+        if any(type(n) is not int or not 0 <= n <= JS_SAFE_INT for n in counts.values()):
+            raise ValueError
+        if counts["against"]:
+            state = "contested" if counts["support"] else "refuted"
+        else:
+            state = "supported" if counts["support"] else "unresolved"
+        if state != record["state"]:
+            raise ValueError
+        # Use the same anonymous label when a result moves up or down the
+        # review queue. The process-local hash is for presentation only.
+        row = dict(claim=f"Claim {hash((path, claim)) & 0xffffffff:08x}",
+                   state=state, sources=sources, **counts)
+        if (record.get("corroborated") is True and state == "supported"
+                and counts["support"] > 1 and len(sources) > 1):
+            row["corroborated"] = True
+        if include_outputs:
+            # Never use a reported file as a path or expose its directory.
+            base = path.split("/")[-1]
+            if excerpt(claim) == claim:
+                row["claim"] = claim
+            if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", base) and excerpt(base) == base:
+                row["file"] = base
+            row["methods"] = [m for m in methods if excerpt(m) == m]
+            example = record.get("example_failure")
+            if counts["against"] and isinstance(example, str):
+                method, _, case = example.partition("/")
+                if method in row["methods"] and re.fullmatch(r"[a-zA-Z0-9_.(),\[\] -]+", case) and excerpt(case) == case:
+                    row["failure_case"] = case
+        rows.append(row)
+    return rows
 
 
 def command_gates(path):
@@ -248,7 +313,7 @@ def saved_thread(path, tasks, mail_outputs):
         return empty
     messages = []
     agents = set(roster)
-    for msg in reversed(records):
+    for msg in records:
         if not isinstance(msg, dict) or msg.get("mission_id") != log["id"]:
             continue
         agent, channel, at = msg.get("agent_id"), msg.get("channel"), msg.get("at")
@@ -274,9 +339,6 @@ def saved_thread(path, tasks, mail_outputs):
             continue
         if text:
             messages.append(dict(at=at, agent_id=agent, channel=channel, text=text, task_id=task_id))
-            if len(messages) == 512:
-                break
-    messages.reverse()
     return dict(messages=messages, roster_count=len(roster))
 
 
@@ -336,6 +398,12 @@ def snapshot(label, path, include_outputs):
     if not re.fullmatch(r"EXEC [0-9]{1,8}/[0-9]{1,8}", status):
         status = field(status)
     thread = saved_thread(path, rows, outputs) if include_outputs else {}
+    if "evidence" in run:
+        try:
+            thread["evidence"] = evidence_summaries(run["evidence"], ids, include_outputs)
+        except (ValueError, TypeError, KeyError):
+            # Optional agent reports must never hide the actual proof.
+            thread["evidence"] = None
     # Follow-up turns reuse a mission directory. Old gates must not
     # appear on a new plan or while a new review is in progress.
     gates = command_gates(path) if status in ("DONE", "FAILED", "ERROR", "SYNTH") and run.get("report_present") else {}

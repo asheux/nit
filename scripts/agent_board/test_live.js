@@ -7,6 +7,7 @@ const {
     matchesMail,
     selectedBytes,
     layoutTasks,
+    selectClaims,
 } = require("./live.js");
 
 test("addressed mail is visible without task output text, including omitted attempts", () => {
@@ -78,6 +79,48 @@ test("older snapshots, repairs and planned dependencies remain distinct", () => 
         ],
     );
     assert.deepEqual(tasks[1].deps, ["a"]);
+});
+
+test("a summary contribution is neither a raw delivery nor an omission", () => {
+    const m = { kind: "evidence", bytes: 0, aggregated: true };
+    assert.ok(matchesMail(m, "aggregated", ""));
+    assert.ok(matchesMail(m, "evidence", ""));
+    assert.ok(!matchesMail(m, "omitted", ""));
+    assert.ok(!matchesMail(m, "included", ""));
+    assert.equal(selectedBytes({ bytes: 0, mail: [m] }), 0);
+});
+
+test("claims highlight disputed checks, preserve anonymous numbers and filter by origin", () => {
+    const reports = [
+        {
+            state: "supported",
+            claim: "Claim 1",
+            sources: ["t1"],
+            forwards: 1000,
+        },
+        { state: "unresolved", claim: "Claim 2", sources: ["t3"], stale: 1 },
+        {
+            state: "contested",
+            sources: ["t1", "t2"],
+            claim: "cooldown",
+            methods: ["Lua"],
+        },
+        {
+            state: "refuted",
+            claim: "Claim 4",
+            sources: ["t2"],
+            file: "game.py",
+        },
+    ];
+    const names = (filter = "", focus = "", query = "") =>
+        selectClaims(reports, filter, focus, query).map((c) => c.claim);
+    assert.deepEqual(names(), ["cooldown", "Claim 4", "Claim 2", "Claim 1"]);
+    assert.deepEqual(names("", "t2"), ["cooldown", "Claim 4"]);
+    assert.deepEqual(names("stale"), ["Claim 2"]);
+    assert.deepEqual(names("refuted", "t1"), []);
+    assert.deepEqual(names("", "", "game"), ["Claim 4"]);
+    assert.deepEqual(names("", "", "lua"), ["cooldown"]);
+    assert.equal(reports[0].claim, "Claim 1");
 });
 
 test("a wide stage wraps into lanes with a larger display scale than a single column", () => {

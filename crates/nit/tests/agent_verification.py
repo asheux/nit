@@ -24,7 +24,7 @@ COLS, ROWS = 247, 72
 
 
 # Only the final reply is sent to Nit. No tool event, path or write hint.
-CLAUDE = r'''#!/bin/sh
+CLAUDE_PROBE = r'''#!/bin/sh
 set -eu
 case " $* " in
     *" --bare "*|*" --help "*)
@@ -37,6 +37,8 @@ case " $* " in
     *" -p "*) ;;
     *) exit 2 ;;
 esac
+'''
+CLAUDE = CLAUDE_PROBE + r'''
 [ "$(pwd -P)" = "$FIXTURE_ROOT" ] || exit 2
 case " $* " in
     *" --input-format stream-json "*) IFS= read -r prompt ;;
@@ -628,7 +630,7 @@ def exercise_proof(terminal, home):
 def run(
     binary, base, cbmc=None, *, fallback=False, stall_probe=False, swarm=False,
     codex=None, scenario=None, session=False, auto_swarm=False, second_agent=False, extra_args=(), runtime="exec",
-    claude=False, hold_catalog=False,
+    claude=False, hold_catalog=False, claude_fixture=None,
 ):
     workspace, home = base / "workspace", base / "home"
     for directory in ("workspace", "home", "codex-home", "bin", "tmp", "cache", "config", "state", "data"):
@@ -650,6 +652,10 @@ def run(
     fixture.parent.mkdir(parents=True, exist_ok=True)
     fixture.write_text(CLAUDE if claude else (codex if codex is not None else CODEX))
     fixture.chmod(0o700)
+    if claude_fixture is not None:
+        (base / "bin/claude").write_text(CLAUDE_PROBE + claude_fixture)
+        (base / "bin/claude").chmod(0o700)
+        provider = "all"
     if hold_catalog:
         fixture.with_suffix(".hold").touch()
     if stall_probe:

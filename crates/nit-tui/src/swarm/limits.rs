@@ -21,13 +21,6 @@ use super::constants::{LARGE_SWARM_WARN_THRESHOLD, MAX_SWARM_SIZE};
 // the whole DAG is generated in one pass. Operator advisory only.
 pub(crate) const LIGHT_PLANNER_SWARM_THRESHOLD: usize = 20;
 
-// Bulk template's per-dep budget collapses past ~10 proposers because
-// `SWARM_DEP_OUTPUT_TOTAL_MAX_CHARS_FULL` (240k) is split across deps —
-// at 12 proposers each gets ~20k chars (still meaningful), at 20 each gets
-// 12k, at 50 only 4.8k. Hard-cap at 12 with an advisory rather than silently
-// degrading proposal quality.
-pub(crate) const BULK_PRACTICAL_MAX: usize = 12;
-
 // Token-segment match against the agent id, split on `-` / `.` / `_` / `/`.
 // Bare substring search misfires (e.g. "geMINI" contains "mini"), so the
 // tier marker must appear as its own segment. Picks up haiku / mini / nano /

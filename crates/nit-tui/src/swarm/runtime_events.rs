@@ -829,6 +829,7 @@ fn handle_completed_executing(
     if let Some(completed) =
         mark_task_finished(run, agent_id, message.to_string(), false, agent_has_writes)
     {
+        run.mail.writer_finished = completed.writes_expected;
         outcome.artifact_focus = Some(SwarmArtifactFocus::Task {
             mission_id: run.mission_id.clone(),
             task_id: completed.task_id.clone(),
@@ -1129,6 +1130,9 @@ fn advance_after_gates(state: &mut AppState, run: &mut SwarmRun) -> SwarmDispatc
     if let Some(retry_dispatch) = try_dispatch_gate_retry(run, state) {
         return retry_dispatch;
     }
+    // Verification may have taken long enough for the workspace to
+    // change since the last task. Only summarize current observations.
+    super::evidence::refresh(run);
     run.stage = SwarmStage::Synthesizing;
     update_mission_phase(state, &run.mission_id, MissionPhase::Report);
     update_mission_status(state, run, Some(tasks_terminal_count(&run.tasks)));
@@ -1240,6 +1244,7 @@ fn handle_failed_executing(
     if let Some(completed) =
         mark_task_finished(run, agent_id, message.to_string(), true, agent_has_writes)
     {
+        run.mail.writer_finished = completed.writes_expected;
         outcome.artifact_focus = Some(SwarmArtifactFocus::Task {
             mission_id: run.mission_id.clone(),
             task_id: completed.task_id.clone(),

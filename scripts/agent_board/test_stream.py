@@ -122,6 +122,23 @@ class StreamTests(unittest.TestCase):
         self.path.unlink()
         self.assertEqual(self.receive(response), {"missions": []})
 
+    def test_evidence_only_updates_preserve_verdict(self):
+        claim = dict(claim="timer", file="private/game.py", methods=["py"], sources=["t1"],
+                     support=1, against=0, forwards=100, stale=0, state="supported")
+        task = dict(id="t1", agent_id="worker", role="test", title="Timer", state="Done",
+                    deps=[], output_present=True, writes=False)
+        self.run.update(status="EXEC 1/1", tasks=[task], evidence=[claim], proof_verdict="inconclusive")
+        self.save(self.path, self.run)
+        response = self.connect()
+        self.assertEqual(self.receive(response)["missions"][0]["evidence"][0]["state"], "supported")
+        for state, support, against, stale in [("contested", 1, 1, 0), ("refuted", 0, 1, 1),
+                                               ("unresolved", 0, 0, 2)]:
+            claim.update(state=state, support=support, against=against, stale=stale)
+            self.save(self.path, self.run)
+            live = self.receive(response)["missions"][0]
+            self.assertEqual(live["evidence"], [dict(claim, file="game.py")])
+            self.assertEqual(live["proof_verdict"], "inconclusive")
+
     def test_fallback_for_files_outside_primary_stamps(self):
         self.publisher.refresh = .08
         self.run["proof_verdict"] = "verified"

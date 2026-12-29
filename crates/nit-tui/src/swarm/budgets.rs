@@ -16,43 +16,45 @@ pub(crate) struct PromptBudgets {
     pub(crate) test: usize,
     pub(crate) research: usize,
     pub(crate) default: usize,
-    pub(crate) tiers_enabled: bool,
 }
 
 impl Default for PromptBudgets {
     fn default() -> Self {
-        Self {
-            integrate: PROMPT_BUDGET_INTEGRATE,
-            judge: PROMPT_BUDGET_JUDGE,
-            propose: PROMPT_BUDGET_PROPOSE,
-            review: PROMPT_BUDGET_REVIEW,
-            test: PROMPT_BUDGET_TEST,
-            research: PROMPT_BUDGET_RESEARCH,
-            default: PROMPT_BUDGET_DEFAULT,
-            tiers_enabled: true,
-        }
+        Self::from_settings(|_| None)
     }
 }
 
 impl PromptBudgets {
     pub(crate) fn from_env() -> Self {
-        let tiers_enabled = read_tiers_enabled();
+        Self::from_settings(|key| std::env::var(key).ok())
+    }
+
+    // Legacy tiers are opt-in. Explicit role budgets still work on their
+    // own and a mission can always override its own role budgets.
+    pub(super) fn from_settings(get: impl Fn(&str) -> Option<String>) -> Self {
+        let tiers = get(NIT_PROMPT_TIERS_ENV).is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        let limit = |role: &str, tier| {
+            get(&format!("NIT_PROMPT_BUDGET_{role}"))
+                .and_then(|raw| raw.trim().parse().ok())
+                .unwrap_or(if tiers { tier } else { usize::MAX })
+        };
         Self {
-            integrate: read_role_override("INTEGRATE", PROMPT_BUDGET_INTEGRATE),
-            judge: read_role_override("JUDGE", PROMPT_BUDGET_JUDGE),
-            propose: read_role_override("PROPOSE", PROMPT_BUDGET_PROPOSE),
-            review: read_role_override("REVIEW", PROMPT_BUDGET_REVIEW),
-            test: read_role_override("TEST", PROMPT_BUDGET_TEST),
-            research: read_role_override("RESEARCH", PROMPT_BUDGET_RESEARCH),
-            default: read_role_override("DEFAULT", PROMPT_BUDGET_DEFAULT),
-            tiers_enabled,
+            integrate: limit("INTEGRATE", PROMPT_BUDGET_INTEGRATE),
+            judge: limit("JUDGE", PROMPT_BUDGET_JUDGE),
+            propose: limit("PROPOSE", PROMPT_BUDGET_PROPOSE),
+            review: limit("REVIEW", PROMPT_BUDGET_REVIEW),
+            test: limit("TEST", PROMPT_BUDGET_TEST),
+            research: limit("RESEARCH", PROMPT_BUDGET_RESEARCH),
+            default: limit("DEFAULT", PROMPT_BUDGET_DEFAULT),
         }
     }
 
     pub(crate) fn for_role(&self, role: Option<&str>, writes: bool) -> usize {
-        if !self.tiers_enabled {
-            return usize::MAX;
-        }
         match role.and_then(normalize_role_label).as_deref() {
             Some("integrate") => self.integrate,
             Some("judge") => self.judge,
@@ -71,33 +73,12 @@ impl PromptBudgets {
         writes: bool,
         overrides: &HashMap<String, usize>,
     ) -> usize {
-        if !self.tiers_enabled {
-            return usize::MAX;
-        }
         if let Some(canonical) = role.and_then(normalize_role_label) {
             if let Some(&v) = overrides.get(canonical.as_str()) {
                 return v;
             }
         }
         self.for_role(role, writes)
-    }
-}
-
-fn read_tiers_enabled() -> bool {
-    match std::env::var(NIT_PROMPT_TIERS_ENV) {
-        Ok(raw) => !matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        ),
-        Err(_) => true,
-    }
-}
-
-fn read_role_override(role_token: &str, default: usize) -> usize {
-    let key = format!("NIT_PROMPT_BUDGET_{role_token}");
-    match std::env::var(&key) {
-        Ok(raw) => raw.trim().parse::<usize>().unwrap_or(default),
-        Err(_) => default,
     }
 }
 
@@ -151,6 +132,7 @@ pub(super) struct Dependency {
 }
 
 pub(super) struct DependencyContext<'a> {
+    pub claims: Vec<nit_core::substrate::evidence::Summary>,
     pub handoffs: &'a mut [SwarmHandoff],
     pub entries: Vec<Dependency>,
     pub budget: usize,
@@ -187,7 +169,7 @@ impl DependencyContext<'_> {
                 .sum::<usize>();
         let available = self.budget.saturating_sub(fixed);
         let before = out.len();
-        super::task_mail::append(out, self.handoffs, available);
+        super::task_mail::append(out, self.handoffs, &self.claims, available);
         let fixed = fixed + (out.len() - before);
         let size: usize = self.entries.iter().map(|entry| entry.text.len()).sum();
         if size > self.budget.saturating_sub(fixed) {

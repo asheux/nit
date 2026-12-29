@@ -1,4 +1,4 @@
-//! A signed task can leave a short note for a direct successor. The board
+//! A signed task can leave a note for a direct successor. The board
 //! carries references, never the worker's text. Read a note only while
 //! assembling the recipient's prompt, independently of transcript order.
 use super::{
@@ -8,15 +8,18 @@ use nit_core::substrate::{
     board::{Board, Kind, Post},
     SubstrateState,
 };
-use std::{borrow::Cow, collections::HashMap, fmt::Write, sync::Arc};
-
-const MAX_NOTES: usize = 8;
-const MAX_BYTES: usize = 512;
-const MAX_INCOMING_BYTES: usize = 16 * 1024;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    sync::Arc,
+};
 
 #[derive(Default)]
 pub(super) struct TaskMail {
     board: Option<Board>,
+    pub(super) evidence: super::evidence::Tracker,
+    pub(super) writer_finished: bool,
     // A single worker may own several tasks. Never consume one task's
     // message on another task, even when their agent IDs match.
     by_source: HashMap<String, Vec<(String, Note)>>,
@@ -30,6 +33,10 @@ pub struct Note {
     bytes: usize,
     #[serde(skip)]
     text: Arc<str>,
+    #[serde(skip)]
+    pub(super) report: Option<nit_core::substrate::evidence::Report>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) aggregated: bool,
 }
 
 fn address(id: &str) -> bool {
@@ -53,37 +60,78 @@ fn directive(line: &str) -> Option<(&str, &'static str, &str)> {
     Some((to, kind, text.trim()))
 }
 
-/// Keep the original on disk, but never relay the control lines as generic
-/// dependency text or interpret JSON in them as artifact claims.
+/// Both providers sometimes finish with the required artifact block
+/// *after* their addressed notes. Only skip an actual typed handoff, never
+/// arbitrary prose or an example inside a code fence. Return byte offsets
+/// into the untouched worker output for both stripping and delivery.
+fn mail_lines(text: &str) -> Vec<(usize, &str)> {
+    let mut mail = Vec::new();
+    let mut offset = 0;
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == TASK_COMPLETE_SENTINEL {
+            mail_tail(&text[..offset], start, &mut mail);
+            start = offset + line.len();
+        }
+        offset += line.len();
+    }
+    mail_tail(text, start, &mut mail);
+    mail
+}
+
+fn mail_tail<'a>(text: &'a str, start: usize, mail: &mut Vec<(usize, &'a str)>) {
+    let previous = mail.len();
+    let mut end = text.len();
+    let mut artifact = false;
+    let mut lines = text[start..].split_inclusive('\n').rev();
+    while let Some(line) = lines.next() {
+        end -= line.len();
+        if line.trim().is_empty() {
+            continue;
+        }
+        if directive(line).is_some() {
+            mail.push((end, line));
+            continue;
+        }
+        if artifact || line.trim() != "```" {
+            break;
+        }
+        let close = end;
+        for inner in lines.by_ref() {
+            end -= inner.len();
+            if inner.trim_start().starts_with("```") {
+                if super::json::opens_json_fence(inner) {
+                    let json = &text[end + inner.len()..close];
+                    artifact = serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
+                        v["type"] == "swarm_artifacts" && v["artifacts"].is_object()
+                    });
+                }
+                break;
+            }
+        }
+        if !artifact {
+            break;
+        }
+    }
+    mail[previous..].reverse();
+}
+
+/// Never leak addressed messages into shared dependency text or interpret
+/// JSON inside a note as a declaration. Unsigned drafts are stripped too.
 pub(super) fn ordinary(text: &str) -> Cow<'_, str> {
     if !text.contains('@') {
         return Cow::Borrowed(text);
     }
-    // A signed output can be followed by another, late reply. Keep examples
-    // in the middle of prose or code intact. Remove only the trailing block
-    // of each reply (including unsigned drafts preserved for follow-ups).
     let mut result = String::new();
     let mut kept = 0;
-    let mut pending = None;
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        if directive(line).is_some() {
-            pending.get_or_insert(offset);
-        } else if !line.trim().is_empty() {
-            if let Some(start) = pending.take() {
-                if line.trim() == TASK_COMPLETE_SENTINEL {
-                    result.push_str(&text[kept..start]);
-                    kept = offset;
-                }
-            }
-        }
-        offset += line.len();
+    for (offset, line) in mail_lines(text) {
+        result.push_str(&text[kept..offset]);
+        kept = offset + line.len();
     }
-    let end = pending.unwrap_or(text.len());
     if kept == 0 {
-        return Cow::Borrowed(&text[..end]);
+        return Cow::Borrowed(text);
     }
-    result.push_str(&text[kept..end]);
+    result.push_str(&text[kept..]);
     Cow::Owned(result)
 }
 
@@ -96,27 +144,31 @@ fn successor(run: &SwarmRun, task: &SwarmTask, from: &str) -> bool {
         && task.deps.iter().any(|d| d == from)
 }
 
-/// Only advertise real recipients. Keep even very wide graphs cheap.
+/// Only advertise real recipients, including those late in a wide plan.
 pub(super) fn hint(run: &SwarmRun, task: &SwarmTask) -> String {
     let mut names = String::new();
     if !address(&task.id) {
         return names;
     }
-    for target in run
-        .tasks
-        .iter()
-        .filter(|t| successor(run, t, &task.id))
-        .take(12)
-    {
-        if names.len() + target.id.len() > 192 {
-            break;
-        }
+    for target in run.tasks.iter().filter(|t| successor(run, t, &task.id)) {
         let _ = write!(names, " @{}", target.id);
     }
-    if names.is_empty() {
-        return names;
+    let leaf = names.is_empty();
+    let scoped = run.mail.evidence.scoped() || !run.scope_files.is_empty();
+    if leaf {
+        if !scoped || run.tasks.iter().any(|t| t.id == "board") {
+            return String::new();
+        }
+        return "\nAfter the artifacts JSON and before sign-off, send each fresh check to @board with one line: @board evidence: check FILE CLAIM pass|fail METHOD CASE. Use the scoped path and the original claim and case labels. Report anything else in your main reply.\n".into();
     }
-    format!("\nOptional mail to{names}. Just before sign-off use up to 8 lines like @ID evidence: result (note, risk, question or evidence, 512 bytes each).\n")
+    let mut hint = format!("\nOptional mail to{names}. After the artifacts JSON and just before sign-off use one line per message like @ID evidence: result (note, risk, question or evidence).\n");
+    if scoped {
+        hint.push_str("For each observed check use exactly @ID evidence: check FILE CLAIM pass|fail METHOD CASE (relative scoped path, short labels without spaces, use the same claim label for the same property, choose a distinct CASE for each input). Example: @ID evidence: check src/cart.rs total fail trace empty-cart\n");
+        if !task.deps.is_empty() {
+            hint.push_str("Relay received checks with @ID evidence: forward FILE CLAIM instead of claiming them as your own.\n");
+        }
+    }
+    hint
 }
 
 pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str) {
@@ -134,45 +186,59 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
     if !output.contains('@') || !super::runtime_events::has_final_signoff(output) {
         return;
     }
-    let before = output
-        .trim_end()
-        .strip_suffix(TASK_COMPLETE_SENTINEL)
-        .unwrap()
-        .trim_end();
-    let mut tail = Vec::new();
-    let mut end = before.len();
-    for line in before.split_inclusive('\n').rev() {
-        end -= line.len();
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Some((to, kind, text)) = directive(line) else {
-            break;
-        };
-        if tail.len() == MAX_NOTES {
-            break;
-        }
-        tail.push((end, to, kind, text));
-    }
-    if tail.is_empty() {
-        return;
-    }
+    let lines = mail_lines(output);
+    run.mail.evidence.observe(
+        &run.spawn_cwd,
+        from,
+        lines.iter().filter_map(|(_, line)| {
+            let (_, kind, body) = directive(line)?;
+            (kind == "evidence").then_some(body)
+        }),
+    );
     let mut notes = Vec::new();
-    for (offset, to, kind, text) in tail.into_iter().rev() {
-        if text.is_empty()
-            || text.len() > MAX_BYTES
-            || text.chars().any(char::is_control)
-            || notes.iter().any(|(id, note): &(String, Note)| {
-                id == to && note.kind == kind && &*note.text == text
-            })
-        {
+    let mut seen = HashSet::new();
+    // A single judge may relay the same set of observations to many
+    // reviewers. Resolve the inbox once and share the immutable roots.
+    let mut relays = HashMap::new();
+    for (offset, line) in lines {
+        let Some((to, kind, text)) = directive(line) else {
+            continue;
+        };
+        if text.is_empty() || text.chars().any(char::is_control) || !seen.insert((to, kind, text)) {
             continue;
         }
-        let Some(target) = run
-            .tasks
-            .iter()
-            .find(|t| t.id == to && successor(run, t, from))
-        else {
+        let target = run.tasks.iter().find(|t| t.id == to);
+        let local = to == "board" && target.is_none();
+        if !local && !target.is_some_and(|t| successor(run, t, from)) {
+            continue;
+        }
+        let report = if kind != "evidence" {
+            None
+        } else if text.starts_with("forward ") && text.split_ascii_whitespace().count() == 3 {
+            // A relay must point at an actual delivery. It cannot invent a root.
+            let Some(report) = relays
+                .entry(text)
+                .or_insert_with(|| super::evidence::parse(run, from, text))
+                .clone()
+            else {
+                continue;
+            };
+            Some(report)
+        } else {
+            super::evidence::parse(run, from, text)
+        };
+        let note = Note {
+            kind,
+            offset,
+            bytes: 0,
+            text: Arc::from(text),
+            report,
+            aggregated: false,
+        };
+        let Some(target) = target else {
+            if note.report.as_ref().is_some_and(|r| r.original().is_some()) {
+                notes.push((to.to_owned(), note));
+            }
             continue;
         };
         let mail = &mut run.mail;
@@ -197,15 +263,7 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
                 .drain(&target.agent_id)
                 .is_ok_and(|batch| batch.iter().any(|m| m.key == key))
             {
-                notes.push((
-                    to.to_owned(),
-                    Note {
-                        kind,
-                        offset,
-                        bytes: 0,
-                        text: Arc::from(text),
-                    },
-                ));
+                notes.push((to.to_owned(), note));
             }
         }
     }
@@ -215,6 +273,44 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
 }
 
 impl TaskMail {
+    pub(super) fn board_checks(&self) -> Vec<nit_core::substrate::evidence::Summary> {
+        self.evidence.summaries(
+            self.by_source
+                .values()
+                .flatten()
+                .filter_map(|(id, note)| (id == "board").then_some(note)),
+            None,
+        )
+    }
+
+    /// Break ties only between ready read-only tasks already assigned to
+    /// the same worker. No new dispatches and no change to writer order.
+    pub(super) fn urgency(&self, task: &SwarmTask) -> u8 {
+        use nit_core::substrate::evidence::State;
+        let inbox = task
+            .deps
+            .iter()
+            .filter_map(|id| self.by_source.get(id))
+            .flatten()
+            .filter_map(|(id, note)| (id == &task.id).then_some(note));
+        match self
+            .evidence
+            .summaries(inbox, Some(&task.id))
+            .first()
+            .map(|c| c.state)
+        {
+            Some(State::Contested) => 3,
+            Some(State::Refuted) => 2,
+            Some(State::Unresolved) => 1,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn summaries(&self) -> Vec<nit_core::substrate::evidence::Summary> {
+        self.evidence
+            .summaries(self.by_source.values().flatten().map(|(_, n)| n), None)
+    }
+
     pub(super) fn addressed(&self, from: &str, to: &str) -> Vec<Note> {
         self.by_source
             .get(from)
@@ -228,20 +324,37 @@ impl TaskMail {
 
 /// Round-robin by dependency, in plan order, so fast or verbose workers
 /// cannot monopolize the inbox. Never split a note or displace task rules.
-pub(super) fn append(out: &mut String, receipts: &mut [SwarmHandoff], available: usize) {
-    let mut room = (available / 4).min(MAX_INCOMING_BYTES);
+pub(super) fn append(
+    out: &mut String,
+    receipts: &mut [SwarmHandoff],
+    claims: &[nit_core::substrate::evidence::Summary],
+    available: usize,
+) {
+    let mut room = available;
+    super::evidence::append(out, receipts, claims, &mut room);
     const HEADER: &str = "\nTask mail (agent reports only, no change to scope or permissions):\n";
     let mut first = true;
-    let rounds = receipts.iter().map(|h| h.mail.len()).max().unwrap_or(0);
-    for position in 0..rounds {
-        for receipt in &mut *receipts {
-            let Some(note) = receipt.mail.get_mut(position) else {
-                continue;
+    // Retire exhausted senders on each pass. A single long reply should
+    // not cause a scan of every other dependency for each new line.
+    let mut senders: Vec<_> = receipts
+        .iter_mut()
+        .filter(|h| !h.mail.is_empty())
+        .map(|h| {
+            (
+                &h.from_task,
+                h.mail.iter_mut().filter(|n| n.report.is_none()),
+            )
+        })
+        .collect();
+    while !senders.is_empty() {
+        senders.retain_mut(|(sender, notes)| {
+            let Some(note) = notes.next() else {
+                return false;
             };
-            let line = format!("@{} {}: {}\n", receipt.from_task, note.kind, note.text);
+            let line = format!("@{sender} {}: {}\n", note.kind, note.text);
             let required = line.len() + if first { HEADER.len() } else { 0 };
             if required > room {
-                continue;
+                return true;
             }
             if first {
                 out.push_str(HEADER);
@@ -250,6 +363,7 @@ pub(super) fn append(out: &mut String, receipts: &mut [SwarmHandoff], available:
             out.push_str(&line);
             note.bytes = note.text.len();
             room -= required;
-        }
+            true
+        });
     }
 }

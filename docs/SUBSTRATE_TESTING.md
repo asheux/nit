@@ -27,12 +27,34 @@ python3 -B scripts/agent_board/serve.py \
   --without-proofs
 ```
 
-Open [localhost:4178](http://localhost:4178/). Repeat `--mission` to compare runs. One reader checks for changes every 250 ms and streams snapshots to the open tabs. The board follows the saved run and cannot launch agents or approve edits. Select a task to inspect its inputs and dependents. A handoff byte count measures UTF-8 text nit included when building the prompt. It cannot establish that a provider read or used the text. Older snapshots may lack this detail.
+Open [localhost:4178](http://localhost:4178/). The board checks for changes every 250 ms and skips snapshots over 8 MiB. It cannot launch agents or approve edits. Repeat `--mission` to compare runs.
 
-- Select **Messages** and filter by sender, task, or message type. A [task note](SWARM.md#send-a-note-to-the-next-task) shows its route and size by default. A zero byte count means nit left it out of that request.
-- Add `--include-outputs` for the latest 512 saved messages and filtered excerpts of completed work, including delivered notes. Treat them as private workspace data. Filtering cannot remove every sensitive detail. If the sender’s output is missing, too large or has changed, a note may show only its type and size.
+- Open **Tasks** to see what nit included in each request. Byte counts measure the included text. They cannot tell you whether an agent read it.
+- In **Messages**, search [task notes](SWARM.md#send-a-note-to-the-next-task) by sender, task or type. **In prompt** means nit included the text. **In summary** means nit summarized the result. **Omitted** means it left the note out.
+- The **Claims** tab appears when agents [report checks](SWARM.md#follow-a-check-through-the-team). Select a source task to inspect its work. Repeating or forwarding the same result adds no votes. Earlier checks become stale when the file changes.
+- **Verification** shows proof results and command checks separately. Agreement between agents cannot establish a proof.
+
+By default, nit sets no limit on the number or size of task notes. You can [limit request size](ENVIRONMENT.md#limit-how-much-text-each-agent-receives).
+
+### Choose what the board shows
+
+- Add `--include-outputs` to see filtered claim names, file names, methods and excerpts from saved replies. Use it only with trusted data. Filtering can miss sensitive text. The board may omit excerpts from large or changed files.
 - To show heartbeat and approval status, use `--terminal "Game=/path/to/screen.txt"` with a regularly refreshed plain-text snapshot of the matching single-pane nit screen. Status expires after five seconds.
 - Omit `--mission` for the scripted replay. It runs 160 simulated agents in 32 teams without provider calls. With CBMC installed, omit `--without-proofs` to check four example cooldown functions against failing controls. This flag affects only the replay. Live missions display their own recorded checks.
+
+### Try a conflicting report
+
+After building nit and the replay example above, use Python 3.9 or later with `pyte==0.8.2` installed. This test runs nit with seven simulated agents. Local scripts answer in place of Codex and Claude. Choose a new folder for `--save`.
+
+```sh
+python3 -B scripts/test_swarm_evidence.py target/debug/nit --save runs/games/evidence
+python3 -B scripts/agent_board/serve.py --port 4179 --without-proofs --include-outputs \
+  --mission "Orbital Relay=runs/games/evidence/.nit/swarm/mis-001/run.json"
+```
+
+Open [localhost:4179](http://localhost:4179/) and select **Claims**. The timer passes at three ticks but fails at zero, so `cooldown` is **Contested**. Editing the score file leaves the original `bonus` check **Unresolved**. A fresh check supports `double`.
+
+To see how nit handles repeated reports, add `--agents 256` to the test command and choose another folder. If your system allows fewer agents, try a smaller number. The timer should still show one pass and one failure.
 
 ### Test the board without a provider account
 

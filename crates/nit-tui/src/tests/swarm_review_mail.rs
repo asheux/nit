@@ -199,9 +199,37 @@ fn repair_waits_for_ready_and_just_unblocked_checks_on_this_revision() {
 }
 
 #[test]
+fn repair_keeps_large_findings_and_suggestions_by_default() {
+    let (mut state, mut runtime) = reviewing(1);
+    let issue = "港".repeat(12_000);
+    let suggestion = "Use the previous timer value.".repeat(100);
+    let event = review(
+        0,
+        json!([{"file":"engine.c","issue":issue,"suggestion":suggestion}]),
+        false,
+    );
+    let dispatches = runtime.handle_event(&mut state, &event);
+    assert_eq!(dispatches.len(), 1);
+    let prompt = &dispatches[0].prompt;
+    assert!(prompt.contains(&issue));
+    assert!(prompt.contains(&suggestion));
+    let run = &runtime.runs[MID];
+    let receipt = &run.handoffs[&run.tasks.last().unwrap().id][0];
+    assert_eq!(receipt.mode, HandoffMode::Findings);
+    assert!(receipt.bytes >= issue.len() + suggestion.len());
+}
+
+#[test]
 fn repair_limits_utf8_bytes_and_keeps_whole_records() {
     const N: usize = 48;
+    const LIMIT: usize = 33 * 1024;
     let (mut state, mut runtime) = reviewing(N);
+    runtime
+        .runs
+        .get_mut(MID)
+        .unwrap()
+        .prompt_budgets
+        .insert("integrate".into(), LIMIT);
     let issues: Vec<_> = (0..N)
         .map(|n| format!("start-{n:02}{}-end-{n:02}", "港".repeat(320)))
         .collect();
@@ -216,7 +244,8 @@ fn repair_limits_utf8_bytes_and_keeps_whole_records() {
     let mail = &run.handoffs[&run.tasks.last().unwrap().id];
     assert_eq!(mail.len(), N);
     let bytes = mail.iter().map(|h| h.bytes).sum::<usize>();
-    assert!((31 * 1024..=32 * 1024).contains(&bytes), "{bytes}");
+    assert!(prompt.len() <= LIMIT);
+    assert!((31 * 1024..=LIMIT).contains(&bytes), "{bytes}");
     let mut included = 0;
     for (n, receipt) in mail.iter().enumerate() {
         assert_eq!(receipt.from_task, format!("r{n}"));

@@ -613,6 +613,7 @@ impl SwarmRuntime {
                 return None;
             }
         }
+        super::evidence::refresh(run);
         let mut prompt = dispatch_task_prompt(run, index);
         let task = &run.tasks[index];
         prompt.push_str("\n\nContinue this same task with the operator follow-up. Preserve prior work and return the required final handoff. Previous turn output:\n");

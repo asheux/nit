@@ -12,14 +12,7 @@ use super::types::{
 use super::{SwarmRun, SwarmTask};
 
 fn enabled_budgets() -> PromptBudgets {
-    PromptBudgets::default()
-}
-
-fn disabled_budgets() -> PromptBudgets {
-    PromptBudgets {
-        tiers_enabled: false,
-        ..PromptBudgets::default()
-    }
+    PromptBudgets::from_settings(|key| (key == "NIT_PROMPT_TIERS").then(|| "1".into()))
 }
 
 fn empty_run() -> SwarmRun {
@@ -107,6 +100,7 @@ fn integrate_prompt_with_checklist(
         SwarmMissionKind::General,
         &integrate_task(),
         Some(DependencyContext {
+            claims: Vec::new(),
             handoffs: &mut handoffs_for_test(&entries),
             entries,
             budget,
@@ -116,6 +110,44 @@ fn integrate_prompt_with_checklist(
         None,
         false,
     )
+}
+
+#[test]
+fn no_implicit_ceiling_and_explicit_overrides_are_independent_of_tiers() {
+    let defaults = PromptBudgets::default();
+    for role in [
+        "integrate",
+        "judge",
+        "propose",
+        "review",
+        "test",
+        "research",
+        "computational-research",
+        "custom",
+    ] {
+        assert_eq!(defaults.for_role(Some(role), false), usize::MAX);
+    }
+    assert_eq!(defaults.for_role(None, true), usize::MAX);
+    for tiers in [None, Some("0"), Some("1")] {
+        let settings = PromptBudgets::from_settings(|name| match name {
+            "NIT_PROMPT_TIERS" => tiers.map(String::from),
+            "NIT_PROMPT_BUDGET_REVIEW" => Some(" 123456 ".into()),
+            "NIT_PROMPT_BUDGET_INTEGRATE" => Some("invalid".into()),
+            _ => None,
+        });
+        assert_eq!(settings.for_role(Some("review"), false), 123456);
+        let overrides = HashMap::from([("review".to_owned(), 777)]);
+        assert_eq!(
+            settings.effective_budget(Some("review"), false, &overrides),
+            777
+        );
+        let expected = if tiers == Some("1") {
+            PROMPT_BUDGET_INTEGRATE
+        } else {
+            usize::MAX
+        };
+        assert_eq!(settings.for_role(Some("integrate"), true), expected);
+    }
 }
 
 #[test]
@@ -222,7 +254,8 @@ fn all_needed_proposals_are_compacted_before_the_judge() {
 
 #[test]
 fn nit_prompt_tiers_zero_is_byte_identical() {
-    let disabled = disabled_budgets();
+    let disabled =
+        PromptBudgets::from_settings(|key| (key == "NIT_PROMPT_TIERS").then(|| "0".into()));
     let budget = disabled.for_role(Some("integrate"), true);
     assert_eq!(budget, usize::MAX, "disabled tiers must return MAX");
 
@@ -330,6 +363,7 @@ fn compaction_keeps_operator_text_protocol_and_utf8_in_research() {
         SwarmMissionKind::Research,
         &task,
         Some(DependencyContext {
+            claims: Vec::new(),
             handoffs: &mut handoffs_for_test(&entries),
             entries,
             budget: 5500,
@@ -375,9 +409,26 @@ fn completed(id: &str, role: &str, text: &str) -> SwarmTask {
 }
 
 #[test]
+fn default_dispatch_preserves_long_utf8_dependencies_and_receipts() {
+    let mut run = empty_run();
+    let text = "航海".repeat(100_000);
+    let source = completed("writer", "integrate", &text);
+    let mut receiver =
+        SwarmTask::new_for_test("review", "r", Some("review"), vec!["writer".into()], false);
+    receiver.state = SwarmTaskState::Ready;
+    run.tasks = vec![source, receiver];
+    let sent = super::graph_exec::dispatch_ready_tasks(&mut run);
+    assert!(sent[0].prompt.contains(&text));
+    let receipt = &run.handoffs["review"][0];
+    assert_eq!(receipt.mode, HandoffMode::Full);
+    assert_eq!(receipt.bytes, text.len());
+}
+
+#[test]
 fn mixed_fan_in_shares_review_budget_after_mail_and_keeps_short_outputs() {
     const N: usize = 160;
     let mut run = empty_run();
+    run.prompt_budget_defaults = enabled_budgets();
     let mut receiver = SwarmTask::new_for_test("review", "w", Some("review"), vec![], false);
     receiver.state = SwarmTaskState::Ready;
     let long = "港".repeat(9000);
@@ -444,6 +495,7 @@ fn near_empty_budget_never_splits_utf8_or_credits_markers() {
         let mut receipts = handoffs_for_test(&entries);
         let mut prompt = header.to_owned();
         DependencyContext {
+            claims: Vec::new(),
             handoffs: &mut receipts,
             entries,
             budget: fixed + room,
@@ -581,7 +633,7 @@ fn handoffs_measure_final_utf8_payload_after_both_limits() {
         SwarmTask::new_for_test("review", "r", Some("review"), vec!["writer".into()], false);
     receiver.state = SwarmTaskState::Ready;
     run.tasks = vec![source, receiver];
-    for (budget, bytes) in [(usize::MAX, 24_000), (1, 3999)] {
+    for (budget, bytes) in [(PROMPT_BUDGET_REVIEW, 24_000), (1, 3999)] {
         run.prompt_budgets.insert("review".into(), budget);
         run.tasks[1].state = SwarmTaskState::Ready;
         let dispatches = super::graph_exec::dispatch_ready_tasks(&mut run);

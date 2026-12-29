@@ -24,8 +24,7 @@ use crate::swarm::{
     is_chat_clone_agent_id, is_light_planner, large_swarm_warn_threshold, parse_swarm_command,
     parse_swarm_mission_kind, push_system_alert_to_mission, select_runnable_swarm_agents,
     swarm_intended_size, SwarmCommand, SwarmLaunch, SwarmMissionKind, SwarmRuntime, SwarmSize,
-    BULK_PRACTICAL_MAX, DEFAULT_SWARM_SIZE, LARGE_SWARM_WARN_THRESHOLD,
-    LIGHT_PLANNER_SWARM_THRESHOLD,
+    DEFAULT_SWARM_SIZE, LARGE_SWARM_WARN_THRESHOLD, LIGHT_PLANNER_SWARM_THRESHOLD,
 };
 use crate::vitals::VitalsState;
 
@@ -66,17 +65,10 @@ fn try_dispatch_swarm_command(
         .map(str::to_owned);
 
     if let Some(planner) = planner {
-        let original_size = cmd.size;
-        let bulk_template = matches!(cmd.template.as_deref(), Some("bulk") | Some("bo"));
-        let intended_count = swarm_intended_size(state, original_size);
-        let mut bulk_capped_from = None;
-        if bulk_template && original_size != SwarmSize::All && intended_count > BULK_PRACTICAL_MAX {
-            cmd.size = SwarmSize::Count(BULK_PRACTICAL_MAX);
-            bulk_capped_from = Some(intended_count);
-        }
+        let intended_count = swarm_intended_size(state, cmd.size);
         // A plain request is addressed to the selected model only. Do not
         // bring a different provider into the conversation via priority marks.
-        let mut agents = match launch {
+        let agents = match launch {
             SwarmLaunch::Inferred(_) => vec![planner.clone()],
             SwarmLaunch::Requested => {
                 select_runnable_swarm_agents(state, &planner, cmd.size, |id| {
@@ -84,13 +76,9 @@ fn try_dispatch_swarm_command(
                 })
             }
         };
-        if bulk_template && agents.len() > BULK_PRACTICAL_MAX {
-            bulk_capped_from = Some(agents.len());
-            agents.truncate(BULK_PRACTICAL_MAX);
-        }
         // "all" normally joins the marked roster. Without marks, use only
         // the selected model, keeping the ordinary unmarked team-size bound.
-        let unmarked_all = original_size == SwarmSize::All
+        let unmarked_all = cmd.size == SwarmSize::All
             && agents.len() == 1
             && state.agents.swarm_priority_agent_ids.is_empty();
         if unmarked_all {
@@ -124,27 +112,13 @@ fn try_dispatch_swarm_command(
                 SwarmSize::Count(n) => n.clamp(1, ceiling),
             };
             let was_clamped = intended_count > final_size;
-            let fd_bound_clamp = was_clamped && bulk_capped_from.is_none() && final_size == ceiling;
             if unmarked_all {
                 push_system_alert_to_mission(
                     state,
                     &mission_id,
                     format!("No models marked. Started {final_size} agents using {planner} only."),
                 );
-            } else if let Some(intended_bulk) = bulk_capped_from {
-                push_system_alert_to_mission(
-                    state,
-                    &mission_id,
-                    format!(
-                        "Bulk template capped at {BULK_PRACTICAL_MAX} proposers \
-                         (requested {intended_bulk}, started {final_size}). The \
-                         judge's per-dep budget is 240KB total / N proposers; past \
-                         {BULK_PRACTICAL_MAX} each proposal is truncated below ~20KB \
-                         and contributes headers, not reasoning. Use `template=parallel` \
-                         for larger fan-outs where each agent owns its own write region."
-                    ),
-                );
-            } else if fd_bound_clamp {
+            } else if was_clamped && final_size == ceiling {
                 push_system_alert_to_mission(
                     state,
                     &mission_id,
