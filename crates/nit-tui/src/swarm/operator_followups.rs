@@ -445,8 +445,13 @@ impl SwarmRuntime {
                 super::compact_agent_display_id(&review.agent_id)
             ));
         }
+        // A saved receipt names a worker. Never move its pending task,
+        // or the separate reviewer promised in the confirmation.
+        let run = self.runs.get_mut(mid).expect("validated active mission");
+        run.schedule.pin(&receipt.task_id);
         inbox.entries.push(receipt);
         if let Some(tasks) = successor {
+            run.schedule.pin(&tasks[1].id);
             inbox.deferred_writers.push(tasks[0].id.clone());
             // Neither the answer nor its independent check authorizes a repair.
             if !tasks[0].writes {
@@ -454,11 +459,7 @@ impl SwarmRuntime {
                     .read_only_followups
                     .extend(tasks.iter().map(|task| task.id.clone()));
             }
-            self.runs
-                .get_mut(mid)
-                .expect("validated active mission")
-                .tasks
-                .extend(tasks);
+            run.tasks.extend(tasks);
         }
         Ok(confirmation)
     }

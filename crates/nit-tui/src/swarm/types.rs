@@ -682,7 +682,16 @@ pub enum HandoffMode {
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
+pub struct ScheduleDecision {
+    pub from_agent: String,
+    pub to_agent: String,
+    pub reason: &'static str,
+    pub depth: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct SwarmTaskPersistenceView {
+    pub schedule: Vec<ScheduleDecision>,
     pub handoffs: Vec<SwarmHandoff>,
     pub id: String,
     pub title: String,
@@ -797,6 +806,20 @@ pub struct SwarmTask {
 }
 
 impl SwarmTask {
+    pub(super) fn reply_plan(tasks: &[SwarmTask]) -> bool {
+        !tasks.is_empty()
+            && tasks.iter().all(|t| {
+                !t.writes
+                    && matches!(
+                        t.role
+                            .as_deref()
+                            .and_then(super::normalize_role_label)
+                            .as_deref(),
+                        Some("analyze" | "draft" | "check")
+                    )
+            })
+    }
+
     pub(super) fn is_implementation_writer(&self) -> bool {
         self.writes
             && self
@@ -944,6 +967,7 @@ pub(super) struct FollowupMessage {
 }
 
 pub(super) struct SwarmRun {
+    pub(super) schedule: super::scheduler::Schedule,
     pub(super) mail: super::task_mail::TaskMail,
     pub(super) review_mail: Option<Box<super::verifier_retry::ReviewMail>>,
     /// Per-receiver dispatch history, scoped to this task graph.
@@ -1027,6 +1051,40 @@ pub(super) struct SwarmRun {
 }
 
 impl SwarmRun {
+    // A repository marker alone is not a reason to run project commands for
+    // a writing assignment. Keep configured checks and explicit testing work.
+    // Recompute for each plan so a follow-up edit gets the normal checks.
+    pub(super) fn skip_detected_gates(&self, tasks: &[SwarmTask]) -> bool {
+        self.gate_custom.is_none()
+            && self.gate_bundle.is_some()
+            && self.gate_selection.starts_with("auto:")
+            && tasks.iter().any(|t| t.role.as_deref() == Some("draft"))
+            && tasks.iter().all(|t| {
+                !t.writes
+                    && matches!(
+                        t.role.as_deref(),
+                        Some(
+                            "analyze"
+                                | "draft"
+                                | "check"
+                                | "review"
+                                | "judge"
+                                | "integrate"
+                                | "propose"
+                        )
+                    )
+            })
+            && !self
+                .root_prompt
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| {
+                    matches!(
+                        word.to_ascii_lowercase().as_str(),
+                        "run" | "verify" | "build" | "test" | "tests" | "ci" | "gates"
+                    )
+                })
+    }
+
     pub(super) fn handoff_failed(&self) -> bool {
         // Only a delivery or sign-off failure records a report during
         // execution. Keep it until independent tasks finish.

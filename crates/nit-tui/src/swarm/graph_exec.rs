@@ -7,7 +7,7 @@ use super::types::{HandoffMode, SwarmHandoff};
 use super::{
     dependency_payload_text, find_swarm_cycle_path, merge_task_artifacts, normalize_role_label,
     parse_task_artifacts, partition_files_for_shard, wrap_task_prompt, FilePreState, SwarmDispatch,
-    SwarmRun, SwarmStage, SwarmTask, SwarmTaskState, SwarmTemplate, SWARM_DEP_OUTPUT_MAX_CHARS,
+    SwarmRun, SwarmStage, SwarmTask, SwarmTaskState, SWARM_DEP_OUTPUT_MAX_CHARS,
     SWARM_DEP_OUTPUT_MAX_CHARS_FULL, SWARM_DEP_OUTPUT_TOTAL_MAX_CHARS_FULL,
 };
 use std::collections::HashMap;
@@ -661,40 +661,17 @@ fn build_deadlock_message(pending: &[String], pending_tasks: &[SwarmTask]) -> St
     message
 }
 
+#[cfg(test)]
 pub(super) fn dispatch_ready_tasks(run: &mut SwarmRun) -> Vec<SwarmDispatch> {
-    let mut indices = select_dispatchable_ready_task_indices(run);
-    // Sample once per wave. A ready but occupied lane isn't a dispatch.
-    if !indices.is_empty()
-        || run.mail.writer_finished
-        || run.tasks.iter().all(|t| t.state.is_terminal())
-    {
-        run.mail.writer_finished = false;
-        super::evidence::refresh(run);
-    }
-    if !indices.is_empty() {
-        let mut slots = HashMap::new();
-        for idx in &mut indices {
-            let task = &run.tasks[*idx];
-            if !task.writes {
-                slots.insert(task.agent_id.as_str(), (idx, None));
-            }
-        }
-        for (idx, task) in run.tasks.iter().enumerate() {
-            if task.state == SwarmTaskState::Ready && !task.writes {
-                if let Some((slot, best)) = slots.get_mut(task.agent_id.as_str()) {
-                    if **slot == idx {
-                        continue;
-                    }
-                    let score = best.get_or_insert_with(|| run.mail.urgency(&run.tasks[**slot]));
-                    let candidate = run.mail.urgency(task);
-                    if candidate > *score {
-                        **slot = idx;
-                        *score = candidate;
-                    }
-                }
-            }
-        }
-    }
+    dispatch_wave(None, run)
+}
+
+pub(super) fn dispatch_ready_tasks_in(state: &AppState, run: &mut SwarmRun) -> Vec<SwarmDispatch> {
+    dispatch_wave(Some(state), run)
+}
+
+fn dispatch_wave(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<SwarmDispatch> {
+    let indices = super::scheduler::select(state, run);
     let mut dispatches = Vec::new();
     for idx in indices {
         let prompt = dispatch_task_prompt(run, idx);
@@ -984,54 +961,6 @@ pub(super) fn collect_shard_files(run: &SwarmRun, task: &SwarmTask) -> Option<Ve
         &declared
     };
     Some(partition_files_for_shard(source, idx, total))
-}
-
-// Lab and Bulk templates rely on a global single-writer invariant — only
-// one task with writes=true can be Dispatched/Running at a time, with
-// other writers queued behind it. Parallel allows write fan-out: multiple
-// integrate tasks can execute concurrently (their work regions are expected
-// to be disjoint per the planner prompt; conflicts surface via the
-// substrate's claim lattice → ClaimViolation signals + auto-retries).
-fn select_dispatchable_ready_task_indices(run: &SwarmRun) -> Vec<usize> {
-    let enforce_single_writer = !matches!(run.template, SwarmTemplate::Parallel);
-    let mut writer_taken = enforce_single_writer
-        && run.tasks.iter().any(|task| {
-            task.writes
-                && matches!(
-                    task.state,
-                    SwarmTaskState::Dispatched | SwarmTaskState::Running
-                )
-        });
-
-    // Provider completion events identify a mission and lane. Keep just one
-    // outstanding task for each lane so a continuation retains its task.
-    let mut occupied: HashSet<&str> = run
-        .tasks
-        .iter()
-        .filter(|t| {
-            matches!(
-                t.state,
-                SwarmTaskState::Running | SwarmTaskState::Dispatched
-            )
-        })
-        .map(|t| t.agent_id.as_str())
-        .collect();
-    let mut indices = Vec::new();
-    for (idx, task) in run.tasks.iter().enumerate() {
-        if !matches!(task.state, SwarmTaskState::Ready) || occupied.contains(task.agent_id.as_str())
-        {
-            continue;
-        }
-        if task.writes && enforce_single_writer {
-            if writer_taken {
-                continue;
-            }
-            writer_taken = true;
-        }
-        occupied.insert(task.agent_id.as_str());
-        indices.push(idx);
-    }
-    indices
 }
 
 // Used only when an operator has opted into a bounded prompt.

@@ -23,17 +23,8 @@ pub(super) const TASK_COMPLETE_SENTINEL: &str = "<SWARM_TASK_COMPLETE>";
 /// weigh tradeoffs explicitly. Without distinct lenses, proposers produce
 /// correlated output and the judge has nothing to choose between.
 const PROPOSER_LENS_TABLE: &str = "\
-LENS A: minimal-diff; LENS B: architectural coherence; LENS C: reversible stages; \
+LENS A: minimal-diff; LENS B: architectural coherence; LENS C: fit for the audience; \
 LENS D: measured performance and structural signals; LENS E: invariants and edge cases.\n";
-
-/// Floor at which the parallel template upgrades from a single-recon shape
-/// to multi-proposer + judge + integrators. Below this, integrators
-/// directly consume the recon document; at or above, the extra lens
-/// diversity is worth the proposer/judge budget. Operator-observed: lab
-/// and bulk consistently produce higher-quality refactors than the
-/// single-recon parallel shape, and the missing ingredient is lens
-/// diversity feeding the writers.
-const PARALLEL_MULTI_PROPOSER_FLOOR: usize = 3;
 
 /// Returns `Some(reason)` when an agent's output looks like an early exit /
 /// human-style "should I proceed?" stop rather than a real task completion.
@@ -196,11 +187,15 @@ pub(super) fn build_scoped_planner_prompt(
             out.push('\n');
         }
     }
-    out.push_str("- Use unique task ids and acyclic deps on existing ids. Name each task's scope and deliverable.\n");
+    out.push_str("- Use unique task ids and acyclic deps on existing ids. Give inputs and success criteria.\n");
+    out.push_str("- Split independent outputs. Batch related cases. Leave spare workers idle.\n");
+    out.push_str("- Read-only roles: analyze facts or data, draft content in a reply, check against criteria. Use propose for alternatives, judge to choose, integrate to save files, review for critique and test for executable checks. Only use needed stages.\n");
     if read_only {
-        out.push_str("This turn is read-only. Use review for code and research or computational-research for investigation. Assign analysis only and set writes=false on every task. Return all findings in the answer.\n");
+        out.push_str(
+            "Set writes=false on every task. For content, use draft followed by check. Return the requested result in the answer.\n",
+        );
     } else {
-        let intent = super::intent::detect_intent(root_prompt);
+        let intent = super::intent::writer_intent(root_prompt);
         append_template_specific_constraints(
             &mut out,
             template,
@@ -245,7 +240,7 @@ fn append_template_specific_constraints(
 ) {
     let producer = match mission_kind {
         SwarmMissionKind::General => {
-            out.push_str("Use propose for codebase recon, research for external sources and computational-research for reproducible experiments.\n");
+            out.push_str("Use analyze for codebase recon, research for external sources and computational-research for reproducible experiments.\n");
             "propose"
         }
         SwarmMissionKind::Research => "research",
@@ -255,14 +250,16 @@ fn append_template_specific_constraints(
         out.push_str("Rank strategies by evidence. Persist findings in the requested format or follow project conventions.\n");
     }
     if template != SwarmTemplate::Parallel {
-        out.push_str(&format!(
-            "Run read-only `role={producer}` tasks concurrently with empty `deps`. Assign a distinct lens in each prompt. One judge depends on all producers, then one integrate task implements the verdict (writes=true).\n"
-        ));
+        if template == SwarmTemplate::Lab && mission_kind == SwarmMissionKind::General {
+            out.push_str("For alternatives only, run `role=propose` tasks concurrently with empty `deps` and a distinct lens in each prompt. A judge compares alternatives, then one integrate task implements requested edits (writes=true).\n");
+        } else {
+            out.push_str(&format!("Run independent read-only `role={producer}` tasks concurrently with empty `deps`. Assign a distinct lens in each prompt. One judge depends on all producers, then one integrate task implements the verdict (writes=true).\n"));
+        }
         out.push_str(PROPOSER_LENS_TABLE);
     } else if mission_kind.allows_research_roles() {
         out.push_str(&format!(
             "RESEARCH PIPELINE (parallel), each stage depends on the preceding stage:\n\
-             2-4 read-only `role={producer}` lenses -> judge-A maps topics to files -> `role={producer}` writers (one per file, writes=true) -> judge-B reconciles coverage -> integrate writes only the master index -> review checks links, syntax and duplication.\n"
+             Separate read-only `role={producer}` tasks by question -> judge-A maps topics to files -> `role={producer}` writers (one per file, writes=true) -> judge-B reconciles coverage -> integrate writes only the master index -> review checks links, syntax and duplication.\n"
         ));
         out.push_str(PROPOSER_LENS_TABLE);
     } else {
@@ -275,17 +272,10 @@ fn append_template_specific_constraints(
                 out.push_str("One ticket per integrator.\n");
             }
         }
-        out.push_str(&format!(
-            "PARALLEL FANOUT — MUST: produce AT LEAST {floor} `role=integrate` tasks (writes=true), each owning distinct files. Review and test depend on all integrators.\n"
-        ));
-        if floor >= PARALLEL_MULTI_PROPOSER_FLOOR {
-            out.push_str("LENS PROPOSERS: run 2-3 propose tasks together. Name a distinct lens in each prompt. One judge combines all proposals. Integrators depend only on the judge.\n");
-            out.push_str(PROPOSER_LENS_TABLE);
-        } else {
-            out.push_str(
-                "RECON LANE: start with one propose task. Each integrator depends on it.\n",
-            );
+        if intent.ticket_count.is_some() {
+            out.push_str(&format!("Cover the explicit tickets with at least {floor} `role=integrate` tasks when their files are disjoint.\n"));
         }
+        out.push_str("PARALLEL FANOUT: independent writers may use writes=true, each owning distinct files. Keep coupled changes with one writer. Review and test after the relevant edits.\n");
     }
 }
 
@@ -467,11 +457,25 @@ fn append_followup_messages(out: &mut String, messages: &[FollowupMessage]) {
     }
 }
 
+const REPLY_ONLY: &str = "Read-only. Inspect referenced workspace files with a file reader or read-only commands such as cat. Do not edit files, run project code or take external actions. Identify missing inputs instead of guessing.";
+
 pub(crate) fn role_contract_lines(role: &str) -> &'static [&'static str] {
     match role {
+        "analyze" => &[
+            "Trace your assigned case or transform the input into the requested result. Show how the evidence leads to each conclusion. Separate observed facts from assumptions.",
+            REPLY_ONLY,
+        ],
+        "draft" => &[
+            "Write the requested content in your reply. Follow the intended audience, format and length. Mark unresolved details for the next person.",
+            REPLY_ONLY,
+        ],
+        "check" => &[
+            "Compare the result with each acceptance criterion. Read the original inputs yourself when available. Report met, unmet or unknown with supporting evidence or a concrete counterexample. This is advisory. Do not start verification or request a retry.",
+            REPLY_ONLY,
+        ],
         "propose" => &[
-            "GENOME-AWARE PROPOSAL: propose one solution through your lens. Check GENOME LANDSCAPE against source and tests.",
-            "RECOMMENDATION COVERAGE: inspect boundaries and responsibilities. Report only findings supported by the source. Cite locations, risks and suggested commands.",
+            "GENOME-AWARE PROPOSAL: propose one alternative for the intended audience. For code, check any GENOME LANDSCAPE against source and tests.",
+            "RECOMMENDATION COVERAGE: Report only findings supported by the source. Give key tradeoffs and a way to check the result.",
             "Read-only. Do NOT run tests, builds, type-checkers, formatters or lints. Leave selection and implementation to others.",
         ],
         "research" => &[
@@ -482,15 +486,17 @@ pub(crate) fn role_contract_lines(role: &str) -> &'static [&'static str] {
         ],
         "judge" => &[
             "DECISION AXES: compare all proposals on correctness, scope, failure modes and simplicity. Pick one plan with acceptance criteria and verification steps.",
-            "LANDSCAPE-AWARE JUDGING: check source and tests. Your verdict binds the writer. The files list is advisory unless NIT_STRICT_CHECKLIST enables retries.",
+            "LANDSCAPE-AWARE JUDGING: weigh the evidence against the requested criteria. For code, check source and tests. Your verdict binds the writer. The files list is advisory unless NIT_STRICT_CHECKLIST enables retries.",
             "Text analysis only. Do not edit. Do NOT run tests, builds, lints, formatters or any verification.",
         ],
         "integrate" => &[
+            "Combine the supplied work into the requested deliverable. Resolve inconsistencies, preserve sources and flag unsupported claims. Apply the following code guidance only to code changes.",
             "Implement the full judge verdict or proposal within your assignment. Preserve approved names and paths. Wire changes end to end. Inspect changed branches and their tests. No deferrals, comment-only source files or incomplete splits. Never pad files. Explain conflicts, audit-only paths and necessary out-of-scope edits.",
             TEST_DISCIPLINE_CLAUSE,
             NO_PADDING_CLAUSE,
         ],
         "review" => &[
+            "Check the result against the request and its sources without editing. Report omissions, contradictions and unsupported claims in notes. Apply the following code guidance only to code changes.",
             "Review correctness, UX, maintainability, regressions and missing tests. Cite locations, behavior and test evidence. Report unknowns without editing.",
             TEST_DISCIPLINE_CLAUSE,
             FINDINGS_RETRY_CLAUSE,
@@ -515,10 +521,22 @@ pub(crate) fn is_provider_rate_limit_failure(message: &str) -> bool {
         || lower.contains("status: 429")
         || lower.contains("status 429")
         || lower.contains("you've hit your limit")
+        || named_model_limit(&lower)
         || lower.contains("rate limit")
         || lower.contains("rate-limited")
         || lower.contains("rate_limit")
         || lower.contains("429 too many requests")
+}
+
+// Some CLI banners include the model name between "your" and "limit".
+// Require the reset marker. Discussion of a model limit is ordinary work.
+fn named_model_limit(lower: &str) -> bool {
+    lower.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("you've hit your ")
+            .and_then(|text| text.split_once(" limit · resets "))
+            .is_some_and(|(model, reset)| !model.is_empty() && !reset.trim().is_empty())
+    })
 }
 
 /// Narrower variant for matching CLI-emitted quota-exhaustion banners that
@@ -532,6 +550,7 @@ pub(crate) fn is_provider_rate_limit_failure(message: &str) -> bool {
 pub(crate) fn is_provider_quota_exhausted_in_result(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     (lower.contains("you've hit your limit") && lower.contains("resets"))
+        || named_model_limit(&lower)
         || lower.contains("api_error_status\":429")
         || lower.contains("api_error_status: 429")
         || lower.contains("429 too many requests")
@@ -706,7 +725,7 @@ fn append_task_role_contract(out: &mut String, writes: bool, role: Option<&str>)
             out.push_str("Research WRITER: follow the judge's map. Update ONLY your assigned file with sourced findings. Leave the index to the integrator. Do NOT run project tests, builds, lints or CI.\n");
         }
         ("integrate", false) => {
-            out.push_str("Summarize the plan, risks and proposed changes without editing.\n")
+            out.push_str("Combine the supplied results into the requested answer in your reply. Resolve conflicts and explain uncertainty. Do not edit files.\n")
         }
         _ => {
             for line in role_contract_lines(role) {
@@ -747,7 +766,12 @@ fn append_task_scope_section(
     if scope_files.is_empty() {
         return;
     }
-    if role_kind == Some("integrate") {
+    if matches!(role_kind, Some("analyze" | "draft" | "check")) {
+        out.push_str("\nRead-only references. Use only those relevant to your assigned item.\n");
+        for path in scope_files {
+            out.push_str(&format!("- {path}\n"));
+        }
+    } else if role_kind == Some("integrate") {
         append_task_integrate_checklist(out, scope_files);
     } else if role_kind == Some("judge") {
         append_task_judge_checklist(out, scope_files);
@@ -908,6 +932,8 @@ fn append_task_structured_artifacts(out: &mut String, task: &SwarmTask, role: Op
         out.push_str("List only created or updated workspace-relative paths in `files`. Give path and summary per diff. Put deletions, audits and no-ops in `notes`.\n");
     } else if handoff {
         out.push_str("Include EVERY file the integrator must MODIFY or CREATE in `files`. Put paths read for context and AUDIT-ONLY decisions in `notes`.\n");
+    } else if matches!(role, Some("analyze" | "draft" | "check")) {
+        out.push_str("Keep the result in your reply. Put evidence and open questions in `notes`. Leave `files`, `diffs` and `commands` empty.\n");
     }
 }
 
@@ -1036,3 +1062,7 @@ fn append_synthesis_gates(out: &mut String, state: &AppState, run: &SwarmRun) {
         out.push('\n');
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/swarm_general_roles.rs"]
+mod general_roles;

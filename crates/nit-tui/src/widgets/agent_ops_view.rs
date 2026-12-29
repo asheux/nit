@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use time::OffsetDateTime;
 
+use crate::app::SWARM_ROLE_OPTIONS as ROSTER_ROLE_OPTIONS;
 use crate::swarm::{
     chat_clone_base_id, is_chat_clone_agent_id, normalize_role_label, SwarmDashboardView,
     SwarmPersistenceView, SwarmRuntime, SwarmTaskArtifacts, SWARM_CLONE_INFIX,
@@ -134,16 +135,6 @@ const ROSTER_BACKEND_NAME_W: usize = 7;
 const ROSTER_MULTIWAY_MOOD_LINE: &str = " Mood:      explore   balanced   exploit ";
 const ROSTER_MULTIWAY_MODE_LINE: &str = " Mode:      linear   multiway ";
 const ROSTER_MULTIWAY_BUTTONS_LINE: &str = " [ Live view ]   [ Graph ] ";
-const ROSTER_ROLE_OPTIONS: [&str; 8] = [
-    "all",
-    "propose",
-    "research",
-    "computational-research",
-    "judge",
-    "integrate",
-    "review",
-    "test",
-];
 
 fn roster_line_word_hit<T: Copy>(
     line: &'static str,

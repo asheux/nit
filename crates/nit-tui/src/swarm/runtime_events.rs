@@ -7,18 +7,17 @@ use super::validator::{must_fix, validate_plan, Severity, ValidationContext, Vio
 use super::{
     abort_swarm_plan_preflight, analyze_swarm_dag, apply_role_dependency_ordering,
     build_synthesis_prompt, build_verify_prompt, cleanup_swarm_clones_for_mission,
-    dispatch_ready_tasks, drain_queued_turns_for_agent, emit_parallel_deps_auto_repair_signals,
-    emit_unresolved_dep_signals, ensure_agent_coverage, ensure_deps_resolve, ensure_integrate_task,
-    ensure_judge_task_for_multi_proposer, ensure_proposer_task, fallback_tasks, gate_bundle_label,
-    initialize_task_graph, is_chat_clone_agent_id, is_provider_rate_limit_failure,
-    mark_task_finished, mark_task_running, maybe_resolve_deadlock, parse_gate_report,
-    parse_plan_from_planner, push_system_message_to_mission, read_workspace_dag_validation_mode,
-    refresh_task_readiness, repair_swarm_dag, run_gates_label, shard_integrate_for_large_scope,
-    structural_compliance_missing_files, structural_split_gaps, tag_last_agent_message_kind,
-    tasks_terminal_count, try_dispatch_gate_retry, update_mission_final, update_mission_phase,
-    update_mission_status, ParsedSwarmPlan, SwarmArtifactFocus, SwarmDagValidationMode,
-    SwarmDispatch, SwarmEventOutcome, SwarmRun, SwarmRuntime, SwarmStage, SwarmTaskState,
-    DEFAULT_DAG_VALIDATION_MODE, REPAIR_RETRY_LIMIT,
+    dispatch_ready_tasks_in, emit_parallel_deps_auto_repair_signals, emit_unresolved_dep_signals,
+    ensure_deps_resolve, ensure_integrate_task, ensure_judge_task_for_multi_proposer,
+    fallback_tasks, gate_bundle_label, initialize_task_graph, is_chat_clone_agent_id,
+    is_provider_rate_limit_failure, mark_task_finished, mark_task_running, maybe_resolve_deadlock,
+    parse_gate_report, parse_plan_from_planner, push_system_message_to_mission,
+    read_workspace_dag_validation_mode, refresh_task_readiness, repair_swarm_dag, run_gates_label,
+    shard_integrate_for_large_scope, structural_compliance_missing_files, structural_split_gaps,
+    tag_last_agent_message_kind, tasks_terminal_count, try_dispatch_gate_retry,
+    update_mission_final, update_mission_phase, update_mission_status, ParsedSwarmPlan,
+    SwarmArtifactFocus, SwarmDagValidationMode, SwarmDispatch, SwarmEventOutcome, SwarmRun,
+    SwarmRuntime, SwarmStage, SwarmTaskState, DEFAULT_DAG_VALIDATION_MODE, REPAIR_RETRY_LIMIT,
 };
 
 // An unsigned reply gets bounded continuation attempts, then fails.
@@ -320,7 +319,7 @@ fn dispatch_repair_or_finalize(
     // the parallel-template fanout invariant has something to check
     // against. Heuristic only — see `swarm/intent.rs`. Recomputed per
     // repair round; the prompt doesn't change so the result is stable.
-    let intent = super::intent::detect_intent(run.root_prompt.as_str());
+    let intent = super::intent::writer_intent(run.root_prompt.as_str());
     let ctx = ValidationContext {
         tasks: parsed.tasks.as_slice(),
         available_agents: available,
@@ -558,7 +557,9 @@ fn finalize_plan(
     initialize_task_graph(run);
     refresh_task_readiness(run);
     emit_unresolved_dep_signals(state, run);
-    outcome.dispatches.extend(dispatch_ready_tasks(run));
+    outcome
+        .dispatches
+        .extend(dispatch_ready_tasks_in(state, run));
     if let Some(deadlock) = maybe_resolve_deadlock(run) {
         push_system_message_to_mission(state, &run.mission_id, deadlock.message);
     }
@@ -567,7 +568,7 @@ fn finalize_plan(
     transition_after_tasks(state, outcome, run, done)
 }
 
-fn enrich_plan_with_required_tasks(
+pub(super) fn enrich_plan_with_required_tasks(
     state: &mut AppState,
     run: &SwarmRun,
     parsed: &mut ParsedSwarmPlan,
@@ -576,7 +577,7 @@ fn enrich_plan_with_required_tasks(
     read_only: bool,
 ) {
     let integrator = planned_integrator(run, parsed).map(str::to_owned);
-    // Synthesize integrate / proposer / judge BEFORE role-dep ordering so
+    // Synthesize missing writers or judges before ordering dependencies so
     // downstream roles see them as producers and get the correct deps
     // wired. If synthesis ran after role-deps, test/review would have no
     // integrate dep when the planner omitted the task and would dispatch
@@ -601,18 +602,17 @@ fn enrich_plan_with_required_tasks(
                 ));
             }
         }
-        parsed.warnings.extend(ensure_integrate_task(
-            &mut parsed.tasks,
-            run.mission_kind,
-            integrator.as_deref(),
-        ));
+        // A complete reply can be the deliverable. Never invent a file
+        // change just because the operator didn't say "no edits".
+        let reply_plan = super::SwarmTask::reply_plan(&parsed.tasks);
+        if !reply_plan || super::validator::explicit_edit_request(&run.root_prompt) {
+            parsed.warnings.extend(ensure_integrate_task(
+                &mut parsed.tasks,
+                run.mission_kind,
+                integrator.as_deref(),
+            ));
+        }
     }
-    parsed.warnings.extend(ensure_proposer_task(
-        &mut parsed.tasks,
-        run.template,
-        run.mission_kind,
-        integrator.as_deref(),
-    ));
     parsed.warnings.extend(ensure_judge_task_for_multi_proposer(
         &mut parsed.tasks,
         run.template,
@@ -651,25 +651,12 @@ fn enrich_plan_with_required_tasks(
             &deps_repairs,
         );
     }
-    parsed.warnings.extend(ensure_agent_coverage(
-        &mut parsed.tasks,
-        run.template,
-        run.mission_kind,
-        available,
-    ));
     // All plans, including repaired, legacy and fallback plans, converge
     // here. Keep dependency IDs but remove writer instructions as well as
     // permissions. No writable task means no automatic repair writer.
     if read_only {
         for task in &mut parsed.tasks {
-            if task.writes
-                || task
-                    .role
-                    .as_deref()
-                    .and_then(super::normalize_role_label)
-                    .as_deref()
-                    == Some("integrate")
-            {
+            if task.writes {
                 task.writes = false;
                 task.role = Some("review".into());
                 task.title = "Review the evidence".into();
@@ -796,7 +783,7 @@ fn apply_post_plan_integrator_and_verifier(
         &run.planner_agent_id,
         run.integrator_agent_id.as_deref(),
         &run.agent_ids,
-        run_gates_label(run).is_some(),
+        run_gates_label(run).is_some() && !run.skip_detected_gates(&parsed.tasks),
         &parsed.tasks,
     );
     if prev_integrator != run.integrator_agent_id || prev_verifier != run.verifier_agent_id {
@@ -881,7 +868,9 @@ fn advance_execution(
 ) -> RunFate {
     refresh_task_readiness(run);
     emit_unresolved_dep_signals(state, run);
-    outcome.dispatches.extend(dispatch_ready_tasks(run));
+    outcome
+        .dispatches
+        .extend(dispatch_ready_tasks_in(state, run));
     if let Some(deadlock) = maybe_resolve_deadlock(run) {
         push_system_message_to_mission(state, &run.mission_id, deadlock.message);
     }
@@ -1249,7 +1238,15 @@ fn handle_failed_executing(
             mission_id: run.mission_id.clone(),
             task_id: completed.task_id.clone(),
         });
-        if let Some(reason) = completed.incomplete_signoff {
+        if is_provider_rate_limit_failure(message) {
+            // A quota banner is not a result. Finish unrelated tasks but
+            // don't pass the provider error to a draft or writer as input.
+            let report = format!(
+                "Task '{}' could not deliver its result because the provider reached its usage limit. Dependent tasks were skipped.",
+                completed.task_id
+            );
+            fail_signoff(state, run, &completed.task_id, report);
+        } else if let Some(reason) = completed.incomplete_signoff {
             let report = format!(
                 "Task '{}' failed sign-off because its continuation failed ({reason}).",
                 completed.task_id
@@ -1278,17 +1275,14 @@ fn handle_failed_executing(
             );
         }
     }
-    if lost {
-        // This lane was collateral to another stop. Only this run's
-        // queued work is stale. Leave independent, unsent prompts in
-        // order for the normal queue dispatcher.
-        super::drain_matching_turns(state, agent_id, |id| id == Some(run.mission_id.as_str()));
-    } else {
-        drain_queued_turns_for_agent(state, agent_id);
-    }
+    // A lane can have unrelated prompts or work for another mission.
+    // Only this run's queued turns can have become stale.
+    super::drain_matching_turns(state, agent_id, |id| id == Some(run.mission_id.as_str()));
     refresh_task_readiness(run);
     emit_unresolved_dep_signals(state, run);
-    outcome.dispatches.extend(dispatch_ready_tasks(run));
+    outcome
+        .dispatches
+        .extend(dispatch_ready_tasks_in(state, run));
     if let Some(deadlock) = maybe_resolve_deadlock(run) {
         push_system_message_to_mission(state, &run.mission_id, deadlock.message);
     }

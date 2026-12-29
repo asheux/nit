@@ -6,6 +6,8 @@ use std::path::PathBuf;
 mod enforcement;
 #[path = "swarm_review_mail.rs"]
 mod review_mail;
+#[path = "swarm_scheduling.rs"]
+mod scheduling;
 #[path = "swarm_selection.rs"]
 mod selection;
 #[path = "swarm_task_mail.rs"]
@@ -1320,7 +1322,7 @@ fn lab_fallback_reserves_research_roles_for_external_research() {
         .iter()
         .find(|task| task.id == "design")
         .expect("design");
-    assert_eq!(recon.role, None);
+    assert_eq!(recon.role.as_deref(), Some("analyze"));
     assert_eq!(design.role.as_deref(), Some("propose"));
 }
 
@@ -1419,7 +1421,7 @@ Plan:
 }
 
 #[test]
-fn bulk_fallback_uses_the_whole_worker_roster_with_one_writer() {
+fn bulk_fallback_sizes_the_team_to_the_decision_with_one_writer() {
     use std::collections::HashSet;
     for count in [1, 2, 3, 4, 16, 159, MAX_SWARM_SIZE - 1] {
         let workers: Vec<_> = (0..count).map(|i| format!("worker-{i}")).collect();
@@ -1434,7 +1436,8 @@ fn bulk_fallback_uses_the_whole_worker_roster_with_one_writer() {
         );
         let tasks = &parsed.tasks;
         let assigned: HashSet<_> = tasks.iter().map(|task| &task.agent_id).collect();
-        assert_eq!(assigned, workers.iter().collect(), "{count} workers");
+        assert_eq!(assigned.len(), count.min(5), "{count} workers");
+        assert!(assigned.iter().all(|id| workers.contains(*id)));
         let writers: Vec<_> = tasks.iter().filter(|task| task.writes).collect();
         assert_eq!(writers.len(), 1);
         assert_eq!(&writers[0].agent_id, writer);
@@ -1666,6 +1669,7 @@ fn dag_scheduler_dispatches_after_deps() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
         mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
@@ -1791,6 +1795,7 @@ fn single_writer_limits_concurrent_write_tasks() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
         mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
@@ -1911,6 +1916,7 @@ fn parallel_template_dispatches_multiple_writers_concurrently() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
         mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
@@ -2046,7 +2052,7 @@ fn planner_prompt_describes_research_roles_as_topic_research() {
     );
 
     assert!(prompt.contains("research for external sources"));
-    assert!(prompt.contains("propose for codebase recon"));
+    assert!(prompt.contains("analyze for codebase recon"));
     assert!(prompt.contains("computational-research for reproducible experiments"));
 }
 
@@ -2620,7 +2626,7 @@ fn normalize_lab_plan_is_noop_for_single_proposer() {
 }
 
 #[test]
-fn bulk_planner_asks_for_every_worker_and_a_minimum_of_two_proposals() {
+fn bulk_planner_compares_alternatives_without_filling_the_roster() {
     let prompt = build_planner_prompt(
         "root",
         SwarmTemplate::Bulk,
@@ -2636,7 +2642,7 @@ fn bulk_planner_asks_for_every_worker_and_a_minimum_of_two_proposals() {
         &[],
     );
 
-    assert!(prompt.contains("Give every listed worker a task"));
+    assert!(prompt.contains("Leave spare workers idle"));
     assert!(prompt.contains("Use at least two producers"));
 }
 
@@ -2758,6 +2764,7 @@ fn deadlock_detection_skips_pending_tasks() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
         mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
@@ -3224,6 +3231,7 @@ fn dashboard_distinguishes_pending_queued_and_skipped() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
         mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
@@ -3574,6 +3582,7 @@ fn test_run(mission_id: &str, spawn_cwd: std::path::PathBuf) -> SwarmRun {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
         mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
@@ -3785,15 +3794,6 @@ fn default_role_contract_forbids_verification_unless_assigned() {
 }
 
 // ---------------------------------------------------------------------------
-// ensure_proposer_task safety net — guarantees that a parallel-template
-// general-mission plan never ends up with every agent assigned `integrate`.
-// Without this, large-scope refactors (>15 files) trip the multi-integrator
-// branch in build_planner_prompt and the LLM happily makes everyone a writer.
-// ---------------------------------------------------------------------------
-
-/// Build a minimal SwarmTask with the given id, agent, role, and writes flag.
-/// Used by the proposer-safety-net tests below. Distinct from `make_task`
-/// (defined earlier in this file) which sets `writes=false` unconditionally.
 fn make_writer_task(id: &str, agent: &str, role: Option<&str>, writes: bool) -> SwarmTask {
     SwarmTask {
         id: id.into(),
@@ -3815,787 +3815,6 @@ fn make_writer_task(id: &str, agent: &str, role: Option<&str>, writes: bool) -> 
         shard_index: None,
         pre_dispatch_file_state: std::collections::HashMap::new(),
     }
-}
-
-/// Structurally-relevant fields of a task, used by `task_fingerprint` to
-/// snapshot a plan for no-op assertions. Avoids needing `PartialEq` on
-/// `SwarmTask` (which would also force it on every nested type).
-type TaskFingerprint = (String, String, Option<String>, bool, Vec<String>);
-
-/// Snapshot of the structurally-relevant fields of a task list, used to assert
-/// that a no-op safety-net call leaves the plan untouched.
-fn task_fingerprint(tasks: &[SwarmTask]) -> Vec<TaskFingerprint> {
-    tasks
-        .iter()
-        .map(|t| {
-            (
-                t.id.clone(),
-                t.agent_id.clone(),
-                t.role.clone(),
-                t.writes,
-                t.deps.clone(),
-            )
-        })
-        .collect()
-}
-
-#[test]
-fn ensure_proposer_task_demotes_one_integrate_when_no_proposer_lane() {
-    // Reproduces the user's bug: parallel template, general mission, large-scope
-    // refactor where the planner emitted 4 integrate tasks (one per clone) and
-    // no propose/recon lane. The safety net should demote exactly one task —
-    // preferably one not on the designated integrator — and wire it as a dep
-    // for the remaining integrate tasks.
-    let mut tasks = vec![
-        make_writer_task("t1", "integrator-agent", Some("integrate"), true),
-        make_writer_task("t2", "clone-01", Some("integrate"), true),
-        make_writer_task("t3", "clone-02", Some("integrate"), true),
-        make_writer_task("t4", "clone-03", Some("integrate"), true),
-    ];
-
-    let warnings = ensure_proposer_task(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        Some("integrator-agent"),
-    );
-
-    let propose: Vec<&SwarmTask> = tasks
-        .iter()
-        .filter(|t| t.role.as_deref() == Some("propose"))
-        .collect();
-    assert_eq!(
-        propose.len(),
-        1,
-        "exactly one task should have been demoted to propose, tasks: {tasks:?}"
-    );
-    let demoted = propose[0];
-    assert!(!demoted.writes, "demoted task must be read-only");
-    assert_ne!(
-        demoted.agent_id, "integrator-agent",
-        "should prefer demoting a task NOT on the designated integrator agent"
-    );
-    let demoted_id = demoted.id.clone();
-
-    let integrators: Vec<&SwarmTask> = tasks
-        .iter()
-        .filter(|t| t.role.as_deref() == Some("integrate"))
-        .collect();
-    assert_eq!(
-        integrators.len(),
-        3,
-        "three integrate tasks should remain after demotion"
-    );
-    for task in &integrators {
-        assert!(
-            task.deps.contains(&demoted_id),
-            "integrate task '{}' should depend on the demoted propose task '{demoted_id}', deps: {:?}",
-            task.id,
-            task.deps
-        );
-    }
-    assert!(
-        warnings.iter().any(|w| w.contains("demoted")),
-        "safety net should emit a 'demoted' warning, got: {warnings:?}"
-    );
-}
-
-#[test]
-fn ensure_proposer_task_noop_when_propose_already_present() {
-    let mut tasks = vec![
-        make_writer_task("recon", "a1", Some("propose"), false),
-        make_writer_task("impl-1", "a2", Some("integrate"), true),
-        make_writer_task("impl-2", "a3", Some("integrate"), true),
-    ];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_proposer_task(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        Some("a2"),
-    );
-    assert!(
-        warnings.is_empty(),
-        "no-op when propose lane already exists, got: {warnings:?}"
-    );
-    assert_eq!(
-        task_fingerprint(&tasks),
-        before,
-        "task list should be unchanged when a propose lane already exists"
-    );
-}
-
-#[test]
-fn ensure_proposer_task_noop_when_only_one_integrate_task() {
-    // Demoting would leave zero writers — bail out instead.
-    let mut tasks = vec![
-        make_writer_task("impl", "integrator", Some("integrate"), true),
-        make_writer_task("test", "clone-01", Some("test"), false),
-    ];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_proposer_task(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        Some("integrator"),
-    );
-    assert!(warnings.is_empty(), "single integrate must be left alone");
-    assert_eq!(task_fingerprint(&tasks), before);
-}
-
-#[test]
-fn ensure_proposer_task_noop_for_lab_template() {
-    let mut tasks = vec![
-        make_writer_task("impl-1", "a1", Some("integrate"), true),
-        make_writer_task("impl-2", "a2", Some("integrate"), true),
-    ];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_proposer_task(
-        &mut tasks,
-        SwarmTemplate::Lab,
-        SwarmMissionKind::General,
-        Some("a1"),
-    );
-    assert!(
-        warnings.is_empty(),
-        "lab template handles single-writer via prompt; safety net is parallel-only"
-    );
-    assert_eq!(task_fingerprint(&tasks), before);
-}
-
-#[test]
-fn ensure_proposer_task_noop_for_research_mission() {
-    let mut tasks = vec![
-        make_writer_task("impl-1", "a1", Some("integrate"), true),
-        make_writer_task("impl-2", "a2", Some("integrate"), true),
-    ];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_proposer_task(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::Research,
-        Some("a1"),
-    );
-    assert!(
-        warnings.is_empty(),
-        "research missions already lean read-only; safety net is general-mission-only"
-    );
-    assert_eq!(task_fingerprint(&tasks), before);
-}
-
-#[test]
-fn ensure_proposer_task_falls_back_when_all_integrates_on_integrator() {
-    // Edge case: every integrate task is on the integrator agent (e.g. the
-    // planner only handed work to one agent). The safety net should still fire
-    // and demote the first integrate task — better one writer + one proposer
-    // than two writers and zero recon.
-    let mut tasks = vec![
-        make_writer_task("t1", "integrator", Some("integrate"), true),
-        make_writer_task("t2", "integrator", Some("integrate"), true),
-    ];
-    let warnings = ensure_proposer_task(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        Some("integrator"),
-    );
-    assert_eq!(tasks[0].role.as_deref(), Some("propose"));
-    assert!(!tasks[0].writes);
-    assert_eq!(tasks[1].role.as_deref(), Some("integrate"));
-    assert!(tasks[1].deps.contains(&"t1".to_string()));
-    assert!(!warnings.is_empty());
-}
-
-// ---------------------------------------------------------------------------
-// ensure_agent_coverage safety net — guarantees that a parallel-template
-// plan never leaves a provisioned clone without a task. Without this, the
-// LLM planner occasionally drops an agent it deems redundant, leaving the
-// clone stuck at `swarm_pending` and stalling the swarm.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn ensure_agent_coverage_injects_review_task_for_uncovered_general_agent() {
-    // Planner produced tasks for 2 of 3 available agents; the 3rd should get
-    // a synthesized review task so it isn't left idle.
-    let mut tasks = vec![
-        make_writer_task("t1", "agent-a", Some("propose"), false),
-        make_writer_task("t2", "agent-b", Some("integrate"), true),
-    ];
-    let available = vec![
-        "agent-a".to_string(),
-        "agent-b".to_string(),
-        "agent-c".to_string(),
-    ];
-    let warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        &available,
-    );
-    assert_eq!(tasks.len(), 3, "uncovered agent must receive a task");
-    let injected = tasks.last().expect("at least one injected task");
-    assert_eq!(injected.agent_id, "agent-c");
-    assert_eq!(injected.role.as_deref(), Some("review"));
-    assert!(!injected.writes, "injected task must be read-only");
-    assert!(
-        injected.deps.is_empty(),
-        "injected task should not add deps"
-    );
-    assert!(
-        warnings.iter().any(|w| w.contains("agent-c")),
-        "warning should name the uncovered agent, got: {warnings:?}"
-    );
-}
-
-#[test]
-fn ensure_agent_coverage_uses_research_role_for_research_missions() {
-    let mut tasks = vec![make_writer_task("t1", "agent-a", Some("research"), false)];
-    let available = vec!["agent-a".to_string(), "agent-b".to_string()];
-    let _warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::Research,
-        &available,
-    );
-    let injected = tasks.last().expect("one injected task");
-    assert_eq!(injected.agent_id, "agent-b");
-    assert_eq!(injected.role.as_deref(), Some("research"));
-}
-
-#[test]
-fn ensure_agent_coverage_uses_computational_research_for_that_mission() {
-    let mut tasks = vec![make_writer_task(
-        "t1",
-        "agent-a",
-        Some(COMPUTATIONAL_RESEARCH_ROLE),
-        false,
-    )];
-    let available = vec!["agent-a".to_string(), "agent-b".to_string()];
-    let _warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::ComputationalResearch,
-        &available,
-    );
-    let injected = tasks.last().expect("one injected task");
-    assert_eq!(injected.agent_id, "agent-b");
-    assert_eq!(injected.role.as_deref(), Some(COMPUTATIONAL_RESEARCH_ROLE));
-}
-
-#[test]
-fn ensure_agent_coverage_noop_when_all_agents_covered() {
-    let mut tasks = vec![
-        make_writer_task("t1", "agent-a", Some("propose"), false),
-        make_writer_task("t2", "agent-b", Some("integrate"), true),
-    ];
-    let available = vec!["agent-a".to_string(), "agent-b".to_string()];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        &available,
-    );
-    assert!(
-        warnings.is_empty(),
-        "no-op when every agent already has a task, got: {warnings:?}"
-    );
-    assert_eq!(task_fingerprint(&tasks), before);
-}
-
-#[test]
-fn ensure_agent_coverage_noop_for_lab_template() {
-    // Lab intentionally allows multiple tasks per agent and silent agents,
-    // so the safety net should not fire.
-    let mut tasks = vec![make_writer_task("t1", "agent-a", Some("integrate"), true)];
-    let available = vec![
-        "agent-a".to_string(),
-        "agent-b".to_string(),
-        "agent-c".to_string(),
-    ];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Lab,
-        SwarmMissionKind::General,
-        &available,
-    );
-    assert!(
-        warnings.is_empty(),
-        "lab template opts out of coverage fill"
-    );
-    assert_eq!(task_fingerprint(&tasks), before);
-}
-
-#[test]
-fn ensure_agent_coverage_noop_for_bulk_template() {
-    // Bulk has its own validate_bulk_plan check for proposer/judge/integrate
-    // roles; ensure_agent_coverage should not pile on.
-    let mut tasks = vec![
-        make_writer_task("propose-01", "agent-a", Some("propose"), false),
-        make_writer_task("judge", "agent-b", Some("judge"), false),
-        make_writer_task("integrate", "agent-c", Some("integrate"), true),
-    ];
-    let available = vec![
-        "agent-a".to_string(),
-        "agent-b".to_string(),
-        "agent-c".to_string(),
-        "agent-d".to_string(),
-    ];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Bulk,
-        SwarmMissionKind::General,
-        &available,
-    );
-    assert!(
-        warnings.is_empty(),
-        "bulk template opts out of coverage fill"
-    );
-    assert_eq!(task_fingerprint(&tasks), before);
-}
-
-#[test]
-fn ensure_agent_coverage_avoids_id_collision_with_existing_tasks() {
-    // If the planner already used `cover-01` as a task id, the injected task
-    // must pick a different id instead of silently dropping via duplicate-id
-    // filter downstream.
-    let mut tasks = vec![
-        make_writer_task("cover-01", "agent-a", Some("propose"), false),
-        make_writer_task("cover-02", "agent-b", Some("integrate"), true),
-    ];
-    let available = vec![
-        "agent-a".to_string(),
-        "agent-b".to_string(),
-        "agent-c".to_string(),
-    ];
-    let _warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        &available,
-    );
-    let injected = tasks.last().expect("one injected task");
-    assert_eq!(injected.agent_id, "agent-c");
-    assert_ne!(injected.id, "cover-01");
-    assert_ne!(injected.id, "cover-02");
-}
-
-// ---------------------------------------------------------------------------
-// assign_clone_roles_for_parallel_coverage — proactively assigns role hints
-// to fresh clones so the parallel-template swarm covers a propose lane and a
-// review/test lane, mirroring the lab template's read-only worker structure.
-// The user's escape hatch: setting the planner role to `all` (or leaving it
-// unset) opts out of this enforcement and lets the LLM decide everything.
-// ---------------------------------------------------------------------------
-
-/// Build a fresh AppState with the given lanes and role hints already set up.
-/// Used by the clone-coverage tests below.
-fn make_coverage_state(lanes: &[(&str, &str)], role_hints: &[(&str, &str)]) -> AppState {
-    let mut state = new_state();
-    state.agents.messages.clear();
-    state.agents.missions.clear();
-    state.agents.agents.clear();
-    for (id, role) in lanes {
-        state.agents.agents.push(make_lane(id, role));
-    }
-    for (id, role) in role_hints {
-        state
-            .agents
-            .swarm_role_by_agent_id
-            .insert((*id).into(), (*role).into());
-    }
-    state
-}
-
-#[test]
-fn coverage_assigns_propose_and_review_when_planner_has_role_hint() {
-    // Planner has role=integrate (a deliberate non-`all` hint), 3 clones, no
-    // priority agents. Expected: clones get propose + review (one each), one
-    // clone left unassigned (the integrator candidate).
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-            ("planner#swarm-mis-001-clone-03", "c3"),
-        ],
-        &[("planner", "integrate")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-        "planner#swarm-mis-001-clone-03".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-
-    let map = &state.agents.swarm_role_by_agent_id;
-    let roles: Vec<Option<&str>> = agents
-        .iter()
-        .map(|id| map.get(id).map(String::as_str))
-        .collect();
-    // planner stays integrate; clone-01 (integrator) is untouched; clone-02
-    // and clone-03 get propose and review (in order).
-    assert_eq!(roles[0], Some("integrate"));
-    assert_eq!(
-        roles[1], None,
-        "integrator clone must NOT be assigned a role"
-    );
-    assert_eq!(roles[2], Some("propose"));
-    assert_eq!(roles[3], Some("review"));
-    assert_eq!(assignments.len(), 2);
-}
-
-#[test]
-fn coverage_assigns_when_planner_role_is_all() {
-    // Even when the planner is explicitly `all`, the helper still assigns
-    // sensible defaults so the swarm has propose + review/test coverage.
-    // The planner is always the synthesizer; we want a balanced worker mix.
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-            ("planner#swarm-mis-001-clone-03", "c3"),
-        ],
-        &[("planner", "all")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-        "planner#swarm-mis-001-clone-03".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        // clone-01 is the integrator → excluded from coverage assignment.
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    assert_eq!(assignments.len(), 2);
-    assert_eq!(
-        state
-            .agents
-            .swarm_role_by_agent_id
-            .get("planner#swarm-mis-001-clone-02")
-            .map(String::as_str),
-        Some("propose")
-    );
-    assert_eq!(
-        state
-            .agents
-            .swarm_role_by_agent_id
-            .get("planner#swarm-mis-001-clone-03")
-            .map(String::as_str),
-        Some("review")
-    );
-}
-
-#[test]
-fn coverage_assigns_when_planner_role_unset() {
-    // Default state — no role hints anywhere. The helper still ensures the
-    // swarm covers propose + review/test by assigning roles to clones.
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-            ("planner#swarm-mis-001-clone-03", "c3"),
-        ],
-        &[],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-        "planner#swarm-mis-001-clone-03".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    assert_eq!(assignments.len(), 2);
-    let assigned_roles: Vec<&str> = assignments.iter().map(|(_, r)| *r).collect();
-    assert!(assigned_roles.contains(&"propose"));
-    assert!(assigned_roles.contains(&"review"));
-}
-
-#[test]
-fn coverage_noop_when_priority_agents_already_cover_both_slots() {
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("priority-a", "a"),
-            ("priority-b", "b"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-        ],
-        &[
-            ("planner", "integrate"),
-            ("priority-a", "propose"),
-            ("priority-b", "review"),
-        ],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "priority-a".to_string(),
-        "priority-b".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    assert!(assignments.is_empty());
-    assert!(!state
-        .agents
-        .swarm_role_by_agent_id
-        .contains_key("planner#swarm-mis-001-clone-01"));
-}
-
-#[test]
-fn coverage_assigns_only_review_when_priority_already_covers_propose() {
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("priority-a", "a"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-        ],
-        &[("planner", "integrate"), ("priority-a", "propose")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "priority-a".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    assert_eq!(assignments.len(), 1);
-    assert_eq!(assignments[0].1, "review");
-    assert_eq!(
-        state
-            .agents
-            .swarm_role_by_agent_id
-            .get("planner#swarm-mis-001-clone-02")
-            .map(String::as_str),
-        Some("review")
-    );
-}
-
-#[test]
-fn coverage_research_role_satisfies_propose_slot() {
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("priority-a", "a"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-        ],
-        &[("planner", "integrate"), ("priority-a", "research")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "priority-a".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    // research counts as propose — only review needs to be added.
-    assert_eq!(assignments.len(), 1);
-    assert_eq!(assignments[0].1, "review");
-}
-
-#[test]
-fn coverage_test_role_satisfies_review_slot() {
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("priority-a", "a"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-        ],
-        &[("planner", "integrate"), ("priority-a", "test")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "priority-a".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    // test counts as review/test — only propose needs to be added.
-    assert_eq!(assignments.len(), 1);
-    assert_eq!(assignments[0].1, "propose");
-}
-
-#[test]
-fn coverage_noop_for_lab_template() {
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-        ],
-        &[("planner", "integrate")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Lab,
-        "planner",
-        None,
-        &agents,
-    );
-    assert!(
-        assignments.is_empty(),
-        "lab template handles role coverage via fallback_tasks; helper is parallel-only"
-    );
-}
-
-#[test]
-fn coverage_excludes_integrator_clone_from_assignment() {
-    // The integrator must stay a writer, so the helper must NOT assign a
-    // read-only role to the designated integrator clone.
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-            ("planner#swarm-mis-001-clone-03", "c3"),
-        ],
-        &[("planner", "integrate")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-        "planner#swarm-mis-001-clone-03".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-02"),
-        &agents,
-    );
-    let assigned_ids: Vec<&str> = assignments.iter().map(|(id, _)| id.as_str()).collect();
-    assert!(
-        !assigned_ids.contains(&"planner#swarm-mis-001-clone-02"),
-        "integrator clone must be excluded from coverage assignments, got: {assigned_ids:?}"
-    );
-    assert_eq!(assignments.len(), 2);
-}
-
-#[test]
-fn coverage_does_not_overwrite_clone_with_existing_role_hint() {
-    // A clone that already has a direct role hint (e.g. from a follow-up
-    // dispatch re-using clone IDs) must not be overwritten.
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-            ("planner#swarm-mis-001-clone-03", "c3"),
-        ],
-        &[
-            ("planner", "integrate"),
-            ("planner#swarm-mis-001-clone-01", "judge"),
-        ],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-        "planner#swarm-mis-001-clone-03".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        None,
-        &agents,
-    );
-    // clone-01 already has judge — must remain judge. propose + review go to
-    // clone-02 and clone-03.
-    assert_eq!(
-        state
-            .agents
-            .swarm_role_by_agent_id
-            .get("planner#swarm-mis-001-clone-01")
-            .map(String::as_str),
-        Some("judge")
-    );
-    assert_eq!(assignments.len(), 2);
-    let assigned_ids: Vec<&str> = assignments.iter().map(|(id, _)| id.as_str()).collect();
-    assert!(assigned_ids.contains(&"planner#swarm-mis-001-clone-02"));
-    assert!(assigned_ids.contains(&"planner#swarm-mis-001-clone-03"));
-}
-
-#[test]
-fn coverage_partial_assignment_when_not_enough_clones() {
-    // Only 1 unassigned clone available but 2 roles needed — fill the first
-    // (propose) and skip the second.
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-        ],
-        &[("planner", "integrate")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        // clone-01 is the integrator → only clone-02 is assignable.
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    assert_eq!(assignments.len(), 1);
-    assert_eq!(assignments[0].1, "propose");
 }
 
 // -- Gate retry dispatch -----------------------------------------------------
@@ -4652,6 +3871,7 @@ fn make_verifying_run_with_fail_report() -> SwarmRun {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
         mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
@@ -5262,6 +4482,7 @@ fn make_run_with_tasks(template: SwarmTemplate, tasks: Vec<SwarmTask>) -> SwarmR
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
         mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),
@@ -6972,8 +6193,8 @@ fn parallel_template_constraints_allow_multi_writer() {
         "parallel must not require exactly one integrate task"
     );
     assert!(
-        prompt.contains("AT LEAST 2 `role=integrate` tasks"),
-        "parallel should require AT LEAST ONE integrate task"
+        prompt.contains("Keep coupled changes with one writer"),
+        "a single output should not force competing writers"
     );
     assert!(
         !prompt.contains("One judge depends on all producers, then one integrate task"),

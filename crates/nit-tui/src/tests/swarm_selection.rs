@@ -461,3 +461,40 @@ fn followup_keeps_the_original_roster_for_planning_and_broadcasts() {
         remove_chat_workspace(state.workspace_root);
     }
 }
+
+#[test]
+fn parallel_clones_stay_flexible_across_launch_and_follow_up() {
+    for [first, second] in ORDERS {
+        for role in ["draft", "check", "integrate", "all"] {
+            let mut state = team(&[first, second]);
+            state
+                .agents
+                .swarm_role_by_agent_id
+                .insert(first.into(), role.into());
+            let hints = state.agents.swarm_role_by_agent_id.clone();
+            let mut swarm = SwarmRuntime::default();
+            let (mid, _) = swarm
+                .start(
+                    &mut state,
+                    "planner".into(),
+                    vec!["planner".into(), first.into(), second.into()],
+                    SwarmSize::Count(7),
+                    Some("parallel".into()),
+                    None,
+                    "Translate the welcome note. Reply in chat.".into(),
+                )
+                .unwrap();
+            let run = swarm.runs.remove(&mid).unwrap();
+            assert!(run.agent_ids.iter().any(|id| is_swarm_clone_agent_id(id)));
+            assert_eq!(state.agents.swarm_role_by_agent_id, hints);
+            swarm.completed_runs.insert(mid.clone(), run);
+            assert!(swarm.reactivate_for_followup(
+                &mut state,
+                &mid,
+                Some("Compare the two translations.")
+            ));
+            assert_eq!(state.agents.swarm_role_by_agent_id, hints);
+            remove_chat_workspace(state.workspace_root);
+        }
+    }
+}

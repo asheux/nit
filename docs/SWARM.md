@@ -1,6 +1,14 @@
-# Run an agent team on one engineering task
+# Run an agent team in nit
 
-Use a **swarm** when several agents can help with one change. One agent plans the work, assigns tasks and writes the summary. nit calls the whole run a **mission**. Each agent can make several requests to your provider, so a larger team can cost more.
+Use a **swarm** when you can split a job into pieces or want someone to check the result. One agent plans the work, assigns tasks and writes the summary. nit calls the whole run a **mission**. Each agent can make several requests to your provider, so a larger team can cost more.
+
+Describe the result you need, who will use it and how to check it. For example, you can turn notes into a lesson, translate a guide, plan an event or compare expenses. You can also ask for an answer in chat and leave the files alone.
+
+```text
+@swarm 4 No edits. Turn notes.md into a five-minute lesson for beginners. Draft the lesson and have someone else check each claim against the notes. Reply in chat.
+```
+
+The team size includes the planner. Spare workers can help when a new task is ready. [See examples of roles and how nit assigns tasks.](SWARM_SCHEDULING.md#choose-roles-by-the-result)
 
 ## Start from one prompt
 
@@ -83,9 +91,9 @@ Choose a workflow in **Roster** or include `template=` in chat.
 
 | Key | Template | How the team works |
 | --- | --- | --- |
-| **1** | `lab` (default) | Agents investigate and review. One agent makes the changes. |
+| **1** | `lab` (default) | Use the steps the job needs. One agent makes any requested edits. |
 | **2** | `parallel` | Several agents can edit at once. Give each one separate files. |
-| **3** | `bulk` | Agents propose alternatives without editing. A judge compares them and one agent implements the choice. |
+| **3** | `bulk` | Agents propose alternatives without editing. A judge compares them. One agent makes any requested edits. |
 
 ```text
 @swarm 3 template=bulk Compare checking each record when it loads with checking the whole file first. Implement one approach and test the reported line number.
@@ -168,9 +176,16 @@ nit checks the agent’s report for exactly one result per required check, with 
 
 File conflicts, compiler warnings and [source review findings](QUALITY.md) cannot trigger another edit on their own. The team’s plan controls repair tasks.
 
+## How nit shares the work
+
+When one worker has several independent tasks, idle teammates can take unopened
+read-only work. Writers and reviewers keep their assignments. Open **Tasks**
+on the local board and select **Reassigned** to see which tasks moved and why.
+[See how nit assigns work and how a worker can volunteer.](SWARM_SCHEDULING.md)
+
 ## How tasks share results
 
-nit sends your request and the assignment as ordinary input. The provider keeps its own system instructions. For a request that explicitly rules out edits, nit asks for analysis and dispatches read-only tasks.
+nit sends your request and the assignment as ordinary input. The provider keeps its own system instructions. For a request that explicitly rules out edits, nit dispatches read-only tasks. They can still produce a finished answer in chat.
 
 When a task finishes, its agent puts `<SWARM_TASK_COMPLETE>` alone on the last line. nit gives an incomplete reply up to two more attempts. If the agent still cannot finish, tasks that depend on it stop. Independent work can continue. Check the tests and proof results separately.
 
@@ -188,7 +203,7 @@ When another task needs a result, nit lists its ID in the worker’s instruction
 
 nit includes each message in the named task’s next request. It does not start an extra turn. Two tasks can share an agent and still receive different notes. Notes stay in the sender’s saved output, so keep sensitive information out of them. A note cannot grant permission to edit or make a verification check pass.
 
-Use `note`, `risk`, `question` or `evidence`. Put each message on one line, next to the final list of results or immediately before sign-off. Only tasks that directly depend on the sender can receive mail. The separate repair task accepts [review findings](SUBSTRATE.md#how-reviews-reach-the-writer).
+Use `note`, `risk`, `question` or `evidence`. A worker can also [offer to take a follow-up](SWARM_SCHEDULING.md#offer-to-take-the-next-task) with `@ID offer: context`. Put each message on one line, next to the final list of results or immediately before sign-off. Only tasks that directly depend on the sender can receive mail. The separate repair task accepts [review findings](SUBSTRATE.md#how-reviews-reach-the-writer).
 
 nit removes duplicate messages and takes one note from each sender in plan order before taking a second. By default, nit sets no size or count limit on task mail. If you set a limit and a note cannot fit, the board marks it as omitted. Open the sender’s `output.md` to read the original.
 

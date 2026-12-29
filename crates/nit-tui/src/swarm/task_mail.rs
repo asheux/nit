@@ -20,9 +20,24 @@ pub(super) struct TaskMail {
     board: Option<Board>,
     pub(super) evidence: super::evidence::Tracker,
     pub(super) writer_finished: bool,
-    // A single worker may own several tasks. Never consume one task's
-    // message on another task, even when their agent IDs match.
-    by_source: HashMap<String, Vec<(String, Note)>>,
+    // Index both ends by task ID. A worker can own several tasks, and a
+    // sender can address hundreds of recipients in one output.
+    by_source: HashMap<String, HashMap<String, EdgeMail>>,
+}
+
+struct EdgeMail {
+    notes: Vec<Note>,
+    offered: bool,
+}
+
+impl Default for EdgeMail {
+    fn default() -> Self {
+        // A broadcast often leaves just one note on each edge.
+        Self {
+            notes: Vec::with_capacity(1),
+            offered: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -55,6 +70,7 @@ fn directive(line: &str) -> Option<(&str, &'static str, &str)> {
         "question" => "question",
         "risk" => "risk",
         "note" => "note",
+        "offer" => return Some((to, "offer", text.trim_end_matches(['\r', '\n']))),
         _ => return None,
     };
     Some((to, kind, text.trim()))
@@ -144,14 +160,26 @@ fn successor(run: &SwarmRun, task: &SwarmTask, from: &str) -> bool {
         && task.deps.iter().any(|d| d == from)
 }
 
+fn accepts_offer(run: &SwarmRun, target: &SwarmTask) -> bool {
+    target.retries == 0
+        && target.output.is_none()
+        && !target.failed
+        && !run.handoffs.contains_key(&target.id)
+        && super::scheduler::can_offer(target)
+}
+
 /// Only advertise real recipients, including those late in a wide plan.
 pub(super) fn hint(run: &SwarmRun, task: &SwarmTask) -> String {
     let mut names = String::new();
+    let mut volunteer = false;
     if !address(&task.id) {
         return names;
     }
     for target in run.tasks.iter().filter(|t| successor(run, t, &task.id)) {
         let _ = write!(names, " @{}", target.id);
+        if !volunteer && target.agent_id != task.agent_id && accepts_offer(run, target) {
+            volunteer = true;
+        }
     }
     let leaf = names.is_empty();
     let scoped = run.mail.evidence.scoped() || !run.scope_files.is_empty();
@@ -162,6 +190,9 @@ pub(super) fn hint(run: &SwarmRun, task: &SwarmTask) -> String {
         return "\nAfter the artifacts JSON and before sign-off, send each fresh check to @board with one line: @board evidence: check FILE CLAIM pass|fail METHOD CASE. Use the scoped path and the original claim and case labels. Report anything else in your main reply.\n".into();
     }
     let mut hint = format!("\nOptional mail to{names}. After the artifacts JSON and just before sign-off use one line per message like @ID evidence: result (note, risk, question or evidence).\n");
+    if volunteer {
+        hint.push_str("If your context would help, volunteer for a read-only follow-up with @ID offer: context. Exclude independent checks.\n");
+    }
     if scoped {
         hint.push_str("For each observed check use exactly @ID evidence: check FILE CLAIM pass|fail METHOD CASE (relative scoped path, short labels without spaces, use the same claim label for the same property, choose a distinct CASE for each input). Example: @ID evidence: check src/cart.rs total fail trace empty-cart\n");
         if !task.deps.is_empty() {
@@ -187,6 +218,9 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
         return;
     }
     let lines = mail_lines(output);
+    if lines.is_empty() {
+        return;
+    }
     run.mail.evidence.observe(
         &run.spawn_cwd,
         from,
@@ -195,7 +229,11 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
             (kind == "evidence").then_some(body)
         }),
     );
-    let mut notes = Vec::new();
+    let mut targets = HashMap::with_capacity(run.tasks.len());
+    for task in &run.tasks {
+        targets.entry(task.id.as_str()).or_insert(task);
+    }
+    let mut edges = HashMap::<String, EdgeMail>::new();
     let mut seen = HashSet::new();
     // A single judge may relay the same set of observations to many
     // reviewers. Resolve the inbox once and share the immutable roots.
@@ -207,9 +245,13 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
         if text.is_empty() || text.chars().any(char::is_control) || !seen.insert((to, kind, text)) {
             continue;
         }
-        let target = run.tasks.iter().find(|t| t.id == to);
+        let target = targets.get(to).copied();
         let local = to == "board" && target.is_none();
         if !local && !target.is_some_and(|t| successor(run, t, from)) {
+            continue;
+        }
+        if kind == "offer" && (text != "context" || !target.is_some_and(|t| accepts_offer(run, t)))
+        {
             continue;
         }
         let report = if kind != "evidence" {
@@ -237,7 +279,7 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
         };
         let Some(target) = target else {
             if note.report.as_ref().is_some_and(|r| r.original().is_some()) {
-                notes.push((to.to_owned(), note));
+                edges.entry(to.to_owned()).or_default().notes.push(note);
             }
             continue;
         };
@@ -263,36 +305,46 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
                 .drain(&target.agent_id)
                 .is_ok_and(|batch| batch.iter().any(|m| m.key == key))
             {
-                notes.push((to.to_owned(), note));
+                let edge = edges.entry(to.to_owned()).or_default();
+                edge.offered |= kind == "offer";
+                edge.notes.push(note);
             }
         }
     }
-    if !notes.is_empty() {
-        run.mail.by_source.insert(from.to_owned(), notes);
+    if !edges.is_empty() {
+        run.mail.by_source.insert(from.to_owned(), edges);
     }
 }
 
 impl TaskMail {
+    fn edge(&self, from: &str, to: &str) -> Option<&EdgeMail> {
+        self.by_source.get(from)?.get(to)
+    }
+
+    /// A signed, delivered offer applies only to this dependency edge.
+    /// The scheduler still checks the source worker's eligibility.
+    pub(super) fn offered(&self, from: &str, to: &str) -> bool {
+        self.edge(from, to).is_some_and(|edge| edge.offered)
+    }
+
     pub(super) fn board_checks(&self) -> Vec<nit_core::substrate::evidence::Summary> {
         self.evidence.summaries(
             self.by_source
                 .values()
-                .flatten()
-                .filter_map(|(id, note)| (id == "board").then_some(note)),
+                .filter_map(|edges| edges.get("board"))
+                .flat_map(|edge| &edge.notes),
             None,
         )
     }
 
-    /// Break ties only between ready read-only tasks already assigned to
-    /// the same worker. No new dispatches and no change to writer order.
+    /// Rank competing read-only work using this task’s own evidence.
     pub(super) fn urgency(&self, task: &SwarmTask) -> u8 {
         use nit_core::substrate::evidence::State;
         let inbox = task
             .deps
             .iter()
-            .filter_map(|id| self.by_source.get(id))
-            .flatten()
-            .filter_map(|(id, note)| (id == &task.id).then_some(note));
+            .filter_map(|id| self.edge(id, &task.id))
+            .flat_map(|edge| &edge.notes);
         match self
             .evidence
             .summaries(inbox, Some(&task.id))
@@ -307,18 +359,17 @@ impl TaskMail {
     }
 
     pub(super) fn summaries(&self) -> Vec<nit_core::substrate::evidence::Summary> {
-        self.evidence
-            .summaries(self.by_source.values().flatten().map(|(_, n)| n), None)
+        let notes = self
+            .by_source
+            .values()
+            .flat_map(|edges| edges.values())
+            .flat_map(|edge| &edge.notes);
+        self.evidence.summaries(notes, None)
     }
 
     pub(super) fn addressed(&self, from: &str, to: &str) -> Vec<Note> {
-        self.by_source
-            .get(from)
-            .into_iter()
-            .flatten()
-            .filter(|(id, _)| id == to)
-            .map(|(_, note)| note.clone())
-            .collect()
+        self.edge(from, to)
+            .map_or_else(Vec::new, |edge| edge.notes.clone())
     }
 }
 

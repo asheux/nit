@@ -1,10 +1,7 @@
 use std::collections::HashSet;
 
 use super::validator::is_proposer;
-use super::{
-    normalize_role_label, SwarmMissionKind, SwarmTask, SwarmTaskState, SwarmTemplate,
-    COMPUTATIONAL_RESEARCH_ROLE,
-};
+use super::{normalize_role_label, SwarmMissionKind, SwarmTask, SwarmTaskState, SwarmTemplate};
 
 #[derive(serde::Deserialize)]
 pub(super) struct SwarmPlanV2 {
@@ -132,28 +129,14 @@ pub(super) fn normalize_lab_plan(tasks: &mut [SwarmTask]) -> Vec<String> {
     warnings
 }
 
-/// Default lens framings for lab's multi-proposer fallback. Indexed
-/// modulo 5 so plans with >5 proposers cycle back to LENS A rather than
-/// silently dropping divergence. The five axes are chosen to be
-/// genuinely different optimisation targets — minimal-diff vs
-/// architectural vs incremental vs performance vs safety — so even two
-/// proposers under the fallback produce meaningfully different output.
+/// Give otherwise identical alternatives a distinct question to answer.
+/// Keep these axes aligned with the planner's menu.
 const LAB_DEFAULT_LENSES: &[&str] = &[
-    "LENS A (minimal-diff, focused): favor the smallest change that solves \
-     the request. Avoid new abstractions, new modules, new types, new \
-     dependencies unless strictly required. Blast radius as small as possible.",
-    "LENS B (architectural coherence): if the shape of the code is what's \
-     causing the problem, propose the consolidation, split, or abstraction \
-     the system is asking for. Larger diff fine when it lands on a better \
-     overall shape.",
-    "LENS C (incremental/staged): prefer a multi-step plan that converts \
-     the current shape into the target shape through atomic, reversible \
-     steps. Optimise for safety and roll-back at each step.",
-    "LENS D (performance): identify hot paths and unnecessary work. Propose \
-     a focused benchmark to check the expected improvement.",
-    "LENS E (safety/invariants): prioritise invariants, error handling, \
-     edge cases the tests don't cover. Be defensive about assumptions; \
-     flag anything the current tests don't exercise.",
+    "LENS A (minimal-diff). Find the smallest change that meets the request. Explain what can stay the same.",
+    "LENS B (architectural coherence). Consider how the parts fit together. Propose a simpler structure and explain any tradeoffs.",
+    "LENS C (audience). Walk through the result from the intended user's perspective. Address confusing steps and missing context.",
+    "LENS D (performance). Identify unnecessary work. Estimate costs and explain how to measure the improvement.",
+    "LENS E (safety). Identify assumptions, edge cases and failure modes. Give a way to check each important condition.",
 ];
 
 /// Detect whether the planner already baked a LENS framing into any of
@@ -352,8 +335,8 @@ pub(super) fn ensure_integrate_task(
         id: unused_task_id(tasks, "integrate"),
         agent_id: integrator.to_string(),
         role: Some("integrate".into()),
-        title: "Integrate + implement".into(),
-        task_prompt: "Implement the changes using the dependency outputs. You are the only agent allowed to make workspace edits. Process the FILE CHECKLIST above in order — open each file, refactor it, then move to the next. Prefer small, safe diffs. Follow the TEST DISCIPLINE in the role contract above for verification — do not run workspace-wide tests unless the operator explicitly asked.".into(),
+        title: "Complete the requested work".into(),
+        task_prompt: "Combine the supplied results into the requested deliverable. Edit only the requested files. Check the result against the operator’s criteria and identify any remaining gaps.".into(),
         deps: inputs,
         writes: true,
         artifacts: Vec::new(),
@@ -461,214 +444,6 @@ pub(super) fn ensure_judge_task_for_multi_proposer(
         task_id,
         judge_agent,
     ));
-    warnings
-}
-
-/// Safety net for parallel template + general mission: if the planner
-/// produced multiple integrate tasks but no read-only proposer/recon lane,
-/// demote one of the integrate tasks (preferring one not on the designated
-/// integrator agent) to a `propose` role and wire it as a dependency of the
-/// remaining integrate tasks. This preserves parallel's write fan-out while
-/// guaranteeing that at least one agent surveys the module before edits begin.
-///
-/// Mirrors `ensure_integrate_task` for the read-only side. Only acts when:
-/// - template == Parallel (lab/bulk already enforce single-writer or
-///   propose-then-judge-then-integrate via the planner prompt)
-/// - mission_kind == General (research missions already lean read-only)
-/// - no existing read-only role lane (propose / research / computational-research / review)
-/// - at least 2 integrate tasks (so demoting one still leaves a writer)
-///
-/// Mutates tasks in place — never pushes or removes — so the slice is passed
-/// as `&mut [SwarmTask]`, distinct from `ensure_integrate_task` which may
-/// inject a new task.
-pub(super) fn ensure_proposer_task(
-    tasks: &mut [SwarmTask],
-    template: SwarmTemplate,
-    mission_kind: SwarmMissionKind,
-    integrator_agent_id: Option<&str>,
-) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if !matches!(template, SwarmTemplate::Parallel) {
-        return warnings;
-    }
-    if !matches!(mission_kind, SwarmMissionKind::General) {
-        return warnings;
-    }
-
-    // Bail out if any read-only proposal/research/review lane already exists.
-    let has_read_only_lane = tasks.iter().any(|t| {
-        if t.writes {
-            return false;
-        }
-        let Some(role) = t.role.as_deref().and_then(normalize_role_label) else {
-            return false;
-        };
-        matches!(
-            role.as_str(),
-            "propose" | "research" | COMPUTATIONAL_RESEARCH_ROLE | "review"
-        )
-    });
-    if has_read_only_lane {
-        return warnings;
-    }
-
-    // Need at least 2 integrate tasks: demoting one must still leave a writer.
-    if tasks
-        .iter()
-        .filter(|t| task_normalized_role_is(t, "integrate"))
-        .count()
-        < 2
-    {
-        return warnings;
-    }
-
-    // Prefer an integrate task whose agent is NOT the designated integrator
-    // (so the integrator stays a writer); fall back to the first integrate
-    // task if every integrate is already on the integrator.
-    let demote_idx = tasks
-        .iter()
-        .position(|t| {
-            task_normalized_role_is(t, "integrate")
-                && Some(t.agent_id.as_str()) != integrator_agent_id
-        })
-        .or_else(|| {
-            tasks
-                .iter()
-                .position(|t| task_normalized_role_is(t, "integrate"))
-        });
-    let Some(idx) = demote_idx else {
-        return warnings;
-    };
-
-    let demoted_id = tasks[idx].id.clone();
-    let demoted_agent = tasks[idx].agent_id.clone();
-    tasks[idx].role = Some("propose".into());
-    tasks[idx].writes = false;
-    tasks[idx].title = "Module recon + design proposal".into();
-    tasks[idx].task_prompt = "Survey the target module's structure (files, modules, key \
-         functions) and produce a concrete file-by-file implementation plan for the integrate \
-         agents to follow. List the files that need changes, the order they should be touched, \
-         which integrate agent should take which subset, and any cross-file risks. Stay \
-         read-only — the integrate agents will apply the changes after reading your output."
-        .into();
-    tasks[idx].artifacts = vec!["files".into(), "plan".into(), "risks".into()];
-    tasks[idx].done_when = Some(
-        "We have a concrete file-by-file implementation plan and the main risks identified.".into(),
-    );
-    tasks[idx].deps.clear();
-
-    // Wire the propose task as a dep of every remaining integrate task so
-    // they wait for the recon output before touching files.
-    for task in tasks.iter_mut() {
-        if task.id == demoted_id {
-            continue;
-        }
-        if task_normalized_role_is(task, "integrate") && !task.deps.contains(&demoted_id) {
-            task.deps.push(demoted_id.clone());
-        }
-    }
-
-    warnings.push(format!(
-        "Plan safety net: demoted task '{demoted_id}' (agent '{demoted_agent}') to role=propose because the parallel template plan had no proposer/recon lane.",
-    ));
-    warnings
-}
-
-/// Safety net for the parallel template: synthesize a read-only task for
-/// every agent the planner left without one. The planner prompt says "prefer
-/// ONE task per agent id" but the LLM sometimes drops a role it deems
-/// redundant, leaving a provisioned clone stuck at `swarm_pending`. This
-/// gives that clone a role-appropriate review/research lane so the whole
-/// swarm's work completes predictably.
-///
-/// Only runs for `Parallel`. `Lab` allows multiple tasks per agent
-/// (sequentially) and may deliberately leave agents silent; `Bulk` uses an
-/// explicit proposers -> judge -> integrate shape whose coverage is already
-/// checked by `validate_bulk_plan`.
-pub(super) fn ensure_agent_coverage(
-    tasks: &mut Vec<SwarmTask>,
-    template: SwarmTemplate,
-    mission_kind: SwarmMissionKind,
-    available_agents: &[String],
-) -> Vec<String> {
-    if !matches!(template, SwarmTemplate::Parallel) {
-        return Vec::new();
-    }
-
-    let assigned: HashSet<&str> = tasks.iter().map(|t| t.agent_id.as_str()).collect();
-    let uncovered: Vec<String> = available_agents
-        .iter()
-        .filter(|id| !assigned.contains(id.as_str()))
-        .cloned()
-        .collect();
-    if uncovered.is_empty() {
-        return Vec::new();
-    }
-
-    let mut used_ids: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
-    let mut warnings = Vec::new();
-    let mut counter = 1usize;
-
-    for agent_id in uncovered.iter() {
-        let (role, title, prompt, artifacts, done_when) = match mission_kind {
-            SwarmMissionKind::Research => (
-                "research",
-                "Independent review & gap check",
-                "Independently scan the operator request and sibling research outputs. Surface any missing sources, weak assumptions, or overlooked strategies. Do not repeat work already covered by a dependency task.",
-                vec!["sources".to_string(), "risks".to_string()],
-                Some("Evidence gaps and overlooked directions are identified.".to_string()),
-            ),
-            SwarmMissionKind::ComputationalResearch => (
-                COMPUTATIONAL_RESEARCH_ROLE,
-                "Independent methods & sanity check",
-                "Independently review the operator request and sibling computational-research outputs. Sanity-check methods, assumptions, and proposed experiments; call out missing baselines or risks. Do not repeat work already covered by a dependency task.",
-                vec!["methods".to_string(), "risks".to_string()],
-                Some("Method gaps and missing baselines are identified.".to_string()),
-            ),
-            SwarmMissionKind::General => (
-                "review",
-                "Independent review",
-                "Review the current approach for correctness, UX, and maintainability. Call out risks, regressions, and missing tests. Suggest follow-ups as text only; do not edit the workspace. Do not repeat work already covered by a dependency task.",
-                vec!["risks".to_string(), "commands".to_string()],
-                Some("We have an independent critique of the approach and the main risks.".to_string()),
-            ),
-        };
-
-        let task_id = loop {
-            let candidate = format!("cover-{counter:02}");
-            counter = counter.saturating_add(1);
-            if !used_ids.contains(&candidate) {
-                used_ids.insert(candidate.clone());
-                break candidate;
-            }
-        };
-
-        warnings.push(format!(
-            "Plan safety net: injected '{role}' task '{task_id}' for agent '{agent_id}' because the planner omitted it."
-        ));
-
-        tasks.push(SwarmTask {
-            id: task_id,
-            agent_id: agent_id.clone(),
-            role: Some(role.to_string()),
-            title: title.to_string(),
-            task_prompt: prompt.to_string(),
-            deps: Vec::new(),
-            writes: false,
-            artifacts,
-            done_when,
-            state: SwarmTaskState::Pending,
-            output: None,
-            parsed_artifacts: None,
-            expected_artifacts_missing: false,
-            failed: false,
-            retries: 0,
-            compliance_missing_files: Vec::new(),
-            shard_index: None,
-            pre_dispatch_file_state: std::collections::HashMap::new(),
-        });
-    }
-
     warnings
 }
 

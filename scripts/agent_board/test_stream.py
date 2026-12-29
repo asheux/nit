@@ -122,6 +122,18 @@ class StreamTests(unittest.TestCase):
         self.path.unlink()
         self.assertEqual(self.receive(response), {"missions": []})
 
+    def test_assignment_update_alone_reaches_the_live_view(self):
+        task = dict(id="test", agent_id="claude-2", role="test", title="Test the timer", state="Running",
+                    deps=[], output_present=False, writes=False)
+        self.run.update(status="EXEC 0/1", tasks=[task])
+        self.save(self.path, self.run)
+        response = self.connect()
+        self.assertNotIn("schedule", self.receive(response)["missions"][0]["tasks"][0])
+        decision = dict(from_agent="gpt-1", to_agent="claude-2", reason="Independent review", depth=1)
+        task["schedule"] = [dict(decision, prompt="private")]
+        self.save(self.path, self.run)
+        self.assertEqual(self.receive(response)["missions"][0]["tasks"][0]["schedule"], [decision])
+
     def test_evidence_only_updates_preserve_verdict(self):
         claim = dict(claim="timer", file="private/game.py", methods=["py"], sources=["t1"],
                      support=1, against=0, forwards=100, stale=0, state="supported")

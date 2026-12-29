@@ -1,93 +1,132 @@
+//! A missing planner answer tells us nothing about independent edit scopes.
+//! Only split work on assignments the operator actually listed.
+
+use std::collections::HashSet;
+
 use super::{
-    ParsedSwarmPlan, SwarmMissionKind, SwarmTask, SwarmTaskState, SwarmTemplate,
-    COMPUTATIONAL_RESEARCH_ROLE,
+    intent::read_only_request, validator::explicit_edit_request, ParsedSwarmPlan, SwarmMissionKind,
+    SwarmTask, SwarmTaskState, SwarmTemplate, COMPUTATIONAL_RESEARCH_ROLE,
 };
-
-// Default lens framings cycled across proposers when the planner LLM call
-// fails entirely. Seven axes chosen to be genuinely orthogonal — diversity
-// here is what gives the judge meaningful candidates to weigh, not just
-// correlated samples of the same prompt.
-const PROPOSER_LENSES: [&str; 7] = [
-    "minimal diff / safest change",
-    "correctness & edge cases",
-    "UX/TUI clarity",
-    "performance & scalability",
-    "testing & verification",
-    "docs & maintainability",
-    "security & failure modes",
-];
-
-// Give each additional group a concrete scenario and a way to check it.
-// Even a full roster gets distinct assignments when planning fails.
-fn bulk_lens(index: usize) -> String {
-    let lens = PROPOSER_LENSES[index % PROPOSER_LENSES.len()];
-    let group = index / PROPOSER_LENSES.len();
-    if group == 0 {
-        return lens.into();
-    }
-    const CASES: &[&str] = &[
-        "typical use",
-        "boundary values",
-        "invalid input",
-        "repeated requests",
-        "concurrent use",
-        "interrupted work",
-        "limited resources",
-    ];
-    const METHODS: &[&str] = &[
-        "trace the current behavior",
-        "give a minimal example",
-        "design a regression test",
-        "compare two alternatives",
-        "check compatibility",
-        "identify assumptions",
-    ];
-    let case = CASES[(group - 1) % CASES.len()];
-    let method = METHODS[(group - 1) / CASES.len() % METHODS.len()];
-    format!("{lens} — {method} for {case}")
-}
 
 pub(super) fn fallback_tasks(
     template: SwarmTemplate,
     mission_kind: SwarmMissionKind,
-    _root_prompt: &str,
+    root_prompt: &str,
     available_agents: &[String],
     plan_error: Option<&str>,
     integrator_hint: Option<&str>,
 ) -> ParsedSwarmPlan {
-    match template {
-        SwarmTemplate::Bulk => bulk_fallback(available_agents, plan_error, integrator_hint),
-        SwarmTemplate::Lab => {
-            lab_fallback(mission_kind, available_agents, plan_error, integrator_hint)
-        }
-        SwarmTemplate::Parallel => {
-            parallel_fallback(template, mission_kind, available_agents, plan_error)
+    let integrator = integrator_hint
+        .map(str::trim)
+        .and_then(|hint| available_agents.iter().find(|id| *id == hint))
+        .or_else(|| available_agents.first());
+    let mut plan = ParsedSwarmPlan {
+        tasks: Vec::new(),
+        synthesis_prompt: plan_error.map(|err| {
+            format!("The planner could not finish ({err}). Summarize the fallback results.")
+        }),
+        integrator_agent_id: None,
+        warnings: Vec::new(),
+    };
+    let Some(writer) = integrator else {
+        return plan;
+    };
+    // Preserve the designated writer. Small teams reuse readers in later
+    // stages, without giving the writer its own review when a peer exists.
+    let peers: Vec<_> = available_agents
+        .iter()
+        .filter(|id| *id != writer)
+        .map(String::as_str)
+        .collect();
+    let team = Team { writer, peers };
+    let read_only = read_only_request(root_prompt);
+    let items = requested_items(root_prompt);
+    if mission_kind.allows_research_roles() {
+        let persist = !read_only && report_requested(root_prompt);
+        research(
+            &mut plan.tasks,
+            &team,
+            template,
+            mission_kind,
+            &items,
+            read_only,
+            persist,
+        );
+    } else if read_only && super::intent::reply_requested(&root_prompt.to_ascii_lowercase()) {
+        // A list of ingredients or constraints can belong to one answer.
+        // Keep the complete brief together when no plan was returned.
+        plan.tasks.push(task("answer", writer, "draft", "Prepare the answer",
+            "Return the complete requested result in the specified format. Use all relevant inputs and flag missing information.",
+            Vec::new()));
+    } else if read_only {
+        let readers: Vec<_> = available_agents.iter().map(String::as_str).collect();
+        analyze(
+            &mut plan.tasks,
+            &readers,
+            &items,
+            "Address the request using the available evidence. Cite sources and identify any uncertainty.",
+        );
+    } else if template == SwarmTemplate::Bulk {
+        bulk(&mut plan.tasks, &team, &items);
+    } else {
+        general(&mut plan.tasks, &team, template, &items);
+    }
+    if plan.tasks.iter().any(|task| task.writes) {
+        plan.integrator_agent_id = Some(writer.clone());
+    }
+    plan
+}
+
+struct Team<'a> {
+    writer: &'a str,
+    peers: Vec<&'a str>,
+}
+
+impl<'a> Team<'a> {
+    fn peer(&self, index: usize) -> &'a str {
+        self.peers
+            .get(index % self.peers.len().max(1))
+            .copied()
+            .unwrap_or(self.writer)
+    }
+
+    fn readers(&self, reserved: usize) -> &[&'a str] {
+        if self.peers.len() > reserved {
+            &self.peers[reserved..]
+        } else if !self.peers.is_empty() {
+            &self.peers[..1]
+        } else {
+            std::slice::from_ref(&self.writer)
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pending_task(
-    id: String,
-    agent_id: String,
-    role: Option<String>,
-    title: String,
-    task_prompt: String,
+fn task(
+    id: &str,
+    agent: &str,
+    role: &str,
+    title: &str,
+    prompt: &str,
     deps: Vec<String>,
-    writes: bool,
-    artifacts: Vec<String>,
-    done_when: Option<String>,
 ) -> SwarmTask {
+    let artifacts: &[&str] = match role {
+        "propose" => &["options", "risks"],
+        "judge" => &["decision", "plan", "risks"],
+        "research" => &["sources", "risks"],
+        COMPUTATIONAL_RESEARCH_ROLE => &["methods", "options"],
+        "review" => &["risks", "notes"],
+        _ => &[],
+    };
     SwarmTask {
-        id,
-        agent_id,
-        role,
-        title,
-        task_prompt,
+        id: id.into(),
+        agent_id: agent.into(),
+        role: Some(role.to_owned()),
+        title: title.into(),
+        task_prompt: prompt.into(),
         deps,
-        writes,
-        artifacts,
-        done_when,
+        writes: false,
+        artifacts: artifacts.iter().map(|s| (*s).to_owned()).collect(),
+        done_when: None,
         state: SwarmTaskState::Pending,
         output: None,
         parsed_artifacts: None,
@@ -100,573 +139,507 @@ fn pending_task(
     }
 }
 
-fn first_match(agents: &[String], reject: &[Option<&String>]) -> Option<String> {
-    agents
-        .iter()
-        .find(|id| {
-            !reject
-                .iter()
-                .any(|skip| skip.is_some_and(|s| s.as_str() == id.as_str()))
-        })
-        .cloned()
-}
-
-fn synthesis_note(plan_error: Option<&str>) -> Option<String> {
-    plan_error.map(|err| {
-        format!("Note: planner output could not be used; fallback prompts were used. Reason: {err}")
-    })
-}
-
-fn bulk_fallback(
-    available_agents: &[String],
-    plan_error: Option<&str>,
-    integrator_hint: Option<&str>,
-) -> ParsedSwarmPlan {
-    let integrator = integrator_hint
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .and_then(|id| {
-            available_agents
-                .iter()
-                .find(|candidate| candidate.as_str() == id)
-                .cloned()
-        })
-        .or_else(|| available_agents.first().cloned());
-    let judge_agent =
-        first_match(available_agents, &[integrator.as_ref()]).or_else(|| integrator.clone());
-    let review_agent = first_match(
-        available_agents,
-        &[integrator.as_ref(), judge_agent.as_ref()],
-    )
-    .or_else(|| judge_agent.clone())
-    .or_else(|| integrator.clone());
-
-    let mut proposer_ids: Vec<String> = available_agents
-        .iter()
-        .filter(|id| integrator.as_ref() != Some(*id))
-        .filter(|id| judge_agent.as_ref() != Some(*id))
-        .cloned()
-        .collect();
-    // Keep the judge independent when possible. On small teams the judge
-    // can propose first, then compare all proposals after they finish.
-    if proposer_ids.len() < 2 {
-        if let Some(judge) = judge_agent.clone() {
-            proposer_ids.push(judge);
+// Keep the actual assignments, including continuation lines. Avoid treating
+// list examples in a code fence and nested checklists as new assignments.
+fn requested_items(prompt: &str) -> Vec<&str> {
+    let mut starts = Vec::new();
+    let mut files = Vec::new();
+    let mut fence = None;
+    let mut offset = 0;
+    for line in prompt.split_inclusive('\n') {
+        let pos = offset;
+        offset += line.len();
+        let text = line.trim_start();
+        if let Some(delimiter) = fence {
+            if text.starts_with(delimiter) {
+                fence = None;
+            }
+            continue;
+        }
+        fence = ["```", "~~~"].into_iter().find(|d| text.starts_with(*d));
+        let number = text.strip_prefix(['T', 't']).unwrap_or(text);
+        let tail = number.trim_start_matches(|c: char| c.is_ascii_digit());
+        let numbered = tail.len() < number.len()
+            && tail
+                .strip_prefix(['.', ')'])
+                .is_some_and(|s| s.starts_with(char::is_whitespace));
+        let bullet = text
+            .strip_prefix(['-', '*', '•'])
+            .is_some_and(|s| s.starts_with(char::is_whitespace));
+        if numbered || bullet {
+            starts.push((line.len() - text.len(), pos));
+        } else if text
+            .split_once(':')
+            .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("files"))
+        {
+            files.push((line.len() - text.len(), pos));
         }
     }
-
-    let mut tasks = Vec::new();
-    let proposer_task_ids = push_bulk_proposer_tasks(&mut tasks, &proposer_ids);
-    push_bulk_judge_task(&mut tasks, judge_agent.clone(), &proposer_task_ids);
-    push_bulk_integrate_task(&mut tasks, integrator.clone());
-    push_bulk_review_task(&mut tasks, review_agent);
-
-    ParsedSwarmPlan {
-        tasks,
-        synthesis_prompt: synthesis_note(plan_error),
-        integrator_agent_id: integrator,
-        warnings: Vec::new(),
+    if starts.is_empty() {
+        starts = files;
     }
+    let Some(indent) = starts.iter().map(|(indent, _)| *indent).min() else {
+        return Vec::new();
+    };
+    let mut boundaries = starts
+        .into_iter()
+        .filter(|(i, _)| *i == indent)
+        .map(|(_, pos)| pos)
+        .chain([prompt.len()]);
+    let mut start = boundaries.next().unwrap_or(0);
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for end in boundaries {
+        let item = prompt[start..end].trim();
+        if seen.insert(item) {
+            items.push(item);
+        }
+        start = end;
+    }
+    items
 }
 
-fn push_bulk_proposer_tasks(tasks: &mut Vec<SwarmTask>, proposer_ids: &[String]) -> Vec<String> {
-    let mut proposer_task_ids = Vec::new();
-    for (idx, agent_id) in proposer_ids.iter().enumerate() {
-        let id = format!("propose-{:02}", idx + 1);
-        let lens = bulk_lens(idx);
-        proposer_task_ids.push(id.clone());
-        tasks.push(pending_task(
+// A request for several studies can exceed the available worker count.
+// Bundle adjacent items, leaving no tail behind. Unstructured requests
+// have exactly one scope, regardless of how many workers are available.
+fn analyze(
+    tasks: &mut Vec<SwarmTask>,
+    readers: &[&str],
+    items: &[&str],
+    instruction: &str,
+) -> Vec<String> {
+    let count = items.len().max(1).min(readers.len());
+    let mut ids = Vec::with_capacity(count);
+    for (index, reader) in readers.iter().take(count).enumerate() {
+        let id = format!("analyze-{:02}", index + 1);
+        let mut prompt = instruction.to_owned();
+        let first = index * items.len() / count;
+        let end = (index + 1) * items.len() / count;
+        if !items.is_empty() {
+            prompt.push_str("\nFocus on these items in the operator request:\n");
+            prompt.push_str(&items[first..end].join("\n"));
+        }
+        let title = if count == 1 {
+            "Analyze the request".into()
+        } else if end == first + 1 {
+            format!("Analyze item {end}")
+        } else {
+            format!("Analyze items {}–{end}", first + 1)
+        };
+        tasks.push(task(&id, reader, "analyze", &title, &prompt, Vec::new()));
+        ids.push(id);
+    }
+    ids
+}
+
+fn review(tasks: &mut Vec<SwarmTask>, agent: &str, deps: Vec<String>) {
+    tasks.push(task("review", agent, "review", "Check the result",
+        "Compare the result with each requested outcome. Cite evidence for any gaps, explain their impact and suggest a correction.",
+        deps));
+}
+
+fn bulk(tasks: &mut Vec<SwarmTask>, team: &Team<'_>, items: &[&str]) {
+    let mut inputs = Vec::new();
+    let alternatives = [
+        ("propose-01", "Find the simplest approach",
+         "Reuse the available material to meet the request with the least extra work. Identify the steps and how to confirm the result."),
+        ("propose-02", "Plan for difficult cases",
+         "Identify the assumption most likely to fail. Propose an approach that still works in that case and explain the cost and benefits."),
+    ];
+    for (index, (id, title, prompt)) in alternatives
+        .iter()
+        .take(team.peers.len().max(1))
+        .enumerate()
+    {
+        tasks.push(task(
             id,
-            agent_id.clone(),
-            Some("propose".into()),
-            format!("Proposal ({lens})"),
-            format!(
-                "Propose an end-to-end solution candidate.\n\nLens: {lens}\n\nConstraints:\n- Do NOT edit the workspace (read-only).\n- Be concrete: file paths, key symbols, and exact commands.\n- If helpful, include a small unified diff (but do not apply it).\n"
-            ),
+            team.peer(index),
+            "propose",
+            title,
+            prompt,
             Vec::new(),
-            false,
-            vec!["options".into(), "files".into(), "commands".into(), "risks".into()],
-            Some("We have a concrete, repo-grounded candidate solution with tradeoffs.".into()),
         ));
+        inputs.push((*id).into());
     }
-    proposer_task_ids
-}
-
-fn push_bulk_judge_task(
-    tasks: &mut Vec<SwarmTask>,
-    judge_agent: Option<String>,
-    proposer_task_ids: &[String],
-) {
-    let Some(agent_id) = judge_agent else {
-        return;
-    };
-    tasks.push(pending_task(
-        "judge".into(),
-        agent_id,
-        Some("judge".into()),
-        "Judge + select approach".into(),
-        "Compare the proposer outputs and pick the best approach. Provide:\n- Decision (which proposal / why)\n- A step-by-step integration plan for the integrator\n- Acceptance criteria\n- Exact verification commands\n\nConstraints:\n- Do NOT edit the workspace (read-only).\n"
-            .into(),
-        proposer_task_ids.to_vec(),
-        false,
-        vec!["decision".into(), "plan".into(), "commands".into(), "risks".into()],
-        Some("Integrator has a clear, actionable plan to implement.".into()),
-    ));
-}
-
-fn push_bulk_integrate_task(tasks: &mut Vec<SwarmTask>, integrator: Option<String>) {
-    let Some(agent_id) = integrator else {
-        return;
-    };
-    tasks.push(pending_task(
-        "integrate".into(),
-        agent_id,
-        Some("integrate".into()),
-        "Integrate selected approach".into(),
-        "Implement the selected approach using the judge output.\n\nConstraints:\n- You are the ONLY agent allowed to edit the workspace.\n- Prefer small, safe diffs.\n- For verification, follow the TEST DISCIPLINE in the role contract above (targeted only — no workspace-wide commands unless the operator explicitly asked).\n"
-            .into(),
+    if items.len() > 1 {
+        inputs.extend(analyze(tasks, team.readers(4), items,
+            "Identify constraints, evidence and success criteria for each assigned item. Send the findings to the judge."));
+    }
+    tasks.push(task("judge", team.peer(2), "judge", "Choose an approach",
+        "Use the evidence to decide which approach best meets the request. Explain the tradeoffs and how to check each outcome.", inputs));
+    let mut writer = task(
+        "integrate",
+        team.writer,
+        "integrate",
+        "Complete the selected approach",
+        "Use the decision to produce every requested result in the specified format. Check each outcome and explain any remaining uncertainty.",
         vec!["judge".into()],
-        true,
-        Vec::new(),
-        Some("Changes are implemented cleanly with validations passing.".into()),
-    ));
+    );
+    writer.writes = true;
+    tasks.push(writer);
+    review(tasks, team.peer(3), vec!["integrate".into()]);
 }
 
-fn push_bulk_review_task(tasks: &mut Vec<SwarmTask>, review_agent: Option<String>) {
-    let Some(agent_id) = review_agent else {
-        return;
-    };
-    tasks.push(pending_task(
-        "review".into(),
-        agent_id,
-        Some("review".into()),
-        "Review final diff".into(),
-        "Review the integrated changes for correctness, UX, and maintainability. Suggest follow-ups and edge cases.\n\nConstraints:\n- Do NOT edit the workspace (read-only).\n"
-            .into(),
-        vec!["integrate".into()],
-        false,
-        vec!["risks".into(), "commands".into()],
-        Some("We have confidence in correctness and know remaining risks.".into()),
-    ));
-}
-
-fn lab_fallback(
-    mission_kind: SwarmMissionKind,
-    available_agents: &[String],
-    plan_error: Option<&str>,
-    integrator_hint: Option<&str>,
-) -> ParsedSwarmPlan {
-    let integrator = integrator_hint
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .and_then(|id| {
-            available_agents
-                .iter()
-                .find(|candidate| candidate.as_str() == id)
-                .cloned()
-        })
-        .or_else(|| available_agents.first().cloned());
-    let recon_agent =
-        first_match(available_agents, &[integrator.as_ref()]).or_else(|| integrator.clone());
-    let design_agent = first_match(
-        available_agents,
-        &[integrator.as_ref(), recon_agent.as_ref()],
-    )
-    .or_else(|| recon_agent.clone())
-    .or_else(|| integrator.clone());
-    let review_agent = first_match(
-        available_agents,
-        &[
-            integrator.as_ref(),
-            recon_agent.as_ref(),
-            design_agent.as_ref(),
-        ],
-    )
-    .or_else(|| design_agent.clone())
-    .or_else(|| recon_agent.clone())
-    .or_else(|| integrator.clone());
-
-    let mut tasks = Vec::new();
-    let research_mission = mission_kind.allows_research_roles();
-    push_lab_recon_task(&mut tasks, recon_agent, mission_kind);
-    push_lab_design_task(&mut tasks, design_agent, mission_kind);
-    push_lab_implement_task(&mut tasks, integrator.clone(), mission_kind);
-    push_lab_review_task(&mut tasks, review_agent, research_mission);
-
-    ParsedSwarmPlan {
-        tasks,
-        synthesis_prompt: synthesis_note(plan_error),
-        integrator_agent_id: integrator,
-        warnings: Vec::new(),
-    }
-}
-
-fn push_lab_recon_task(
-    tasks: &mut Vec<SwarmTask>,
-    recon_agent: Option<String>,
-    mission_kind: SwarmMissionKind,
-) {
-    let Some(agent_id) = recon_agent else {
-        return;
-    };
-    let (role, title, task_prompt, artifacts, done_when) = match mission_kind {
-        SwarmMissionKind::Research => (
-            Some("research".into()),
-            "Sources + prior-art survey".into(),
-            "Survey papers, docs, web resources, and related references for the operator request. Extract the strongest sources, competing ideas, and the key assumptions or unknowns. Stay read-only and keep the output grounded in evidence.".into(),
-            vec!["sources".into(), "notes".into(), "risks".into()],
-            Some("We have a grounded map of the best sources, references, and research directions.".into()),
-        ),
-        SwarmMissionKind::ComputationalResearch => (
-            Some("research".into()),
-            "Sources + problem framing".into(),
-            "Survey papers, docs, datasets, and web resources to frame the problem. Summarize the strongest prior work, data sources, evaluation criteria, and the assumptions the computational lane should test. Stay read-only.".into(),
-            vec!["sources".into(), "methods".into(), "risks".into()],
-            Some("We have a solid source base and a clear problem framing for computational work.".into()),
-        ),
-        SwarmMissionKind::General => (
-            None,
-            "Codebase recon".into(),
-            "Scan the repository for the most relevant files/modules and summarize where changes should happen. Provide concrete file paths and key functions/symbols. Avoid proposing large diffs; focus on mapping the terrain and risks.".into(),
-            vec!["files".into(), "risks".into()],
-            Some("We know exactly where changes should happen and the main risks.".into()),
-        ),
-    };
-    tasks.push(pending_task(
-        "recon".into(),
-        agent_id,
-        role,
-        title,
-        task_prompt,
-        Vec::new(),
-        false,
-        artifacts,
-        done_when,
-    ));
-}
-
-fn push_lab_design_task(
-    tasks: &mut Vec<SwarmTask>,
-    design_agent: Option<String>,
-    mission_kind: SwarmMissionKind,
-) {
-    let Some(agent_id) = design_agent else {
-        return;
-    };
-    let (role, title, task_prompt, artifacts, done_when) = match mission_kind {
-        SwarmMissionKind::Research => (
-            Some("research".into()),
-            "Compare directions + rank strategies".into(),
-            "Use the strongest sources to compare competing ideas, strategies, or solution paths. Rank the best options, explain tradeoffs, and call out what still needs validation. Stay read-only.".into(),
-            vec!["sources".into(), "methods".into(), "options".into()],
-            Some("We have ranked strategy options with evidence, tradeoffs, and open questions.".into()),
-        ),
-        SwarmMissionKind::ComputationalResearch => (
-            Some(COMPUTATIONAL_RESEARCH_ROLE.into()),
-            "Model + evaluate candidates".into(),
-            "Run the computation-heavy lane: use calculations, simulations, modeling, numerical methods, experiments, optimization, or reproducible analysis when helpful. Compare candidate strategies quantitatively, explain methods, and surface assumptions or data gaps. Stay read-only.".into(),
-            vec!["methods".into(), "options".into(), "commands".into()],
-            Some("We have a computationally grounded ranking of candidate strategies and the methods behind it.".into()),
-        ),
-        SwarmMissionKind::General => (
-            Some("propose".into()),
-            "Design options".into(),
-            "Propose 2-3 plausible implementation approaches (with tradeoffs) and call out which files/modules each approach touches. Keep it specific and repo-grounded.".into(),
-            vec!["options".into(), "files".into()],
-            Some("We have 1-2 clear, repo-grounded approaches with tradeoffs.".into()),
-        ),
-    };
-    tasks.push(pending_task(
-        "design".into(),
-        agent_id,
-        role,
-        title,
-        task_prompt,
-        Vec::new(),
-        false,
-        artifacts,
-        done_when,
-    ));
-}
-
-fn push_lab_implement_task(
-    tasks: &mut Vec<SwarmTask>,
-    integrator: Option<String>,
-    mission_kind: SwarmMissionKind,
-) {
-    let Some(agent_id) = integrator else {
-        return;
-    };
-    let (title, task_prompt, writes, artifacts, done_when) = match mission_kind {
-        SwarmMissionKind::Research => (
-            "Synthesize findings + recommendation".into(),
-            "Integrate the upstream research into a decisive recommendation for the operator. Produce a concise synthesis, ranked next steps, and any follow-up research gaps. Stay read-only unless the operator explicitly asked for repo changes.".into(),
-            false,
-            vec!["notes".into(), "sources".into(), "commands".into()],
-            Some("We have a clear recommendation backed by sources, assumptions, and ranked follow-ups.".into()),
-        ),
-        SwarmMissionKind::ComputationalResearch => (
-            "Synthesize evidence + next-step plan".into(),
-            "Integrate the upstream source survey and computational analysis into a decisive recommendation. Summarize the strongest evidence, methods, assumptions, ranked next steps, and any follow-up experiments. Stay read-only unless the operator explicitly asked for repo changes.".into(),
-            false,
-            vec!["notes".into(), "methods".into(), "commands".into()],
-            Some("We have a computationally grounded recommendation with methods, assumptions, and next experiments.".into()),
-        ),
-        SwarmMissionKind::General => (
-            "Integrate + implement".into(),
-            "Implement the best approach using the dependency outputs. You are the only agent allowed to make workspace edits in this swarm. Prefer small, safe diffs. Follow the TEST DISCIPLINE in the role contract above for verification — targeted runs only, no workspace-wide commands unless the operator asked.".into(),
-            true,
-            Vec::new(),
-            Some("Changes are implemented cleanly with validations to run.".into()),
-        ),
-    };
-    tasks.push(pending_task(
-        "implement".into(),
-        agent_id,
-        Some("integrate".into()),
-        title,
-        task_prompt,
-        vec!["recon".into(), "design".into()],
-        writes,
-        artifacts,
-        done_when,
-    ));
-}
-
-fn push_lab_review_task(
-    tasks: &mut Vec<SwarmTask>,
-    review_agent: Option<String>,
-    research_mission: bool,
-) {
-    let Some(agent_id) = review_agent else {
-        return;
-    };
-    let (task_prompt, artifacts, done_when) = if research_mission {
-        (
-            "Review the synthesized findings for weak evidence, missing sources, shaky assumptions, and overlooked follow-up questions. Suggest better references, validation steps, or experiments as text only; do not apply changes.".into(),
-            vec!["risks".into(), "sources".into(), "commands".into()],
-            Some("We know the main evidence gaps, risks, and the next checks to run.".into()),
-        )
+fn general(tasks: &mut Vec<SwarmTask>, team: &Team<'_>, template: SwarmTemplate, items: &[&str]) {
+    let mut inputs = if template == SwarmTemplate::Lab && items.len() <= 1 {
+        tasks.push(task(
+                "recon",
+                team.peer(0),
+                "analyze",
+                "Identify requirements and constraints",
+                "Examine the available material. Identify what the result must accomplish, the constraints and any evidence gaps.",
+                Vec::new(),
+            ));
+        vec!["recon".into()]
     } else {
-        (
-            "Review the implemented approach for correctness, UX, and maintainability. Suggest verification steps (exact commands) and edge cases. If you propose edits, do so as text/diff; do not apply changes.".into(),
-            vec!["risks".into(), "commands".into()],
-            Some("We have confidence in correctness and a clear test plan.".into()),
+        analyze(
+            tasks,
+            team.readers(0),
+            items,
+            "Identify the constraints and evidence for each item. Explain how to check the result.",
         )
     };
-    tasks.push(pending_task(
-        "review".into(),
-        agent_id,
-        Some("review".into()),
-        "Review & verification".into(),
-        task_prompt,
-        vec!["implement".into()],
-        false,
-        artifacts,
-        done_when,
-    ));
-}
-
-fn parallel_fallback(
-    template: SwarmTemplate,
-    mission_kind: SwarmMissionKind,
-    available_agents: &[String],
-    plan_error: Option<&str>,
-) -> ParsedSwarmPlan {
-    let mut tasks = Vec::new();
-    for (agent_idx, agent_id) in available_agents.iter().enumerate() {
-        let task_id = format!("task-{:02}", agent_idx + 1);
-        let (role, title, prompt, deps, writes) =
-            parallel_task_assignment(template, mission_kind, agent_idx);
-        tasks.push(pending_task(
-            task_id,
-            agent_id.clone(),
-            role,
-            title.into(),
-            prompt.into(),
-            deps,
-            writes,
-            Vec::new(),
-            None,
-        ));
+    if template == SwarmTemplate::Lab {
+        tasks.push(task("design", team.peer(1), "propose", "Choose an approach",
+            "Use the findings to propose a concrete approach. Explain the main tradeoff and how to verify the result.", inputs.clone()));
+        inputs.push("design".into());
     }
-
-    ParsedSwarmPlan {
+    // Separate tickets may still edit the same files. A planner failure
+    // does not establish independent ownership or extra write permissions.
+    let mut writer = task(
+        "implement",
+        team.writer,
+        "integrate",
+        "Complete the request",
+        "Use the findings to produce every requested result in the specified format. Verify the outcome against the request.",
+        inputs,
+    );
+    writer.writes = true;
+    tasks.push(writer);
+    review(
         tasks,
-        synthesis_prompt: synthesis_note(plan_error),
-        integrator_agent_id: None,
-        warnings: Vec::new(),
-    }
+        team.peer(if template == SwarmTemplate::Lab { 2 } else { 1 }),
+        vec!["implement".into()],
+    );
 }
 
-fn parallel_task_assignment(
+fn report_requested(prompt: &str) -> bool {
+    // "Research energy use and save fuel" includes an edit verb but
+    // doesn't ask for a file. Require both an action and an output.
+    let text = prompt.to_ascii_lowercase();
+    text.split(['\n', ';'])
+        .flat_map(|line| line.split(". "))
+        .flat_map(|s| s.split(" and "))
+        .any(|clause| {
+            if !explicit_edit_request(clause) || clause.contains("in chat") {
+                return false;
+            }
+            let mut words = clause
+                .split_whitespace()
+                .filter(|w| !matches!(*w, "please" | "just"));
+            if !matches!(
+                words.next(),
+                Some("write" | "save" | "create" | "update" | "edit")
+            ) {
+                return false;
+            }
+            words.any(|word| {
+                let word = word.trim_matches(['.', ',', '`', '"', '\'']);
+                matches!(
+                    word,
+                    "file" | "files" | "report" | "notes" | "findings" | "document" | "readme"
+                ) || word
+                    .rsplit_once('.')
+                    .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+            })
+        })
+}
+
+fn research(
+    tasks: &mut Vec<SwarmTask>,
+    team: &Team<'_>,
     template: SwarmTemplate,
-    mission_kind: SwarmMissionKind,
-    agent_idx: usize,
-) -> (
-    Option<String>,
-    &'static str,
-    &'static str,
-    Vec<String>,
-    bool,
+    mission: SwarmMissionKind,
+    items: &[&str],
+    read_only: bool,
+    persist: bool,
 ) {
-    match mission_kind {
-        SwarmMissionKind::Research => research_task_assignment(agent_idx),
-        SwarmMissionKind::ComputationalResearch => {
-            computational_research_task_assignment(agent_idx)
+    let judge = template == SwarmTemplate::Bulk && persist;
+    let inputs = if items.len() > 1 {
+        analyze(tasks, team.readers(if judge { 4 } else { 3 }), items,
+            "Identify evidence, assumptions and outstanding questions for the assigned research topics. Cite sources.")
+    } else {
+        Vec::new()
+    };
+    tasks.push(task("recon", team.peer(0), "research", "Survey the evidence",
+        "Identify the strongest relevant sources, compare their claims and flag unsupported assumptions.", inputs.clone()));
+    let (role, title, prompt) = if mission == SwarmMissionKind::ComputationalResearch {
+        (COMPUTATIONAL_RESEARCH_ROLE, "Evaluate the methods", "Compare the requested methods using reproducible calculations or simulations. Report the inputs, assumptions, steps and limitations.")
+    } else {
+        ("research", "Compare alternatives", "Evaluate competing approaches against the operator's criteria. Explain the tradeoffs and what evidence would change the conclusion.")
+    };
+    tasks.push(task("design", team.peer(1), role, title, prompt, inputs));
+    let mut deps = vec!["recon".into(), "design".into()];
+    if judge {
+        tasks.push(task("judge", team.peer(3), "judge", "Weigh the evidence",
+            "Compare the findings against the research question. Identify supported conclusions and disagreements for the report.",
+            deps));
+        deps = vec!["judge".into()];
+    }
+    if !read_only {
+        let instruction = if persist {
+            "Write only the requested research deliverables at the specified destinations. Include sources, methods, conclusions and open questions. Leave unrelated material unchanged."
+        } else {
+            "Return the findings in chat, including sources, methods, conclusions and open questions. Leave the workspace unchanged."
+        };
+        let mut report = task(
+            "implement",
+            team.writer,
+            "integrate",
+            "Synthesize the findings",
+            instruction,
+            deps,
+        );
+        report.writes = persist;
+        tasks.push(report);
+        deps = vec!["implement".into()];
+    }
+    tasks.push(task("review", team.peer(2), "review", "Check the evidence",
+        "Check the findings against the operator's questions. Flag weak sources, unsupported conclusions and missing methods.", deps));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEMPLATES: [SwarmTemplate; 3] = [
+        SwarmTemplate::Lab,
+        SwarmTemplate::Parallel,
+        SwarmTemplate::Bulk,
+    ];
+
+    fn fallback(
+        template: SwarmTemplate,
+        mission: SwarmMissionKind,
+        request: &str,
+        count: usize,
+    ) -> Vec<SwarmTask> {
+        let agents: Vec<_> = (0..count).map(|i| format!("lane-{i}")).collect();
+        let plan = fallback_tasks(
+            template,
+            mission,
+            request,
+            &agents,
+            Some("planner failed"),
+            agents.last().map(String::as_str),
+        );
+        let mut finished = HashSet::new();
+        for t in &plan.tasks {
+            assert!(agents.contains(&t.agent_id));
+            assert!(
+                t.deps.iter().all(|id| finished.contains(id)),
+                "unresolved dependency on {}",
+                t.id
+            );
+            assert!(finished.insert(t.id.clone()));
+            if t.writes {
+                assert_eq!(Some(&t.agent_id), agents.last());
+                assert_eq!(Some(&t.agent_id), plan.integrator_agent_id.as_ref());
+            }
         }
-        SwarmMissionKind::General => general_task_assignment(template, agent_idx),
+        plan.tasks
     }
-}
 
-fn research_task_assignment(
-    agent_idx: usize,
-) -> (
-    Option<String>,
-    &'static str,
-    &'static str,
-    Vec<String>,
-    bool,
-) {
-    match agent_idx {
-        0 => (
-            Some("research".to_string()),
-            "Source survey",
-            "Survey papers, docs, web resources, and related references. Identify the strongest sources, competing ideas, and missing information.",
-            Vec::new(),
-            false,
-        ),
-        1 => (
-            Some("research".to_string()),
-            "Strategy comparison",
-            "Compare the best ideas from the sources, rank the strongest strategies, and explain their tradeoffs, assumptions, and open questions.",
-            Vec::new(),
-            false,
-        ),
-        2 => (
-            Some("review".to_string()),
-            "Gap review",
-            "Review the research outputs for weak evidence, missing sources, shaky assumptions, and better follow-up directions.",
-            Vec::new(),
-            false,
-        ),
-        _ => (
-            Some("review".to_string()),
-            "Review & pitfalls",
-            "Review the proposed research direction for evidence quality, missing citations, and strategic blind spots.",
-            Vec::new(),
-            false,
-        ),
+    #[test]
+    fn spare_workers_do_not_multiply_proposals_or_reviews() {
+        for template in TEMPLATES {
+            let tasks = fallback(template, SwarmMissionKind::General, "Fix the timer", 255);
+            let expected = match template {
+                SwarmTemplate::Lab => 4,
+                SwarmTemplate::Parallel => 3,
+                SwarmTemplate::Bulk => 5,
+            };
+            assert_eq!(tasks.len(), expected);
+            assert_eq!(
+                tasks
+                    .iter()
+                    .map(|t| &t.agent_id)
+                    .collect::<HashSet<_>>()
+                    .len(),
+                expected
+            );
+            let writer = tasks.iter().find(|t| t.writes).unwrap();
+            let reviewer = tasks.iter().find(|t| t.id == "review").unwrap();
+            assert_eq!(reviewer.deps, [writer.id.clone()]);
+        }
     }
-}
 
-fn computational_research_task_assignment(
-    agent_idx: usize,
-) -> (
-    Option<String>,
-    &'static str,
-    &'static str,
-    Vec<String>,
-    bool,
-) {
-    match agent_idx {
-        0 => (
-            Some("research".to_string()),
-            "Source survey",
-            "Survey papers, docs, datasets, and related resources. Summarize prior work, evaluation criteria, and the most useful evidence for downstream computational analysis.",
-            Vec::new(),
-            false,
-        ),
-        1 => (
-            Some(COMPUTATIONAL_RESEARCH_ROLE.to_string()),
-            "Model + experiment lane",
-            "Use simulations, modeling, numerical methods, optimization, calculations, or reproducible analysis when helpful. Compare candidate strategies and explain methods, commands, and assumptions.",
-            Vec::new(),
-            false,
-        ),
-        2 => (
-            Some("review".to_string()),
-            "Evidence review",
-            "Review the research and computational outputs for weak methods, missing baselines, data issues, and follow-up experiments.",
-            Vec::new(),
-            false,
-        ),
-        _ => (
-            Some("review".to_string()),
-            "Review & pitfalls",
-            "Review the proposed computational research direction for evidence quality, methodological risks, and better alternatives.",
-            Vec::new(),
-            false,
-        ),
+    #[test]
+    fn bulk_reuses_readers_only_when_needed() {
+        for count in 1..=6 {
+            let tasks = fallback(
+                SwarmTemplate::Bulk,
+                SwarmMissionKind::General,
+                "Fix the timer",
+                count,
+            );
+            let judge = tasks.iter().find(|t| t.id == "judge").unwrap();
+            let proposals: Vec<_> = tasks
+                .iter()
+                .filter(|t| t.role.as_deref() == Some("propose"))
+                .collect();
+            assert_eq!(proposals.len(), if count >= 3 { 2 } else { 1 });
+            assert!(proposals.iter().all(|p| judge.deps.contains(&p.id)));
+            if count >= 4 {
+                assert!(proposals.iter().all(|p| p.agent_id != judge.agent_id));
+            }
+            if count > 1 {
+                let review = tasks.iter().find(|t| t.id == "review").unwrap();
+                assert_ne!(
+                    review.agent_id,
+                    tasks.iter().find(|t| t.writes).unwrap().agent_id
+                );
+            }
+        }
     }
-}
 
-fn general_task_assignment(
-    template: SwarmTemplate,
-    agent_idx: usize,
-) -> (
-    Option<String>,
-    &'static str,
-    &'static str,
-    Vec<String>,
-    bool,
-) {
-    match (template, agent_idx) {
-        (SwarmTemplate::Lab, 0) => (
-            Some("research".to_string()),
-            "Codebase recon",
-            "Scan the repository for the most relevant files/modules and summarize where changes should happen. Provide concrete file paths and key functions/symbols. Avoid proposing large diffs; focus on mapping the terrain and risks.",
-            Vec::new(),
-            false,
-        ),
-        (SwarmTemplate::Lab, 1) => (
-            Some("research".to_string()),
-            "Design options",
-            "Propose 2-3 plausible implementation approaches (with tradeoffs) and call out which files/modules each approach touches. Keep it specific and repo-grounded.",
-            Vec::new(),
-            false,
-        ),
-        (SwarmTemplate::Lab, 2) => (
-            Some("integrate".to_string()),
-            "Integrate + implement",
-            "Implement the best approach using the dependency outputs. You are the only agent allowed to make workspace edits in this swarm. Prefer small, safe diffs. Follow the TEST DISCIPLINE in the role contract above for verification — targeted runs only, no workspace-wide commands unless the operator asked.",
-            vec!["task-01".into(), "task-02".into()],
-            true,
-        ),
-        (SwarmTemplate::Lab, _) => (
-            Some("review".to_string()),
-            "Review & verification",
-            "Review the proposed approach for correctness, UX, and maintainability. Suggest verification steps (exact commands) and edge cases. If you propose edits, do so as text/diff; do not apply changes.",
-            vec!["task-03".into()],
-            false,
-        ),
-        (_, 0) => (
-            Some("recon".to_string()),
-            "Codebase recon",
-            "Scan the repository for the most relevant files/modules and summarize where changes should happen. Provide concrete file paths and key functions/symbols. Avoid proposing large diffs; focus on mapping the terrain and risks.",
-            Vec::new(),
-            false,
-        ),
-        (_, 1) => (
-            Some("plan".to_string()),
-            "Implementation plan",
-            "Propose an implementation approach and the specific code changes needed. If appropriate, provide a concise unified diff for the most important edits. Call out any concurrency/file-conflict risks with multiple agents.",
-            Vec::new(),
-            false,
-        ),
-        (_, 2) => (
-            Some("test".to_string()),
-            "Tests & verification",
-            "Propose how to verify the change (tests, manual checks, edge cases). If tests likely exist, suggest exact commands and where to add/update test coverage.",
-            Vec::new(),
-            false,
-        ),
-        (_, _) => (
-            Some("review".to_string()),
-            "Review & pitfalls",
-            "Review the planned approach for correctness, UX, and maintainability. Point out edge cases, failure modes, and simpler alternatives.",
-            Vec::new(),
-            false,
-        ),
+    #[test]
+    fn read_only_inspections_never_request_an_edit_or_an_artificial_quorum() {
+        for template in TEMPLATES {
+            let tasks = fallback(
+                template,
+                SwarmMissionKind::General,
+                "Inspect the parser. No edits.",
+                255,
+            );
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].role.as_deref(), Some("analyze"));
+            assert!(!tasks[0].writes);
+        }
+    }
+
+    #[test]
+    fn every_item_is_covered_once_even_beyond_the_ticket_estimate() {
+        let mut request = String::from("Fix each item:\n");
+        for i in 1..=45 {
+            request.push_str(&format!(
+                "T{i}. Handle case {i}\n  Files: src/case-{i}.rs\n"
+            ));
+        }
+        for template in TEMPLATES {
+            for count in [7, 255] {
+                let tasks = fallback(template, SwarmMissionKind::General, &request, count);
+                let checks: Vec<_> = tasks
+                    .iter()
+                    .filter(|t| t.role.as_deref() == Some("analyze"))
+                    .collect();
+                assert!(checks.len() <= count);
+                if count == 255 {
+                    assert_eq!(checks.len(), 45);
+                }
+                for i in 1..=45 {
+                    let path = format!("src/case-{i}.rs");
+                    assert_eq!(
+                        checks
+                            .iter()
+                            .filter(|t| t.task_prompt.contains(&path))
+                            .count(),
+                        1
+                    );
+                }
+                assert_eq!(tasks.iter().filter(|t| t.writes).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn nested_examples_and_identical_items_do_not_create_extra_work() {
+        let input = "Inspect:\n```\n- example\n```\n- parser\n  - checks\n- renderer\n- renderer";
+        assert_eq!(
+            requested_items(input),
+            ["- parser\n  - checks", "- renderer"]
+        );
+        assert_eq!(requested_items("Files: a.rs\nFiles: b.rs").len(), 2);
+    }
+
+    #[test]
+    fn a_list_of_inputs_can_feed_one_translation_or_draft() {
+        for template in TEMPLATES {
+            let tasks = fallback(
+                template,
+                SwarmMissionKind::General,
+                "Draft one invitation.\n- Noon\n- East entrance\n- Bring water",
+                255,
+            );
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].role.as_deref(), Some("draft"));
+            assert!(!tasks[0].writes);
+        }
+    }
+
+    #[test]
+    fn non_code_work_uses_the_requested_outcomes() {
+        for template in TEMPLATES {
+            let tasks = fallback(
+                template,
+                SwarmMissionKind::General,
+                "Create a travel itinerary for ten days in Nairobi.",
+                8,
+            );
+            for task in tasks {
+                let instructions = format!("{} {}", task.title, task.task_prompt).to_lowercase();
+                for word in ["code", "diff", "repo", "files", "implementation", "tests"] {
+                    assert!(
+                        !instructions.split_whitespace().any(|w| w == word),
+                        "{instructions}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn research_keeps_its_evidence_roles_and_only_persists_a_requested_report() {
+        for template in TEMPLATES {
+            for mission in [
+                SwarmMissionKind::Research,
+                SwarmMissionKind::ComputationalResearch,
+            ] {
+                for (prompt, writes) in [
+                    ("Research the timer", false),
+                    ("Research transport and save energy", false),
+                    ("Research the options and write the report in chat", false),
+                    ("Compare timers. No edits.", false),
+                    (
+                        "Research timers and save the report to docs/timers.md",
+                        true,
+                    ),
+                    (
+                        "Research timers and save the report to docs/timers.md. No edits.",
+                        false,
+                    ),
+                ] {
+                    let tasks = fallback(template, mission, prompt, 255);
+                    assert_eq!(
+                        tasks.iter().filter(|t| t.writes).count(),
+                        usize::from(writes)
+                    );
+                    assert!(tasks.iter().any(|t| t.role.as_deref() == Some("research")));
+                    assert_eq!(
+                        tasks
+                            .iter()
+                            .any(|t| t.role.as_deref() == Some(COMPUTATIONAL_RESEARCH_ROLE)),
+                        mission == SwarmMissionKind::ComputationalResearch
+                    );
+                    assert!(tasks.iter().all(|t| t.role.as_deref() != Some("propose")));
+                    if writes {
+                        let writer = tasks.iter().find(|t| t.writes).unwrap();
+                        assert!(writer
+                            .task_prompt
+                            .contains("only the requested research deliverables"));
+                    }
+                }
+            }
+        }
     }
 }

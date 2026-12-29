@@ -934,6 +934,26 @@ footer button {
     color: var(--cyan);
     background: transparent;
 }
+#stream .transfer {
+    color: #acc6d6;
+    font-size: 12px;
+}
+#stream .assignments .line {
+    margin: 8px 0 0;
+}
+#stream .assignments p {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 1px 8px;
+    margin: 1px 0 6px;
+    font-size: 13px;
+}
+#stream .assignments p span {
+    margin-left: auto;
+    font-size: 12px;
+    color: #afbece;
+}
 #stream .line {
     gap: 7px;
     margin-bottom: 5px;

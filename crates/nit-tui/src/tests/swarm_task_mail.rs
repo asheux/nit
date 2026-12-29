@@ -76,6 +76,149 @@ fn dispatch_sources(run: &mut SwarmRun, count: usize) -> tempfile::TempDir {
 }
 
 #[test]
+fn context_offers_follow_only_the_signed_dependency_edge() {
+    let (mut state, mut runtime) = fan_in(2);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    assert!(!task_mail::hint(run, &run.tasks[0]).contains("offer:"));
+    run.tasks[2].role = Some("propose".into());
+    assert!(task_mail::hint(run, &run.tasks[0]).contains("@ID offer: context"));
+    let first =
+        "Checked.\r\n@check offer: context\r\n@check offer: context\r\n<SWARM_TASK_COMPLETE>";
+    assert!(runtime
+        .handle_event(&mut state, &finish(0, first))
+        .is_empty());
+    let run = &runtime.runs[MID];
+    assert!(run.mail.offered("part0", "check"));
+    assert!(!run.mail.offered("check", "part0"));
+    assert!(!run.mail.offered("part0", "part1"));
+    assert_eq!(run.tasks[2].state, SwarmTaskState::Pending);
+
+    let second = "@check offer: gpt-fixture-0\n@check offer: context @part0\n\
+                  @check offer:  context\n@check offer: Context\n@check note: context\n\
+                  <SWARM_TASK_COMPLETE>";
+    let turns = runtime.handle_event(&mut state, &finish(1, second));
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].read_only);
+    let prompt = &turns[0].prompt;
+    assert_eq!(prompt.matches("@part0 offer: context").count(), 1);
+    assert!(prompt.contains("@part1 note: context"));
+    assert!(!prompt.contains("@part1 offer:") && !prompt.contains("@check offer:"));
+    let run = &runtime.runs[MID];
+    assert_eq!(run.tasks.len(), 3);
+    assert!(!run.mail.offered("part1", "check"));
+    let notes = serde_json::to_value(&run.handoffs["check"][0].mail).unwrap();
+    assert_eq!(
+        notes,
+        serde_json::json!([{
+            "kind": "offer", "bytes": 7, "offset": "Checked.\r\n".len()
+        }])
+    );
+}
+
+#[test]
+fn offers_require_delivery_to_a_fresh_read_only_successor() {
+    let (mut state, mut runtime) = fan_in(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    let source = &mut run.tasks[0];
+    source.state = SwarmTaskState::Done;
+    source.output = Some("@check offer: context\n<SWARM_TASK_COMPLETE>".into());
+    let eligible = make_task("check", RECEIVER, Some("propose"), vec!["part0"]);
+    let mut rejected = vec![
+        make_task("check", "unknown", Some("propose"), vec!["part0"]),
+        make_task("check", RECEIVER, Some("propose"), vec![]),
+    ];
+    for role in [
+        "review",
+        "Reviewer",
+        "judge",
+        "integrate",
+        "test",
+        "verify",
+        "custom",
+    ] {
+        rejected.push(make_task("check", RECEIVER, Some(role), vec!["part0"]));
+    }
+    rejected.extend([
+        SwarmTask {
+            writes: true,
+            ..eligible.clone()
+        },
+        SwarmTask {
+            state: SwarmTaskState::Running,
+            ..eligible.clone()
+        },
+        SwarmTask {
+            retries: 1,
+            ..eligible.clone()
+        },
+        SwarmTask {
+            output: Some("prior".into()),
+            ..eligible.clone()
+        },
+    ]);
+    for target in rejected {
+        run.tasks[1] = target;
+        task_mail::capture(run, &mut state.substrate, "part0");
+        assert!(!run.mail.offered("part0", "check"));
+        assert!(run.mail.addressed("part0", "check").is_empty());
+    }
+    run.tasks[1] = eligible;
+    task_mail::capture(run, &mut state.substrate, "part0");
+    assert!(run.mail.offered("part0", "check"));
+    run.tasks[0].output = Some("@check offer: context".into());
+    task_mail::capture(run, &mut state.substrate, "part0");
+    assert!(!run.mail.offered("part0", "check"));
+    assert!(run.mail.addressed("part0", "check").is_empty());
+}
+
+#[test]
+fn interleaved_fanout_preserves_order_and_local_evidence_per_edge() {
+    let (mut state, mut runtime) = fan_in(2);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks[2].role = Some("propose".into());
+    run.tasks.push(make_task(
+        "peer",
+        RECEIVER,
+        Some("propose"),
+        vec!["part0", "part1"],
+    ));
+    let _dir = dispatch_sources(run, 2);
+    let first = "@check note: first\n@peer offer: context\n\
+                 @check evidence: check relay.py cooldown pass python zero\n\
+                 @peer evidence: check relay.py cooldown fail python zero\n\
+                 @board evidence: check relay.py speed pass python two\n\
+                 @check question: last\n@peer risk: last\n<SWARM_TASK_COMPLETE>";
+    let second = "@check evidence: check relay.py cooldown pass python one\n<SWARM_TASK_COMPLETE>";
+    for (index, output) in [first, second].into_iter().enumerate() {
+        run.tasks[index].state = SwarmTaskState::Done;
+        run.tasks[index].output = Some(output.into());
+        task_mail::capture(run, &mut state.substrate, &format!("part{index}"));
+    }
+    for id in ["check", "peer"] {
+        let notes = serde_json::to_value(run.mail.addressed("part0", id)).unwrap();
+        let offsets = first
+            .match_indices(&format!("@{id} "))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        assert_eq!(notes.as_array().unwrap().len(), offsets.len());
+        for (i, offset) in offsets.into_iter().enumerate() {
+            assert_eq!(notes[i]["offset"], offset);
+        }
+    }
+    assert!(run.mail.offered("part0", "peer"));
+    assert!(!run.mail.offered("part0", "check"));
+    assert!(run.mail.addressed("part1", "peer").is_empty());
+    assert_eq!(run.mail.urgency(&run.tasks[2]), 0);
+    assert_eq!(run.mail.urgency(&run.tasks[3]), 2);
+    let public = run.mail.board_checks();
+    assert_eq!(public.len(), 1);
+    assert_eq!(public[0].topic.claim, "speed");
+    let all = run.mail.summaries();
+    assert_eq!(all.len(), 2);
+    assert_eq!((all[0].support, all[0].against), (2, 1));
+}
+
+#[test]
 fn checks_around_an_artifact_reach_only_their_addressed_task() {
     let (mut state, mut runtime) = fan_in(1);
     let run = runtime.runs.get_mut(MID).unwrap();

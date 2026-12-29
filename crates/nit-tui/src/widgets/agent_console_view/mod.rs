@@ -3725,10 +3725,10 @@ fn role_pipeline_rank(role: &str) -> u8 {
         "test" | "verify" | "verifier" => 0,
         "review" | "reviewer" => 1,
         "integrate" | "integrator" | "integration" => 2,
-        "judge" => 3,
-        "propose" | "proposer" => 4,
+        "check" | "judge" => 3,
+        "draft" | "propose" | "proposer" => 4,
         "design" => 5,
-        "research" => 6,
+        "analyze" | "research" => 6,
         "recon" => 7,
         _ => u8::MAX,
     }

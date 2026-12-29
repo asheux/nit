@@ -44,6 +44,7 @@ fn empty_run() -> SwarmRun {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
         mail: Default::default(),
         review_mail: None,
         handoffs: Default::default(),

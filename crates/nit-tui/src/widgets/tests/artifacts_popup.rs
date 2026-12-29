@@ -168,6 +168,7 @@ fn build_swarm_task_lines_renders_raw_markdown_output() {
         tasks: Vec::new(),
     };
     let task = SwarmTaskPersistenceView {
+        schedule: vec![],
         handoffs: Vec::new(),
         id: "source-map".into(),
         title: "Map source-backed ideas".into(),

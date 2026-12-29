@@ -4,11 +4,69 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
     taskRoutes,
+    assignment,
+    matchesTask,
     matchesMail,
     selectedBytes,
+    stageLabel,
+    teamLabel,
     layoutTasks,
     selectClaims,
 } = require("./live.js");
+
+test("spare workers are separate from the planner and distinct task owners", () => {
+    const tasks = ["a", "b", "b"].map((agent_id) => ({ agent_id }));
+    const team = { tasks, roster_count: 4 };
+    assert.equal(teamLabel({ tasks }), "2 assigned");
+    assert.equal(teamLabel(team), "4 agents");
+    assert.equal(
+        teamLabel({ ...team, spare_workers: 1 }),
+        "1 planner · 2 assigned · 1 spare",
+    );
+    tasks.push({ agent_id: "c" });
+    assert.equal(
+        teamLabel({ ...team, spare_workers: 0 }),
+        "1 planner · 3 assigned · 0 spare",
+    );
+});
+
+test("drafts lead to a writing stage and mixed checks stay together", () => {
+    const label = (...roles) => stageLabel(roles.map((role) => ({ role })), 1);
+    const writer = [{ role: "integrate", writes: true }];
+    assert.equal(stageLabel(writer, 3, true), "Write");
+    assert.equal(stageLabel(writer, 3, false), "integrate");
+    assert.equal(label("analyze", "draft"), "analyze + draft");
+    assert.equal(label("draft", "draft"), "draft");
+    assert.equal(label("check", "review", "test"), "Checks");
+    assert.equal(label("propose", "analyze", "integrate"), "Stage 2");
+});
+
+test("assignment history preserves the route, distinguishes retries and supports search", () => {
+    const task = { id: "r", title: "Check timer", agent_id: "gpt-a" };
+    assert.ok(matchesTask(task, "Running", "Running", "timer"));
+    assert.ok(!matchesTask(task, "Running", "reassigned", ""));
+    const kept = {
+        from_agent: "gpt-a",
+        to_agent: "gpt-a",
+        reason: "Retain context",
+        depth: 1,
+    };
+    task.schedule = [kept];
+    assert.equal(assignment(kept), "GPT-a");
+    assert.ok(!matchesTask(task, "Running", "reassigned", ""));
+    const prior = "claude-b#swarm-mis-001-clone-04";
+    const changed = {
+        ...kept,
+        from_agent: prior,
+        reason: "Backend unavailable",
+    };
+    task.schedule.unshift(changed);
+    assert.equal(assignment(changed), "Claude b · 04 → GPT-a");
+    for (const q of [prior, "claude b", "backend", "context"])
+        assert.ok(matchesTask(task, "Running", "reassigned", q));
+    assert.ok(!matchesTask(task, "Running", "Done", "backend"));
+    assert.ok(!matchesTask(task, "Running", "reassigned", "idle worker"));
+});
 
 test("addressed mail is visible without task output text, including omitted attempts", () => {
     const source = { id: "a", deps: [], agent_id: "worker" };

@@ -2,14 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use nit_core::AppState;
-
 use super::{
     apply_lab_lenses, chat_clone_base_id, explicit_swarm_mission_kind_from_prompt,
-    extract_json_code_block, fallback_tasks, is_swarm_clone_agent_id, normalize_bulk_plan,
-    normalize_lab_plan, parse_swarm_template, swarm_clone_base_id, validate_bulk_plan,
-    ParsedSwarmPlan, SwarmMissionKind, SwarmPlanTaskV2, SwarmPlanV1, SwarmPlanV2, SwarmTask,
-    SwarmTaskState, SwarmTemplate, COMPUTATIONAL_RESEARCH_ROLE, COMPUTATIONAL_RESEARCH_ROLE_LEGACY,
+    extract_json_code_block, fallback_tasks, normalize_bulk_plan, normalize_lab_plan,
+    parse_swarm_template, swarm_clone_base_id, validate_bulk_plan, ParsedSwarmPlan,
+    SwarmMissionKind, SwarmPlanTaskV2, SwarmPlanV1, SwarmPlanV2, SwarmTask, SwarmTaskState,
+    SwarmTemplate, COMPUTATIONAL_RESEARCH_ROLE, COMPUTATIONAL_RESEARCH_ROLE_LEGACY,
 };
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -290,95 +288,19 @@ pub(super) fn deduplicate_inherited_role_hints(
     }
 }
 
-/// Always assigns role hints to fresh clones in the parallel template so the
-/// swarm covers a `propose` lane and a `review`/`test` lane — mirroring the
-/// lab template's read-only worker structure (synthesizer, propose, review,
-/// integrator). Priority agents (or other agents with pre-assigned hints)
-/// that already declare those roles satisfy the requirement; clones are only
-/// filled in where coverage is missing.
-///
-/// Runs regardless of the planner's own role hint — there is no escape hatch.
-/// The planner is always the synthesizer, and the swarm should always have
-/// reasonable role coverage so the LLM produces a balanced plan instead of
-/// the all-integrate failure mode.
-///
-/// Coverage rules:
-/// - The `propose` slot is satisfied by any non-planner agent with role hint
-///   `propose`, `research`, or `computational-research`.
-/// - The `review`/`test` slot is satisfied by any non-planner agent with role
-///   hint `review` or `test`.
-/// - The designated integrator (already chosen by the caller) is excluded
-///   from clone role assignment so it stays a writer.
-pub(super) fn assign_clone_roles_for_parallel_coverage(
-    state: &mut AppState,
-    template: SwarmTemplate,
-    planner_agent_id: &str,
-    integrator_agent_id: Option<&str>,
-    agents: &[String],
-) -> Vec<(String, &'static str)> {
-    if !matches!(template, SwarmTemplate::Parallel) {
-        return Vec::new();
-    }
-
-    let mut has_propose = false;
-    let mut has_review_or_test = false;
-    for id in agents {
-        if id.as_str() == planner_agent_id {
-            continue;
-        }
-        let Some(role) =
-            direct_role_hint_for_agent(&state.agents.swarm_role_by_agent_id, id.as_str())
-        else {
-            continue;
-        };
-        match role.as_str() {
-            "propose" | "research" => has_propose = true,
-            r if r == COMPUTATIONAL_RESEARCH_ROLE => has_propose = true,
-            "review" | "test" => has_review_or_test = true,
-            _ => {}
-        }
-    }
-
-    if has_propose && has_review_or_test {
-        return Vec::new();
-    }
-
-    // Find clones without an explicit role hint that we can assign to.
-    // Exclude the designated integrator so it stays a writer.
-    let assignable_clones: Vec<String> = agents
-        .iter()
-        .filter(|id| id.as_str() != planner_agent_id)
-        .filter(|id| Some(id.as_str()) != integrator_agent_id)
-        .filter(|id| is_swarm_clone_agent_id(id.as_str()))
-        .filter(|id| {
-            direct_role_hint_for_agent(&state.agents.swarm_role_by_agent_id, id.as_str()).is_none()
-        })
-        .cloned()
-        .collect();
-
-    let mut to_assign: Vec<&'static str> = Vec::new();
-    if !has_propose {
-        to_assign.push("propose");
-    }
-    if !has_review_or_test {
-        to_assign.push("review");
-    }
-
-    let mut assignments = Vec::new();
-    for (clone_id, role) in assignable_clones.into_iter().zip(to_assign.into_iter()) {
-        state
-            .agents
-            .swarm_role_by_agent_id
-            .insert(clone_id.clone(), role.to_string());
-        assignments.push((clone_id, role));
-    }
-    assignments
-}
-
 fn infer_role_from_task_id(task_id: &str) -> Option<&'static str> {
     let id = task_id.trim();
     if id.is_empty() {
         return None;
+    }
+    for role in ["analyze", "draft", "check"] {
+        if id
+            .split('-')
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case(role))
+        {
+            return Some(role);
+        }
     }
     if id.to_ascii_lowercase().starts_with("propose-") {
         return Some("propose");

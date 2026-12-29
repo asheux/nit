@@ -36,6 +36,7 @@ pub(crate) use operator_followups::report_provider_followup_input;
 mod repair;
 mod runtime;
 mod runtime_events;
+mod scheduler;
 mod scope;
 mod signals;
 mod task_mail;
@@ -195,18 +196,17 @@ use artifacts::{
     task_artifacts_summary_for_prompt,
 };
 use bulk_plan::{
-    apply_lab_lenses, ensure_agent_coverage, ensure_integrate_task,
-    ensure_judge_task_for_multi_proposer, ensure_proposer_task, normalize_bulk_plan,
-    normalize_lab_plan, validate_bulk_plan, ParsedSwarmPlan, SwarmPlanTaskV2, SwarmPlanV1,
-    SwarmPlanV2,
+    apply_lab_lenses, ensure_integrate_task, ensure_judge_task_for_multi_proposer,
+    normalize_bulk_plan, normalize_lab_plan, validate_bulk_plan, ParsedSwarmPlan, SwarmPlanTaskV2,
+    SwarmPlanV1, SwarmPlanV2,
 };
 pub use clones::{
     chat_clone_base_id, cleanup_idle_chat_clone, compact_agent_display_id, create_chat_clone,
     is_any_clone_agent_id, is_chat_clone_agent_id, SWARM_CLONE_INFIX,
 };
 use clones::{
-    cleanup_swarm_clones_for_mission, drain_queued_turns_for_agent, ensure_size_clones,
-    is_swarm_clone_agent_id, swarm_clone_base_id,
+    cleanup_swarm_clones_for_mission, ensure_size_clones, is_swarm_clone_agent_id,
+    swarm_clone_base_id,
 };
 pub(crate) use clones::{
     copy_claude_runtime_metadata, copy_codex_runtime_metadata, insert_swarm_clone_lane,
@@ -237,9 +237,9 @@ use dashboard::{
 use fallback::fallback_tasks;
 use gate_retry::{build_verify_prompt, parse_gate_report, truncate_chars, try_dispatch_gate_retry};
 #[cfg(test)]
-use graph_exec::{build_task_prompt_for_test, task_uses_full_output_budget};
+use graph_exec::{build_task_prompt_for_test, dispatch_ready_tasks, task_uses_full_output_budget};
 use graph_exec::{
-    dispatch_ready_tasks, initialize_task_graph, mark_task_finished, mark_task_running,
+    dispatch_ready_tasks_in, initialize_task_graph, mark_task_finished, mark_task_running,
     maybe_resolve_deadlock, per_dep_budget, refresh_task_readiness,
     structural_compliance_missing_files, structural_split_gaps, tasks_terminal_count,
 };
@@ -263,10 +263,9 @@ pub(crate) use mission::{is_agent_in_flight, push_system_alert, select_runnable_
 #[cfg(test)]
 use plan_parser::recommended_writer_count;
 use plan_parser::{
-    apply_role_dependency_ordering, assign_clone_roles_for_parallel_coverage,
-    classify_swarm_mission_kind, deduplicate_inherited_role_hints, direct_role_hint_for_agent,
-    parse_plan_from_planner, partition_files_for_shard, planner_role_hint_for_agent,
-    shard_integrate_for_large_scope,
+    apply_role_dependency_ordering, classify_swarm_mission_kind, deduplicate_inherited_role_hints,
+    direct_role_hint_for_agent, parse_plan_from_planner, partition_files_for_shard,
+    planner_role_hint_for_agent, shard_integrate_for_large_scope,
 };
 pub(crate) use plan_parser::{detect_swarm_mission_kind_from_prompt, normalize_role_label};
 #[cfg(test)]

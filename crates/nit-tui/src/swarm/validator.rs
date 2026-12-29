@@ -101,28 +101,9 @@ pub fn validate_plan(ctx: &ValidationContext<'_>) -> Vec<Violation> {
 /// related tickets into fewer integrators (each handling a bundle).
 const PARALLEL_INTEGRATE_HARD_CAP: usize = 12;
 
-/// Minimum integrate-task count for the `parallel` template given an
-/// available-agents budget and a (possibly absent) operator intent
-/// signal.
-///
-/// Rule:
-///   * Raw floor = operator's ticket_count (or `ceil(writer_budget/2)`
-///     if intent is ambiguous).
-///   * Capped at `min(writer_budget, HARD_CAP)` so a runaway prompt
-///     can't request more integrators than the swarm can physically
-///     dispatch in parallel.
-///   * When the raw floor is capped, the planner is responsible for
-///     grouping related tickets into single integrators — that
-///     guidance lives in the planner prompt and the
-///     `INV-17 parallel_min_integrators` violation hint.
-///
-/// `available_writer_count` excludes the planner agent itself.
+/// Team size is capacity. Only explicit work can justify additional writers.
 pub fn parallel_integrate_floor(intent: &OperatorIntent, available_writer_count: usize) -> usize {
-    let raw = if let Some(n) = intent.ticket_count {
-        n.max(2)
-    } else {
-        available_writer_count.div_ceil(2).max(2)
-    };
+    let raw = intent.ticket_count.unwrap_or(1).max(1);
     let ceiling = available_writer_count.clamp(1, PARALLEL_INTEGRATE_HARD_CAP);
     raw.min(ceiling)
 }
@@ -166,10 +147,7 @@ fn invariant_parallel_min_integrators(ctx: &ValidationContext<'_>) -> Vec<Violat
              {floor} integrators."
         ),
         Some(n) => format!("Operator intent: {n} distinct tickets detected in the prompt."),
-        None => format!(
-            "No explicit ticket count detected; floor derived from \
-             half the available writer budget ({writer_budget})."
-        ),
+        None => return Vec::new(),
     };
     // Severity is MustFix only when intent is structurally confident
     // (≥ 3 list items detected). Ambiguous-intent plans get an
@@ -275,8 +253,8 @@ fn is_research_mission(ctx: &ValidationContext<'_>) -> bool {
 
 pub(super) fn is_proposer(task: &SwarmTask, mission: SwarmMissionKind) -> bool {
     is_role(task, "propose")
-        || task.id.to_ascii_lowercase().starts_with("propose-")
-        || task.id.eq_ignore_ascii_case("propose")
+        || (task_role(task).is_none() && (task.id.to_ascii_lowercase().starts_with("propose-")
+        || task.id.eq_ignore_ascii_case("propose")))
         // Parallel research writers are downstream of the survey.
         || (mission.allows_research_roles()
             && !task.writes
@@ -789,7 +767,8 @@ fn invariant_role_hint_honored(ctx: &ValidationContext<'_>, read_only: bool) -> 
             task.agent_id.as_str() == agent_id.as_str()
                 && task_role(task).as_deref() == Some(expected_norm.as_str())
         });
-        if matched {
+        if matched || !ctx.tasks.iter().any(|task| &task.agent_id == agent_id) {
+            // Hints constrain the work assigned. They do not create demand.
             continue;
         }
         // If the agent has any task at all but with a different role, that's
@@ -927,7 +906,7 @@ pub(super) fn planner_invariants_for_prompt(
         }
         (SwarmTemplate::Parallel, _) => "Give each writer a distinct path.",
         (SwarmTemplate::Lab, _) => "Review and test after integration.",
-        (SwarmTemplate::Bulk, _) => "Give every listed worker a task. Use at least two producers when two or more workers besides the integrator are available.",
+        (SwarmTemplate::Bulk, _) => "Use at least two producers when possible to compare distinct alternatives. Leave the remaining workers available.",
     };
     [writer_rule(template, mission_kind), workflow]
 }

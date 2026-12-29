@@ -325,9 +325,7 @@ fn parallel_over_capacity_intent_triggers_bundling_hint() {
 }
 
 #[test]
-fn parallel_ambiguous_intent_yields_advisory_not_must_fix() {
-    // Prose prompt with no ticket structure → INV-17 still computes a
-    // floor but as an Advisory (planner is informed, not forced).
+fn ambiguous_intent_does_not_ask_for_more_writers() {
     let tasks = vec![
         task("recon", "agent-recon", "propose", &[]),
         task("integrate", "agent-int", "integrate", &["recon"]),
@@ -360,12 +358,7 @@ fn parallel_ambiguous_intent_yields_advisory_not_must_fix() {
         .iter()
         .filter(|v| v.id.contains("parallel_min_integrators"))
         .collect();
-    assert_eq!(inv17.len(), 1);
-    assert!(
-        matches!(inv17[0].severity, Severity::Advisory),
-        "ambiguous-intent violation must be Advisory; got {:?}",
-        inv17[0].severity
-    );
+    assert!(inv17.is_empty(), "extra capacity should not invent work");
 }
 
 #[test]

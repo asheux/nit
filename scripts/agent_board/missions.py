@@ -7,6 +7,8 @@ A mission exposes its label, id, template, status, gate_selection, proof_require
 proof_verdict, proof, report_status and tasks. A task exposes id, agent_id,
 role, title, state, deps (recorded task IDs), output_present and writes
 (booleans). Role, report status and proof verdict can be null.
+Optional schedule entries list agent IDs, the recorded assignment reason
+and the remaining chain length at that decision, including the task itself.
 Newer missions include handoffs with source task ID, dispatch index,
 selection mode and UTF-8 payload bytes. For addressed notes only the type and
 inclusion metadata are public by default. Claim summaries include counts and
@@ -22,6 +24,8 @@ from tasks/<safe-id>/output.md for Done tasks with output_present set.
 It also reads .nit/agents/runs/<id>/run.json for roster_count and filtered
 saved messages (at, agent_id, channel, text, task_id). Only a unique matching
 task output receives a task_id. Missing logs return null and [] respectively.
+When the planner and roster are known, spare_workers counts roster members
+other than the planner who own no tasks in this plan, even after completion.
 Use only trusted local runs. Filtering paths and sensitive-looking lines
 cannot guarantee removal of confidential material from free-form prose.
 """
@@ -89,8 +93,8 @@ HANDOFF_MODES = {"full", "truncated", "summary", "summarized-via-judge",
                  "omitted", "findings", "duplicate"}
 
 
-MAIL_KINDS = ("note", "risk", "evidence", "question")
-MAIL_LINE = re.compile(r"^@\S+ (?:note|risk|evidence|question): ")
+MAIL_KINDS = ("note", "risk", "evidence", "question", "offer")
+MAIL_LINE = re.compile(r"^@\S+ (?:" + "|".join(MAIL_KINDS) + r"): ")
 
 
 def task_mail(records, receiver, output, previews=None):
@@ -103,6 +107,7 @@ def task_mail(records, receiver, output, previews=None):
     for record in records:
         kind, size, offset = record["kind"], record["bytes"], record["offset"]
         if (kind not in MAIL_KINDS or type(size) is not int or not 0 <= size <= JS_SAFE_INT
+                or (kind == "offer" and size not in (0, len("context")))
                 or type(offset) is not int or offset < 0):
             raise ValueError
         note = dict(kind=kind, bytes=size)
@@ -123,7 +128,10 @@ def task_mail(records, receiver, output, previews=None):
             continue
         if offset not in previews:
             end = output.find(b"\n", offset)
-            raw = output[offset + len(prefix):end].strip() if end >= 0 else b""
+            raw = output[offset + len(prefix):end].removesuffix(b"\r") if end >= 0 else b""
+            if kind == "offer" and raw != b"context":
+                raw = b""
+            raw = raw.strip()
             previews[offset] = (len(raw), excerpt(raw.decode("utf-8", errors="replace")))
         length, text = previews[offset]
         if length == size and text:
@@ -222,6 +230,33 @@ def command_gates(path):
         return {}
 
 
+# Only publish labels nit writes itself, never an arbitrary explanation
+# from a local snapshot. An older board can still show a newer assignment.
+SCHEDULE_REASONS = {
+    "Planned owner", "Writer ownership", "Reserved role", "Critical path",
+    "Conflicting checks", "Failed check", "Recheck changed file", "Idle worker",
+    "Role match", "Previous success", "Backend unavailable", "Independent review",
+    "Agent request", "Retain context", "Self-check", "Independent check",
+}
+
+
+def schedule_view(records, owner):
+    if not isinstance(records, list):
+        raise ValueError
+    history = []
+    for row in records:
+        before, after = field(row["from_agent"]), field(row["to_agent"])
+        reason, depth = row["reason"], row["depth"]
+        if (not isinstance(reason, str) or type(depth) is not int or not 1 <= depth <= MAX_TASKS
+                or not all(re.fullmatch(r"[\w@#.:+-]+", agent) for agent in (before, after))):
+            raise ValueError
+        history.append(dict(from_agent=before, to_agent=after, depth=depth,
+                            reason=reason if reason in SCHEDULE_REASONS else "Assignment"))
+    if history and history[-1]["to_agent"] != owner:
+        raise ValueError
+    return history
+
+
 def task_view(task):
     title, deps = task["title"], task["deps"]
     if not isinstance(title, str) or not isinstance(deps, list) or len(deps) > MAX_TASKS:
@@ -230,10 +265,17 @@ def task_view(task):
         raise ValueError
     if len(title) > 200 or not title.isprintable() or PRIVATE.search(title):
         title = "[redacted]"
-    return dict(id=field(task["id"]), agent_id=field(task["agent_id"]),
-                role=field(task["role"], nullable=True), title=title, state=field(task["state"]),
-                deps=[field(dep) for dep in deps], output_present=task["output_present"],
-                writes=task["writes"])
+    row = dict(id=field(task["id"]), agent_id=field(task["agent_id"]),
+               role=field(task["role"], nullable=True), title=title, state=field(task["state"]),
+               deps=[field(dep) for dep in deps], output_present=task["output_present"],
+               writes=task["writes"])
+    if "schedule" in task:
+        try:
+            row["schedule"] = schedule_view(task["schedule"], row["agent_id"])
+        except (KeyError, TypeError, ValueError):
+            # Never show a partial or inconsistent reassignment history.
+            pass
+    return row
 
 
 def output_prefix(path, task, limit=8192):
@@ -295,7 +337,7 @@ def announcement(text):
     return first[:600] if first.isprintable() else ""
 
 
-def saved_thread(path, tasks, mail_outputs):
+def saved_thread(path, tasks, mail_outputs, report_agent=None):
     outputs = {}
     for task in tasks:
         data = mail_outputs[task["id"]][:8192] if task["id"] in mail_outputs else output_prefix(path, task)
@@ -307,12 +349,15 @@ def saved_thread(path, tasks, mail_outputs):
         log = read_json(path, "run.json", agent_log=True)
         roster, records = log["assigned_agents"], log["messages"]
         if (log["id"] != path.parent.name or not isinstance(records, list)
-                or not isinstance(roster, list) or not all(isinstance(a, str) for a in roster)):
+                or not isinstance(roster, list) or not all(isinstance(a, str) and a.strip() for a in roster)):
             return empty
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         return empty
     messages = []
     agents = set(roster)
+    # The planner writes the final report. Earlier snapshots may only
+    # identify it in the local turn log. Never expose the plan text.
+    planners = {report_agent} if isinstance(report_agent, str) else set()
     for msg in records:
         if not isinstance(msg, dict) or msg.get("mission_id") != log["id"]:
             continue
@@ -324,9 +369,13 @@ def saved_thread(path, tasks, mail_outputs):
         task_id = None
         if channel == "Broadcast" and agent == "swarm":
             text = announcement(raw)
-        elif (channel == "Agent" and agent in agents and msg.get("kind") in (None, "synth")
+        elif (channel == "Agent" and agent in agents and msg.get("kind") in (None, "plan", "synth")
               and isinstance(msg.get("turn"), dict) and msg["turn"].get("outcome") == "completed"
               and not PRIVATE.search(agent) and agent.isprintable() and len(agent) <= 128):
+            if msg.get("kind") in ("plan", "synth"):
+                planners.add(agent)
+            if msg.get("kind") == "plan":
+                continue
             data = raw.encode("utf-8", errors="replace")
             matches = outputs.get((agent, data[:8192]), [])
             if len(matches) == 1 and (len(data) < 8192
@@ -339,7 +388,12 @@ def saved_thread(path, tasks, mail_outputs):
             continue
         if text:
             messages.append(dict(at=at, agent_id=agent, channel=channel, text=text, task_id=task_id))
-    return dict(messages=messages, roster_count=len(roster))
+    result = dict(messages=messages, roster_count=len(agents))
+    owners = {t["agent_id"] for t in tasks}
+    if (owners and len(planners) == 1 and planners.isdisjoint(owners)
+            and (owners | planners) <= agents):
+        result["spare_workers"] = len(agents - owners - planners)
+    return result
 
 
 def proof_details(path, verdict):
@@ -397,7 +451,7 @@ def snapshot(label, path, include_outputs):
     status = run["status"]
     if not re.fullmatch(r"EXEC [0-9]{1,8}/[0-9]{1,8}", status):
         status = field(status)
-    thread = saved_thread(path, rows, outputs) if include_outputs else {}
+    thread = saved_thread(path, rows, outputs, run.get("report_agent_id")) if include_outputs else {}
     if "evidence" in run:
         try:
             thread["evidence"] = evidence_summaries(run["evidence"], ids, include_outputs)

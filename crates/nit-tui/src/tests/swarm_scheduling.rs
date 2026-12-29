@@ -1,0 +1,331 @@
+use super::*;
+
+fn team(ids: &[&str]) -> (AppState, SwarmRun) {
+    let mut state = make_state_for_retry();
+    let mut run = test_run("wave", state.workspace_root.clone());
+    for (i, id) in ids.iter().enumerate() {
+        run.agent_ids.push(id.to_string());
+        let kind = if i % 2 == 0 {
+            AgentLaneKind::Claude
+        } else {
+            AgentLaneKind::Codex
+        };
+        state
+            .agents
+            .agents
+            .push(make_lane_for_intended_size(id, kind));
+    }
+    (state, run)
+}
+
+fn ready(id: &str, agent: &str) -> SwarmTask {
+    let mut t = make_task(id, agent, Some("propose"), vec![]);
+    t.state = SwarmTaskState::Ready;
+    t
+}
+
+#[test]
+fn adaptive_chain_is_order_independent_and_stops_at_completed_history() {
+    let (state, mut run) = team(&["a"]);
+    let mut end = make_task("end", "a", Some("review"), vec!["middle"]);
+    end.state = SwarmTaskState::Pending;
+    let mut first = ready("first", "a");
+    first.state = SwarmTaskState::Done;
+    let mut second = ready("second", "a");
+    second.state = SwarmTaskState::Done;
+    second.deps.push("first".into());
+    let mut middle = ready("middle", "a");
+    middle.deps.push("second".into());
+    run.tasks = vec![ready("leaf", "a"), end, first, second, middle];
+    assert_eq!(dispatch_ready_tasks_in(&state, &mut run).len(), 1);
+    assert_eq!(run.tasks[4].state, SwarmTaskState::Dispatched);
+    let history = run.schedule.history("middle");
+    assert_eq!(history[0].depth, 2);
+    assert_eq!(history[0].reason, "Critical path");
+    assert!(dispatch_ready_tasks_in(&state, &mut run).is_empty());
+}
+
+#[test]
+fn idle_workers_accept_only_unopened_read_tasks_inside_the_mission() {
+    let (mut state, mut run) = team(&["a", "b", "c", "d", "e", "f", "g", "h", "i"]);
+    let mut a = ready("live", "a");
+    a.state = SwarmTaskState::Running;
+    let mut retry = ready("retry", "a");
+    retry.retries = 1;
+    let mut write = ready("write", "a");
+    write.writes = true;
+    run.tasks = vec![
+        a,
+        retry,
+        write,
+        ready("fresh", "a"),
+        ready("direct", "a"),
+        ready("later", "a"),
+        make_task("judge", "b", Some("judge"), vec!["fresh"]),
+    ];
+    run.schedule.pin("direct");
+    run.verifier_agent_id = Some("c".into());
+    state.agents.agents_get_mut("d").unwrap().queue_len = 1;
+    state.agents.agents_get_mut("e").unwrap().shadow = true;
+    state.agents.agents_get_mut("f").unwrap().status = nit_core::AgentStatus::Waiting;
+    state
+        .agents
+        .swarm_role_by_agent_id
+        .insert("g".into(), "review".into());
+    run.integrator_agent_id = Some("h".into());
+    state.agents.agents.push(make_lane_for_intended_size(
+        "outsider",
+        AgentLaneKind::Claude,
+    ));
+    let wave = dispatch_ready_tasks_in(&state, &mut run);
+    assert_eq!(wave.len(), 1);
+    assert_eq!(wave[0].agent_id, "i");
+    assert!(wave[0].read_only);
+    assert_eq!(run.tasks[3].agent_id, "i");
+    assert_eq!(run.schedule.history("fresh")[0].from_agent, "a");
+    assert!(dispatch_ready_tasks_in(&state, &mut run).is_empty());
+    // A worker who becomes free may not take a task with an explicit owner role.
+    state.agents.agents_get_mut("d").unwrap().queue_len = 0;
+    state
+        .agents
+        .swarm_role_by_agent_id
+        .insert("a".into(), "propose".into());
+    assert!(dispatch_ready_tasks_in(&state, &mut run).is_empty());
+    state.agents.swarm_role_by_agent_id.remove("a");
+    run.spawn_cwd.push("other-pane");
+    assert!(dispatch_ready_tasks_in(&state, &mut run).is_empty());
+    run.spawn_cwd.pop();
+    assert_eq!(dispatch_ready_tasks_in(&state, &mut run)[0].agent_id, "d");
+    assert_eq!(run.tasks[5].agent_id, "d");
+}
+
+#[test]
+fn signed_context_offer_moves_task_and_preserves_addressed_mail_once() {
+    let (mut state, mut run) = team(&["a", "b", "c"]);
+    let mut source = ready("source", "c");
+    source.output =
+        Some("Done.\n@next note: timer=7\n@next offer: context\n<SWARM_TASK_COMPLETE>".into());
+    source.state = SwarmTaskState::Done;
+    let mut next = ready("next", "a");
+    next.deps.push("source".into());
+    let mut current = ready("current", "a");
+    current.state = SwarmTaskState::Running;
+    run.tasks = vec![current, source, next];
+    task_mail::capture(&mut run, &mut state.substrate, "source");
+    let wave = dispatch_ready_tasks_in(&state, &mut run);
+    assert_eq!(wave.len(), 1);
+    assert_eq!(wave[0].agent_id, "c");
+    assert_eq!(wave[0].prompt.matches("timer=7").count(), 1);
+    assert_eq!(run.schedule.history("next")[0].reason, "Agent request");
+    assert!(dispatch_ready_tasks_in(&state, &mut run).is_empty());
+}
+
+#[test]
+fn delivery_history_is_role_and_workspace_local_and_never_overrides_idle_owner() {
+    let (mut state, mut run) = team(&["a", "b", "c"]);
+    let mut prior = test_run("old", run.spawn_cwd.clone());
+    let mut success = ready("one", "c");
+    success.state = SwarmTaskState::Done;
+    prior.tasks = vec![success];
+    let mut other = test_run("other", run.spawn_cwd.join("other"));
+    let mut unrelated = ready("two", "b");
+    unrelated.state = SwarmTaskState::Done;
+    other.tasks = vec![unrelated.clone(), unrelated];
+    run.schedule = scheduler::Schedule::learn(&run.spawn_cwd, [&prior, &other].into_iter());
+    run.tasks = vec![ready("local", "a"), ready("flexible", "a")];
+    let wave = dispatch_ready_tasks_in(&state, &mut run);
+    assert_eq!(wave.len(), 2);
+    assert_eq!(wave[0].agent_id, "a");
+    assert_eq!(wave[1].agent_id, "c");
+    assert_eq!(
+        run.schedule.history("flexible")[0].reason,
+        "Previous success"
+    );
+    let (mut run2, mut b) = (
+        test_run("fresh", run.spawn_cwd.clone()),
+        ready("other", "a"),
+    );
+    b.role = Some("research".into());
+    run2.agent_ids = run.agent_ids.clone();
+    run2.schedule = scheduler::Schedule::learn(&run.spawn_cwd, [&prior, &other].into_iter());
+    run2.tasks.push(b);
+    state.agents.agents_get_mut("a").unwrap().status = nit_core::AgentStatus::Running;
+    assert_eq!(dispatch_ready_tasks_in(&state, &mut run2)[0].agent_id, "b");
+}
+
+#[test]
+fn stopped_worker_stays_out_and_failure_preserves_other_queues() {
+    for failure in [
+        nit_core::OPERATOR_CANCEL_TURN_MESSAGE,
+        crate::codex_runner::MCP_STOP_CONNECTION_LOST,
+        "provider unavailable",
+    ] {
+        let (mut state, mut run) = team(&["a", "b"]);
+        let mut runtime = SwarmRuntime::default();
+        run.tasks = vec![
+            ready("stopped", "b"),
+            ready("live", "a"),
+            ready("waiting", "a"),
+        ];
+        for t in &mut run.tasks[..2] {
+            t.state = SwarmTaskState::Running;
+        }
+        runtime.runs.insert("wave".into(), run);
+        for mission in [None, Some("wave"), Some("other")] {
+            state
+                .agents
+                .queued_codex_turns
+                .push_back(nit_core::QueuedCodexTurn {
+                    session: Default::default(),
+                    operator_workspace: None,
+                    agent_id: "b".into(),
+                    mission_id: mission.map(str::to_owned),
+                    prompt: mission.unwrap_or("direct").into(),
+                    prompt_msg_idx: None,
+                });
+        }
+        let wave = runtime.handle_event(
+            &mut state,
+            &AgentBusEvent::TurnFailed {
+                agent_id: "b".into(),
+                mission_id: Some("wave".into()),
+                thread_id: None,
+                token_count: None,
+                message: failure.into(),
+            },
+        );
+        assert!(wave.is_empty());
+        assert_eq!(
+            state
+                .agents
+                .queued_codex_turns
+                .iter()
+                .map(|t| t.prompt.as_str())
+                .collect::<Vec<_>>(),
+            ["direct", "other"]
+        );
+        state.agents.queued_codex_turns.clear();
+        state.agents.agents_get_mut("b").unwrap().queue_len = 0;
+        let run = runtime.runs.get_mut("wave").unwrap();
+        assert!(dispatch_ready_tasks_in(&state, run).is_empty());
+        assert_eq!(run.tasks[2].state, SwarmTaskState::Ready);
+    }
+}
+
+#[test]
+fn check_uses_a_peer_or_discloses_self_check_and_ignores_producer_offers() {
+    for (ids, expected, reason) in [
+        (&["a", "b"][..], "b", "Independent check"),
+        (&["a"][..], "a", "Self-check"),
+    ] {
+        let (state, mut run) = team(ids);
+        let mut input = ready("label", "a");
+        input.role = Some("draft".into());
+        input.state = SwarmTaskState::Done;
+        let mut check = ready("compare", "a");
+        check.role = Some("check".into());
+        check.deps.push("label".into());
+        assert!(!scheduler::can_offer(&check));
+        run.tasks = vec![input, check];
+        let wave = dispatch_ready_tasks_in(&state, &mut run);
+        assert_eq!(wave.len(), 1);
+        assert_eq!(wave[0].agent_id, expected);
+        assert_eq!(run.schedule.history("compare")[0].reason, reason);
+    }
+}
+
+#[test]
+fn future_checker_can_help_elsewhere_but_cannot_take_its_own_input() {
+    let (state, mut run) = team(&["a", "b", "c"]);
+    let mut live = ready("live", "a");
+    live.state = SwarmTaskState::Running;
+    let mut draft = ready("label", "a");
+    draft.role = Some("draft".into());
+    let mut check = make_task("compare", "b", Some("check"), vec!["label"]);
+    check.state = SwarmTaskState::Pending;
+    run.tasks = vec![live, draft, check, ready("unrelated", "a")];
+    let wave = dispatch_ready_tasks_in(&state, &mut run);
+    assert_eq!(wave.len(), 2);
+    assert_eq!(run.tasks[1].agent_id, "c");
+    assert_eq!(run.tasks[3].agent_id, "b");
+}
+
+#[test]
+fn writing_a_reply_skips_only_detected_project_tests_until_the_next_edit() {
+    let (state, mut run) = team(&["a", "b"]);
+    run.root_prompt = "Draft an invitation in chat".into();
+    run.gate_bundle = Some(GateBundle::Rust);
+    run.gate_selection = "auto:rust-ci(Cargo.toml)".into();
+    let mut draft = ready("invite", "a");
+    draft.role = Some("draft".into());
+    run.tasks = vec![
+        draft,
+        make_task("read", "b", Some("review"), vec!["invite"]),
+    ];
+    assert!(run_gates_label(&run).is_none());
+    assert!(run_effective_gates(&state, &run).is_empty());
+    run.gate_selection = "config:rust-ci".into();
+    assert!(run_gates_label(&run).is_some());
+    run.gate_selection = "auto:rust-ci(Cargo.toml)".into();
+    run.root_prompt = "Run tests and draft a report.".into();
+    assert!(run_gates_label(&run).is_some());
+    run.root_prompt = "Save the invitation to invitation.md".into();
+    run.tasks
+        .push(make_writer_task("save", "b", Some("integrate"), true));
+    assert!(!run_effective_gates(&state, &run).is_empty());
+}
+
+#[test]
+fn preserve_explicit_reply_and_read_only_synthesis() {
+    for (prompt, role) in [
+        ("Prepare a workshop agenda", "draft"),
+        ("No edits. Combine these ideas in chat", "integrate"),
+    ] {
+        let (mut state, mut run) = team(&["a", "b"]);
+        run.root_prompt = prompt.into();
+        run.integrator_agent_id = Some("a".into());
+        let mut response = make_task("agenda", "a", Some(role), vec![]);
+        response.task_prompt = "Include the breaks and closing time.".into();
+        prepare_deliverables(&mut state, &mut run, vec![response]);
+        assert_eq!(run.tasks.len(), 1);
+        let dispatches = dispatch_ready_tasks_in(&state, &mut run);
+        assert!(dispatches[0].read_only && dispatches[0].prompt.contains("Include the breaks"));
+    }
+}
+
+#[test]
+fn model_limit_is_not_evidence_for_a_dependent_draft() {
+    let banner = "You've hit your Model X limit · resets tomorrow at 9am.";
+    assert!(is_provider_quota_exhausted_in_result(banner));
+    assert!(!is_provider_quota_exhausted_in_result(
+        "You've hit your storage limit in this example."
+    ));
+    let (mut state, mut run) = team(&["a", "b", "c"]);
+    let mut source = ready("numbers", "a");
+    source.state = SwarmTaskState::Running;
+    source.role = Some("analyze".into());
+    let draft = make_task("memo", "b", Some("draft"), vec!["numbers"]);
+    let check = make_task("verify", "c", Some("check"), vec!["memo"]);
+    run.tasks = vec![source, draft, check, ready("unrelated", "b")];
+    let mut runtime = SwarmRuntime::default();
+    runtime.runs.insert("wave".into(), run);
+    let wave = runtime.handle_event(
+        &mut state,
+        &AgentBusEvent::TurnFailed {
+            agent_id: "a".into(),
+            mission_id: Some("wave".into()),
+            thread_id: None,
+            token_count: None,
+            message: banner.into(),
+        },
+    );
+    let run = &runtime.runs["wave"];
+    assert_eq!(wave.len(), 1);
+    assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+    assert_eq!(run.tasks[1].state, SwarmTaskState::Skipped);
+    assert_eq!(run.tasks[2].state, SwarmTaskState::Skipped);
+    assert_eq!(run.tasks[3].state, SwarmTaskState::Dispatched);
+    assert!(!wave[0].prompt.contains(banner));
+}
+
+include!("swarm_deliverables.rs");

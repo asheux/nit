@@ -44,6 +44,38 @@ function matchesMail(m, filter, focus) {
     return !filter || filter === "mail" || filter === m.kind;
 }
 
+const short = (id) =>
+    id
+        .replace(/#swarm-mis-\d+-clone-/, " · ")
+        .replace(/^claude-/, "Claude ")
+        .replace(/^gpt-/, "GPT-");
+
+const moved = (d) => d.from_agent !== d.to_agent;
+const reassigned = (task) => task.schedule?.some(moved) ?? false;
+const assignment = (d) =>
+    (moved(d) ? short(d.from_agent) + " → " : "") + short(d.to_agent);
+
+function matchesTask(t, state, filter, query) {
+    if (filter === "reassigned" ? !reassigned(t) : filter && filter !== state)
+        return false;
+    if (!query) return true;
+    const matches = (...fields) =>
+        fields.join(" ").toLowerCase().includes(query);
+    return (
+        matches(
+            t.title,
+            t.id,
+            t.agent_id,
+            t.excerpt,
+            t.role,
+            short(t.agent_id),
+        ) ||
+        (t.schedule || []).some((d) =>
+            matches(d.from_agent, d.to_agent, d.reason, assignment(d)),
+        )
+    );
+}
+
 const claimActions = {
     contested: "Compare the conflicting results on the same revision.",
     refuted: "Reproduce the reported failure.",
@@ -74,6 +106,28 @@ function selectClaims(evidence, filter, focus, query) {
             );
         })
         .sort((a, b) => urgency.indexOf(a.state) - urgency.indexOf(b.state));
+}
+
+const ownerCount = (tasks) => new Set(tasks.map((t) => t.agent_id)).size;
+
+function teamLabel({ tasks, roster_count, spare_workers }) {
+    const assigned = ownerCount(tasks) + " assigned";
+    if (Number.isInteger(spare_workers))
+        return "1 planner · " + assigned + " · " + spare_workers + " spare";
+    return roster_count ? roster_count + " agents" : assigned;
+}
+
+function stageLabel(column, index, hasDrafts) {
+    const roles = [...new Set(column.map((t) => t.role || "task"))];
+    if (roles.length === 1) {
+        if (hasDrafts && roles[0] === "integrate" && column.every((t) => t.writes))
+            return "Write";
+        return roles[0];
+    }
+    if (roles.every((r) => ["test", "check", "review", "verify"].includes(r)))
+        return "Checks";
+    const label = roles.join(" + ");
+    return label.length <= 15 ? label : "Stage " + (index + 1);
 }
 
 function layoutTasks(tasks, w, h) {
@@ -151,7 +205,11 @@ if (typeof module !== "undefined")
     module.exports = {
         taskRoutes,
         matchesMail,
+        matchesTask,
+        assignment,
         selectedBytes,
+        stageLabel,
+        teamLabel,
         layoutTasks,
         selectClaims,
     };
@@ -173,11 +231,6 @@ function startBoard() {
         Failed: "#ff977b",
         Skipped: "#d2a778",
     };
-    const short = (id) =>
-        id
-            .replace(/#swarm-mis-\d+-clone-/, " · ")
-            .replace(/^claude-/, "Claude ")
-            .replace(/^gpt-/, "GPT-");
     const isFinal = (m) =>
         /^(DONE|ERROR|FAILED|BLOCKED|ABORTED|CANCELLED|PARTIAL)/i.test(
             m.status,
@@ -204,7 +257,6 @@ function startBoard() {
     function activity() {
         const ts = tasks(),
             term = current.terminal;
-        const assigned = new Set(ts.map((t) => t.agent_id)).size;
         const done = ts.filter((t) => t.state === "Done").length;
         const failed = ts.filter((t) => t.state === "Failed").length;
         const skipped = ts.filter((t) => t.state === "Skipped").length;
@@ -223,11 +275,11 @@ function startBoard() {
                 : current.status === "PLAN"
                   ? "Planning"
                   : current.status;
-        const agentCount = current.roster_count
-            ? current.roster_count + " agents"
-            : assigned + " assigned";
+        $("progress").title = Number.isInteger(current.spare_workers)
+            ? current.roster_count + " agents total. Spare workers have no tasks in this plan."
+            : "";
         $("progress").textContent = [
-            agentCount,
+            teamLabel(current),
             ts.length
                 ? finished + "/" + ts.length + " finished"
                 : current.status,
@@ -401,10 +453,12 @@ function startBoard() {
                 t.id,
                 t.deps,
                 t.role,
+                t.writes,
                 t.title,
                 t.agent_id,
                 display(t),
                 t.handoffs,
+                t.schedule?.at(-1),
             ]),
         ]);
         if (lastDrawing === drawing) return;
@@ -431,14 +485,9 @@ function startBoard() {
         const related = neighbors(active);
         const edges = svg("g", {}, graph);
         const marks = svg("g", {}, graph);
+        const hasDrafts = ts.some((t) => t.role === "draft");
         columns.forEach((col, i) => {
-            const roles = [...new Set(col.map((t) => t.role || "task"))];
-            const label =
-                roles.length > 1
-                    ? roles.every((r) => r === "test" || r === "review")
-                        ? "Checks"
-                        : "Stage " + (i + 1)
-                    : roles[0];
+            const label = stageLabel(col, i, hasDrafts);
             svg(
                 "text",
                 {
@@ -531,6 +580,10 @@ function startBoard() {
         }
         for (const t of ts) {
             const b = points.get(t.id);
+            const decision = t.schedule?.at(-1);
+            const agent = decision
+                ? assignment(decision) + " · " + decision.reason
+                : short(t.agent_id);
             const group = svg(
                 "g",
                 {
@@ -539,16 +592,11 @@ function startBoard() {
                     tabindex: 0,
                     transform: "translate(" + b.x + " " + b.y + ")",
                     opacity: !active || related.has(t.id) ? 1 : 0.21,
-                    "aria-label": [t.id, t.title, display(t)].join(" "),
+                    "aria-label": [t.id, t.title, display(t), agent].join(" "),
                 },
                 marks,
             );
-            svg(
-                "title",
-                {},
-                group,
-                [t.title, short(t.agent_id), display(t)].join(" · "),
-            );
+            svg("title", {}, group, [t.title, agent, display(t)].join(" · "));
             const color =
                 display(t) === "Approval"
                     ? "#ffc16f"
@@ -1023,6 +1071,30 @@ function startBoard() {
         pane.replaceChildren(...rows);
     }
 
+    function assignmentDetails(row, task) {
+        if (!task.schedule?.length) return;
+        const section = el("section", null, "handoffs assignments");
+        section.append(el("h3", "Assignment history"));
+        for (const d of task.schedule) {
+            const line = el("div", null, "line");
+            const route = el("em", assignment(d));
+            route.title = moved(d)
+                ? d.from_agent + " → " + d.to_agent
+                : d.to_agent;
+            const depth = el(
+                "span",
+                d.depth === 1 ? "End of chain" : d.depth + " tasks in chain",
+            );
+            depth.title =
+                "Longest remaining chain of dependent tasks, including this one.";
+            line.append(route);
+            const reason = el("p", d.reason);
+            reason.append(depth);
+            section.append(line, reason);
+        }
+        row.append(section);
+    }
+
     function renderList() {
         if (!current) return;
         const stream = $("stream");
@@ -1041,22 +1113,7 @@ function startBoard() {
             (a, b) => priority(a) - priority(b),
         )) {
             if (active && !focused.has(t.id)) continue;
-            if ($("phase").value && $("phase").value !== display(t)) continue;
-            if (
-                q &&
-                ![
-                    t.title,
-                    t.id,
-                    t.agent_id,
-                    t.excerpt,
-                    t.role,
-                    short(t.agent_id),
-                ]
-                    .join(" ")
-                    .toLowerCase()
-                    .includes(q)
-            )
-                continue;
+            if (!matchesTask(t, display(t), $("phase").value, q)) continue;
             const row = el("article", null, t.id === active ? "selected" : "");
             const info = el("div", null, "line");
             info.append(
@@ -1076,12 +1133,23 @@ function startBoard() {
                 t.agent_id.startsWith("claude") ? "claude" : "codex",
             );
             model.title = t.agent_id;
+            const transfer = t.schedule?.findLast(moved);
+            if (transfer && t.id !== active) {
+                const former = el("em", short(transfer.from_agent) + " →");
+                former.title = "Reassigned from " + transfer.from_agent;
+                agent.append(former);
+            }
             agent.append(
                 model,
                 el("span", t.output_present ? "Output saved" : ""),
             );
             row.append(agent);
+            if (transfer && t.id !== active)
+                row.append(
+                    el("div", "Reassigned · " + transfer.reason, "transfer"),
+                );
             if (t.id === active) {
+                assignmentDetails(row, t);
                 if (recorded) handoffDetails(row, t);
                 if (t.excerpt) row.append(el("p", t.excerpt, "excerpt"));
                 if (!recorded && t.deps.length) {
@@ -1180,11 +1248,17 @@ function startBoard() {
             mission: current.label,
             template: current.template,
             status: current.status,
-            assigned_agents: new Set(tasks().map((t) => t.agent_id)).size,
+            assigned_agents: ownerCount(tasks()),
             tasks: tasks().length,
             dependencies: tasks().reduce((s, t) => s + t.deps.length, 0),
             outputs: tasks().filter((t) => t.output_present).length,
         };
+        if (Number.isInteger(current.spare_workers)) {
+            stats.team_size = current.roster_count;
+            stats.spare_workers = current.spare_workers;
+        }
+        if (tasks().some((t) => t.schedule?.length))
+            stats.tasks_reassigned = tasks().filter(reassigned).length;
         if (recorded) {
             const history = links.flatMap((l) => l.history);
             stats.handoff_records = history.length;
@@ -1291,8 +1365,23 @@ function startBoard() {
                 ? "Search messages or @agent"
                 : detail === "claims"
                   ? "Search claims or source tasks"
-                  : "Search tasks, agents or roles";
+                  : ts.some((t) => t.schedule?.length)
+                    ? "Search tasks, agents or reasons"
+                    : "Search tasks, agents or roles";
         $("look").setAttribute("aria-label", $("look").placeholder);
+        const phase = $("phase");
+        const moves = ts.filter(reassigned).length;
+        let option = phase.querySelector('[value="reassigned"]');
+        if (moves) {
+            if (!option) {
+                option = new Option("Reassigned", "reassigned");
+                phase.add(option, 1);
+            }
+            option.text = "Reassigned (" + moves + ")";
+        } else if (option) {
+            if (option.selected) phase.value = "";
+            option.remove();
+        }
         for (const state of new Set(ts.map(display)))
             if (!Array.from($("phase").options).some((o) => o.value === state))
                 $("phase").add(new Option(state, state));

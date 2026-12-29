@@ -1,13 +1,7 @@
 //! Operator-intent extraction from the raw `@swarm` prompt.
 //!
-//! The planner LLM has a strong consolidation prior — given a prompt with
-//! nine bullets it will still try to produce a single integrator plan.
-//! Extracting an explicit ticket count up front gives the planner prompt
-//! a numeric `MUST` it can't ignore, and gives the post-parse validator
-//! something concrete to enforce + auto-repair against.
-//!
-//! Ticket counts guide planning. Read-only requests also constrain the
-//! permissions of the tasks Nit dispatches for the current turn.
+//! A list can justify parallel analysis without implying separate edits.
+//! Only explicit tickets count toward a writer requirement.
 
 // Share the edit verbs with automatic team selection.
 pub(crate) fn write_verb(word: &str) -> bool {
@@ -65,6 +59,97 @@ fn named_exclusion(tail: &str) -> bool {
                 | "dependencies"
                 | "lockfile"
         )
+}
+
+/// A response can describe a file without creating it. Check delivery
+/// instructions per clause so "save it and summarize in chat" still saves.
+pub(super) fn reply_requested(text: &str) -> bool {
+    let mut reply = false;
+    let mut chat = false;
+    for clause in text
+        .split([';', '!', '?', ',', '\n'])
+        .flat_map(|s| s.split(". "))
+        .flat_map(|s| s.split(" and "))
+        .flat_map(|s| s.split(" then "))
+    {
+        let mut words = clause
+            .split_whitespace()
+            .map(|word| word.trim_matches(['.', ':', '`', '"', '\'']));
+        let Some(verb) = words.find(|word| {
+            !matches!(
+                *word,
+                "please" | "just" | "can" | "could" | "would" | "you" | "also" | "then"
+            )
+        }) else {
+            continue;
+        };
+        let writing = matches!(verb, "write" | "create" | "rewrite");
+        if matches!(
+            verb,
+            "save" | "commit" | "apply" | "delete" | "rename" | "modify"
+        ) || (write_verb(verb) && !writing)
+        {
+            return false;
+        }
+        let mut destination = verb == "in";
+        let mut direct = true;
+        let mut content = false;
+        let mut subject = false;
+        for word in words {
+            match word {
+                "to" | "into" | "as" | "under" | "in" => {
+                    destination = true;
+                    continue;
+                }
+                "a" | "an" | "the" | "your" | "this" | "my" | "me" => continue,
+                "chat" | "reply" | "response" | "answer" if destination => chat = true,
+                "of" | "about" | "from" | "for" | "on" => subject = true,
+                "email" | "letter" | "poem" | "haiku" | "story" | "summary" | "report"
+                | "outline" | "paragraph" | "message" | "response" | "explanation" | "review"
+                | "proposal" | "itinerary" | "briefing" | "translation" => content |= !subject,
+                _ => {}
+            }
+            // "Write" has its own subject/destination rules below. A
+            // translation may instead name its source as a direct object.
+            if destination && word == "place" {
+                return false;
+            }
+            if verb != "write"
+                && (destination || (direct && (writing || verb == "draft")))
+                && (word.contains(['/', '\\', '.'])
+                    || matches!(word, "file" | "files" | "disk" | "readme" | "makefile"))
+            {
+                return false;
+            }
+            direct = false;
+            destination = false;
+        }
+        if chat {
+            // Only a leading "In your reply, ..." applies to the next clause.
+            reply = true;
+            chat = verb == "in";
+        } else if matches!(
+            verb,
+            "draft"
+                | "translate"
+                | "compose"
+                | "paraphrase"
+                | "brainstorm"
+                | "outline"
+                | "classify"
+                | "calculate"
+        ) || clause.trim().starts_with("reply only")
+            || clause.trim().starts_with("chat only")
+        {
+            reply = true;
+        } else if writing {
+            if !content || (verb == "write" && super::validator::explicit_edit_request(clause)) {
+                return false;
+            }
+            reply = true;
+        }
+    }
+    reply
 }
 
 /// Conservative routing for the current operator turn. Never infer edit
@@ -131,6 +216,9 @@ pub(crate) fn read_only_request(prompt: &str) -> bool {
             "read-only" | "read only" | "read-only please" | "read only please"
         )
     }) {
+        return true;
+    }
+    if reply_requested(&lower) {
         return true;
     }
     if explicit_edit {
@@ -211,10 +299,23 @@ pub struct OperatorIntent {
 /// bullets in prose). Three is the threshold where the operator
 /// almost certainly meant a list.
 const MIN_LIST_ITEMS_FOR_INTENT: usize = 3;
-/// Above this we assume the operator's count is approximate and clamp,
-/// preventing a runaway prompt with 30 incidental bullets from
-/// requesting 30 integrators.
-const MAX_TICKET_COUNT: usize = 32;
+/// Ordinary examples, cases or criteria may all feed a single deliverable.
+/// Require a ticket heading or repeated ticket/file headers before using
+/// the list count to impose a minimum number of writers.
+pub(crate) fn writer_intent(prompt: &str) -> OperatorIntent {
+    if count_ticket_headers(prompt) >= MIN_LIST_ITEMS_FOR_INTENT
+        || count_files_blocks(prompt) >= MIN_LIST_ITEMS_FOR_INTENT
+        || prompt.lines().any(|line| {
+            line.trim_start_matches(['#', ' ', '\t'])
+                .trim_end()
+                .eq_ignore_ascii_case("tickets:")
+        })
+    {
+        detect_intent(prompt)
+    } else {
+        OperatorIntent::default()
+    }
+}
 
 pub fn detect_intent(prompt: &str) -> OperatorIntent {
     let bullet = count_bullets(prompt);
@@ -235,7 +336,7 @@ pub fn detect_intent(prompt: &str) -> OperatorIntent {
         return OperatorIntent::default();
     }
     OperatorIntent {
-        ticket_count: Some(raw_count.min(MAX_TICKET_COUNT)),
+        ticket_count: Some(raw_count),
         structured_list: true,
     }
 }
@@ -308,6 +409,68 @@ fn count_files_blocks(prompt: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_only_content_needs_no_writer() {
+        for request in [
+            "Draft a welcome email.",
+            "Please translate README.md into French",
+            "Can you paraphrase this paragraph?",
+            "Write me a poem.",
+            "Write an explanation of src/lib.rs",
+            "Write a review of the tests in src/lib.rs",
+            "Create a haiku in your reply.",
+            "Create a sample configuration in the chat",
+            "In your reply, write an example patch",
+            "Write tests in chat",
+            "Write the test results in the chat.",
+            "Research the options and write the report in chat",
+            "Calculate the total for each item",
+        ] {
+            assert!(read_only_request(request), "{request}");
+        }
+    }
+
+    #[test]
+    fn separate_edits_and_output_destinations_still_need_a_writer() {
+        for request in [
+            "Draft a welcome email and save it",
+            "Draft the letter in `docs/letter.md`",
+            "Translate README.md in place",
+            "Translate the paragraph and update the documentation",
+            "Write a poem to sonnet.txt",
+            "Write the final report in chat.md",
+            "Write the report to a file",
+            "Write regression tests for the summary function",
+            "Create a file for the report",
+            "Create src/main.rs and describe it in your reply",
+            "Fix the parser. Summarize the results in chat.",
+            "Write the tests and summarize in chat",
+            "Draft a message in chat then write tests",
+        ] {
+            assert!(!read_only_request(request), "{request}");
+        }
+    }
+
+    #[test]
+    fn only_explicit_tickets_can_require_multiple_writers() {
+        for request in [
+            "Inputs:\n- blue\n- red\n- yellow",
+            "Create one file:\n1. First line\n2. Second line\n3. Third line",
+            "Files: summary.md\n- Table\n- Notes\n- Appendix",
+        ] {
+            assert_eq!(detect_intent(request).ticket_count, Some(3));
+            assert_eq!(writer_intent(request), OperatorIntent::default());
+        }
+        for request in [
+            "Tickets:\n- API\n- UI\n- CLI",
+            "## TICKETS:\n1. API\n2. UI\n3. CLI",
+            "T1. API\nT2. UI\nT3. CLI",
+            "Files: api.rs\nFiles: ui.rs\nFiles: cli.rs",
+        ] {
+            assert_eq!(writer_intent(request).ticket_count, Some(3));
+        }
+    }
 
     #[test]
     fn permissions_follow_the_current_request() {
@@ -446,14 +609,13 @@ Files:
     }
 
     #[test]
-    fn ticket_count_caps_at_max() {
-        // Runaway bullet list should still produce a sane integer.
+    fn ticket_count_reports_all_items_even_when_they_need_bundling() {
         let bullets = (0..50)
             .map(|i| format!("- item {i}"))
             .collect::<Vec<_>>()
             .join("\n");
         let intent = detect_intent(&bullets);
-        assert_eq!(intent.ticket_count, Some(MAX_TICKET_COUNT));
+        assert_eq!(intent.ticket_count, Some(50));
     }
 
     #[test]

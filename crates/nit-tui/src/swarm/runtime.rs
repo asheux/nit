@@ -3,14 +3,13 @@ use nit_core::{AgentMessage, AppState, MissionPhase, MissionRecord};
 use super::mission::agent_workloads;
 use super::types::{FollowupContext, FollowupMessage, FollowupTaskSnapshot, SwarmTask};
 use super::{
-    assign_clone_roles_for_parallel_coverage, blocked_on, classify_swarm_mission_kind,
-    dashboard_gate_rows, deduplicate_inherited_role_hints, direct_role_hint_for_agent,
-    ensure_size_clones, enumerate_scope_files, explicit_swarm_mission_kind_from_prompt,
-    gate_bundle_label, is_priority_agent, next_mission_id, planner_role_hint_for_agent,
-    push_system_message_to_mission, read_workspace_custom_gates, run_gates_label, stage_label,
-    swarm_mission_title, task_state_dashboard_label, timestamp_label, Gate, GateBundle,
-    SwarmDashboardView, SwarmDispatch, SwarmMissionKind, SwarmPersistenceView, SwarmRun,
-    SwarmRuntime, SwarmSessionConfig, SwarmSize, SwarmStage, SwarmTaskDashboardRow,
+    blocked_on, classify_swarm_mission_kind, dashboard_gate_rows, deduplicate_inherited_role_hints,
+    direct_role_hint_for_agent, ensure_size_clones, enumerate_scope_files,
+    explicit_swarm_mission_kind_from_prompt, gate_bundle_label, is_priority_agent, next_mission_id,
+    planner_role_hint_for_agent, push_system_message_to_mission, read_workspace_custom_gates,
+    run_gates_label, stage_label, swarm_mission_title, task_state_dashboard_label, timestamp_label,
+    Gate, GateBundle, SwarmDashboardView, SwarmDispatch, SwarmMissionKind, SwarmPersistenceView,
+    SwarmRun, SwarmRuntime, SwarmSessionConfig, SwarmSize, SwarmStage, SwarmTaskDashboardRow,
     SwarmTaskPersistenceView, SwarmTaskState, SwarmTemplate, SYSTEM_ALERT_KIND,
 };
 use super::{SwarmCommand, SwarmLaunch};
@@ -157,16 +156,6 @@ impl SwarmRuntime {
             return self.runs.contains_key(mission_id);
         };
 
-        // Only the completed run knows which writer to exempt when restoring
-        // the parallel clone roles cleared at mission completion.
-        assign_clone_roles_for_parallel_coverage(
-            state,
-            run.template,
-            &run.planner_agent_id,
-            run.integrator_agent_id.as_deref(),
-            &run.agent_ids,
-        );
-
         // Mission-kind override: operator can flip Research -> General etc.
         // with the existing `mission:` token in @swarm syntax. Apply before
         // snapshotting so the prelude reflects the NEW kind, with a
@@ -211,6 +200,10 @@ impl SwarmRuntime {
         }
         self.proof_reports.remove(mission_id);
         run.stage = SwarmStage::Planning;
+        run.schedule = super::scheduler::Schedule::learn(
+            &run.spawn_cwd,
+            self.completed_runs.values().chain(std::iter::once(&run)),
+        );
         run.tasks.clear();
         run.handoffs.clear();
         run.mail = Default::default();
@@ -308,6 +301,7 @@ impl SwarmRuntime {
             .tasks
             .iter()
             .map(|task| SwarmTaskPersistenceView {
+                schedule: run.schedule.history(&task.id),
                 handoffs: run.handoffs.get(&task.id).cloned().unwrap_or_default(),
                 id: task.id.clone(),
                 title: task.title.clone(),
@@ -491,15 +485,6 @@ impl SwarmRuntime {
         let (integrator_agent_id, integrator_locked) =
             select_integrator(state, template_kind, &planner_agent_id, &agents);
 
-        announce_parallel_coverage(
-            state,
-            template_kind,
-            &planner_agent_id,
-            integrator_agent_id.as_deref(),
-            &agents,
-            &mission_id,
-        );
-
         let role_hints = compute_role_hints(
             state,
             template_kind,
@@ -588,6 +573,10 @@ impl SwarmRuntime {
                 root_prompt,
                 template: template_kind,
                 mission_kind,
+                schedule: super::scheduler::Schedule::learn(
+                    &spawn_cwd,
+                    self.completed_runs.values(),
+                ),
                 spawn_cwd,
                 planner_agent_id: planner_agent_id.clone(),
                 integrator_agent_id: integrator_agent_id.clone(),
@@ -927,38 +916,6 @@ fn select_integrator(
         Some((id, fit)) => (Some(id.clone()), bulk && fit == RoleFit::Match),
         None => (None, false),
     }
-}
-
-fn announce_parallel_coverage(
-    state: &mut AppState,
-    template: SwarmTemplate,
-    planner_agent_id: &str,
-    integrator_agent_id: Option<&str>,
-    agents: &[String],
-    mission_id: &str,
-) {
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        state,
-        template,
-        planner_agent_id,
-        integrator_agent_id,
-        agents,
-    );
-    if assignments.is_empty() {
-        return;
-    }
-    let summary = assignments
-        .iter()
-        .map(|(id, role)| format!("{id}={role}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    push_system_message_to_mission(
-        state,
-        mission_id,
-        format!(
-            "Parallel role coverage: assigned clone roles to satisfy propose + review/test ({summary})"
-        ),
-    );
 }
 
 fn compute_role_hints(

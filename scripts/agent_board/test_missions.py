@@ -52,6 +52,31 @@ class MissionTests(unittest.TestCase):
             self.path.write_text(json.dumps(run))
             self.assertEqual(missions.collect(self.sources), {"missions": []})
 
+    def test_schedule_keeps_prior_workers_and_only_publishes_known_reasons(self):
+        before = "claude-model#swarm-mis-001-clone-03"
+        first = dict(from_agent=before, to_agent=before, reason="Planned owner", depth=1)
+        changed = dict(first, to_agent=self.task["agent_id"], reason="Idle worker")
+
+        def task(schedule, enabled=False):
+            self.task["schedule"] = schedule
+            self.path.write_text(json.dumps(self.run))
+            return missions.collect(self.sources, enabled)["missions"][0]["tasks"][0]
+
+        for enabled in (False, True):
+            history = [dict(first, prompt="hidden"), dict(changed, notes="hidden")]
+            self.assertEqual(task(history, enabled)["schedule"], [first, changed])
+            for reason in ("Self-check", "Independent check"):
+                decision = dict(changed, reason=reason)
+                self.assertEqual(task([decision], enabled)["schedule"], [decision])
+            unknown = dict(changed, reason="See /private/task")
+            self.assertEqual(task([unknown], enabled)["schedule"], [dict(changed, reason="Assignment")])
+            self.assertEqual(task([], enabled)["schedule"], [])
+        for bad in [dict(depth=0), dict(depth=True), dict(depth=513), dict(from_agent="api_key"),
+                    dict(from_agent="/private/input"), dict(to_agent=before), dict(reason=[])]:
+            self.assertNotIn("schedule", task([first, dict(changed, **bad)]))
+        for bad in [None, "private", [first, {}]]:
+            self.assertNotIn("schedule", task(bad))
+
     def test_addressed_notes_match_the_original_line_only_when_opted_in(self):
         self.task.update(state="Done", output_present=True)
         path = self.path.parent / "tasks" / "t1" / "output.md"
@@ -87,6 +112,17 @@ class MissionTests(unittest.TestCase):
         self.path.write_text(json.dumps(self.run))
         self.assertEqual(missions.collect(self.sources, True), {"missions": []})
 
+    def test_offers_accept_only_the_fixed_context_note(self):
+        note = dict(kind="offer", offset=0, bytes=7)
+        meta = dict(kind="offer", bytes=7)
+        raw = b"@t2 offer: context\r\n"
+        self.assertEqual(missions.task_mail([note], "t2", raw), [dict(meta, text="context")])
+        self.assertEqual(missions.excerpt(raw.decode()), "")
+        for stale in (b"", b"@t2 offer: agent01\n", b"@t2 offer:  context\n"):
+            self.assertEqual(missions.task_mail([note], "t2", stale), [meta])
+        with self.assertRaises(ValueError):
+            missions.task_mail([dict(note, bytes=8)], "t2", raw)
+
     def test_long_task_mail_and_dispatch_history_keep_metadata_beyond_previews(self):
         self.task.update(state="Done", output_present=True)
         path = self.path.parent / "tasks" / "t1" / "output.md"
@@ -113,6 +149,35 @@ class MissionTests(unittest.TestCase):
                 self.assertEqual(len(seen[18]["text"]), 600)
             else:
                 self.assertNotIn("text", seen[18])
+
+    def test_spare_workers_exclude_the_planner_and_count_each_owner_once(self):
+        log = self.path.parents[2] / "agents" / "runs" / "mis-001" / "run.json"
+        log.parent.mkdir(parents=True)
+        self.run["tasks"].extend([dict(self.task, id="t2", state="Done"),
+                                  dict(self.task, id="t3", agent_id="artist")])
+        plan = dict(mission_id="mis-001", at="t+1", agent_id="planner", channel="Agent",
+                    kind="plan", turn={"outcome": "completed"}, text="Hidden plan")
+        roster = ["planner", self.task["agent_id"], "artist", "free", "free"]
+
+        def view(messages, enabled=True):
+            log.write_text(json.dumps(dict(id="mis-001", assigned_agents=roster, messages=messages)))
+            self.path.write_text(json.dumps(self.run))
+            return missions.collect(self.sources, enabled)["missions"][0]
+
+        self.assertNotIn("spare_workers", view([plan], False))
+        self.assertNotIn("spare_workers", view([]))
+        self.assertNotIn("spare_workers", view([dict(plan, mission_id="mis-002")]))
+        data = view([plan])
+        self.assertEqual((data["roster_count"], data["spare_workers"]), (4, 1))
+        self.assertNotIn("planner", json.dumps(data))
+        self.assertEqual(data["messages"], [])
+        self.run["report_agent_id"] = "planner"
+        self.assertEqual(view([])["spare_workers"], 1)
+        self.assertNotIn("spare_workers", view([dict(plan, agent_id="free")]))
+        roster[:] = roster[:3]
+        self.assertEqual(view([])["spare_workers"], 0)
+        roster.pop()
+        self.assertNotIn("spare_workers", view([]))
 
     def test_saved_thread_keeps_all_visible_messages_in_order(self):
         log = self.path.parents[2] / "agents" / "runs" / "mis-001" / "run.json"

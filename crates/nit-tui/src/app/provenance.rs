@@ -471,6 +471,7 @@ fn swarm_run_json(
                 "state": task.state,
                 "deps": task.deps,
                 "handoffs": task.handoffs,
+                "schedule": task.schedule,
                 "blocked_on": task.blocked_on,
                 "writes": task.writes,
                 "expected_artifacts": task.expected_artifacts,
