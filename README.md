@@ -1,5 +1,9 @@
 # nit
 
+[![Latest release](https://img.shields.io/github/v/release/asheux/nit?label=release&color=00b9ce)](https://github.com/asheux/nit/releases/latest)
+[![CI](https://github.com/asheux/nit/actions/workflows/ci.yml/badge.svg?event=pull_request)](https://github.com/asheux/nit/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/github/license/asheux/nit?color=00b9ce)](LICENSE)
+
 nit is a terminal editor for orchestrating AI coding agents. You can see what agents changed and catch bugs your tests might miss. It uses bounded model checking to find counterexamples, such as inputs that trigger integer overflow and Lean’s kernel to check proofs using dependent type theory.
 
 [Documentation](https://nit.tools/docs) · [Keyboard shortcuts](docs/KEYBINDINGS.md) · [Release notes](https://github.com/asheux/nit/releases)
