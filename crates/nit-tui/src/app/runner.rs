@@ -400,7 +400,14 @@ pub(super) fn run_loop(
         needs_redraw |= reader.expire_hint();
         if let Some(next_event) = next_event.filter(|event| {
             let consumed = approvals.consumes(event)
-                || reader.handle(event, state, &mut input_state, syntax, theme);
+                || reader.handle(
+                    event,
+                    state,
+                    &mut input_state,
+                    syntax,
+                    theme,
+                    &mut clipboard,
+                );
             needs_redraw |= consumed;
             !consumed
         }) {
@@ -889,6 +896,7 @@ pub(super) fn run_loop(
                                         &mut input_state,
                                         syntax,
                                         theme,
+                                        &mut clipboard,
                                     ) || handle_mouse_event_with_swarm(
                                         &swarm,
                                         m,

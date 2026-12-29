@@ -1,5 +1,6 @@
-//! Read-only Markdown. The only input is the current buffer. In particular,
-//! link targets, image paths and HTML never leave the parser as actions.
+//! Render Markdown from the buffer alone. Keep link targets as data for
+//! hit testing. Parsing and rendering never open a URL or fetch an image.
+mod links;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -8,44 +9,57 @@ use super::{table, Row};
 use crate::theme::Theme;
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+    TextMergeWithOffset,
 };
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
 use std::mem;
-use text::Text;
+pub(super) use text::Text;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub(super) const ROW_LIMIT: usize = 50_000;
 
-// Buffer::set_line advances by grapheme. Measuring an entire span at once
-// can count a ligature such as Arabic lam-alef as a single terminal cell.
-pub(super) fn display_width(line: &Line<'_>) -> usize {
-    line.spans
+pub(super) fn link_at(row: &Row, column: usize) -> Option<&str> {
+    let link = row
+        .links
         .iter()
-        .map(|span| {
-            let text = &span.content;
-            if text.is_ascii() {
-                text.len()
-            } else {
-                text.graphemes(true).map(UnicodeWidthStr::width).sum()
-            }
-        })
-        .sum()
+        .find(|link| (link.start..link.end).contains(&column))?;
+    Some(&link.destination)
 }
 
-pub(super) fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
-    let mut text = Text::default();
-    for span in line.spans {
-        text.push(&span.content, line.style.patch(span.style), 0);
+pub(super) fn plain_row(source: usize, line: Line<'static>) -> Row {
+    Row {
+        content: 0..display_width(&line),
+        ..decoration(source, line)
     }
-    if text.is_empty() {
-        return vec![Line::default()];
+}
+
+pub(super) fn decoration(source: usize, line: Line<'static>) -> Row {
+    Row {
+        source,
+        content: 0..0,
+        line,
+        heading: false,
+        links: Vec::new(),
+        continuation: None,
     }
-    let parts = text.rows(width.max(1), false);
-    parts.take(ROW_LIMIT + 1).map(|(_, row)| row).collect()
+}
+
+// Buffer::set_line advances by grapheme. Measuring an entire span at once
+// can count a ligature such as Arabic lam-alef as a single terminal cell.
+fn width_of(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.graphemes(true).map(UnicodeWidthStr::width).sum()
+    }
+}
+
+pub(super) fn display_width(line: &Line<'_>) -> usize {
+    line.spans.iter().map(|span| width_of(&span.content)).sum()
 }
 
 #[derive(Default)]
@@ -61,7 +75,8 @@ struct Document {
     heading_start: Option<usize>,
     code: bool,
     align: Vec<Alignment>,
-    cells: Vec<(usize, Vec<Line<'static>>)>,
+    image_depth: usize,
+    cells: Vec<(usize, Vec<Text>)>,
 }
 
 struct Prefix {
@@ -132,7 +147,8 @@ pub(super) fn render(source: &str, width: usize, theme: &Theme) -> Vec<Row> {
         doc.flush();
     }
 
-    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+    let events = Parser::new_ext(source, options).into_offset_iter();
+    for (event, range) in TextMergeWithOffset::new(events) {
         if doc.full() {
             break;
         }
@@ -159,7 +175,7 @@ pub(super) fn render(source: &str, width: usize, theme: &Theme) -> Vec<Row> {
             if line > 0 && doc.rows.last().is_some_and(|r| r.source + 1 < line) {
                 let start = if line > 1 { breaks[line - 2] + 1 } else { 0 };
                 if source[start..breaks[line - 1]].trim().is_empty() {
-                    doc.emit(line - 1, Line::default(), false);
+                    doc.emit_row(plain_row(line - 1, Line::default()));
                 }
             }
         }
@@ -168,6 +184,18 @@ pub(super) fn render(source: &str, width: usize, theme: &Theme) -> Vec<Row> {
             Event::End(TagEnd::Item) => doc.end(TagEnd::Item, line, theme),
             Event::End(tag) => doc.end(tag, line_at(range.end.saturating_sub(1)), theme),
             Event::Text(s) if doc.code => doc.literal(&s, line, style),
+            Event::Text(s) if doc.image_depth == 0 && doc.text.link.is_none() => {
+                let mut from = 0;
+                for url in links::web_links(&s) {
+                    doc.text.push(&s[from..url.start], style, line);
+                    let dest = &s[url.clone()];
+                    doc.text.link = Some(dest.into());
+                    doc.text.push(dest, link_style(style, theme), line);
+                    doc.text.link = None;
+                    from = url.end;
+                }
+                doc.text.push(&s[from..], style, line);
+            }
             Event::Text(s) => doc.text.push(&s, style, line),
             Event::Code(s) => doc.text.push_code(
                 &s,
@@ -195,10 +223,9 @@ pub(super) fn render(source: &str, width: usize, theme: &Theme) -> Vec<Row> {
             }
             Event::HardBreak if doc.align.is_empty() => doc.flush(),
             Event::HardBreak | Event::SoftBreak => doc.text.push(" ", style, line),
-            Event::Rule => doc.emit(
+            Event::Rule => doc.rule(
                 line,
                 Line::styled("─".repeat(doc.available()), theme.border),
-                false,
             ),
             Event::TaskListMarker(done) => doc.task(done, theme),
         }
@@ -208,15 +235,18 @@ pub(super) fn render(source: &str, width: usize, theme: &Theme) -> Vec<Row> {
         doc.rows.truncate(ROW_LIMIT);
         let line = doc.rows.last().map_or(0, |r| r.source);
         let note = "Reader limit reached. Open the source to continue.";
-        doc.rows.push(Row {
-            source: line,
-            line: Line::styled(note[..doc.width.min(note.len())].to_owned(), theme.warning),
-            heading: false,
-        });
+        doc.rows.push(decoration(
+            line,
+            Line::styled(note[..doc.width.min(note.len())].to_owned(), theme.warning),
+        ));
     } else if doc.rows.is_empty() {
-        doc.emit(0, Line::default(), false);
+        doc.emit_row(plain_row(0, Line::default()));
     }
     doc.rows
+}
+
+fn link_style(style: Style, theme: &Theme) -> Style {
+    style.fg(theme.hl.link).add_modifier(Modifier::UNDERLINED)
 }
 
 impl Document {
@@ -238,7 +268,11 @@ impl Document {
         room
     }
 
-    fn emit(&mut self, source: usize, mut line: Line<'static>, heading: bool) {
+    fn rule(&mut self, source: usize, line: Line<'static>) {
+        self.emit_row(decoration(source, line));
+    }
+
+    fn emit_row(&mut self, mut row: Row) {
         if self.full() {
             return;
         }
@@ -258,14 +292,24 @@ impl Document {
                 }
             }
             spans.reverse();
-            spans.append(&mut line.spans);
-            line.spans = spans;
+            let indent = self.width - room;
+            if let Some((skip, _)) = &mut row.continuation {
+                *skip = indent;
+            }
+            if self.code || !row.content.is_empty() {
+                row.content.end += indent;
+                if self.code {
+                    row.content.start = indent;
+                }
+            }
+            for link in &mut row.links {
+                link.start += indent;
+                link.end += indent;
+            }
+            spans.append(&mut row.line.spans);
+            row.line.spans = spans;
         }
-        self.rows.push(Row {
-            source,
-            line,
-            heading,
-        });
+        self.rows.push(row);
     }
 
     fn flush(&mut self) {
@@ -274,12 +318,14 @@ impl Document {
         }
         let width = self.available();
         let text = mem::take(&mut self.text);
-        for (source, line) in text.rows(width, self.code) {
+        // A hard break can fall inside a link label.
+        self.text.link = text.link.clone();
+        for mut row in text.rows(width, self.code) {
             if self.full() {
                 break;
             }
-            let first = self.heading_start == Some(self.rows.len());
-            self.emit(source, line, first);
+            row.heading = self.heading_start == Some(self.rows.len());
+            self.emit_row(row);
         }
     }
 
@@ -292,7 +338,7 @@ impl Document {
             self.text.push(body, style, line + i);
             if part.ends_with('\n') {
                 if self.text.is_empty() {
-                    self.emit(line + i, Line::default(), false);
+                    self.emit_row(plain_row(line + i, Line::default()));
                 } else {
                     self.flush();
                 }
@@ -316,10 +362,14 @@ impl Document {
             Tag::Emphasis => self.styles.push(style.add_modifier(Modifier::ITALIC)),
             Tag::Strong => self.styles.push(bold),
             Tag::Strikethrough => self.styles.push(style.add_modifier(Modifier::CROSSED_OUT)),
-            Tag::Link { .. } => self
-                .styles
-                .push(style.fg(theme.hl.link).add_modifier(Modifier::UNDERLINED)),
+            Tag::Link { dest_url, .. } => {
+                if self.image_depth == 0 {
+                    self.text.link = Some(dest_url.as_ref().into());
+                }
+                self.styles.push(link_style(style, theme));
+            }
             Tag::Image { .. } => {
+                self.image_depth += 1;
                 let alt = style.fg(theme.hl.link).add_modifier(Modifier::ITALIC);
                 self.text.push("▧ ", alt, line);
                 self.styles.push(alt);
@@ -372,7 +422,7 @@ impl Document {
                 let mut title = Text::default();
                 title.push("╭─ ", Style::default().fg(theme.border), line);
                 title.push(language, bold.fg(theme.hl.r#type), line);
-                let mut row = title.rows(width, true).next().unwrap().1;
+                let mut row = title.rows(width, true).next().unwrap().line;
                 let room = width.saturating_sub(display_width(&row));
                 if room >= 2 {
                     row.push_span(Span::styled(
@@ -380,7 +430,7 @@ impl Document {
                         theme.border,
                     ));
                 }
-                self.emit(line, row, false);
+                self.rule(line, row);
                 self.rail(theme.border);
                 self.code = true;
                 self.styles.push(
@@ -420,11 +470,17 @@ impl Document {
 
     fn end(&mut self, tag: TagEnd, line: usize, theme: &Theme) {
         match tag {
-            TagEnd::Emphasis
-            | TagEnd::Strong
-            | TagEnd::Strikethrough
-            | TagEnd::Link
-            | TagEnd::Image => {
+            TagEnd::Link => {
+                if self.image_depth == 0 {
+                    self.text.link = None;
+                }
+                self.styles.pop();
+            }
+            TagEnd::Image => {
+                self.image_depth -= 1;
+                self.styles.pop();
+            }
+            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                 self.styles.pop();
             }
             TagEnd::Heading(level) => {
@@ -432,10 +488,9 @@ impl Document {
                 self.styles.pop();
                 let start = self.heading_start.take().unwrap_or(self.rows.len());
                 if level == HeadingLevel::H1 {
-                    self.emit(
+                    self.rule(
                         line,
                         Line::styled("━".repeat(self.available()), theme.border_focused),
-                        false,
                     );
                 } else if level == HeadingLevel::H2 {
                     if let Some(last) = self.rows[start..].last_mut() {
@@ -472,19 +527,19 @@ impl Document {
                 if tag == TagEnd::CodeBlock {
                     self.code = false;
                     let rule = format!("╰{}", "─".repeat(self.available() - 1));
-                    self.emit(line, Line::styled(rule, theme.border), false);
+                    self.rule(line, Line::styled(rule, theme.border));
                 }
             }
             TagEnd::TableCell => {
                 if let Some((_, cells)) = self.cells.last_mut() {
-                    cells.push(mem::take(&mut self.text).line());
+                    cells.push(mem::take(&mut self.text));
                 }
             }
             TagEnd::Table => {
                 let cells = mem::take(&mut self.cells);
                 let align = mem::take(&mut self.align);
-                for (source, row) in table::render(cells, &align, self.available(), theme) {
-                    self.emit(source, row, false);
+                for row in table::render(cells, &align, self.available(), theme) {
+                    self.emit_row(row);
                 }
             }
             _ => {}

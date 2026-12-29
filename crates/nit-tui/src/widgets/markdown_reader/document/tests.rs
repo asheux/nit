@@ -1,5 +1,16 @@
 use super::*;
 
+fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    let mut text = Text::default();
+    for span in line.spans {
+        text.push(&span.content, line.style.patch(span.style), 0);
+    }
+    if text.is_empty() {
+        return vec![Line::default()];
+    }
+    text.rows(width, false).map(|row| row.line).collect()
+}
+
 fn page(source: &str, width: usize) -> Vec<Row> {
     let rows = render(source, width, &Theme::default());
     assert!(!rows.is_empty());
@@ -152,7 +163,7 @@ fn ordered_tasks_nested_lists_and_callouts_use_hanging_indents() {
 }
 
 #[test]
-fn links_and_images_are_inert_and_entities_cannot_inject_controls() {
+fn links_and_images_render_only_labels_and_entities_cannot_inject_controls() {
     let rows = page("[More](file:///tmp/private) ![Stats](https://example.org/i) \u{1b}&#27;\u{7} $x + y$ `let`", 80);
     let line = &rows[0].line;
     let text = line.to_string();
@@ -243,4 +254,139 @@ fn edit_here_tracks_wrapped_multiline_inline_code() {
         page.scroll(1);
         assert_eq!(page.source(), 2);
     }
+}
+
+#[test]
+fn link_hits_distinguish_labels_destinations_and_prefixes() {
+    let rows = page(
+        "> [**go**](https://one.test)[go](https://two.test) [界](https://three.test)!",
+        40,
+    );
+    let row = &rows[0];
+    assert_eq!(row.line.to_string(), "│ gogo 界!");
+    for (range, expected) in [
+        (0..2, None),
+        (2..4, Some("https://one.test")),
+        (4..6, Some("https://two.test")),
+        (6..7, None),
+        (7..9, Some("https://three.test")),
+        (9..11, None),
+    ] {
+        for col in range {
+            assert_eq!(link_at(row, col), expected, "{col}");
+        }
+    }
+}
+
+#[test]
+fn adjacent_links_to_same_url_stay_separate() {
+    let rows = page("[**a**b](https://one.test)[c](https://one.test)", 20);
+    assert_eq!(rows[0].links.len(), 2);
+    assert_eq!(rows[0].links[0].end, 2);
+    assert_eq!(rows[0].links[1].start, 2);
+}
+
+#[test]
+fn wrapped_reference_link_preserves_inline_styles_and_hard_breaks() {
+    let rows = page(
+        "- [**abc**d`ef`  \ngh][ref] z\n\n[ref]: https://one.test/go",
+        6,
+    );
+    assert_eq!(rows[0].line.to_string(), "• abcd");
+    assert_eq!(rows[1].line.to_string(), "  ef");
+    assert_eq!(rows[2].line.to_string(), "  gh z");
+    for row in &rows[..3] {
+        assert_eq!(row.links.len(), 1);
+        assert_eq!(link_at(row, 1), None);
+        assert_eq!(link_at(row, 2), Some("https://one.test/go"));
+    }
+    assert_eq!(link_at(&rows[0], 5), Some("https://one.test/go"));
+    assert_eq!(link_at(&rows[2], 4), None);
+    assert_eq!(rows[1].continuation, Some((2, false)));
+    assert_eq!(rows[2].continuation, None);
+}
+
+#[test]
+fn bare_and_angle_links_ignore_surrounding_prose_and_preserve_balanced_punctuation() {
+    let rows = page(
+        "See (https://one.test/a_(b)?a=1&amp;b=2), <https://two.test/x>.",
+        9,
+    );
+    let mut hits = [String::new(), String::new()];
+    let urls = ["https://one.test/a_(b)?a=1&b=2", "https://two.test/x"];
+    for r in rows {
+        let value = r.line.to_string();
+        for link in &r.links {
+            let index = urls
+                .iter()
+                .position(|&url| url == &*link.destination)
+                .unwrap();
+            hits[index].push_str(&value[link.start..link.end]);
+        }
+    }
+    assert_eq!(hits, urls);
+}
+
+#[test]
+fn code_images_and_embedded_urls_do_not_become_bare_links() {
+    let rows = page(
+        "\
+`https://example.test/code` ![https://example.test/alt](https://example.test/image)
+nohttps://example.test <b title='https://example.test/html'>no</b>
+
+~~~
+https://example.test/fence
+~~~
+
+[https://example.test/label](https://example.test/actual)",
+        92,
+    );
+    let links = rows
+        .iter()
+        .flat_map(|row| &row.links)
+        .map(|link| &*link.destination)
+        .collect::<Vec<_>>();
+    assert_eq!(links, ["https://example.test/actual"]);
+}
+
+#[test]
+fn table_link_ranges_follow_alignment_wrapping_and_stacked_fields() {
+    let source = "| ID | Details |\n|---|---:|\n| 界 | [abcd**efgh**ijkl](https://one.test) |\n| 7 | [ab](https://two.test) |";
+    for width in 4..=30 {
+        let rows = page(source, width);
+        let mut hits = [String::new(), String::new()];
+        for row in rows {
+            let mut x = 0;
+            for c in row.line.to_string().chars() {
+                if let Some(url) = link_at(&row, x) {
+                    assert!([2, 3].contains(&row.source));
+                    assert_eq!(
+                        url,
+                        if row.source == 2 {
+                            "https://one.test"
+                        } else {
+                            "https://two.test"
+                        }
+                    );
+                    hits[row.source - 2].push(c);
+                }
+                x += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            }
+        }
+        assert_eq!(hits, ["abcdefghijkl", "ab"], "width {width}");
+    }
+}
+
+#[test]
+fn copy_ranges_skip_decoration_and_distinguish_wrapping_from_newlines() {
+    let rows = page("## Note\n\n- one two three\n\n~~~\nabcdefghi\n\nz\n~~~", 10);
+    assert_eq!(rows[0].content, 0..4);
+    assert_eq!(rows[3].continuation, Some((2, true)));
+    assert_eq!(rows[5].content, 0..0);
+    assert_eq!(rows[6].content, 2..10);
+    assert_eq!(rows[7].content, 2..3);
+    assert_eq!(rows[7].continuation, Some((2, false)));
+    assert_eq!(rows[8].content, 2..2);
+    assert_eq!(rows[9].content, 2..3);
+    assert_eq!(rows[10].content, 0..0);
 }
