@@ -26,6 +26,9 @@ impl Buffer {
 
     pub fn move_up(&mut self) {
         self.end_edit_group();
+        if self.wrap_offset.is_some() {
+            return self.move_wrapped(-1, false);
+        }
         if self.cursor.line > 0 {
             self.cursor.line -= 1;
             self.apply_desired_col();
@@ -34,6 +37,9 @@ impl Buffer {
 
     pub fn move_down(&mut self) {
         self.end_edit_group();
+        if self.wrap_offset.is_some() {
+            return self.move_wrapped(1, false);
+        }
         if self.cursor.line + 1 < self.rope.len_lines() {
             self.cursor.line += 1;
             self.apply_desired_col();
@@ -42,12 +48,20 @@ impl Buffer {
 
     pub fn page_up(&mut self, count: usize) {
         self.end_edit_group();
+        if self.wrap_offset.is_some() {
+            self.scroll_rows(-(count as isize), self.viewport.height);
+            return self.move_wrapped(-(count as isize), false);
+        }
         self.cursor.line -= count.min(self.cursor.line);
         self.apply_desired_col();
     }
 
     pub fn page_down(&mut self, count: usize) {
         self.end_edit_group();
+        if self.wrap_offset.is_some() {
+            self.scroll_rows(count as isize, self.viewport.height);
+            return self.move_wrapped(count as isize, false);
+        }
         let max_line = self.rope.len_lines().saturating_sub(1);
         self.cursor.line = (self.cursor.line + count).min(max_line);
         self.apply_desired_col();
@@ -114,6 +128,13 @@ impl Buffer {
     /// back lands the cursor at the original column instead of permanently
     /// truncating it.
     pub(in crate::buffer) fn apply_desired_col(&mut self) {
+        // Absolute file jumps use a logical column. Don't carry a visual
+        // cell goal into the jump, or its scalar column back into j/k.
+        if self.wrap_offset.is_some() {
+            self.cursor.desired_col = None;
+            self.clamp_col();
+            return;
+        }
         let target = *self.cursor.desired_col.get_or_insert(self.cursor.col);
         let len = self.line_char_len(self.cursor.line);
         self.cursor.col = target.min(len);
@@ -295,6 +316,9 @@ impl Buffer {
     /// vim `H` / `M` / `L`: jump cursor to a row offset within the visible viewport.
     pub fn move_viewport_top(&mut self) {
         self.end_edit_group();
+        if self.wrap_offset.is_some() {
+            return self.move_wrapped(0, true);
+        }
         let last = self.rope.len_lines().saturating_sub(1);
         self.cursor.line = self.viewport.offset_line.min(last);
         self.apply_desired_col();
@@ -302,6 +326,9 @@ impl Buffer {
 
     pub fn move_viewport_middle(&mut self) {
         self.end_edit_group();
+        if self.wrap_offset.is_some() {
+            return self.move_wrapped((self.viewport.height / 2) as isize, true);
+        }
         let last = self.rope.len_lines().saturating_sub(1);
         let h = self.viewport.height.max(1);
         self.cursor.line = (self.viewport.offset_line + h / 2).min(last);
@@ -310,6 +337,9 @@ impl Buffer {
 
     pub fn move_viewport_bottom(&mut self) {
         self.end_edit_group();
+        if self.wrap_offset.is_some() {
+            return self.move_wrapped(self.viewport.height.saturating_sub(1) as isize, true);
+        }
         let last = self.rope.len_lines().saturating_sub(1);
         let h = self.viewport.height.max(1);
         self.cursor.line = (self.viewport.offset_line + h.saturating_sub(1)).min(last);

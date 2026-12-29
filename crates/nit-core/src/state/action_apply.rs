@@ -155,6 +155,7 @@ fn switch_mode_with_buffer(state: &mut AppState, mode: Mode) {
             Mode::Normal => {
                 buf.exit_insert_mode();
                 buf.clear_selection();
+                buf.ensure_visible();
             }
             Mode::Visual => {
                 buf.set_selection_anchor();
@@ -415,12 +416,7 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
             };
             match yank {
                 Some(text) => {
-                    let register = if text.contains('\n') {
-                        YankRegister::LineWise(text)
-                    } else {
-                        YankRegister::CharWise(text)
-                    };
-                    state.set_yank_register(register);
+                    state.set_yank_register(YankRegister::from_selection(text));
                 }
                 None => state.clear_yank_register(),
             }
@@ -434,8 +430,7 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
         }
         Action::DeleteSelection => {
             // Vim's `d` in visual mode yanks the selection before removing
-            // it (so `dd` then `p` can re-paste). Linewise vs char-wise is
-            // decided by the same `\n` heuristic the yank path uses.
+            // it, using the same register kind as an explicit yank.
             let captured = if let Some(buf) = state.focused_buffer_mut() {
                 let yank = buf.yank_selection();
                 let changed = buf.delete_selection();
@@ -447,12 +442,7 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
                 None
             };
             if let Some(text) = captured {
-                let register = if text.contains('\n') {
-                    YankRegister::LineWise(text)
-                } else {
-                    YankRegister::CharWise(text)
-                };
-                state.set_yank_register(register);
+                state.set_yank_register(YankRegister::from_selection(text));
             }
             state.mode = Mode::Normal;
         }
@@ -478,16 +468,7 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
         Action::PasteLineAbove => {
             let register = state.yank_register();
             if let (Some(register), Some(buf)) = (register, state.focused_buffer_mut()) {
-                match register {
-                    YankRegister::LineWise(text) => buf.paste_line_above(&text),
-                    YankRegister::CharWise(text) => {
-                        let mut padded = text;
-                        if !padded.ends_with('\n') {
-                            padded.push('\n');
-                        }
-                        buf.paste_line_above(&padded);
-                    }
-                }
+                buf.paste_line_above(register.as_str());
                 buf.ensure_visible();
             }
         }
@@ -609,16 +590,14 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
                 }
             }
         }
-        Action::ScrollUp => {
+        Action::ScrollUp | Action::ScrollDown => {
             if let Some(buf) = state.focused_buffer_mut() {
-                buf.viewport.offset_line = buf.viewport.offset_line.saturating_sub(1);
-            }
-        }
-        Action::ScrollDown => {
-            if let Some(buf) = state.focused_buffer_mut() {
-                let max_offset = buf.lines_len().saturating_sub(buf.viewport.height.max(1));
-                buf.viewport.offset_line =
-                    buf.viewport.offset_line.saturating_add(1).min(max_offset);
+                let delta = if matches!(action, Action::ScrollUp) {
+                    -1
+                } else {
+                    1
+                };
+                buf.scroll_rows(delta, buf.viewport.height);
             }
         }
         Action::ClearLogs => {

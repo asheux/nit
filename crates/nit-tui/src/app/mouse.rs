@@ -24,6 +24,7 @@ pub(super) fn handle_mouse_event_with_swarm(
     syntax: &mut SyntaxRuntime,
     state: &mut AppState,
     fuzzy_runtime: &mut FuzzySearchRuntime,
+    reader: &mut markdown::Reader,
     input_state: &mut InputState,
     clipboard: &mut Option<Clipboard>,
     theme: &Theme,
@@ -47,6 +48,7 @@ pub(super) fn handle_mouse_event_with_swarm(
                             state,
                             syntax,
                             fuzzy_runtime,
+                            reader,
                             screen,
                         );
                     }
@@ -1618,6 +1620,7 @@ pub(super) fn handle_mouse_drag_with_swarm(
             }
             buffer.cursor.line = line;
             buffer.cursor.col = col;
+            buffer.cursor.desired_col = None;
             buffer.ensure_visible();
             state.mode = Mode::Visual;
             handle_selection_autocopy(state, clipboard, input_state);

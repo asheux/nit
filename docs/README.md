@@ -1,21 +1,44 @@
 # Using nit
 
-Start with the task in front of you. The labels in bold match what you will see in the terminal.
+[Install nit](../README.md#install), open a terminal in your project folder, and run `nit .`. Click a file to open it. Press **F1** for help or **Ctrl+Q** to quit.
 
-| I want to… | Guide |
+## Try your first edit
+
+1. Press **i** to type, **Esc** to stop typing, then **Ctrl+S** to save.
+2. In a Git project, type `:changes` and press **Enter**. Select the file to see the lines you changed.
+3. Press **F4** to [open a terminal](TERMINAL.md) and run your tests. Press **F4** again to return.
+
+Want to practice without touching your project? [Review a change in a temporary repository](SMOKE_TEST.md).
+
+## Edit and review files
+
+- [Find a command or keyboard shortcut](KEYBINDINGS.md)
+- [Read a Markdown file and jump back to the source](KEYBINDINGS.md#read-and-edit-markdown)
+- [Find changes that deserve a closer look](QUALITY.md)
+- [Work in several directories at once](MULTIPANE.md)
+
+## Work with coding agents
+
+Start by [asking an agent about a file](ARCHITECTURE.md). Before you allow edits, [review what the agent can access](SECURITY.md).
+
+| If you want to… | Read about… |
 | --- | --- |
-| Find a line, edit it, inspect its Git diff and run a test | [First review](SMOKE_TEST.md#read-a-staged-and-an-unstaged-change) · [Keyboard and mouse controls](KEYBINDINGS.md) · [Embedded shell](TERMINAL.md) |
-| Give one agent a task and inspect its reply | [Agent station, files and results](ARCHITECTURE.md) |
-| Compare independent conversations and working directories | [Multipane](MULTIPANE.md) |
-| Divide a change into tasks, coordinate edits and check the result | [Swarm missions](SWARM.md) · [Coordination during a mission](LIVING_SYSTEM.md) |
-| Check a state model, compare it with program output or check a Lean theorem | [Verification across languages](PORTABLE_VERIFICATION.md) |
-| Prove a specific C, C++ or Rust property and inspect counterexamples | [Local verification](VERIFICATION.md) |
-| Get several opinions on one request or see how local file hints work | [Shadow review](SHADOWS.md) · [Request intake](INTAKE.md) |
-| Check who is working on a file or what an agent assumed | [Shared workspace information](SUBSTRATE.md) · [Try the coordination tools](SUBSTRATE_TESTING.md) |
-| Compare candidate changes in separate Git worktrees | [Multiway runs](MULTIWAY.md) |
-| Review changes and reproduce the quality experiments | [Source review](QUALITY.md) · [Development plan](ROADMAP.md) |
-| Understand process permissions, network use and saved transcripts | [Security and local data](SECURITY.md) |
-| Tune terminal performance or understand the token measurements | [Measurements](PERF.md) · [Configuration](ENVIRONMENT.md) |
-| Check a new installation or validate a source change | [Hands-on checks](SMOKE_TEST.md) · [Contributor checks](REPO_HEALTH.md) |
+| See which files Claude might need | [Local file hints](INTAKE.md) |
+| Compare two approaches before editing | [Getting a second opinion](SHADOWS.md) |
+| Split a task among agents | [Running a team](SWARM.md) and [automatic retries](LIVING_SYSTEM.md) |
+| See who is working on a file | [Shared notes and file claims](SUBSTRATE.md) and [how to inspect them](SUBSTRATE_TESTING.md) |
+| Try alternatives in separate copies of a repository | [Comparing solutions side by side](MULTIWAY.md) |
 
-**Find guidance inside nit.** F1 opens the controls. `:skills` opens the built-in agent references. `nit skills` lists the same catalog from a shell.
+## Check a rule
+
+- [Find an input that breaks a C function](VERIFICATION.md). The guide also covers C++ and Rust.
+- [Check whether an order can ship twice](PORTABLE_VERIFICATION.md#one-specification-for-multiple-implementations).
+- [Check a theorem with Lean](PORTABLE_VERIFICATION.md#check-a-theorem).
+
+## Configure or contribute to nit
+
+- [Install, update, or remove nit](ENVIRONMENT.md#install-update-or-remove-nit) and [change settings](ENVIRONMENT.md).
+- [Measure editor speed and prompt size](PERF.md).
+- [Build and test nit](REPO_HEALTH.md) or [read the development plan](ROADMAP.md).
+
+For help inside nit, type `:skills`. In a terminal, run `nit skills` to list the same built-in guides.

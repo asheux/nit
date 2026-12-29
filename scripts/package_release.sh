@@ -12,6 +12,12 @@ else
   cp "target/${TARGET}/release/nit" "$stage/"
   cp "target/${TARGET}/release/nit-mcp-server" "$stage/"
   strip "$stage/nit" "$stage/nit-mcp-server" 2>/dev/null || true
+  if [[ "$TARGET" == universal-apple-darwin ]]; then
+    # The native installer exercises one slice. Require both in the archive.
+    for bin in nit nit-mcp-server; do
+      lipo "$stage/$bin" -verify_arch arm64 x86_64
+    done
+  fi
 fi
 
 cp README.md LICENSE "$stage/"

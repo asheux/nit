@@ -132,8 +132,9 @@ impl Buffer {
         self.clamp_col();
         self.cursor.desired_col = None;
         self.clear_selection();
-        self.ensure_visible();
+        // Cursor placement can read cached Markdown cell offsets.
         self.record_full_reparse();
+        self.ensure_visible();
         self.undo_log = super::undo_log::UndoLog::new();
         self.dirty = false;
         self.base_line_hashes = rope_line_hashes(&self.rope);

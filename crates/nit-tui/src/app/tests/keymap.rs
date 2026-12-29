@@ -1582,6 +1582,7 @@ fn fuzzy_file_search_opens_selected_file_when_current_editor_buffer_is_dirty() {
         &mut state,
         &mut syntax,
         &mut fuzzy_runtime,
+        &mut markdown::Reader::default(),
         screen
     ));
     assert!(!state.fuzzy_search.open);
@@ -2041,6 +2042,7 @@ fn tree_fuzzy_search_can_open_a_collapsed_path_typed_before_index_completion() {
     let screen = Rect::new(0, 0, 180, 52);
     let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
     let mut runtime = FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+    let mut reader = markdown::Reader::default();
     let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
     state.focus_file_tree();
     let tree = layout::split_for_state(screen, &state).tree;
@@ -2055,6 +2057,7 @@ fn tree_fuzzy_search_can_open_a_collapsed_path_typed_before_index_completion() {
                 &mut state,
                 &mut syntax,
                 &mut runtime,
+                &mut reader,
                 screen,
             );
         }
@@ -2073,7 +2076,14 @@ fn tree_fuzzy_search_can_open_a_collapsed_path_typed_before_index_completion() {
         assert!(runtime.last_preview_key.is_none());
         assert!(state.file_tree.expanded_dirs.is_empty());
         let action = if cancel { KeyCode::Esc } else { KeyCode::Enter };
-        handle_fuzzy_search_key(&key(action), &mut state, &mut syntax, &mut runtime, screen);
+        handle_fuzzy_search_key(
+            &key(action),
+            &mut state,
+            &mut syntax,
+            &mut runtime,
+            &mut reader,
+            screen,
+        );
         assert!(!state.fuzzy_search.open && !state.fuzzy_search.in_tree);
         runtime.tick_open(&mut state);
         if cancel {

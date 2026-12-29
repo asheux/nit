@@ -1,65 +1,109 @@
-# Editor performance and prompt size
+# Editor speed and agent response times
 
-Use these measurements to decide what to test on your own terminal and with your own agent workload.
+If scrolling feels slow over a remote connection, try lowering the number of times nit redraws the screen each second. The default limit is 60. To try 30 for one session, run this in a macOS or Linux shell.
+
+```sh
+NIT_TUI_FPS=30 nit .
+```
+
+Compare scrolling and CPU use with the same file and terminal size. See [environment settings](ENVIRONMENT.md) for PowerShell instructions and other options.
+
+The results below come from earlier versions of nit on specific machines. Your results will depend on your computer, terminal, files, and tasks.
 
 ## How quickly does an edit appear?
 
-| Measurement | Earlier build | Revised build |
+The typical wait for a typed character fell from 23.6 milliseconds to 13.2 milliseconds. The table reports the median, the middle of the measured times.
+
+| Measurement | Earlier version `69657d0` | Later version `ab9ab11` |
 | --- | ---: | ---: |
 | One key to visible edit, median | 23.6 ms | 13.2 ms |
 | Three keys to visible edit, median | 39.4 ms | 13.2 ms |
-| Idle editor, percent of one CPU core | 8.2% | 1.8% |
-| Eight idle local chat panes, percent of one CPU core | 14.7% | 0.3% |
+| Idle editor, share of one CPU core | 8.2% | 1.8% |
+| Eight idle local chat panes, share of one CPU core | 14.7% | 0.3% |
 
-**Test conditions.** The two Git revisions were `69657d0` and `ab9ab11`. Both were Rust debug builds on the same Apple M4 Max with 36 GiB RAM, macOS 26.5.2 and tmux 3.6a. Each ran in a separate 160×48 session. The editor opened a tracked UTF-8 file of 68,011 bytes with 2,001 nonempty lines.
+### Repeat the comparison
 
-**How to repeat the comparison.** Allow startup to settle for at least 22 seconds. Send a key through tmux and measure elapsed time until a pane capture contains the expected edit. Repeat 12 times, use the median, and verify saved file contents. Repeat with three-character bursts. For idle CPU, divide the increase in process CPU time by elapsed wall time over eight seconds for the editor or six seconds for multipane, after 35 seconds of multipane warm-up. One fully occupied core corresponds to 100%.
+Both versions used Rust debug builds on the same Apple M4 Max with 36 GiB of memory, macOS 26.5.2, and tmux 3.6a. We used tmux to send keystrokes and capture the text on screen. The times include that extra work.
 
-These are local observations. The latency includes tmux input and capture overhead. Terminal size, workload, build profile and hardware matter. On a slow remote terminal, try `NIT_TUI_FPS=30 nit .` and compare scrolling and idle CPU at the same dimensions. The default frame cap is 60 frames per second. [Configuration](ENVIRONMENT.md)
+1. Open each version in its own tmux session, 160 columns wide and 48 rows tall. Use the same file in each. The original test used a UTF-8 file tracked in Git with 68,011 bytes and 2,001 nonempty lines.
+2. Wait at least 22 seconds after startup. Send one key and time how long it takes for a screen capture to show the edit.
+3. Repeat 12 times and take the median. Repeat with three keys at a time. Save the file and check that the text matches what you typed.
+4. To measure idle CPU use, leave the editor alone for eight seconds. Divide the CPU time the process used by the elapsed time and multiply by 100. A value of 100% means one fully busy core.
+5. For the eight chat panes, wait 35 seconds after startup, then measure idle CPU use over six seconds.
 
-## How quickly does the first file get syntax colors?
+## How quickly do syntax colors appear?
 
-nit loads the highlighting rules for a language when you first open it. In a release-build comparison on Apple silicon, the first highlighted Rust snapshot took a median of **7.2 ms** for the whole file and **4.6 ms** for the visible region. Loading the language rules together at startup had taken **588.6 ms** and **580.4 ms** on the same file.
+nit loads a language’s coloring rules when you first open a file in that language. We measured two delays separately. The first is how long it takes to choose the colors. The second is how long you wait to see them.
 
-The sample was `crates/nit-core/src/buffer/cursor_motion.rs` at `7715252` (584 lines, 19,149 bytes). The comparison used that revision with and without the change in `67b982e`. After one warm-up per build and mode, nine fresh processes per condition ran in alternating order. Timing started after the file was read, as the syntax manager was created, and ended when a snapshot contained a keyword on a visible line. Terminal startup, file reads and drawing the frame take additional time.
+### Choosing the colors
 
-### When do the colors actually appear in the terminal?
-
-On small Rust and Python files, the editor could have the colors ready and still wait for its next idle redraw. The following release-build measurements start at the keystroke and end at the first tmux capture with the expected token color. Each build ran in 20 fresh local-agent sessions on the same Mac, split evenly between the two languages and two ways of opening a file.
-
-| Action | Before immediate redraw | With immediate redraw |
+| Text to color | Load all rules at startup | Load rules when needed |
 | --- | ---: | ---: |
-| Open with `:e`, median | 266 ms | 25 ms |
-| Open from NITTree, median | 275 ms | 40 ms |
-| Type a character and see its syntax color, median | 264 ms | 77 ms |
+| Whole Rust file | 588.6 ms | 7.2 ms |
+| Visible lines | 580.4 ms | 4.6 ms |
 
-On a generated 12.9 MB Rust file, an in-editor open also had to wait for the whole file to parse. With immediate redraw alone, the first screen took about 1.46 seconds to show colors in one run. After adding a preview of the opening lines, that same screen showed colors in 54, 54 and 55 ms across three opens. The full parse continues in the background. This measurement covers opening at the top of the file.
+These are median times from release builds on Apple silicon. We used `crates/nit-core/src/buffer/cursor_motion.rs` at Git revision `7715252` (584 lines, 19,149 bytes) with and without the change in `67b982e`.
+
+We ran each setup once to warm it up, then alternated between setups with nine fresh processes per setup. Timing began after nit read the file and ended when it assigned a color to a visible keyword. This excludes terminal startup, reading the file, and drawing the screen.
+
+### Showing the colors
+
+Even when nit had chosen the colors, it sometimes waited for the next screen refresh. We measured the time from a keystroke to the first tmux capture showing the expected color.
+
+| Action | Earlier median | Median with immediate redraw |
+| --- | ---: | ---: |
+| Open a file with `:e` | 266 ms | 25 ms |
+| Open a file from the file tree | 275 ms | 40 ms |
+| Type a character | 264 ms | 77 ms |
+
+Each release build ran in 20 fresh sessions on the same Mac with local agents. We split the sessions evenly between small Rust and Python files and the two ways of opening them.
+
+For a generated 12.9 MB Rust file, the first screen took about 1.46 seconds to show colors in one run. When nit colored the first few lines and handled the rest in the background, the same screen took 54, 54, and 55 ms in three runs. This test covered only the top of the file.
 
 ## How much text does nit add to direct chat?
 
-nit leaves provider system prompts alone. A plain chat request reaches the runner with the original text. Optional source context and explicit skill references can still add information to a request.
+We sent a 41-byte message without extra context through both chat paths using stand-ins for the providers. At `d2dd879`, the request was 577 bytes for Codex and 442 for Claude. Both now receive the original 41 bytes. The old Codex hint included a local directory path, so its length varied. These sizes measure text before the provider processes it.
 
-We sent a 41-byte request through both dispatch paths with in-memory runners and no source context. At `d2dd879`, Codex received 577 bytes and Claude received 442 bytes. Both now receive 41 bytes. The difference includes a 401-byte coding preamble on both paths and a 135-byte skill lookup hint on Codex. Claude also previously received 134 bytes of system text at worker startup. The hint lengths depend on the local skill directory path, which was 84 bytes in this fixture. These figures measure text size before provider framing and tokenization.
+Selected guides and [local file hints](INTAKE.md) can add context. nit leaves the provider’s own system instructions in place.
 
-## How much text do NitSkills save?
+## How much text do agent guides save?
 
-We counted four representative prompt bodies from the initial six-playbook rollout at `3b82579` against the earlier implementation at `69657d0`, using the `o200k_base` tokenizer. Those historical NitSkills counts include the Codex hint pointing to the local skills directory. The catalog now includes 17 playbooks.
+nit sends the instructions an agent needs for the task and lets it read [built-in guides](KEYBINDINGS.md#read-a-built-in-reference) as needed. The editor calls these guides **NitSkills**.
 
-| Prompt | Earlier input tokens | With NitSkills |
+Models count text in small pieces called *tokens*. We counted the tokens in four sample requests before and after the first six guides were introduced.
+
+| Request | Earlier version `69657d0` | With guides `3b82579` |
 | --- | ---: | ---: |
-| Plain turn | 210 | 117 |
-| Swarm proposer | 3,249 | 1,349 |
-| Swarm judge | 3,527 | 1,605 |
-| Swarm integrator | 4,637 | 1,787 |
+| Answer a single request | 210 | 117 |
+| Propose a solution | 3,249 | 1,349 |
+| Compare proposals | 3,527 | 1,605 |
+| Combine the work | 4,637 | 1,787 |
+| **Total** | **11,623** | **4,858** |
 
-One of each totals 11,623 and 4,858 estimated input tokens respectively, a 58.2% reduction in this sample. A real mission can have different numbers of each role. Provider framing, tool definitions, replies, later skill reads and provider caching affect usage and billing. For a cost comparison, keep the model, task and verification requirements fixed and compare provider-reported usage across completed runs. [How to use NitSkills](KEYBINDINGS.md#read-a-built-in-reference)
+The sample used **58.2% fewer input tokens**. We used the `o200k_base` counting method and included the note that tells Codex where to find the guides.
 
-For the 16-playbook catalog at `5c97c1c`, the `nit skills` listing is 247 tokens with the same tokenizer. A single playbook ranges from 188 to 520 tokens, with a median of 266. These counts cover the listing or the Markdown body an agent chooses to read. Attaching a skill in chat inserts a reference, so the agent can decide whether to fetch the full text.
+At revision `5c97c1c`, listing 16 guides with `nit skills` took 247 tokens. Reading one guide took 188 to 520 tokens, with a median of 266. Attaching a guide to a chat adds a reference so the agent can decide whether to read it.
 
-## Agent reply latency
+To compare costs, use the same model, task, and required checks. Compare the usage your provider reports for completed work. The number of agents, tool descriptions, replies, later guide reads, and reuse of earlier requests all affect the bill.
 
-A background process launched by a tool can keep the CLI’s output handles open after the provider finishes its reply. In a macOS release-build terminal fixture, a cold Claude worker emitted its final result while a child kept those handles open for another 1.5 seconds. The next task received its prompt **59–61 ms** after the result across three runs, compared with 1,549 ms before the fix. Without the extra child, the same fixture took 58–60 ms across two runs. These measurements include station dispatch and fixture process startup. They exclude model generation and network time.
+## How long after an agent finishes does nit respond?
 
-nit reads the Claude result, reported session ID and available token usage from the provider’s stream. Provider errors and operator cancellations remain distinct from successful replies. These changes apply to cold CLI turns; pooled Claude workers already read their results directly from the stream.
+These tests start when the provider reports a result. They exclude the time the model spends answering.
 
-For Codex exec, nit can show a final reply as soon as the CLI emits a successful terminal event with a complete message and matching session identity. In a macOS terminal test with GPT-6.2-Astra, the gap between that event and the visible result was 2.26–3.35 seconds across three turns before the change and 34–81 ms across three turns afterward. In the latter run, each CLI launched within 27 ms of Enter and both follow-ups recalled a value from the first turn. Provider response times varied between runs.
+### Claude Code
+
+A tool can leave a background program running after Claude replies. In a macOS test, that program kept the output stream open for another 1.5 seconds. We timed how long it took for the next task to receive its instructions.
+
+| Test | Delay |
+| --- | ---: |
+| Wait for the background program to close the stream | 1,549 ms |
+| Read the final reply as soon as it arrives, three runs | 59–61 ms |
+| No background program, two runs | 58–60 ms |
+
+The test started a fresh copy of Claude. Times include starting the test program and sending the task. nit reads the result, session ID, and usage counts as they arrive. It records errors and cancellations separately. This was already how nit handled a running copy of Claude.
+
+### Codex
+
+With `codex exec`, nit can display a complete reply as soon as Codex reports success for the matching session. In a macOS test with GPT-6.2-Astra, the delay between that report and the visible reply fell from 2.26–3.35 seconds to 34–81 ms across three requests per version.
+
+In the later test, each Codex process started within 27 ms of pressing **Enter**. Both follow-up replies remembered a value from the first request. The time Codex took to answer varied between runs.

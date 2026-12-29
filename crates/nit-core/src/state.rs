@@ -553,6 +553,15 @@ pub enum YankRegister {
 }
 
 impl YankRegister {
+    /// Keep complete rows separate when copying across buffers or the clipboard.
+    pub fn from_selection(text: String) -> Self {
+        if text.contains(['\r', '\n']) {
+            Self::LineWise(text)
+        } else {
+            Self::CharWise(text)
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         match self {
             Self::CharWise(s) | Self::LineWise(s) => s.as_str(),

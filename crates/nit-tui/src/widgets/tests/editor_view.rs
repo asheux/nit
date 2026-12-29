@@ -69,6 +69,7 @@ fn source_title_keeps_filename_dirty_mark_and_save_hint_on_one_border() {
             "src/very/long/module/解析.rs",
             dirty,
             width,
+            None,
         )
         .render(area, &mut screen);
         (0..width)
@@ -111,4 +112,172 @@ fn clipping_tabs_and_wide_glyphs_preserves_visible_cell_alignment() {
     let rendered = spans_to_string(&build_spans(text, &styles, 1, 9, 4, base));
     assert!(rendered.starts_with(" a cafe\u{301}T "));
     assert!(!rendered.contains('界'));
+}
+
+#[test]
+fn wrapped_gutter_cursor_and_highlights_follow_the_visible_source_range() {
+    use nit_syntax::{HighlightGroup, LineSegment};
+    use ratatui::{backend::TestBackend, Terminal};
+    let text = "hello world again\nnext";
+    let mut snapshot = HighlightSnapshot::plain(
+        1,
+        1,
+        LanguageId::PlainText,
+        EngineKind::Plain,
+        SyntaxStatus::Ok(EngineKind::Plain),
+        text,
+    );
+    snapshot.per_line[0].push(LineSegment {
+        start: 0,
+        end: 17,
+        group: HighlightGroup::Emphasis,
+    });
+    let mut buffer = Buffer::from_str("words.md", text, None);
+    let theme = Theme::default();
+    let mut term = Terminal::new(TestBackend::new(14, 5)).unwrap();
+    buffer.resize_editor_viewport(3, 5, 4, true);
+    buffer.cursor.col = 5;
+    buffer.set_selection_anchor();
+    buffer.cursor.col = 13;
+    for scroll in [0, 1] {
+        buffer.scroll_rows(scroll, 3);
+        let mut cursor = None;
+        term.draw(|frame| {
+            cursor = render_editor(
+                frame,
+                frame.size(),
+                &buffer,
+                Some(&snapshot),
+                None,
+                PaneId::Editor,
+                Mode::Visual,
+                &theme,
+                4,
+            );
+        })
+        .unwrap();
+        let screen = term.backend().buffer();
+        let row = |y| {
+            (1..13)
+                .map(|x| screen.get(x, y).symbol())
+                .collect::<String>()
+        };
+        let y = 2 - scroll as u16;
+        if scroll == 0 {
+            assert_eq!(row(1), "   1 │ hello");
+        } else {
+            assert_eq!(row(3), "   2 │ next ");
+        }
+        assert_eq!(row(y), "     │ world");
+        assert_eq!(row(y + 1), "     │ again");
+        assert!(screen.get(8, y).modifier.contains(Modifier::ITALIC));
+        assert_eq!(screen.get(7, y).bg, theme.selection_bg);
+        assert_eq!(screen.get(9, y + 1).bg, theme.selection_bg);
+        assert_ne!(screen.get(10, y + 1).bg, theme.selection_bg);
+        let caret = cursor.unwrap();
+        assert_eq!((caret.x, caret.y), (9, y + 1));
+    }
+}
+
+#[test]
+fn long_wrapped_paragraph_allocates_styles_only_for_visible_text() {
+    let mut buffer = Buffer::from_str("long.md", &"word ".repeat(20_000), None);
+    buffer.resize_editor_viewport(4, 20, 4, true);
+    let (data, err) = collect_line_data(
+        &buffer,
+        None,
+        None,
+        &Theme::default(),
+        Color::Black,
+        0,
+        4,
+        1,
+        &[],
+        false,
+    );
+    assert!(err.is_none());
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0].wrapped.len(), 4);
+    assert_eq!(VisibleStyles::new(&data[0]).cells.len(), 80);
+}
+
+#[test]
+fn markdown_table_colors_only_visible_source_glyphs_in_each_cell() {
+    use nit_syntax::{HighlightGroup, LineSegment};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let body = "| AAAA BBBB CCCC DDDD EEEE FFFF | x\tZ |";
+    let text = format!("| Key | Value |\n| --- | --- |\n{body}");
+    let mut buffer = Buffer::from_str("data.md", &text, Some("data.md".into()));
+    buffer.resize_editor_viewport(8, 26, 4, true);
+    buffer.cursor.line = 2;
+    buffer.cursor.col = body.find('A').unwrap();
+    let mut snapshot = HighlightSnapshot::plain(
+        1,
+        1,
+        LanguageId::PlainText,
+        EngineKind::Plain,
+        SyntaxStatus::Ok(EngineKind::Plain),
+        &text,
+    );
+    let start = body.find('Z').unwrap();
+    snapshot.per_line[2].push(LineSegment {
+        start,
+        end: start + 1,
+        group: HighlightGroup::Emphasis,
+    });
+
+    let theme = Theme::default();
+    let mut term = Terminal::new(TestBackend::new(35, 10)).unwrap();
+    for mode in [Mode::Normal, Mode::Visual] {
+        if mode == Mode::Visual {
+            buffer.set_selection_anchor();
+            buffer.cursor.col = body.rfind('F').unwrap();
+        }
+        term.draw(|frame| {
+            render_editor(
+                frame,
+                frame.size(),
+                &buffer,
+                Some(&snapshot),
+                None,
+                PaneId::Editor,
+                mode,
+                &theme,
+                4,
+            )
+            .expect("visible table cursor");
+        })
+        .unwrap();
+        let screen = term.backend().buffer();
+        let find = |symbol: &str| {
+            (1..9)
+                .flat_map(|y| (8..34).map(move |x| (x, y)))
+                .find(|&(x, y)| screen.get(x, y).symbol() == symbol)
+                .unwrap()
+        };
+        let (k, header) = find("K");
+        assert!(screen.get(k, header).modifier.contains(Modifier::BOLD));
+        let (a, first) = find("A");
+        let (f, last) = find("F");
+        let (z, right) = find("Z");
+        assert!(first < last && first == right);
+        assert!((8..34).all(|x| screen.get(x, right).symbol() != "\t"));
+        assert!(screen.get(z, right).modifier.contains(Modifier::ITALIC));
+        // F comes between A and Z in the source, but is on a different
+        // screen row. Selecting the left column must leave Z untouched.
+        if mode == Mode::Normal {
+            assert_eq!(screen.get(a, first).bg, theme.cursor_line_bg);
+            assert_eq!(screen.get(z, right).bg, theme.cursor_line_bg);
+            assert_eq!(screen.get(f, last).bg, theme.editor_background);
+        } else {
+            assert_eq!(screen.get(a, first).bg, theme.selection_bg);
+            assert_eq!(screen.get(f, last).bg, theme.selection_bg);
+            assert_eq!(screen.get(z, right).bg, theme.editor_background);
+            assert_eq!(
+                buffer.yank_selection().as_deref(),
+                Some("AAAA BBBB CCCC DDDD EEEE FFFF")
+            );
+        }
+    }
 }

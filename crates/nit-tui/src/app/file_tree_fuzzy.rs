@@ -713,6 +713,7 @@ pub(super) fn handle_fuzzy_search_key(
     state: &mut AppState,
     syntax: &mut SyntaxRuntime,
     runtime: &mut FuzzySearchRuntime,
+    reader: &mut markdown::Reader,
     screen: ratatui::layout::Rect,
 ) -> bool {
     if !state.fuzzy_search.open {
@@ -788,6 +789,7 @@ pub(super) fn handle_fuzzy_search_key(
                 if buf.document_id() == origin_document && state.current_jump_entry() != origin {
                     state.jumplist.push(origin);
                 }
+                reader.reveal_search_match(state);
             }
             state.file_tree.open = state.station_chat_center();
             state.fuzzy_search.close();

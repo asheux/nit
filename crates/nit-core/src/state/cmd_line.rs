@@ -359,6 +359,26 @@ pub(super) fn handle_command_line(state: &mut AppState, input: &str) -> bool {
         }
     }
     match tokens.as_slice() {
+        ["set", "wrap" | "nowrap"] => {
+            let enabled = tokens[1] == "wrap";
+            state.settings.editor.soft_wrap = enabled;
+            state.status = Some(if enabled {
+                "Editor wrapping on".into()
+            } else {
+                "Editor wrapping off".into()
+            });
+            false
+        }
+        ["set", "mdstyle" | "nomdstyle"] => {
+            let enabled = tokens[1] == "mdstyle";
+            state.settings.editor.markdown_style = enabled;
+            state.status = Some(if enabled {
+                "Markdown styling on".into()
+            } else {
+                "Markdown styling off".into()
+            });
+            false
+        }
         ["changes"] => {
             state.change_review.refresh = true;
             state.focus = PaneId::Changes;

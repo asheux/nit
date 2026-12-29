@@ -49,6 +49,7 @@ pub(super) fn draw(
     terminal_popup_live_cwd: Option<&std::path::Path>,
     vitals: &LabVitalsSnapshot,
     approvals: &mut crate::approval_ui::ApprovalUi,
+    reader: &mut markdown::Reader,
 ) -> io::Result<()> {
     let start = Instant::now();
     // Keep the resize clear, border changes and text in one terminal frame.
@@ -69,6 +70,8 @@ pub(super) fn draw(
 
         // Update viewports (account for gutters)
         let tab_width = state.settings.editor.tab_width;
+        let soft_wrap = state.settings.editor.soft_wrap;
+        let markdown_style = state.settings.editor.markdown_style;
         let editor_total = state.editor_buffer().lines_len().max(1);
         let editor_line_width = editor_total.to_string().len().max(3) as u16;
         let editor_gutter = editor_line_width + 4;
@@ -80,9 +83,9 @@ pub(super) fn draw(
         let editor_height = layout.editor.height.saturating_sub(2) as usize;
         let editor_width = editor_text_width as usize;
         if !layout.editor.is_empty() {
-            state
-                .editor_buffer_mut()
-                .resize_viewport(editor_height, editor_width, tab_width);
+            let editor = state.editor_buffer_mut();
+            editor.set_markdown_style(markdown_style);
+            editor.resize_editor_viewport(editor_height, editor_width, tab_width, soft_wrap);
         }
         let editor_id = state.active_editor_buffer_id;
         let notes_id = state.notes_buffer_id;
@@ -106,8 +109,19 @@ pub(super) fn draw(
             }
             file_tree_view::render(f, layout.tree, state, theme);
         }
-        let editor_cursor = if layout.editor.is_empty() || (!station && state.file_tree.open) {
+        let hidden = layout.editor.is_empty() || (!station && state.file_tree.open);
+        reader.sync(
+            state,
+            if hidden {
+                Rect::default()
+            } else {
+                layout.editor
+            },
+        );
+        let editor_cursor = if hidden {
             None
+        } else if reader.draw_page(f, state, theme) {
+            reader.cursor()
         } else {
             state.editor_buffer_mut().compute_diff_if_needed();
             let editor_render = syntax.render_snapshot_for(editor_id, state.editor_buffer());
@@ -280,7 +294,14 @@ pub(super) fn draw(
         state.syntax_status = syntax_status.clone();
         state.syntax_debug = Some(syntax_debug.clone());
         gate_monitor_view::render(f, layout.gate, state, workspace_scan, panel_theme);
-        bottom_bar::render(f, layout.bottom, state, panel_theme, system_stats);
+        bottom_bar::render(
+            f,
+            layout.bottom,
+            state,
+            panel_theme,
+            system_stats,
+            reader.position(),
+        );
 
         if state.agents.global_archive_open {
             let area = dynamic_popup_rect(screen, artifacts_history_popup::preferred_size(screen));

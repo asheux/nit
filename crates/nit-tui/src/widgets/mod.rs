@@ -15,6 +15,7 @@ pub mod file_tree_view;
 pub mod fuzzy_search_popup;
 pub mod gate_monitor_view;
 pub mod help_overlay;
+pub(crate) mod markdown_reader;
 pub mod multiway_popup;
 pub mod notes_view;
 mod picker_utils;

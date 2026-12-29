@@ -7,13 +7,15 @@ impl Buffer {
             || self.viewport.width != width
             || self.tab_width != Some(tab_width)
         {
-            self.set_viewport_size(height, width);
-            self.tab_width = Some(tab_width);
+            self.set_viewport_metrics(height, width, tab_width);
             self.ensure_visible();
         }
     }
 
     pub fn ensure_visible(&mut self) {
+        if self.wrap_offset.is_some() {
+            return self.follow_wrapped_cursor();
+        }
         if self.viewport.width == 0 {
             self.viewport.ensure_visible(self.cursor.line, 0);
             return;
@@ -43,6 +45,15 @@ impl Buffer {
     /// stranding the cursor near col 0.
     pub fn scroll_half_page_down(&mut self) {
         let half = self.half_viewport();
+        if self.wrap_offset.is_some() {
+            self.end_edit_group();
+            self.scroll_rows(half as isize, self.viewport.height);
+            self.move_wrapped(half as isize, false);
+            if self.cursor.line > self.last_content_line() {
+                self.move_wrapped(-1, false);
+            }
+            return;
+        }
         let max_line = self.last_content_line();
         let prev_line = self.cursor.line;
         let next_line = prev_line.saturating_add(half).min(max_line);
@@ -58,6 +69,11 @@ impl Buffer {
     /// Same `desired_col` invariant as the downward counterpart.
     pub fn scroll_half_page_up(&mut self) {
         let half = self.half_viewport();
+        if self.wrap_offset.is_some() {
+            self.end_edit_group();
+            self.scroll_rows(-(half as isize), self.viewport.height);
+            return self.move_wrapped(-(half as isize), false);
+        }
         let prev_line = self.cursor.line;
         let next_line = prev_line.saturating_sub(half);
         if next_line != prev_line {
@@ -70,16 +86,25 @@ impl Buffer {
 
     /// vim `zz`: center the viewport on the cursor line.
     pub fn center_viewport_on_cursor(&mut self) {
+        if self.wrap_offset.is_some() {
+            return self.align_wrapped_cursor(self.viewport.height / 2);
+        }
         self.viewport.offset_line = self.cursor.line.saturating_sub(self.half_viewport());
     }
 
     /// vim `zt`: scroll so the cursor line is at the top of the viewport.
     pub fn viewport_top_on_cursor(&mut self) {
+        if self.wrap_offset.is_some() {
+            return self.align_wrapped_cursor(0);
+        }
         self.viewport.offset_line = self.cursor.line;
     }
 
     /// vim `zb`: scroll so the cursor line is at the bottom of the viewport.
     pub fn viewport_bottom_on_cursor(&mut self) {
+        if self.wrap_offset.is_some() {
+            return self.align_wrapped_cursor(self.viewport.height.saturating_sub(1));
+        }
         let last_visible_row = self.viewport.height.max(1).saturating_sub(1);
         self.viewport.offset_line = self.cursor.line.saturating_sub(last_visible_row);
     }

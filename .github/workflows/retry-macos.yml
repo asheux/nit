@@ -43,18 +43,13 @@ jobs:
           for ((attempt=1; attempt<=failed; attempt++)); do
             # GitHub sets started_at even when no runner ever took the job.
             jobs=$(gh api "$repo/actions/runs/$run_id/attempts/$attempt/jobs?per_page=100")
-            # Keep accepting the previous check on runs created before the
-            # fallback landed. A new run must match the expected arm64 label.
-            image=macos-15
-            if [[ $attempt == 2 ]]; then image=macos-26; fi
-            job=$(jq -r --arg image "$image" '
+            job=$(jq -r '
               select(.total_count == (.jobs | length)) | .jobs |
               select(all(.[]; .status == "completed")) |
               map(select(.conclusion != "success")) |
               select(length == 2 and any(.[]; .name == "CI Pass" and .conclusion == "failure")) |
               .[] | select(
-                ((.name == "Test (macOS arm64)" and .labels == [$image]) or
-                 (.name == "Test (macos-26)" and .labels == ["macos-26"])) and
+                .name == "Test (macos-26-intel)" and .labels == ["macos-26-intel"] and
                 .conclusion == "cancelled" and .runner_id == 0 and .runner_name == "" and .steps == []) |
               .id' <<<"$jobs")
             [[ $job =~ ^[0-9]+$ ]] || skip "No isolated macOS scheduling failure."

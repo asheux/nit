@@ -24,7 +24,7 @@ impl Buffer {
             let before = self.cursor;
             self.record_insert(idx, s);
             self.rope.insert(idx, s);
-            self.advance_cursor_through(s);
+            self.set_cursor_from_char_index(idx + s.chars().count());
             self.dirty = true;
             self.record_insert_delta(idx, s, before, GroupHint::Explicit);
         } else {
@@ -79,7 +79,7 @@ impl Buffer {
         let before = self.cursor;
         self.record_insert(idx, s);
         self.rope.insert(idx, s);
-        self.advance_cursor_through(s);
+        self.set_cursor_from_char_index(idx + s.chars().count());
         self.dirty = true;
         let hint = Self::classify_insert_hint(s);
         self.record_insert_delta(idx, s, before, hint);
@@ -210,77 +210,49 @@ impl Buffer {
     }
 
     pub fn paste_line_above(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        self.end_edit_group();
-        let line = self
-            .cursor
-            .line
-            .min(self.rope.len_lines().saturating_sub(1));
-        let idx = self.rope.line_to_char(line);
-        // Linewise paste opens a fresh line: terminate the payload so its last
-        // line can't fuse into the line it pushes down.
-        let mut insert_text = text.to_string();
-        if !insert_text.ends_with('\n') {
-            insert_text.push_str(self.line_ending());
-        }
-        let before = self.cursor;
-        self.record_insert(idx, &insert_text);
-        self.rope.insert(idx, &insert_text);
-        self.cursor.line = line;
-        self.cursor.col = 0;
-        self.dirty = true;
-        self.clamp_col();
-        self.record_insert_delta(idx, &insert_text, before, GroupHint::Atomic);
+        self.paste_at_line(self.clamped_cursor_line(), text);
     }
 
     pub fn paste_line_below(&mut self, text: &str) {
+        self.paste_at_line(self.clamped_cursor_line() + 1, text);
+    }
+
+    fn paste_at_line(&mut self, line: usize, text: &str) {
         if text.is_empty() {
             return;
         }
         self.end_edit_group();
-        let total = self.rope.len_lines();
-        let line = self.cursor.line.min(total.saturating_sub(1));
-        let idx = if line + 1 < total {
-            self.rope.line_to_char(line + 1)
-        } else {
-            self.rope.len_chars()
-        };
-        let mut insert_text = String::new();
-        if idx > 0 && self.rope.char(idx.saturating_sub(1)) != '\n' {
+        let idx = self.rope.line_to_char(line);
+        let mut insert_text = String::with_capacity(text.len() + 4);
+        if line == self.rope.len_lines()
+            && idx > 0
+            && !matches!(self.rope.char(idx - 1), '\r' | '\n')
+        {
             insert_text.push_str(self.line_ending());
         }
+        // Never let a CR and LF from different rows merge into one break.
+        // Keep both blank rows and the original bytes outside the insertion.
+        if text.starts_with('\n')
+            && (insert_text.ends_with('\r')
+                || (insert_text.is_empty() && idx > 0 && self.rope.char(idx - 1) == '\r'))
+        {
+            insert_text.push('\r');
+        }
         insert_text.push_str(text);
-        // Terminate the payload so the block's last line lands on its own row
-        // instead of fusing into the existing next line (the `}    args = …`
-        // collision when a visual `y` slice ends mid-line).
-        if !insert_text.ends_with('\n') {
+        if !insert_text.ends_with(['\r', '\n']) {
             insert_text.push_str(self.line_ending());
+        }
+        if insert_text.ends_with('\r') && self.rope.get_char(idx) == Some('\n') {
+            insert_text.push('\n');
         }
         let before = self.cursor;
         self.record_insert(idx, &insert_text);
         self.rope.insert(idx, &insert_text);
-        self.cursor.line = (line + 1).min(self.rope.len_lines().saturating_sub(1));
+        self.cursor.line = line.min(self.rope.len_lines().saturating_sub(1));
         self.cursor.col = 0;
         self.dirty = true;
         self.clamp_col();
         self.record_insert_delta(idx, &insert_text, before, GroupHint::Atomic);
-    }
-
-    fn advance_cursor_through(&mut self, s: &str) {
-        let mut line = self.cursor.line;
-        let mut col = self.cursor.col;
-        for ch in s.chars() {
-            if ch == '\n' {
-                line += 1;
-                col = 0;
-            } else {
-                col += 1;
-            }
-        }
-        self.cursor.line = line;
-        self.cursor.col = col;
     }
 
     /// Compute the post-newline insertion text and resulting cursor column for

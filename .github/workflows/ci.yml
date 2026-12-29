@@ -1,8 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches: [main, master]
+  # The protected branch requires this PR check. Release tags have their
+  # own workflow, so a squash merge should not run this matrix again.
   pull_request:
   workflow_dispatch:
 
@@ -49,7 +49,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: lint-ubuntu-24.04
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
+          save-if: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
 
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
@@ -71,10 +71,8 @@ jobs:
           log-level: warn
 
   test:
-    name: Test (${{ matrix.check_name || matrix.os }})
-    # Only the first automatic retry changes images. Keep the same matrix
-    # entry and required gate for all attempts, including manual reruns.
-    runs-on: ${{ github.run_attempt == '2' && github.triggering_actor == 'github-actions[bot]' && matrix.fallback || matrix.os }}
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -82,9 +80,9 @@ jobs:
         include:
           - os: ubuntu-24.04
             install_deps: true
-          - os: macos-15
-            check_name: macOS arm64
-            fallback: macos-26
+          # Run on Intel and compile for both Macs. Native Apple silicon
+          # tests are available locally via scripts/test_macos_arm64.sh.
+          - os: macos-26-intel
             install_deps: false
           - os: windows-2022
             install_deps: false
@@ -106,8 +104,8 @@ jobs:
         with:
           toolchain: "1.88.0"
 
-      - name: Verify Apple Silicon and expose the macOS toolchain
-        if: matrix.os == 'macos-15'
+      - name: Verify the Mac architecture and expose the toolchain
+        if: runner.os == 'macOS'
         id: apple
         shell: bash
         # The macOS runner image periodically rotates with a broken
@@ -119,8 +117,8 @@ jobs:
         # the real cargo and prepend its containing dir.
         run: |
           set -euo pipefail
-          [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
-          echo "image=macos-$(sw_vers -productVersion | cut -d. -f1)" >> "$GITHUB_OUTPUT"
+          [[ "$(uname -s)" == Darwin && "$(uname -m)" == x86_64 ]]
+          echo "image=macos-$(sw_vers -productVersion | cut -d. -f1)-x86_64" >> "$GITHUB_OUTPUT"
           REAL_CARGO="$(rustup which cargo)"
           REAL_CARGO_DIR="$(dirname "$REAL_CARGO")"
           echo "Real cargo: $REAL_CARGO"
@@ -130,7 +128,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test-${{ steps.apple.outputs.image || matrix.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
+          save-if: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+      - name: Build the Apple silicon test suite
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          rustup target add --toolchain 1.88.0 aarch64-apple-darwin
+          cargo test --workspace --locked --no-run --target aarch64-apple-darwin
+          # Leave room for a second set of test binaries on this runner.
+          echo "CARGO_PROFILE_TEST_DEBUG=0" >> "$GITHUB_ENV"
 
       - name: cargo build (tests)
         run: cargo test --workspace --locked --no-run
