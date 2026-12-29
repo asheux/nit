@@ -15,7 +15,7 @@ On macOS, run `brew install cbmc`. For other platforms, see the [CBMC 6.11.0 rel
 ```sh
 nit --version
 cbmc --version
-git clone --depth 1 --branch v0.2.24 https://github.com/asheux/nit.git nit-examples
+git clone --depth 1 --branch v0.2.25 https://github.com/asheux/nit.git nit-examples
 cd nit-examples
 ```
 

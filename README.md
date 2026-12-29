@@ -10,7 +10,7 @@ nit is a terminal editor with formal verification for coding agents. Work on you
 
 ## Try formal verification
 
-Use v0.2.24 or a [source build](docs/REPO_HEALTH.md#build-the-editor-you-will-test) for verification. No agent account is required.
+Use v0.2.24 or later, or a [source build](docs/REPO_HEALTH.md#build-the-editor-you-will-test), for verification. No agent account is required.
 
 - [Check a buffer reservation](docs/VERIFICATION.md#try-a-failing-implementation-first). Run the same assertion against a broken C function and its fix. CBMC checks C and C++. Kani checks Rust.
 - [Check an order model](docs/PORTABLE_VERIFICATION.md#one-specification-for-multiple-implementations). Compare recorded behavior against a state model and see where a duplicate shipment occurs.
@@ -72,14 +72,20 @@ For a coding task, approve workspace edits in Agent Chat. The **Auto** switch re
 
 [Agent guide](docs/ARCHITECTURE.md) · [Permissions](docs/SECURITY.md) · [Practice a review](docs/SMOKE_TEST.md)
 
-## What's new in v0.2.24
+## What's new in v0.2.25
+
+Long lines now wrap to fit the editor as you resize it. Markdown lists and quotes keep their indentation, and long links break at punctuation when possible. The underlying file and its line numbers stay the same.
+
+Use `j` and `k` or the arrow keys to move through screen rows. For wide tables or code, use `:set nowrap` to scroll horizontally and `:set wrap` to turn wrapping back on. Both commands apply to the current session. See [editor shortcuts](docs/KEYBINDINGS.md#navigate-within-a-file).
+
+### Previously in v0.2.24
 
 - **Find a change.** Press `/` in NITTree to search inside collapsed folders. In **Changes**, scroll the file list and the patch independently.
 - **Review the diff.** Run [`nit quality`](docs/QUALITY.md) to find changed functions and spot edits such as `<=` becoming `<`.
 - **Direct the work.** Agent Chat can [start a team](docs/SWARM.md) for a multi-step request. Use `@single` to keep it with one model, or set `NIT_AUTO_SWARM=0` to disable automatic teams. Approve Codex and Claude requests in chat.
 - **Check the result.** The editor scans files agents report editing. Run [`nit verify --workspace`](docs/PORTABLE_VERIFICATION.md) to scan saved sources and check state models. For a specific property, [run a separate proof](docs/VERIFICATION.md) with a local checker.
 
-**Upgrading from v0.2.23?** This release removes Games and simulation scores. If you selected the `genome` gate, replace it with a [supported verification command or bundle](docs/SWARM.md#verification-gates).
+**Upgrading from v0.2.23?** Version 0.2.24 removed Games and simulation scores. If you selected the `genome` gate, replace it with a [supported verification command or bundle](docs/SWARM.md#verification-gates).
 
 ## Contribute
 
