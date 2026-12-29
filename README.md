@@ -1,7 +1,7 @@
 # nit
 
 [![Latest release](https://img.shields.io/github/v/release/asheux/nit?label=release&color=00b9ce)](https://github.com/asheux/nit/releases/latest)
-[![CI](https://github.com/asheux/nit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/asheux/nit/actions/workflows/ci.yml)
+[![CI](https://github.com/asheux/nit/actions/workflows/ci.yml/badge.svg?event=pull_request)](https://github.com/asheux/nit/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/github/license/asheux/nit?color=00b9ce)](LICENSE)
 
 nit is a terminal editor with formal verification for coding agents. Work on your own or with Codex and Claude. State a rule your code must satisfy, inspect a failing input and check the fix locally.

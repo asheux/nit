@@ -8,20 +8,39 @@ ruby -ryaml -e 'puts YAML.safe_load(File.read(ARGV[0])).fetch("jobs").fetch("ret
   .github/workflows/retry-macos.yml > "$work/retry.sh"
 
 # Inspect the same matrix and required gate that the recovery job targets.
-ruby -ryaml - .github/workflows/ci.yml <<'RUBY'
-jobs = YAML.safe_load(File.read(ARGV[0])).fetch("jobs")
+ruby -ryaml - <<'RUBY'
+def workflow(name)
+  YAML.safe_load(File.read(".github/workflows/#{name}.yml"))
+end
+
+def triggers(name)
+  config = workflow(name)
+  # Psych versions using YAML 1.1 parse an unquoted "on" as true.
+  config.fetch("on") { config.fetch(true) }
+end
+
+%w[ci secret-scan].each do |name|
+  events = triggers(name)
+  abort "#{name} should run on PRs only once" unless events.key?("pull_request") && !events.key?("push")
+end
+abort "Release tags must still publish" unless triggers("release").dig("push", "tags") == ["v*"]
+jobs = workflow("ci").fetch("jobs")
 test = jobs.fetch("test")
 matrix = test.fetch("strategy").fetch("matrix").fetch("include")
 expected = %q{${{ github.run_attempt == '2' && github.triggering_actor == 'github-actions[bot]' && matrix.fallback || matrix.os }}}
 abort "Unexpected runner policy" unless test["runs-on"] == expected
-abort "Unexpected test check name" unless test["name"] == 'Test (${{ matrix.check_name || matrix.os }})'
+abort "Unexpected test check name" unless test["name"] == "Test (#{expected.sub('|| matrix.os', '|| matrix.check_name || matrix.os')})"
 fallbacks = matrix.select { |row| row.key?("fallback") }
 abort "Only the Apple Silicon job may change labels" unless fallbacks.size == 1 &&
-  fallbacks.first.values_at("check_name", "os", "fallback") == ["macOS arm64", "macos-15", "macos-26"]
+  fallbacks.first.values_at("check_name", "os", "fallback") == ["macOS arm64", "macos-15", "macos-26-intel"]
 steps = test.fetch("steps")
 apple = steps.find { |step| step["id"] == "apple" }
 abort "Missing architecture check" unless apple && apple["if"] == "matrix.os == 'macos-15'" &&
-  apple.fetch("run").include?('[[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]')
+  apple.fetch("run").include?('[[ "$(uname -s)" == Darwin && "$(uname -m)" == "$EXPECTED_ARCH" ]]') &&
+  apple.fetch("env").fetch("EXPECTED_ARCH") == expected.sub("matrix.fallback || matrix.os", "'x86_64' || 'arm64'")
+cross = steps.find { |step| step["if"] == "runner.os == 'macOS' && runner.arch == 'X64'" }
+abort "Intel recovery must also compile ARM tests" unless cross && !cross["continue-on-error"] &&
+  cross.fetch("run").include?("cargo test --workspace --locked --no-run --target aarch64-apple-darwin")
 suite = steps.find { |step| step["run"] == "cargo test --workspace --locked --no-fail-fast" }
 abort "Recovery must run the full suite" unless suite && !suite["if"] &&
   !suite["continue-on-error"] && !test["continue-on-error"]
@@ -72,6 +91,14 @@ check() (
   case "$2" in
     retry) expected=7 ;;
     retry-again) expected=8 ;;
+    intel-fallback|intel-wrong-attempt|intel-started|intel-test-failure)
+      second_fixture=$(jq '.jobs[0].name = "Test (macos-26-intel)" | .jobs[0].labels = ["macos-26-intel"]' <<<"$second_fixture")
+      case "$2" in
+        intel-fallback) expected=8 ;;
+        intel-wrong-attempt) jobs_fixture="$second_fixture" ;;
+        intel-started) second_fixture=$(jq '.jobs[0].runner_id = 123' <<<"$second_fixture") ;;
+        intel-test-failure) second_fixture=$(jq '.jobs[0].conclusion = "failure"' <<<"$second_fixture") ;;
+      esac ;;
     previous-workflow)
       jobs_fixture=$(jq '.jobs[0].name = "Test (macos-26)" | .jobs[0].labels = ["macos-26"]' <<<"$jobs_fixture")
       second_fixture=$(jq '.jobs[0].id = 8' <<<"$jobs_fixture")
@@ -112,7 +139,9 @@ for scenario in retry started test-failed peer-failed incomplete cancelled new-c
     unexpected-label legacy-wrong-label named-runner mixed-failures base-changed run-cancelled; do
   check pull_request "$scenario"
 done
-for scenario in retry-again test-failed second-started second-failed intel previous-workflow wrong-second-image; do
+check pull_request intel-wrong-attempt
+for scenario in retry-again test-failed second-started second-failed intel previous-workflow wrong-second-image \
+    intel-fallback intel-started intel-test-failure; do
   check pull_request "$scenario" 2
 done
 check pull_request exhausted 3
