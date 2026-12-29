@@ -23,7 +23,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2021"
-license = "MIT"
+license = "GPL-3.0-or-later"
 version = "0.2.27"
 authors = ["nit contributors"]
 rust-version = "1.88.0"

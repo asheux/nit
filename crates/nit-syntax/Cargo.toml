@@ -3,7 +3,7 @@ name = "nit-syntax"
 version = "0.1.0"
 description = "Syntax highlighting engine using tree-sitter grammars"
 edition = "2021"
-license = "MIT"
+license.workspace = true
 publish = false
 rust-version.workspace = true
 

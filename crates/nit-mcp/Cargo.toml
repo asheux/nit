@@ -3,7 +3,7 @@ name = "nit-mcp"
 version = "0.1.0"
 description = "MCP stdio JSON-RPC server exposing nit substrate tools (emit_signal, assert_claim, assert_assumption)."
 edition = "2021"
-license = "MIT"
+license.workspace = true
 rust-version.workspace = true
 
 [[bin]]

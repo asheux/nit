@@ -20,7 +20,15 @@ else
   fi
 fi
 
-cp README.md LICENSE "$stage/"
+cp README.md LICENSE NOTICE "$stage/"
+# Link the exact checkout used for this binary, including prereleases.
+revision="$(git rev-parse HEAD)"
+printf 'Source code and build scripts for nit %s\nhttps://github.com/asheux/nit/archive/%s.tar.gz\n' \
+  "$TAG" "$revision" > "$stage/SOURCE.txt"
+git ls-files -z 'vendor/*/LICENSE*' | while IFS= read -r -d '' license; do
+  mkdir -p "$stage/${license%/*}"
+  cp "$license" "$stage/$license"
+done
 
 cd dist
 if [ "$ARCHIVE" = "zip" ]; then

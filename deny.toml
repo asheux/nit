@@ -16,6 +16,15 @@ allow = [
 ]
 unused-allowed-license = "allow"
 exceptions = [
+    # Keep the GPL allowance specific to nit.
+    { allow = ["GPL-3.0-or-later"], crate = "nit" },
+    { allow = ["GPL-3.0-or-later"], crate = "nit-core" },
+    { allow = ["GPL-3.0-or-later"], crate = "nit-mcp" },
+    { allow = ["GPL-3.0-or-later"], crate = "nit-multiway" },
+    { allow = ["GPL-3.0-or-later"], crate = "nit-syntax" },
+    { allow = ["GPL-3.0-or-later"], crate = "nit-tui" },
+    { allow = ["GPL-3.0-or-later"], crate = "nit-utils" },
+    { allow = ["GPL-3.0-or-later"], crate = "nit-verify" },
     { allow = ["MPL-2.0"], crate = "option-ext" },
     { allow = ["Unicode-3.0"], crate = "unicode-ident" },
 ]

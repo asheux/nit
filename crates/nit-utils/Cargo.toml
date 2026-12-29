@@ -3,7 +3,7 @@ name = "nit-utils"
 version = "0.1.0"
 description = "Deterministic primitives (hash, RNG, clock), atomic file writes, and XDG project paths for the nit workspace"
 edition = "2021"
-license = "MIT"
+license.workspace = true
 rust-version.workspace = true
 publish = false
 

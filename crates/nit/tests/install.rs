@@ -2,6 +2,22 @@
 use std::process::Command;
 
 #[test]
+fn license_is_readable_offline_without_opening_a_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_nit"))
+        .arg("--license")
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let terms = String::from_utf8(output.stdout).unwrap();
+    assert!(terms.contains(env!("CARGO_PKG_LICENSE")));
+    assert!(terms.contains(include_str!("../../../NOTICE")));
+    assert!(terms.ends_with(include_str!("../../../LICENSE")));
+    assert!(!home.path().join(".nit").exists());
+}
+
+#[test]
 fn platform_installer_uses_local_release_and_isolated_user_paths() {
     let home = tempfile::tempdir().unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

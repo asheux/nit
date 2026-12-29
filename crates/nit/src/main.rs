@@ -25,6 +25,14 @@ use crate::workspace::{find_theme, load_notes, open_target};
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
+    if cli.license {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{}", include_str!("../../../NOTICE"))?;
+        write!(out, "{}", include_str!("../../../LICENSE"))?;
+        return Ok(());
+    }
+
     if cli.forget_proof {
         anyhow::ensure!(
             cli.command.is_none(),
