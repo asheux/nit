@@ -164,6 +164,8 @@ fn resizing_keeps_the_first_visible_words_with_a_visible_caret() {
     // Shrinking the screen still prioritizes the caret.
     b.resize_editor_viewport(1, 3, 4, true);
     assert_eq!(b.cursor_screen_row(), Some(0));
+    b.center_viewport_on_cursor();
+    assert_eq!(b.cursor_screen_row(), Some(0));
     assert_eq!(b.wrapped_hit(0, 2), (0, 46));
 }
 

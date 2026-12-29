@@ -88,7 +88,7 @@ impl Buffer {
     /// vim `zz`: center the viewport on the cursor line.
     pub fn center_viewport_on_cursor(&mut self) {
         if self.wrap_offset.is_some() {
-            return self.align_wrapped_cursor(self.half_viewport());
+            return self.align_wrapped_cursor(self.viewport.height / 2);
         }
         self.viewport.offset_line = self.cursor.line.saturating_sub(self.half_viewport());
     }
