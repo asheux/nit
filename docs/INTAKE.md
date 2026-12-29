@@ -1,21 +1,23 @@
 # File checklists for agent requests
 
-On eligible Claude chats, nit can run a short preparatory turn before the selected agent starts. It supplies your request, the working directory and up to 50 names from the directory's top level. The preparatory agent classifies the request as reading, writing, mixed or conversational. For writing or mixed work, it may append a file checklist to the original prompt.
+nit can ask Claude to identify files before it starts work. This step, called **intake**, is on by default. For a request that includes edits, the checklist can instruct Claude to change every listed file. Name the paths and checks you care about.
 
-The checklist gives the main agent candidate files to examine. A top-level listing can miss deeply nested code, generated sources or files described by behavior rather than by name. Name any essential paths and acceptance checks in your request.
+Intake receives your request, the working directory and up to 50 top-level entries. It skips hidden names, `target` and `node_modules`. This list can miss nested files. For this step, Claude can read files and search by name or content using **Read**, **Glob** and **Grep**. nit leaves out any [external tool servers](SUBSTRATE.md#mcp-tools) you configured.
 
 ## Control the extra turn
 
-Intake is enabled by default. [Task-based team selection](SWARM.md#start-from-one-prompt) runs first and has a separate control, `NIT_AUTO_SWARM=0`. To disable it in your workspace, add this top-level setting to `.nit/config.toml`.
+- For one direct request, send `@single` followed by your message.
+- For one launch in Bash or Zsh, run `NIT_INTAKE_DISABLED=1 nit .`.
+- For a workspace, add this setting **before the first section** in `.nit/config.toml`.
 
-```toml
-intake_enabled = false
-```
+  ```toml
+  intake_enabled = false
+  ```
 
-To disable it for one launch, use `NIT_INTAKE_DISABLED=1 nit`. Ordinary Codex chats skip the preparatory call by default. Swarm, shadow, broadcast and explicit queue or clone commands have their own dispatch paths. Intake also skips very short prompts.
+[Automatic team selection](SWARM.md#start-from-one-prompt) runs first and has its own switch, `NIT_AUTO_SWARM=0`. Use `/abort` to cancel a waiting request. If work has started, [stop the active task](SWARM.md#control-cost-and-cancel-work).
 
 ## When the checklist is missing
 
-The preparatory turn requests read-only access. For Claude, nit exposes the Read, Glob and Grep built-ins and excludes configured MCP servers. nit accepts an addition only when the original prompt stays intact and the expected checklist heading follows it. A malformed reply, a failed backend call or the 30-second timeout causes the main agent to receive the original request. Look in Agent Ops → Diag for `intake.skipped`, `intake.timeout`, `intake.parse_failed`, `intake.prefix_violation` or `intake.turn_failed`.
+Questions and requests to read files usually pass through unchanged. nit skips intake for ordinary Codex chats, messages shorter than three characters, team tasks and [shadow reviews](SHADOWS.md). It also skips messages sent to everyone, queued explicitly or sent to a new copy of an agent.
 
-Use `/abort` to cancel before dispatch. Cancellation drops the deferred request. If the main agent already started, use its normal cancellation controls. [Agent keybindings](KEYBINDINGS.md)
+Check **Agent Ops → Diag**. nit sends the original request if intake times out after 30 seconds, fails, changes your text or omits the required checklist heading. Look for `intake.skipped`, `intake.timeout`, `intake.turn_failed`, `intake.parse_failed` or `intake.prefix_violation`.

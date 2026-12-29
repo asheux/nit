@@ -1,240 +1,340 @@
 # Verify a property with nit
 
-Can a buffer accept a request larger than its remaining space? In the example below, nit finds inputs that make the broken function say yes. You then check the corrected function against exactly the same requirement.
+Use `nit verify` to find an input that breaks a rule, then check the fix. Here you’ll catch a C function accepting a request too large for a buffer. You need no agent account.
 
-A **proof harness** is a small program that calls your code and states what must hold. nit runs [CBMC](https://www.cprover.org/cbmc/) for C and C++ or [Kani](https://model-checking.github.io/kani/getting-started.html) for standalone Rust. The result covers the supplied code, properties, assumptions and bounds. For saved-source scans, state models, observations and Lean proofs, see [verification across languages](PORTABLE_VERIFICATION.md).
+A **property** is a rule your code should follow. A **proof harness** is a small program that calls your code. An **assertion** in that program states the rule. nit uses [CBMC](https://www.cprover.org/cbmc/) for C or C++ and [Kani](https://model-checking.github.io/kani/getting-started.html) for standalone Rust. A pass covers the rules, inputs and limits you supplied.
+
+For a saved-file scan without extra tools, run `nit verify --workspace`. See [scan results and state models](PORTABLE_VERIFICATION.md#read-the-scope-first) or [check a Lean theorem](PORTABLE_VERIFICATION.md#check-a-theorem).
 
 ## Try a failing implementation first
 
-[Install nit](../README.md#install) and open a new terminal. The release includes workspace scans and [state model checks](PORTABLE_VERIFICATION.md#one-specification-for-multiple-implementations). For code proofs, install only the checker you need. This example uses CBMC. Other guides cover [Rust with Kani](#verify-swarm-size-with-kani) and [theorems with Lean](PORTABLE_VERIFICATION.md#check-a-theorem). No agent account is required.
+If you already have nit, CBMC and a copy of the repository, [find a counterexample](#find-a-counterexample) from the repository root. For Rust, skip to [verify swarm size with Kani](#verify-swarm-size-with-kani).
 
 ### Set up the checker
 
-On macOS, run `brew install cbmc`. For other platforms, see the [CBMC 6.11.0 release](https://github.com/diffblue/cbmc/releases/tag/cbmc-6.11.0). Check both commands, then get the example files with Git. If you already have the repository, run the examples from its root and skip the clone and directory change.
+1. [Install nit](../README.md#install) and open a new terminal. Get the example files if you need a checkout.
 
-```sh
-nit --version
-cbmc --version
-git clone --depth 1 --branch v0.2.26 https://github.com/asheux/nit.git nit-examples
-cd nit-examples
-```
+   ```sh
+   git clone --depth 1 --branch v0.2.26 https://github.com/asheux/nit.git nit-examples
+   cd nit-examples
+   ```
 
-Keep the same working directory for both checks. The first file, [reserve.c](../examples/verification/reserve.c), is the harness. It checks that `fits` accepts a request exactly when the space already used plus the request is within capacity. The harness adds the values in a wider type to avoid overflow.
+   Run the examples from this directory. The files are under [examples/verification](../examples/verification).
+
+2. For C or C++, install CBMC with `brew install cbmc` on macOS or use the [CBMC 6.11.0 release](https://github.com/diffblue/cbmc/releases/tag/cbmc-6.11.0). Check both commands.
+
+   ```sh
+   nit --version
+   cbmc --version
+   ```
+
+   Both commands should print a version. Use CBMC 6.x. If nit cannot find `cbmc`, check your shell’s `PATH`.
+
+Use trusted source files and tools. The checker runs with your permissions. The temporary folder that holds the inputs cannot isolate the checker from your computer.
 
 ### Find a counterexample
 
-[overflow.c](../examples/verification/overflow.c) computes `used + requested <= capacity` with unsigned arithmetic. Run this command on its own. A failure is expected.
+1. Review [reserve.c](../examples/verification/reserve.c). It tries arbitrary unsigned values for space used, space requested and capacity. The assertion uses a larger number type so the sum always fits.
+2. Check [overflow.c](../examples/verification/overflow.c), which adds the values in the original unsigned type.
 
-```sh
-nit verify examples/verification/reserve.c examples/verification/overflow.c
-```
+   ```sh
+   nit verify examples/verification/reserve.c examples/verification/overflow.c
+   ```
 
-Look for **Counterexample** and exit code **1**. This line identifies the failed assertion in the harness.
+   Expect **Counterexample** and exit code **1**. A **counterexample** shows how the code can break your rule. Find the failed assertion in the output.
 
-```text
-reserve.c:11 (main) main.assertion.1 FAILURE — accept exactly the requests that fit
-```
+   ```text
+   reserve.c:11 (main) main.assertion.1 FAILURE — accept exactly the requests that fit
+   ```
 
-Read the assignments just below it. In one CBMC 6.11.0 run, `used` was 2,217,501,083 and `requested` was 3,185,159,988. Their sum, 5,402,661,071, exceeded the capacity of 3,255,177,422. The 32-bit addition wrapped to 1,107,693,775, so the function returned `accepted=1`. Your checker may find different values.
+3. Read the values below the assertion. One run used 2,217,501,083 and requested 3,185,159,988. Their sum exceeded the capacity of 3,255,177,422. Only the low 32 bits fit, leaving 1,107,693,775, so the function accepted the request. Your values may differ.
 
 ### Check the fix
 
-[fits.c](../examples/verification/fits.c) first checks `used <= capacity`. Only then does it compare `requested` with `capacity - used`. This avoids both the overflowing addition and a subtraction that could wrap.
+Keep `reserve.c` and try [fits.c](../examples/verification/fits.c). It checks `used <= capacity` before comparing the request with `capacity - used`. Both steps avoid overflow.
 
 ```sh
 nit verify examples/verification/reserve.c examples/verification/fits.c --json
 ```
 
-Expect exit code **0**, a top-level `"verdict": "verified"` and `"status": "SUCCESS"` for `main.assertion.1`. Omit `--json` for the short **Verified** summary. Exit code **2** means the check was inconclusive. Read the reason before relying on the result.
+Expect exit code **0**, a top-level `"verdict": "verified"` and `"status": "SUCCESS"` for `main.assertion.1`. Omit `--json` for the short **Verified** summary. If you get exit code **2**, [check the reason](#interpret-a-result) before relying on the result.
 
 ### Try C++
 
-With the same CBMC installation, check a C++ class.
+Use the same CBMC installation to check [a class that keeps array indexes in range](../examples/verification/index.cpp).
 
 ```sh
 nit verify examples/verification/index.cpp
 ```
 
+Expect **Verified**. The class keeps valid indexes unchanged and limits every result to 15 or less.
+
 ### Verify swarm size with Kani
 
-How many agents can nit start under an open-file limit? The **Swarm size** proof checks the Rust [function nit uses to set the cap](../crates/nit-tui/src/swarm/capacity.rs). On a supported macOS or Linux host, [install Kani](https://model-checking.github.io/kani/install-guide.html) and run the check from the same example directory.
+The [Rust example](../examples/verification/swarm_size.rs) checks [how many agents nit can start](../crates/nit-tui/src/swarm/capacity.rs) for every open-file limit the computer can store as a Rust `usize`.
 
-```sh
-cargo +stable install --locked kani-verifier --version 0.69.0
-cargo kani setup
-nit verify examples/verification/swarm_size.rs crates/nit-tui/src/swarm/capacity.rs
-```
+1. On a [supported macOS or Linux host](https://model-checking.github.io/kani/install-guide.html), install Kani. You can skip the CBMC installation.
 
-The [harness](../examples/verification/swarm_size.rs) checks every possible `usize` limit at the target's word size. It reserves 32 file descriptors for nit and budgets four per agent.
+   ```sh
+   cargo +stable install --locked kani-verifier --version 0.69.0
+   cargo kani setup
+   ```
 
-| Open-file limit | Expected agent cap | Why |
+2. From the [example checkout](#set-up-the-checker), run the proof.
+
+   ```sh
+   nit verify examples/verification/swarm_size.rs crates/nit-tui/src/swarm/capacity.rs
+   ```
+
+   Expect **Verified**. If nit reports an incompatible format, check the `kani` executable on `PATH`. nit reads Kani 0.69.x reports in format 0.1.0.
+
+The calculation reserves 32 slots for open files and connections, called **file descriptors**, plus four per agent. It allows 1 to 256 agents.
+
+| Open-file limit | Agent cap | Calculation |
 | --- | --- | --- |
-| 35 | 1 | Below 36, nit falls back to one agent even when the budget is too small. |
-| 36 | 1 | The remaining four descriptors cover one agent. |
+| 35 | 1 | Below 36, the fallback applies even if the budget is too small. |
+| 36 | 1 | Four descriptors remain. |
 | 40 | 2 | Eight descriptors remain. |
-| 1,024 | 248 | The remaining 992 descriptors cover 248 agents. |
-| 1,056 or more | 256 | nit caps the swarm at 256 agents. |
+| 1,024 | 248 | 992 descriptors remain. |
+| 1,056 or more | 256 | The maximum applies. |
 
-**Proof passed · Swarm size** means the function returns a value from 1 to 256, follows the fallback rule and otherwise chooses the largest count that fits up to the cap. Actual processes can use more descriptors than the model assumes. The workspace scan counts, parser warnings and state model results in the same pane are separate checks. Open **Evidence** to inspect the proof inputs and **Scan report** to investigate warnings.
-
-nit looks for `cbmc` or `kani` on PATH. This version targets CBMC 6.x and Kani 0.69.x with export schema 0.1.0. A different output format can produce an inconclusive result.
-
-## Challenge the harness with a known defect
-
-Before accepting a specification, check that it distinguishes the corrected implementation from a known regression. Run the buggy example once to find the harness assertion ID in its counterexample. The following command requires the corrected candidate to pass and the overflow example to fail specifically at `main.assertion.1`.
-
-```sh
-nit verify examples/verification/reserve.c examples/verification/fits.c \
-  --reject examples/verification/overflow.c --property main.assertion.1 --json
-```
-
-In the paired report, read the **top-level verdict**. A verified result requires all of the following.
-
-- The candidate passes the normal checks including assertion coverage.
-- The control fails only the named harness assertion. Its ID, source location and description match the passing assertion on the candidate. A compiler error or failure in a different assertion cannot satisfy this condition.
-- Both runs use identical harness bytes, bound, logical filenames and reported CBMC version. nit checks the input digests again before returning. The version string cannot identify the checker executable by itself. Use a trusted installation.
-
-The CLI accepts one C or C++ implementation, any shared headers and one distinct control of the same source extension. List each shared header alongside the implementation, for example `nit verify contract.c route.c route.h --reject broken.c --property main.assertion.1 --json`. The harness and header digests must match between runs. nit copies each implementation into its own temporary directory **under the candidate’s filename**. Both JSON digest maps therefore use `fits.c` for this example. Compare the values in `candidate.inputs_blake3` and `control.inputs_blake3`. The override applies only in the scratch directories. The checkout stays untouched.
-
-The two runs share one timeout. If the initial candidate check fails or is inconclusive, nit skips the second run and the JSON control is null. Exit 0 means the paired check succeeded. Exit 1 indicates a counterexample in the candidate. A timeout, detected input change, invalid configuration or unconfirmed control leaves the pair inconclusive (exit 2). A shared timeout or input change takes precedence even if one nested report already contains a failure.
-
-The paired check is available through the CLI and `Plan::verify_with_control`. Swarm proof gates still check only the supplied candidate. A good negative control rules out one specific blind spot. Review all other requirements independently.
-
-## Put a proof on a swarm
-
-Choose one requirement, review the harness and name every implementation file. A complete runnable exercise uses a scratch copy of the deliberately broken C implementation.
-
-```sh
-demo=$(mktemp -d)
-cp examples/verification/reserve.c examples/verification/overflow.c "$demo/"
-nit --agents codex --require-proof "$demo/reserve.c" --proof-source "$demo/overflow.c" "$demo"
-```
-
-Select a model in Agent Ops, open a fresh chat and send a single prompt.
-
-> Fix the unsigned overflow in overflow.c so a request is accepted exactly when it fits. Preserve reserve.c and explain the boundary cases.
-
-nit can automatically start a team on this request. [Routing rules and overrides](SWARM.md#start-from-one-prompt) explain when it stays in ordinary chat. **Only swarm missions in this single-pane session have the proof gate.** Use `@swarm` for an explicit mission. Ordinary chat, editor saves, other files and unrelated workspaces have no such guarantee. Automatic missions omit project command gates. Explicit missions may also run configured commands under the verifier agent's permissions.
-
-1. nit records the harness digest at launch. The planner receives the requirement. Writers can change the implementation. Editing the harness makes the proof inconclusive until the operator reviews it and starts a new session.
-2. After the tasks, any command gates and the planner summary succeed, the mission enters **PROOF**. nit runs the checker in the background. An agent saying it passed cannot complete this step.
-3. A counterexample can go back to the existing writer, using the remaining gate retry budget up to three attempts in total. nit repeats the gates and proof after repair. A read-only plan gets no new writer. Missing evidence, a changed input or insufficient bounds block completion. Use `/abort` to cancel.
-4. Inspect **DAG** and **Artifacts → VERIFY**. The mission directory under `.nit/swarm/<id>/` contains `gates/proof.json` for local evidence, `gates/report.json` for any command report and `gates/verify.md` for the summary. Review the actual diff and rerun the proof if the files have changed. These local records have no signature.
-
-While that mission is active, nit keeps direct commands such as `@all`, `@new` and `@shadow` in the draft so they cannot start an untracked writer on the mission. Send a task follow-up during execution instead. Other missions and programs can still edit the same files. nit checks both the requested paths and file contents again before accepting a result.
-
-## Choose what to verify
-
-Open the workspace with `nit .`. The single-pane editor starts at **Ready**. Opening the editor and saving your own edits leave the verification engine idle. The ring moves during a check. The check mark is reserved for a local checker result. A scan uses a diamond or a warning symbol.
-
-| Trigger | What nit checks |
-| --- | --- |
-| Click **Verify workspace** or press `v` in the pane | Scan saved workspace code and run the selected proof if available. Repeated clicks during a run do not launch extra workers. |
-| An agent finishes a turn and reports file writes | Check the reported source files as a separate batch for that turn. A matching proof runs when a reported path is one of its inputs. |
-| A saved proof input changes during single-pane direct chat outside a mission | Run the proof you selected or confirmed, even if the provider omitted the write from its report. |
-| A swarm with a required proof reaches completion | Run the required proof independently of the pane. A previous result cannot authorize completion. |
-| A file on disk changes | Retire affected live evidence. Keep earlier records in history. |
-
-**What runs automatically?** Direct chat, Lab, Parallel and Bulk use the same checks for files reported by Codex and Claude. For example, if an agent edits a pump controller, nit can check supported conditions in that file. To check a repair deadline, supply a model that defines the pump states, events and goal. nit checks a reported `*.nit-model.json` file automatically. A change to the controller alone cannot tell nit which model applies. Comparing the controller’s transitions with the model and testing a stricter deadline are separate [verification steps](PORTABLE_VERIFICATION.md).
-
-**Reading the pane.** The badge describes the latest scan. If another agent reports only a C file after a model check, the badge can say **Syntax**. **Earlier model** shows the previous result for the saved definition. Press **w** to see its reporter, paths and findings. That snapshot is no longer monitored. A new model batch or workspace scan replaces it. Separate CLI runs, including checks against observations or temporary deadline variants, stay in the terminal or agent reply.
-
-**Direct chat proofs.** In single-pane chat outside a mission, nit compares the saved contents of your proof inputs when the provider starts and when the turn finishes, including after a provider failure. This comparison covers `--require-proof`, a remembered plan or a confirmed `:prove` session. It excludes the built-in Kani check. A changed implementation or header triggers the configured checker if those saved bytes are still current when the worker starts. An unavailable input or a changed harness leaves the proof inconclusive. Changes reverted between the two samples are invisible.
-
-Reading unchanged files, mentioning a command or stopping the turn does not request a proof. When a difference is detected, the pane shows **Inputs changed · author unknown**. Another process can change the same files during a turn. This check leaves swarm completion requirements unchanged.
-
-**Agent scans** use deduplicated paths from the provider’s structured write reports, including writes reported before a failure. Canceled turns submit no batch. For files beyond the selected proof inputs, nit checks only reported paths. nit checks the saved file contents when the worker runs. It cannot isolate individual hunks or detect every shell write. Some tools can report an attempted edit. Use **Verify workspace** for changes outside the reported paths. The queue holds up to 32 pending turns. Overload drops the oldest pending batch and marks the newest partial.
-
-Press **Scan report** (`w`) for a workspace or agent scan. The report lists up to 32 reported paths for agent work and up to 32 file diagnostics. A parser warning means Tree-sitter could not parse a file. The compiler may still accept it. **Evidence** (Enter) explains the selected result. With a separate proof, press `w` then `e` to export the condition checks, or `e` from the proof to export that result.
-
-The **Unmodeled conditions** section shows where the scanner found conditions it could not evaluate in successfully parsed files. For example, a file may contain a supported range check followed by an unsupported bit-mask test. A scan can report `checked` with one modeled condition, one unmodeled condition and zero skipped files. Only the range check receives witnesses. Use a proof harness to check the bit-mask rule.
-
-`nit verify --workspace` shows the same distinction. With `--json`, read `coverage.guards` for modeled conditions, `coverage.unmodeled_conditions` for the separate count and `coverage.unmodeled_locations` for up to 32 workspace-relative `path:line` examples. The sample favors a first location from each file. Multiple conditions can share a line. The language breakdown includes both counts. Unmodeled conditions alone do not change the exit code or produce a branch certificate.
-
-The manual workspace scan walks recognized code, eligible unrecognized text files and named `*.nit-model.json` models. Common data formats, binaries and output directories are excluded. It excludes hidden directories, links, `vendor`, `node_modules`, `target`, `__pycache__` and bare directory names from the root `.gitignore`. Globs, negations and nested ignore files do not affect this walk. nit reads up to 4,096 files, 512 KiB each and 64 MiB combined. Within those limits it checks every named model. The pane previews up to 32 model results, showing problems first. Run `nit verify --workspace --json` for the full list in a fresh workspace scan. A partial scan label identifies a file, byte, timeout or 512-condition limit. Individual expressions outside the supported model or its per-condition budgets receive no result. With no matching property, supported source still receives syntax checks. Unrecognized text gets conflict-marker and direction-control warnings only. Neither a clean parse nor a passing proof for one property establishes the correctness of an entire workspace. The scanner executes no project code.
-
-nit chooses one local proof when available.
-
-- An explicit `--require-proof` plan takes priority over the workspace's remembered plan. If a saved harness changed, nit stops and reports it. Only these plans require a separate fresh proof to finish a swarm.
-- In a nit checkout, the installed Kani 0.69.0 bundle can check the swarm-sizing property with no profile. One file defines the property and the other provides the implementation. Both must match reviewed digests at discovery and on each run. Editing either invalidates the result. Use `NIT_BUILTIN_KANI=0` to skip this check.
-
-nit reuses parsed results only for identical bytes and revalidates the inputs before displaying results. While evidence is live, nit audits proof and condition input digests every five seconds and cycles through the other analyzed files in about a minute to catch edits that preserve timestamps. A mismatch invalidates the result without starting another check. Unsaved changes are outside every result.
-
-### Check a property without reopening nit
-
-In a trusted project, review the harness and its implementation. Type `:prove harness.c src/game.c src/game.h` in the editor command line. Use simple workspace-relative paths without spaces. The first file defines the property. The others supply the implementation and headers. Each filename must be unique. A Rust harness uses Kani, and C or C++ uses CBMC.
-
-Read the input list, scroll to the end if needed, and press **Ctrl+R** to run or **Esc** to cancel. nit rejects changes made during review. The checker uses an unwind bound of 16 and a 60-second limit. Press **Enter** for individual assertions and **e** for the local certificate. A proof covers the saved inputs, assumptions and bound. Check that the harness actually exercises the intended code.
-
-This command starts a session watch in a single-pane workspace with no existing proof. Reported edits and changes detected by the direct chat comparison request a fresh check. The harness stays pinned. Restart to change the plan. Use `--require-proof` at launch when the proof must block swarm completion.
-
-### What a branch condition result means
-
-For example, `if x > 0 && x < 1` is always false over integers. Replacing 1 with 2 admits both outcomes. nit can show `x = 1` for true and `x = 0` for false. **CONSTANT IF** identifies a condition with only one possible outcome. **BRANCH SCAN** means the isolated expressions admit both outcomes in the model. Example values may be unreachable in the program. A constant condition may be intentional.
-
-nit models supported conditions in Rust, C, C++, C#, Go, Java, JavaScript, TypeScript, TSX, Python, Ruby, PHP, Swift, Kotlin, Lua and Zig. For each condition, names and simple field paths represent independent, stable mathematical integers or booleans. Repeated references to the same name have the same value. Rust integer range membership assumes standard library semantics. A Python chain such as `0 <= x < 10` is the conjunction of its comparisons. A Rust match-arm guard is checked independently of the pattern and other arms.
-
-For a single integer compared to decimal signed 32-bit literals, testing each boundary and its two integer neighbors covers each nonempty interval and both tails. When ordering comparisons link a group of *n* names, up to *n* distinct values in each interval suffice to represent every order and tie. nit tries the literal boundaries and their first *n* neighbors on both sides. With no boundaries, it uses ranks from 0 through *n* − 1. Boolean inputs take both values. A pair of witnesses suffices to show both outcomes. A constant result requires exhausting the representative assignments.
-
-Analysis is limited to six names, 1,024 assignments and 128 syntax nodes per condition, with a cooperative 200 ms budget per file. nit never concludes a condition is constant from a partial search.
-
-The unmodeled count covers visited `if` and `else if` conditions and Rust match-arm guards in the supported languages. Examples include a single comparison, a function call, an unresolved C header constant or an expression outside the per-condition limits. Parser failures and file timeouts discard the file’s partial results. A partial scan can miss conditions beyond its limits. The scanner never estimates unvisited conditions or counts modeled results omitted by the 512-condition cap as unmodeled.
-
-For C and C++, the scanner skips known constants and avoids treating unresolved header names such as an enum limit as free inputs. It reads no headers to resolve a condition. Complex declarations can reduce coverage.
-
-The workspace JSON fields `implementation_proof_run` and `observations_compared` are false even for a clean scan. Check a harness or [compare observations](PORTABLE_VERIFICATION.md) separately.
-
-Types, conversions, overloaded operators, macros, input restrictions and prior branches can change what happens in the program. These checks cannot establish path reachability, security or correctness of a whole file. The model is independent of any agent's judgment.
-
-### Read or export a certificate
-
-Select a timeline mark or press Left/Right to inspect a past run. Press `l` or Home to return to live checks. The pane keeps up to 32 records during the session, preserving the current workspace result. A mission report is a separate snapshot. The outer ring pattern helps distinguish records. Evidence shows the first 12 characters of the certificate ID. To compare records, use the full `id_blake3` in the exported JSON. The export also includes a digest for each input.
-
-Press `e` to write a new JSON file under nit's local state directory outside the workspace. The pane shows the filename. Press `p` or click **Path** to reveal or hide the full path. If the certificate exceeds 1 MiB, the evidence view explains why export is unavailable. The checker verdict still applies. The unsigned `nit.verification.v1` payload binds the checker, procedure, input digests, reported checks and witnesses, host, origin and time. Condition records use `branch_condition_partition_v1`, use the primary source filename in the harness field, and have no unwind or timeout setting. Model checker records use `local_bounded_model_checking`.
-
-```sh
-nit verify --inspect-certificate PATH --json
-```
-
-This checks the exact encoding and BLAKE3 digest offline. Compare the ID with one retained separately. Inspection neither authenticates the issuer nor checks current files or reruns the proof. [Review before sharing](SECURITY.md#automatic-proof-checks).
-
-### Remember a custom property
-
-Review the harness and implementation before enabling automatic compiler runs. From this repository, with CBMC installed, try a disposable workspace.
-
-```sh
-demo=$(mktemp -d)
-cp examples/verification/reserve.c "$demo/"
-cp examples/verification/fits.c "$demo/code.c"
-nit --agents local --remember-proof \
-  --require-proof "$demo/reserve.c" --proof-source "$demo/code.c" "$demo"
-```
-
-Click **Verify workspace** and wait for the proof to pass. Quit with Ctrl+Q and reopen with `nit "$demo"`. The pane stays ready. In another terminal replace `code.c` with the contents of `overflow.c` from the examples and save. Press `v` in the pane to see the counterexample. Restore `fits.c` and repeat the manual check. A missing checker, timeout or insufficient bound leaves the result **inconclusive**. Run `nit verify` on the same inputs to inspect the details.
-
-- `--require-proof` alone with its sources applies to one session and overrides any saved choice. Add `--remember-proof` to save the choice for that exact workspace root. Use direct paths inside the workspace.
-- The saved profile pins the reviewed harness by digest. Changing the harness blocks reuse. Review the replacement and save it again, or run `nit --forget-proof "$demo"` to remove the profile. The selected implementation files can change. [Review the trust implications](SECURITY.md#automatic-proof-checks) before changing branches.
-- Background checks never start a writer. Each swarm in a proof-enabled session runs a separate, fresh check before completion. A passing result covers only the modeled properties of the checked inputs.
+In the editor, **Proof passed · Swarm size** confirms this calculation. Actual use may differ. Open **Evidence** for proof inputs or **Scan report** for separate findings.
 
 ## Interpret a result
 
-| CLI exit | JSON verdict | Meaning |
+Read the top-level verdict first. These codes apply to code proofs. [Workspace scans](PORTABLE_VERIFICATION.md#read-the-scope-first) report a separate `status`.
+
+| Exit | JSON verdict | What to do |
 | --- | --- | --- |
-| 0 | `verified` | The selected checker reported success and the evidence passed nit's checks. Review the scope before relying on the result. |
-| 1 | `counterexample` | A modeled execution violated a property. CBMC reports selected assignments when available. Kani supplies failed property IDs, descriptions and locations. |
-| 2 | `inconclusive` | nit could not establish the property. Inspect the reason, inputs and tool versions. Invalid CLI syntax also exits 2 with usage help. |
+| 0 | `verified` | Review which rules, files and allowed inputs the checker covered. |
+| 1 | `counterexample` | Find the failed rule. CBMC can show input values. Kani lists each failure by ID, description and location. |
+| 2 | `inconclusive` | Read `reason`. Check the tool version, inputs, time limit and loop bound. Invalid arguments also exit 2 with usage help. |
 
-Use `nit verify HARNESS [SOURCE ...] --unwind 16 --timeout 60 --json` for automation. Supply up to 128 additional files and 8 MiB total. Each file needs a distinct simple basename using ASCII letters, digits, underscores, dots or hyphens, beginning with an alphanumeric character or underscore. nit copies regular files into one temporary directory. Pass C/C++ translation units and headers explicitly. Rust modules must resolve as siblings, with no Cargo build or external crate dependencies. Paths are relative to the invoking directory. In the editor, use `--proof-source` once per file and `--proof-unwind` to override the default. All editor proof files must be inside the workspace.
+### Set bounds and supply files
 
-The bound range is 1–1024. The CLI timeout range is 1–600 seconds. The editor allows 60 seconds. nit monitors checker output against a 16 MiB limit and checks BLAKE3 digests before accepting a result. On Unix it terminates the checker process group on cancellation or timeout. Other platforms terminate the direct child.
+The **unwind bound** limits how many times the checker follows a loop or a function that calls itself. If the checker needs more steps, increase the bound and retry. This command shows the default settings.
+
+```sh
+nit verify examples/verification/reserve.c examples/verification/fits.c \
+  --unwind 16 --timeout 60 --json
+```
+
+| Setting | Limit |
+| --- | --- |
+| `--unwind` | 1 to 1,024. Use `--proof-unwind` at editor launch. |
+| `--timeout` | 1 to 600 seconds for the whole check. The editor allows 60 seconds. |
+| Inputs | One harness and up to 128 additional regular files, 8 MiB total. |
+| Checker output | 16 MiB. On cancellation or timeout, nit ends the process group on Unix and the direct child elsewhere. |
+
+List the harness first and use paths from your working folder. nit copies everything into one temporary folder. Use unique filenames even when ignoring case. Start with an ASCII letter, digit or underscore. Later characters can also include dots and hyphens.
+
+- **C and C++** — List each implementation and shared header. Supported extensions are `.c`, `.cpp`, `.cc`, `.cxx`, `.h`, `.hpp`, `.hh` and `.hxx`. Use a source file as the harness.
+- **Rust** — Supply `.rs` files that work side by side in one folder, without a Cargo build or external libraries.
+- **Editor** — Keep all inputs inside the workspace. Repeat `--proof-source` for each file after the harness.
+
+## Challenge the harness with a known defect
+
+Use a version you know is broken as a **negative control**. If it passes, your rule may miss the bug.
+
+1. [Run the broken example](#find-a-counterexample) and copy its failed assertion ID.
+2. Require the fixed version to pass and the broken version to fail that assertion.
+
+   ```sh
+   nit verify examples/verification/reserve.c examples/verification/fits.c \
+     --reject examples/verification/overflow.c --property main.assertion.1 --json
+   ```
+
+   Expect `verified` for the pair, `verified` for the fix (`candidate`) and `counterexample` for the broken file (`control`). The control must fail only the named harness assertion. Its ID, location and description must match the passing assertion. A compiler error cannot satisfy this check.
+
+3. Compare `candidate.inputs_blake3` and `control.inputs_blake3`. Each **digest** identifies one file’s exact contents. Only the digest for `fits.c` should differ. Both runs use that name in separate temporary folders. Your files stay unchanged.
+
+Supply two different C or C++ files with the same extension and list any shared headers. nit checks that the harness, headers, filenames, bound and reported CBMC version match. Use a trusted copy of CBMC. A version alone cannot identify the executable.
+
+When the fix fails, `control` is null. A counterexample in the fix exits 1. Invalid or incomplete checks exit 2. Both runs share one time limit. Expiry or a changed input takes priority and exits 2.
+
+The command and `Plan::verify_with_control` support paired checks. A team of agents, called a **swarm**, checks only the proposed fix.
+
+## Choose what to verify
+
+1. Open a workspace with `nit .`. In a single editor pane, the check starts at **Ready**. Opening a project or saving your own edits leaves the checker idle.
+2. Select **Verify workspace** or press `v` in **Verification**. nit scans saved files and runs the selected proof, if any. Clicking again during a check leaves the current run in progress.
+3. Press `w` for **Scan report** or **Enter** for **Evidence**. A moving ring indicates work in progress. A check mark identifies a local proof result. A diamond or warning identifies a scan.
+
+| When this happens | What nit checks |
+| --- | --- |
+| An agent reports changed files | The files reported in this reply. If the list includes a proof input, nit also runs the proof. |
+| A proof input changes on disk during direct chat in one pane | Your chosen proof, even if the agent omitted the change from its report. |
+| A swarm reaches its required proof | A fresh proof, even if an earlier one passed. |
+| A file on disk changes | nit moves any affected result to history. |
+
+### Select a proof
+
+An explicit `--require-proof` plan overrides a [remembered plan](#remember-a-custom-property). Only these plans require a swarm to pass a proof before it can finish. If the saved rule file changes, review it before using the plan again.
+
+In a copy of the nit repository with no custom plan, nit can use Kani 0.69.0 to check the agent limit. It checks both files against the reviewed copies when it finds them and on each run. Set `NIT_BUILTIN_KANI=0` to skip this check.
+
+### Check a property without reopening nit
+
+Use this command in a trusted workspace with a single pane and no existing proof.
+
+1. Review the files. Enter workspace-relative paths without spaces in the editor command line, starting with the harness. Try this in the example checkout.
+
+   ```text
+   :prove examples/verification/reserve.c examples/verification/fits.c
+   ```
+
+2. Review the full input list. Scroll to the end if needed. Press **Ctrl+R** to run or **Esc** to cancel. nit rejects changes made during review.
+3. Expect the corrected example to pass with a bound of 16 and a 60-second limit. Press **Enter** for assertions or `e` to export the certificate.
+
+nit remembers the reviewed rule file and watches the selected files until you quit. Reported edits and direct chat changes can trigger a fresh proof. Restart to change the plan. To require a passing proof for a swarm, [configure it at launch](#put-a-proof-on-a-swarm).
+
+### Check what an agent changed
+
+Direct chat, Lab, Parallel and Bulk check saved files Codex and Claude report changing. nit removes duplicates, includes reports before failures and skips canceled requests. Reports can include attempted edits or miss shell commands. Run **Verify workspace** for wider coverage.
+
+Up to 32 reports can wait for a scan. When another arrives, nit drops the oldest waiting report and marks the newest partial. **Scan report** shows up to 32 reported paths and 32 file diagnostics.
+
+In single-pane chat outside missions, nit compares proof files before and after each request, even if the agent fails. This covers launch, saved and `:prove` plans. It excludes the built-in Kani check.
+
+- **Inputs changed · author unknown** means the saved files changed. Another process may have edited the files. nit runs the checker if the new implementation or headers still match when the check starts.
+- A changed rule file or unavailable input leaves the proof inconclusive. nit misses changes undone before the second check. Reading a file, mentioning a command or stopping a turn alone triggers no proof.
+
+The badge shows the latest scan. **Earlier model** keeps a previous result until a new model or workspace scan replaces it. Press `w` for the agent, paths and findings. Automatic checks require a reported `*.nit-model.json` file. [Compare observations](PORTABLE_VERIFICATION.md#one-specification-for-multiple-implementations) separately.
+
+### Check scan coverage
+
+The workspace scan reads recognized source, eligible text and files ending in `.nit-model.json`. It executes no project code. [Read the scan status](PORTABLE_VERIFICATION.md#read-the-scope-first) before interpreting the counts.
+
+| Scope | Limits |
+| --- | --- |
+| Saved files | 4,096 files, 512 KiB each, 64 MiB total |
+| Conditions | 512 modeled conditions per scan. The report flags partial scans due to file, byte, time or condition limits. |
+| Models | All eligible models within the scan limits. The editor previews 32, showing problems first. Use `nit verify --workspace --json` for the full list. |
+| Exclusions | Common data formats, binaries, output directories, hidden directories, links, `vendor`, `node_modules`, `target` and `__pycache__` |
+| Ignore rules | Only plain folder names in the project’s top-level `.gitignore` apply. nit ignores wildcards, rules beginning with `!` and ignore files in subfolders. |
+
+nit rechecks contents before showing results, then every five seconds for proof and condition inputs and about once a minute for other files. It reuses identical contents only. Changes invalidate results even if timestamps stay the same. This alone starts no new check. Save edits first.
+
+### What a branch condition result means
+
+Over integers, `x > 0 && x < 1` is always false. Change 1 to 2 and both outcomes become possible. A **witness** is a value that demonstrates an outcome, such as `x = 1` for true or `x = 0` for false.
+
+- **CONSTANT IF** means the condition has one possible outcome in the model. This can be intentional.
+- **BRANCH SCAN** means each condition can be true or false when considered on its own. Earlier decisions, input restrictions and the way your language handles types and operators can change which inputs reach it.
+- **Unmodeled conditions** shows how many conditions nit saw but could not check. A file with a range check and an unsupported function call may show one modeled condition, one unmodeled condition and zero skipped files.
+
+In workspace JSON, compare `coverage.guards` with `coverage.unmodeled_conditions`. Find up to 32 `path:line` examples in `coverage.unmodeled_locations`. The sample favors one location per file. Several conditions can share a line. Unmodeled conditions alone leave the exit code unchanged and produce no certificate.
+
+#### Check which expressions qualify
+
+nit visits `if` and `else if` conditions in Rust, C, C++, C#, Go, Java, JavaScript, TypeScript, TSX, Python, Ruby, PHP, Swift, Kotlin, Lua and Zig. It checks Rust match guards independently of patterns and other arms.
+
+Names and fields such as `order.count` represent independent integers or true-or-false values. Repeated names keep their values. nit assumes standard Rust ranges and checks both parts of Python chains such as `0 <= x < 10`.
+
+For C and C++, nit skips known constants, reads no headers and avoids guessing what header names mean.
+
+nit may skip lone comparisons, calls and complex declarations. It allows six names, 1,024 value combinations and 128 parts per parsed expression. It checks a 200 ms file limit as it works.
+
+Syntax errors and timeouts discard partial results for that file. Unvisited conditions and results beyond the 512-condition cap stay outside the unmodeled count.
+
+#### Understand how nit rules out an outcome
+
+For one integer, nit tries each decimal number in the condition and its two neighbors. Numbers in the source must fit a signed 32-bit integer.
+
+For *n* names, nit tries *n* neighbors on each side to cover every ordering and tie. Without fixed numbers, it uses 0 through *n* − 1. It tries both true and false where appropriate.
+
+One example of each outcome is enough to show both are possible. nit reports a constant outcome only after trying the complete set. [The checker tests](PORTABLE_VERIFICATION.md#reproduce-the-checker-tests) explain the scope of this reasoning.
+
+### Read or export a certificate
+
+A **certificate** is a JSON record of what nit checked and the results it received.
+
+1. Select a timeline mark or use **Left** and **Right**. Press `l` or **Home** to return to live results. The pane retains up to 32 records, including the current workspace check. Mission reports stay separate.
+2. Press `e` to export the proof, or `w` then `e` for conditions. nit saves a new JSON file outside the workspace. Press `p` or select **Path** for its location. The 1 MiB export limit leaves the verdict unchanged.
+3. Replace `PATH` with that filename and inspect the original bytes offline.
+
+   ```sh
+   nit verify --inspect-certificate PATH --json
+   ```
+
+   Expect `"integrity": "match"`. Compare the full `id_blake3` against a separately retained ID. **Evidence** displays only the first 12 characters.
+
+The unsigned `nit.verification.v1` record identifies the tool, method, files, checks, example values, computer, source and time. Code proofs use `local_bounded_model_checking`. Condition records use `branch_condition_partition_v1`, put the primary source filename in the harness field and omit unwind and timeout settings.
+
+Inspection checks the file format and digest. It cannot verify who created the file, check current inputs or repeat the proof. [Review certificates before sharing](SECURITY.md#automatic-proof-checks).
+
+### Remember a custom property
+
+To reuse a reviewed property each time you open a workspace, save its proof plan. Try this in a disposable directory with CBMC installed.
+
+1. From the repository root, make a copy of the corrected example and save a plan for that workspace.
+
+   ```sh
+   demo=$(mktemp -d)
+   cp examples/verification/reserve.c "$demo/"
+   cp examples/verification/fits.c "$demo/code.c"
+   nit --agents local --remember-proof \
+     --require-proof "$demo/reserve.c" --proof-source "$demo/code.c" "$demo"
+   ```
+
+2. Select **Verify workspace**. Expect a passing proof. Quit with **Ctrl+Q**.
+3. From the same shell, replace the implementation and reopen the workspace.
+
+   ```sh
+   cp examples/verification/overflow.c "$demo/code.c"
+   nit "$demo"
+   ```
+
+   The pane starts at **Ready**. Press `v` to see the counterexample. Quit, restore `fits.c` as `code.c` and repeat the check to confirm the fix.
+
+The saved plan uses direct paths inside this workspace. Implementations can change. If the rule file changes, review it and save the plan again.
+
+Quit and run `nit --forget-proof "$demo"` to remove the plan. [Review automatic checks](SECURITY.md#automatic-proof-checks) before changing branches.
+
+## Put a proof on a swarm
+
+Launch nit with `--require-proof` to require a fresh proof before a swarm can finish. This applies only to swarm missions in this single-pane session. Ordinary chat and editor saves remain independent.
+
+1. With CBMC and your Codex agent configured, start nit on a scratch copy of the broken implementation.
+
+   ```sh
+   demo=$(mktemp -d)
+   cp examples/verification/reserve.c examples/verification/overflow.c "$demo/"
+   nit --agents codex --require-proof "$demo/reserve.c" \
+     --proof-source "$demo/overflow.c" "$demo"
+   ```
+
+2. Select a model in **Agent Ops**. Open a fresh chat and request an explicit swarm.
+
+   ```text
+   @swarm Fix the unsigned overflow in overflow.c so a request is accepted exactly when it fits. Preserve reserve.c and explain the boundary cases.
+   ```
+
+   The agent checking your work can also run configured project commands. [Automatically selected swarms](SWARM.md#start-from-one-prompt) skip those commands. Both require the local proof.
+
+3. Watch the task diagram in **DAG**. After tasks, required commands and the planner’s summary succeed, **PROOF** begins. nit checks the saved files itself.
+4. Open **Artifacts → VERIFY**. Review the changed code and the assertion results. Under `.nit/swarm/<id>/gates/`, inspect `proof.json` for local evidence, `report.json` for any command report and `verify.md` for the summary. These records are unsigned. Rerun the proof if the files change.
+
+### Resolve a blocked mission
+
+- **Counterexample** — nit can send the failure to an agent already editing the files, then rerun the commands and proof. It allows up to three attempts in total. A read-only mission stays read-only. Your agent provider may receive code and input values for the repair.
+- **Changed harness** — nit records the digest of the rule file at launch. Review the change and start a new session. Missing evidence, changed inputs or insufficient bounds also block completion.
+- **Additional work** — Send a task follow-up. During the mission, nit keeps `@all`, `@new` and `@shadow` in the draft. Other programs and missions can still edit files. nit rechecks paths and contents before accepting the result. Use `/abort` to cancel.
 
 ## Review the specification
 
-[IEEE Spectrum](https://spectrum.ieee.org/formal-verification-code) and [AlphaProof Code](https://deepmind.google/blog/introducing-alphaproof-code/) highlight the importance of reviewing what agents are asked to prove. [Vero](https://arxiv.org/abs/2608.13522) illustrates the difficulty of keeping specifications and implementations aligned across multiple modules. Start with a small property at a boundary, use an independent reviewer and keep a deliberately incorrect implementation as a negative control. Run `nit skills formal-verification` for the agent playbook.
+Ask someone else to check the rule. Does the harness call the function users rely on? Does it test acceptance and rejection? Review number sizes, caller requirements and build differences. Keep a [broken example](#challenge-the-harness-with-a-known-defect). Test integrations and simultaneous requests separately.
 
-- CBMC checks the harness with [unwinding assertions](https://diffblue.github.io/cbmc/cprover-manual/md_cbmc-unwinding.html) enabled. Success also needs an explicit harness assertion and a separate [assertion coverage pass](https://diffblue.github.io/cbmc/cprover-manual/md_test-suite.html) reaching the matching sites. A [contradictory assumption](https://diffblue.github.io/cbmc/cprover-manual/md_modeling-assumptions.html) can otherwise exclude every relevant input.
-- CBMC sometimes adds parameter types to C++ helper names only during coverage. nit first matches exact sites. For a staged C++ translation unit, it can also match a simple name to one observed signature of `signed_int`, `unsigned_int` or `bool` arguments per file and name. Ambiguous overloads or other mismatched signatures remain inconclusive. Both reports must agree on the file, line, description and number of occurrences. This comparison relies on a trusted CBMC and cannot independently reconstruct a signature from a bare name.
-- Kani must return a complete, unfiltered report with enabled safety and reachability checks. nit rejects empty checks, unreachable or undecided results, stubs, expected panics and unsatisfied cover goals for success. A validated Kani failure remains a counterexample even if later assertions in that failing harness are unreachable. nit checks the counts and distinct property IDs before accepting this result. Each successful row summarizes a harness. [Kani's checks](https://model-checking.github.io/kani/verification-results.html) include compiler-generated checks. A successful count alone cannot establish that you asserted the intended postcondition.
-- A reachable assertion can still be too weak. Check both acceptance and rejection, arithmetic widths, actual entry points, caller preconditions and production build differences. Use tests and review for concurrency, dependencies, integration and security requirements outside the model.
+### Check what the proof tool established
 
-**Use trusted projects and tools.** The scratch directory keeps the declared inputs together. It does not sandbox the compiler or checker. Includes, macros, external files and toolchain configuration can affect a build outside those hashes. A listed file might be unused. The checker and solver remain trusted. Use a separate isolated environment for untrusted builds. A counterexample sent for repair can include snippets and values visible to your provider. [Local records and permissions](SECURITY.md)
+- **CBMC** checks that the [loop limit is sufficient](https://diffblue.github.io/cbmc/cprover-manual/md_cbmc-unwinding.html). The harness must state at least one assertion. A separate [coverage check](https://diffblue.github.io/cbmc/cprover-manual/md_test-suite.html) confirms the program can reach the assertions. Otherwise, [conflicting assumptions](https://diffblue.github.io/cbmc/cprover-manual/md_modeling-assumptions.html) could rule out every relevant input.
+- **C++** reports can add argument types to function names. nit matches exact locations first. It can match a plain name to one version per file with `signed_int`, `unsigned_int` or `bool` arguments. File, line, description and count must agree. Ambiguous names leave the check inconclusive.
+- **Kani** checks safety and whether each rule can be reached. Missing, undecided or unreachable checks, substitute functions, expected crashes and unmet coverage goals prevent success. nit validates counts and IDs. A confirmed failure still counts if later checks become unreachable.
+
+Each passing Kani row summarizes one harness and can include [checks added by the compiler](https://model-checking.github.io/kani/verification-results.html).
+
+### Review what lies outside the proof
+
+The build might ignore a listed file or use settings, macros and files beyond the recorded inputs. You still rely on the compiler and the tools it uses to check the proof. Run untrusted builds in an isolated environment. See [local records and permissions](SECURITY.md).
+
+For instructions that agents can follow, run `nit skills formal-verification`. [IEEE Spectrum](https://spectrum.ieee.org/formal-verification-code) and [AlphaProof Code](https://deepmind.google/blog/introducing-alphaproof-code/) discuss specification review. [Vero](https://arxiv.org/abs/2608.13522) examines how specifications and implementations can drift across modules.

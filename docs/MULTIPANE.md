@@ -1,52 +1,83 @@
 # Work in several directories at once
 
-Use `nit multipane` when you want to follow several agent conversations or shells in one terminal. Each pane has its own working directory, prompt history, and agent selection. Click a pane to type in it. The others keep running.
+Run `nit multipane` to split one terminal into a grid. Each section, called a pane, has its own folder, agent, draft, and message history. Click a pane to work in it while the others continue.
 
 ## Start a grid
 
+1. From your project directory, open a four-pane grid.
+
+   ```sh
+   nit multipane --panes 4
+   ```
+
+2. On a first launch, each pane shows a list of agents. Click a pane, highlight a model with the arrow keys, and press `Enter` to open its chat.
+3. Click another pane to choose a different model or [change its directory](#point-a-pane-at-another-directory).
+
+To list only Claude models, run `nit multipane --panes 4 --backend claude --cwd .`.
+
+| Option | What it does |
+| --- | --- |
+| `--panes N` | Opens 1 to 32 panes. The default is 8 panes in 3 columns. If the grid is too small to use, enlarge the terminal or choose fewer panes. |
+| `--cwd PATH` | Starts in an existing directory. You can also use `nit PATH multipane`. Supply the path once. The default is the current directory. |
+| `--backend ID` | A model ID opens that model's chat in every pane. A family name (`codex`, `claude`, `gemini`, or `local`) filters the list. Omit this option to see all available agents. |
+
+nit can [list Gemini models](SECURITY.md#model-discovery) but cannot send them work.
+
+### Run a command in each pane
+
+Give each pane one nonempty `--terminal-command`, in pane order.
+
 ```sh
-nit multipane --panes 4
-nit multipane --panes 4 --backend claude --cwd .
 nit multipane --panes 2 --terminal-command "git status" --terminal-command "git log -5"
 ```
 
-The first command opens four agent pickers. The second limits each picker to Claude models. The third runs one shell command in each of two panes. A pane returns to its chat or picker when its command exits. For a persistent live display, use a command that keeps running, such as a test watcher.
+Both commands run once in the **folder where you started nit**, even if a saved pane uses another folder. Each pane returns to chat or the agent list when the command ends. For a live display, choose a command that keeps running, such as one that reruns tests as you edit.
 
-| Option | What it changes |
-|---|---|
-| `--panes N` | Opens 1–32 panes. The default is 8 in three columns. Enlarge the terminal or choose fewer panes if the grid cannot fit. |
-| `--cwd PATH` | Use an existing directory. An equivalent spelling is `nit PATH multipane`. Supply only one of these. The default is the directory where you launch nit. |
-| `--backend ID` | A specific model ID opens chat in each pane. A family name (`codex`, `claude`, `gemini`, or `local`) filters the picker. Omit the flag to see the available roster. |
-| `--terminal-command COMMAND` | Runs once at launch in the requested workspace. Supply one nonempty command per pane, in pane order. |
-
-Saved pane directories still apply to chats and ordinary shells. A startup command always uses the launch workspace, even if the pane previously pointed elsewhere. After the command exits, opening **TERM** starts an interactive shell in the pane’s current directory. Switching tabs while a shell is alive preserves the session.
+After the command exits, click **TERM** to open a terminal in the pane's current directory. Switching tabs keeps that shell running.
 
 ## Choose an agent and send work
 
-Use the arrows or `j`/`k` to select a model and press `Enter` to open its chat. Use Left/Right or `h`/`l` to collapse or expand a group. Use Down to reach a reasoning effort, then press `Space` or `Enter` to select it. Press Left to return to its model and `Enter` to start chat. `PageUp`/`PageDown` move through long rosters, and `g`/`G` jump to the ends. Click a **Template** or **Mission** choice to set how that pane starts a swarm.
+1. In the agent list, use `↑` or `↓` to highlight a model. You can also use `k` or `j`. Press `PageUp` or `PageDown` to move faster, or `g` or `G` to jump to the first or last row.
+2. To choose how much effort a model spends on the answer, expand the model with `→` or `l`. Move down to an effort and press `Space` or `Enter`. Press `←` or `h` to return to the model.
+3. Press `Enter` on the model. Type a question and press `Enter` to send. Use `Shift+Enter` for a new line if your terminal supports it.
+4. When the agent finishes, check the result and how long it took, if shown. Click **Artifacts** (**Art** in narrow panes) to read the original reply or send a follow-up. Reopening that reply during the same session restores any unsent text.
 
-Type a prompt and press `Enter`. Use `Shift+Enter` for a newline on terminals that distinguish it. Prefix a prompt with `@new` to start a fresh conversation. Use Up/Down for prompt history and `PageUp`/`PageDown` or the wheel to read replies. Use `Ctrl+R` to pick another agent. This preserves the draft and clears the active mission selection. See [Swarm](SWARM.md) for task distribution and [Shadow](SHADOWS.md) for single-agent review.
+Start a message with `@new` for a fresh conversation. Press `Ctrl+R` to change agents. This keeps your draft and clears the selected task.
 
-When a turn finishes, its header shows the outcome, elapsed time when available, and an **Artifacts** action. Narrow panes abbreviate the action to **Art**. Click it to read the original reply or send a follow-up. If you dismiss the popup, reopening that reply during the same run restores its unsent text.
+For a [team of agents](SWARM.md), use **Template** and **Mission** to choose how the team works. To compare proposals before one agent acts, see [Shadow](SHADOWS.md).
 
-| While working | Control |
-|---|---|
-| Focus another pane | Click it, or cycle with `Tab` / `Shift+Tab`. While [chat suggestions](KEYBINDINGS.md#work-with-agents) are open, `Tab` inserts the highlighted item. Press `Esc` to dismiss them first. |
-| Open a shell in this pane | Click **TERM** or press `Ctrl+\`. Click **NIT** to resume chat. Traditional terminals encode the shortcut as `Ctrl+4`, which also toggles the shell. See [Terminal](TERMINAL.md). |
-| Cancel work in this pane | Send `/abort`, press `Ctrl+C` with empty input, or press `Esc` twice quickly. |
-| Cancel all work owned by this pane | Send `/abort all`. Other panes continue. Use `/abort AGENT-ID` for one agent in this pane. |
-| See the grid's shortcuts | Press `F1`, or `?` with empty chat input. |
+### Move between panes and manage work
+
+| Task | Control |
+| --- | --- |
+| Switch panes | Click a pane or cycle with `Tab` and `Shift+Tab` in chat or the agent list. |
+| Browse prompt history | `↑` or `↓` |
+| Read earlier replies | `PageUp`, `PageDown`, or the mouse wheel |
+| Switch between chat and a shell | Click **TERM** or **NIT**, or press `Ctrl+\` or `Ctrl+4`. See [Terminal](TERMINAL.md). |
+| Cancel current work | Send `/abort`, press `Ctrl+C` with empty input, or press `Esc` twice quickly. |
+| Stop one agent in this pane | Send `/abort AGENT-ID`. |
+| Stop all work in this pane | Send `/abort all`. Other panes keep running. |
+| Open grid help | `F1` or `?` with an empty draft |
+
+When [chat suggestions](KEYBINDINGS.md#work-with-agents) are open, `Tab` inserts the highlighted suggestion. Press `Esc` to dismiss the list before switching panes.
 
 ## Point a pane at another directory
 
-In chat, press **F2** or **Ctrl+/**. An empty query lists the current directory's children. Type or paste part of a name to search descendants. Start with `../` or `../../` to search from a parent, `/` for an absolute path, or `~/` for your home directory.
+1. In chat, press `F2` or `Ctrl+/`. You see the folders directly inside the current one.
+2. Type or paste part of a name to search deeper. Start with `../` or `../../` to search from a parent, `/` for an absolute path, or `~/` for your home directory.
+3. Click a result or highlight it with `↑` and `↓` or `Ctrl+K` and `Ctrl+J`. Expand with `→` or `Ctrl+L`. Collapse with `←` or `Ctrl+H`.
+4. Press `Enter` to use that directory for new work. Press `Esc` to cancel and keep your draft. Switching panes also closes the search.
 
-- Use Up/Down or `Ctrl+K`/`Ctrl+J` to highlight a result. Right/Left or `Ctrl+L`/`Ctrl+H` expands or collapses it.
-- Press `Alt+F` to include hidden directories. The search skips common build directories and directories excluded by workspace settings.
-- Click a result to highlight it. Press `Enter` to use the highlighted directory for subsequent agent work. Press `Esc` to return with the draft intact. Switching panes also closes the search.
+Use `Alt+F` to include hidden directories. Search skips common folders for build output and folders your project settings exclude.
 
-Changing directories starts a separate chat. Earlier replies stay in the transcript. Following up on an earlier reply in Artifacts uses its original directory and conversation, including after you start another chat with `@new`.
+Changing directories starts a new chat. Earlier replies stay visible. A follow-up from **Artifacts** uses the original reply's directory and conversation, even after `@new`.
 
 ## Leave and resume
 
-`Ctrl+Q` exits the grid and ends its shells, including while Help or the terminal popup is open. If saving fails, nit reports the error after restoring the terminal. On macOS, layouts live in the per-user Application Support directory. Relaunch in the same workspace with the same pane count to restore a saved layout, including working directories, focus, drafts (up to 4 KiB per pane), prompt histories, and swarm settings. If you quit while browsing prompt history, press Down through the remaining history to recover the unsent draft. A first session in which no pane has run a mission leaves no saved layout. Use plain `nit` to return to the editor and Git change review.
+Press `Ctrl+Q` to exit the grid and end its shells. This also works in Help and the terminal popup. If nit cannot save the layout, it reports the error after restoring your terminal.
+
+To resume, use the same project folder and pane count. nit restores the active pane, folders, message histories, team settings, and selected agents that are still available. nit saves the first layout only after a pane has sent work to an agent.
+
+nit saves up to 4 KiB (4,096 bytes) of an ordinary draft per pane. If you quit while browsing old messages, press `↓` through the remaining entries to reach your draft. Look for saved layouts in your user account’s application data or state folder. On macOS, check Application Support.
+
+Run `nit` without `multipane` to use the editor and review Git changes.

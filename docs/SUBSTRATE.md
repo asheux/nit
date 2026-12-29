@@ -1,24 +1,30 @@
 # Coordinate agents working in the same workspace
 
-When two agents may touch the same file, give each a clear scope. nit's **substrate** records what agents have reported and which resource each expects to use. From Normal mode, enter `:claims` to see declared access, `:assumptions` to inspect recorded dependencies, or `:signals` to see recent events. Tab changes views. Use the arrow keys to move through the entries and Esc to close.
+If two agents plan to edit the same file, check who expects to use it. Assign one writer before they start. nit calls the shared record of agent activity the **substrate**.
 
-| View | What an entry means | Example |
-|---|---|---|
-| Signals | An agent or nit reported an event about a file, an agent or the workspace. Strength affects display and retention. | A warning identifies a failing command. |
-| Claims | An agent expects a particular kind of access for a limited number of generations. | A writer claims lines 100–180 in a parser. |
-| Assumptions | An agent recorded a fact that depends on a file or region. | A caller assumes a parser function has a particular signature. |
+1. In the editor, press **Esc** for Normal mode.
+2. Enter a command from the table and press **Enter**.
+3. Use **Tab** to switch views, **↑** and **↓** to scroll, and **Esc** to close.
 
-Signals fade as completed turns advance the generation counter. Different kinds fade at different rates. Initial strength and current **mood** also affect retention. Strength is a priority weight, not a calibrated confidence score. A wall-clock maintenance pass prunes old entries and checks for interventions. Waiting for a few seconds does not itself advance the generation.
+| Command | What to look for |
+| --- | --- |
+| `:claims` | Who expects to read or change a file, such as lines 100–180 of an importer |
+| `:assumptions` | A fact an agent relies on, such as which inputs a function accepts |
+| `:signals` | A report from nit or an agent, such as a warning about a failed test |
+
+Each time an agent finishes a request, the **generation** counter goes up. Signals fade at different rates as this count rises. Stronger signals can stay visible longer. The current [coordination policy](LIVING_SYSTEM.md#check-whether-a-retry-started) also affects how long records last.
 
 ## How file conflicts work
 
-Claims can target the workspace, a file or an inclusive line range. A workspace claim overlaps all resources. A file claim overlaps every region of that file. Two ranges on the same file overlap if they share a line. For different claimants, an exclusive write conflicts with an overlapping exclusive write, shared read or append-only claim. Shared reads and append-only claims can coexist with each other. Soft claims are compatible with every kind.
+**A claim cannot prevent a write.** When nit sees an edit, it can record an exclusive claim, report a conflict or request a retry. Review `:changes` before asking anyone to try again.
 
-An observed file write can create an exclusive claim. A conflicting write can emit a violation and queue a corrective prompt. The write may already be on disk. Inspect the diff before assigning further work. When an observed write overlaps a recorded assumption, nit removes the assumption and alerts its author. The payload of an assumption is opaque to nit, so the warning asks the agent to recheck it.
+- A workspace claim covers all files. A file claim covers every line. Two ranges overlap if they share even one line.
+- If one agent claims sole access to edit, it conflicts with any other agent claiming to read, edit or add text to the same lines. Readers and agents adding text can share access. A soft claim only announces intent and never conflicts.
+- When nit sees a change to the lines an agent relied on, it removes the assumption and alerts its author. The agent must recheck whether the fact still holds.
 
-## Give an agent the relevant operating instructions
+## Share a guide with an agent
 
-NitSkills are short built-in reference documents. List them in a shell or open one directly.
+Use `:skills` to find a built-in guide. Press **a** to add a reference to your request. Read it yourself with `/skills swarm-integrate` in chat or run these commands in a terminal.
 
 ```sh
 nit skills
@@ -26,20 +32,20 @@ nit skills swarm-integrate
 nit skills genome-quality
 ```
 
-Use `/skills` or `/skills swarm-integrate` in chat to read the same references without starting a model turn. For function ranges and operator changes, see [Source review](QUALITY.md).
+The last guide explains [how to review changed functions](QUALITY.md).
 
 ## MCP tools
 
-The Codex runner can expose these tools through the bundled `nit-mcp-server`. The connection from Codex to these tools is separate from nit's choice of Codex turn transport (`auto`, `exec` or `mcp`).
+Codex can ask `nit-mcp-server` to read a guide or record an event using Model Context Protocol (MCP). Install the server beside `nit`. Guides work on their own. To record activity, the server connects to the running editor through a Unix socket, a connection between programs on the same computer.
 
-| Tool | Inputs | Result |
-|---|---|---|
-| `nit_skill` | Optional `name` | List the catalog or return one reference. |
-| `emit_signal` | `kind`, `target`, optional `payload` and `strength` | Record a lead, warning or other supported signal. |
-| `assert_claim` | `kind`, `target`, `ttl_gens`, `rationale` | Request temporary access and check compatibility. |
-| `assert_assumption` | `target`, `ttl_gens`, `rationale`, optional `fact` | Track a dependency until expiry or an overlapping write. |
+| Tool | Arguments | Purpose |
+| --- | --- | --- |
+| `nit_skill` | Optional `name` | List or read guides |
+| `emit_signal` | `kind`, `target`, optional `payload` and `strength` | Report an event |
+| `assert_claim` | `kind`, `target`, `ttl_gens`, `rationale` | Request access |
+| `assert_assumption` | `target`, `ttl_gens`, `rationale`, optional `fact` | Record a dependency |
 
-For example, a worker can pass this tool call before changing a parser. The time to live is counted in generations and the coordination policy can adjust it.
+Use these arguments with `tools/call` to ask for five generations of exclusive access. `ttl_gens` must be a positive integer. The current policy can adjust the duration. `rationale` explains the reason in text.
 
 ```json
 {
@@ -48,15 +54,17 @@ For example, a worker can pass this tool call before changing a parser. The time
     "kind": "exclusive_write",
     "target": { "kind": "file", "path": "src/parser.rs" },
     "ttl_gens": 5,
-    "rationale": "I am changing how this parser reports truncated records."
+    "rationale": "Correct the line number shown for an incomplete record."
   }
 }
 ```
 
-nit looks for the server next to the running `nit` executable. Live coordination writes require a running TUI and its local backchannel. The TUI listener uses Unix sockets. Skill lookup can work independently of that live connection. Attribution follows the agent or persistent MCP session identity supplied when nit launches the tool server.
+Send one JSON object per line, up to 1 MiB. Use `ping` to check the connection. Only requests with an ID receive replies. nit attributes events to the agent or session that started the server.
 
 ## Saved state and previous missions
 
-nit stores current coordination state at `.nit/substrate/state.json`. Missing or unreadable state can produce an empty view. Swarm reports live under `.nit/swarm/<mission-id>/`. Completed missions are indexed in `.nit/memory/index.json`. The planner can receive up to three prior missions selected by overlap in words and paths, with extra weight for uncommon terms. A matching title or path suggests a report to read. Check whether its conclusions still apply to the current revision.
+- `.nit/substrate/state.json` stores current records. A missing or unreadable file can leave the views empty.
+- `.nit/swarm/<mission-id>/` holds [team reports](SWARM.md#find-the-evidence).
+- `.nit/memory/index.json` lists completed missions. The planner can see up to three with similar words and paths. Uncommon terms carry more weight. Check older findings against today’s code.
 
-[Inspect coordination events](SUBSTRATE_TESTING.md) · [Automatic retries](LIVING_SYSTEM.md) · [Swarm missions](SWARM.md)
+[Inspect saved events](SUBSTRATE_TESTING.md) · [Investigate retries](LIVING_SYSTEM.md)

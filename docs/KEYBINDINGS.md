@@ -1,132 +1,262 @@
 # Editor and station controls
 
-Run `nit .` to open Agent Chat with NITTree on the left. Click a file to open it in the center and move keyboard focus to its source. Click **Agent Chat** or press **F6** to return to your draft. Launching `nit path/to/file` opens that file directly in Editor. In the editor, press **i** to type, **Esc** to return to Normal mode, and **Ctrl+S** to save. Press **F1** for help. Letter case matters in the tables below. A sequence such as `gg` means two lowercase keypresses.
+Run `nit .` to open your project. The main screen, called the station, shows files on the left and **Agent Chat** in the center.
 
-The thin blue-gray outline marks the focused pane. The bottom bar also names it after **FOCUS**.
+1. Click a file to open it in **Editor**. To open a file directly from your terminal, run `nit path/to/file`.
+2. Press **i** to type, **Esc** to stop typing, then **Ctrl+S** to save.
+3. Press **F6** or click **Agent Chat** to return to your draft. Press **F6** again to return to the file.
+
+A blue-gray outline marks the active section of the screen, called a pane. Its name appears after **FOCUS** at the bottom. Press **F1** for help.
+
+Shortcuts are case-sensitive. For `gg`, press lowercase **g** twice. To run a command that starts with `:`, press **Esc** in the editor, type the command, and press **Enter**.
 
 ## Find and open a file
 
-| Task | Control |
-|---|---|
-| Browse the file tree (NITTree) | `Ctrl+T` or `:tree` focuses NITTree. Click a file to open it or a directory to expand it. With the keyboard, move with Up/Down or `k`/`j` and press Enter. Esc brings you back to the center pane. |
-| Find a file inside NITTREE | Press `/` and type part of its name or path. Search includes collapsed folders. Use ↑/↓ to choose, Enter or a click to open, Esc to return to the tree, and Tab for content search. F2 toggles hidden files, F3 toggles ignored files and F5 refreshes the search index. |
-| Create a file or directory | Press `Home` to select the workspace root, select a directory to create inside it, or select a file to create alongside it. Press `n` for a file or `N` for a directory. Type or paste a single name and press `Enter` to confirm or `Esc` to cancel. |
-| Rename or refresh in the tree | `r` renames the selected entry. Open files follow a successful rename, including files inside a renamed directory. `R` refreshes the tree. Use `.` for hidden files and `i` for ignored files. |
-| Find by name | `Ctrl+P` or `:find`. Type part of the filename. |
-| Find text across files | `Ctrl+F` or `:grep`. Type the text to find. Open a result with `Enter` to visit its location. |
-| Open a known path | In Normal mode, type `:e path/to/file` and press `Enter`. Relative paths start at the workspace directory. |
-| Go back to a location | `Ctrl+O` jumps back and `Ctrl+I` jumps forward in Normal mode when the terminal distinguishes it from Tab. |
+| Find by | Control |
+| --- | --- |
+| File name | **Ctrl+P** or `:find` |
+| Text across files | **Ctrl+F** or `:grep` |
+| Known path | `:e path/to/file`. Relative paths start in the project folder. |
+| Folder | **Ctrl+T** or `:tree` opens the file list, **NITTree**. |
 
-In the search popup, `Tab` switches between filenames and contents. Up/Down or `Ctrl+K`/`Ctrl+J` selects a result. `PageUp`/`PageDown` moves by a page and `Home`/`End` jumps to the ends. Click to select, press `Enter` to open, or `Esc` to close.
+### Search the project
 
-| Search options | Control |
-|---|---|
-| Scroll the preview | `Ctrl+U`/`Ctrl+D` by a page, `Ctrl+Y`/`Ctrl+E` up/down by one line, or wheel over the preview. |
-| Change the query | `Backspace` deletes a character, `Ctrl+Backspace` a word. |
-| Include hidden or ignored files | `F2` or `Ctrl+.` toggles hidden files. `F3` or `Ctrl+G` toggles ignored files. |
-| Refresh results | `F5` or `Ctrl+R`. |
+1. Press **Ctrl+P** and type part of a file name. Press **Tab** to switch between file names and file contents.
+2. Click a result or select one with **↑** and **↓** or **Ctrl+K** and **Ctrl+J**. Use **PageUp** and **PageDown** to move by a page, or **Home** and **End** to jump to the first and last results.
+3. Press **Enter** to open the file at the match, or **Esc** to close the search.
+
+| While searching | Control |
+| --- | --- |
+| Delete a character or word | **Backspace** or **Ctrl+Backspace** |
+| Include or hide hidden files | **F2** or **Ctrl+.** |
+| Include or hide ignored files | **F3** or **Ctrl+G** |
+| Refresh results | **F5** or **Ctrl+R** |
+| Scroll the preview | Use the wheel, **Ctrl+Y** and **Ctrl+E** for single lines, or **Ctrl+U** and **Ctrl+D** for larger steps. |
+
+### Browse and organize files
+
+In **NITTree**, move with **↑** and **↓** or `k` and `j`. Click a file or press **Enter** to open it. The same controls expand or collapse a folder. Press **Esc** to return to the center pane.
+
+- **Find a file in the list.** Press `/` and type part of its name or path. Search includes collapsed folders. Click a result or press **Enter** to open it. **Esc** returns to the list. Use **Tab** to search file contents. **F2**, **F3**, and **F5** work here too.
+- **Create a file or folder.** Select the folder to put it in, press **Home** for the project folder, or select a file to create an item alongside it. Press `n` for a file or `N` for a folder. Type or paste one name. Press **Enter** to confirm or **Esc** to cancel.
+- **Rename an item.** Press `r` and enter the new name. Open files follow a successful rename, including files inside a renamed folder.
+- **Refresh the list.** Press `R`. Outside search, `.` shows or hides hidden files and `i` shows or hides ignored files.
 
 ## Edit and save
 
-The center pane shows the open file's path. A `●` beside it means the buffer has unsaved edits. The gutter marks additions with `+`, modifications with `~`, and a deletion above a line with `▔`. Saving clears the dot and resets the gutter. Use `:changes` to review the saved patch against Git.
-
-Long lines wrap to fit the editor by default. The arrow keys and `j`/`k` move through screen rows. Line numbers, jumps to a specific line and saved text still follow the original file. In Normal mode, use `:set nowrap` for horizontal scrolling or `:set wrap` to restore wrapping. The setting applies to all files for this session.
-
-Reopening an existing path, including through a directory alias, reuses its buffer. nit refreshes clean buffers when you return to them. If another program changes a file while you have unsaved edits, nit keeps those edits and refuses to overwrite different contents on disk. Atomic saves preserve supported extended attributes on macOS and user attributes on Linux.
-
-When reading unfamiliar code in the default theme, look for gold function and method names, blue types, lavender keywords, green strings and peach numbers. The current line has a shaded background. A Markdown code fence with a recognized language tag uses that language’s colors.
+In **Normal** mode, letter keys run commands. In **Insert** mode, they type text. In **Visual** mode, moving the cursor selects text. Press **Esc** to return to Normal mode.
 
 | Task | Keys |
-|---|---|
-| Start typing | From Normal mode, `i` inserts at the cursor, `a` appends, and `o`/`O` opens a line below/above. `Enter` keeps indentation and `Tab` indents while typing. |
-| Save | `Ctrl+S` or `:w`. Typing `jj` quickly in Insert mode saves and returns to Normal mode. |
-| Select, copy, cut, paste | `Ctrl+A/C/X/V` or `Cmd+A/C/X/V` in the editor or Scratchpad. Pasting replaces a selection. |
-| Edit by word | Hold Ctrl or Alt with Left/Right to move, or with Backspace/Delete to erase a word. |
-| Select a range | `v` enters Visual mode. Move to extend the selection, then `y` to copy, `d` to delete, `U`/`u` to change case, or `>`/`<` to indent/dedent. |
-| Copy or paste whole lines | In Normal mode, `yy` or `Y` copies the line. `p` pastes, `P` pastes a line above. |
-| Delete or change | `x`/`X` deletes at/before the cursor, `dd` deletes a line, `D` deletes to line end. `cw` changes a word, `C` changes to line end, and `s` replaces the current character in Insert mode. |
-| Make a small correction | `r` followed by a character replaces one character. `~` toggles case, and `J` joins the following line. |
-| Undo and redo | `u` / `R` in Normal mode. `Ctrl+Z` or `Cmd+Z` also undoes. Add Shift to redo, or use `Ctrl+Y`. |
-| Toggle syntax colours | `S` in the focused editor outside Insert mode. |
+| --- | --- |
+| Start typing at or after the cursor | `i` or `a` |
+| Open a line below or above | `o` or `O` |
+| Start a new line while typing | **Enter** keeps the indentation. **Tab** indents. |
+| Save | **Ctrl+S** or `:w`. Typing `jj` quickly in Insert mode saves and returns to Normal mode. |
+| Undo | `u` in Normal mode, **Ctrl+Z**, or **Cmd+Z** |
+| Redo | `R` in Normal mode, **Ctrl+Y**, **Ctrl+Shift+Z**, or **Cmd+Shift+Z** |
+
+A **●** beside the path marks unsaved edits. Next to the line numbers, `+` marks additions, `~` marks edits, and `▔` marks a deletion above the line. Saving clears these marks. Use `:changes` to [compare the saved file with Git](#review-changes-switch-panes-or-quit).
+
+Reopening a file through another path brings back the same edits. nit refreshes files with no unsaved changes. If another program changes the file while you edit it, nit keeps your edits and refuses to overwrite different contents on disk. Saving preserves supported extra file attributes on macOS and user attributes on Linux.
+
+### Select, copy, and replace text
+
+In **Editor** and **Scratchpad**, use **Ctrl+A** to select all, **Ctrl+C** to copy, **Ctrl+X** to cut, and **Ctrl+V** to paste. The same shortcuts work with **Cmd**. Pasting replaces selected text.
+
+Hold **Ctrl** or **Alt** with **←** or **→** to move by word, or with **Backspace** or **Delete** to erase a word.
+
+1. In Normal mode, press `v` to start a selection.
+2. Move the cursor to extend it.
+3. Press `y` to copy, `d` to delete, `U` or `u` to change case, or `>` or `<` to increase or decrease indentation.
+
+| In Normal mode | Keys |
+| --- | --- |
+| Copy the current line | `yy` or `Y` |
+| Paste or paste a line above | `p` or `P` |
+| Delete at or before the cursor | `x` or `X` |
+| Delete the line or delete to its end | `dd` or `D` |
+| Replace a word or replace to the end of the line | `cw` or `C`, then type the replacement |
+| Replace one character | `r` followed by the new character. Use `s` to delete the character and keep typing. |
+| Switch letter case or join the next line | `~` or `J` |
 
 ### Read and edit Markdown
 
-Files ending in `.md` or `.markdown` open in **Edit**. A small popup shows the reading shortcut without interrupting typing. Switch views with `F7` or the **Edit** and **Read** tabs in the editor header.
+Files ending in `.md` or `.markdown` open in **Edit**. Press **F7** or click **Read** in the header to preview your file, including unsaved changes. You can keep typing in Edit while the shortcut reminder is visible.
 
-With soft wrapping on, **Edit** aligns table columns and wraps long cells independently. Colons in the separator row control alignment. Copying and saving preserve the original spacing. Tables inside code fences and tables too wide for the pane use ordinary wrapping.
+**Read** works with files up to 1 MiB (1,048,576 bytes). It shows headings, lists, checkboxes, quotes, emphasis, links, code blocks, and tables. nit formats the page on your computer without fetching linked content.
 
-In Normal mode, use `:set nomdstyle` to see the source spacing or `:set mdstyle` to restore alignment for this session. Neither command changes wrapping. The `[editor]` settings `markdown_style` and `soft_wrap` both default to `true`.
+| In Read | Control |
+| --- | --- |
+| Scroll up or down | `k` or `j`, **↑** or **↓**, or the mouse wheel |
+| Move forward a page | **Space**, **PageDown**, or **Ctrl+D** |
+| Move back a page | **PageUp** or **Ctrl+U** |
+| Jump to the start or end | **Home** or **End** |
+| Visit the previous or next heading | `[` or `]` |
+| Edit the selected heading or, after scrolling, the top of the page | **Enter** |
+| Return to the original cursor | **Esc**, **F7**, or **Edit** |
 
-**Read** works with buffers up to 1 MiB and includes unsaved changes. It renders headings, lists, task checkboxes, quotes, emphasis, links, fenced code and tables locally. It never fetches linked content.
+With wrapping on, **Edit** lines up table columns and wraps long cells separately. Colons in the separator row set the alignment. Copying and saving keep the original spacing. Tables inside code blocks or too wide for the pane wrap like ordinary text.
 
-| Task in Read | Control |
-|---|---|
-| Scroll down or up | `j` / `k`, ↓ / ↑ or the mouse wheel. |
-| Page down or up | `Space` or `PageDown` to advance, `PageUp` to go back. |
-| Jump to the start or end | `Home` / `End`. |
-| Visit the previous or next heading | `[` / `]`. |
-| Edit here | `Enter` jumps to the chosen heading or, after scrolling, the top of the page. |
-| Return to the original cursor | `Esc` or `F7`. |
+Use `:set nomdstyle` to see the original spacing and `:set mdstyle` to align columns again. These commands last for the session and leave wrapping unchanged. Both `markdown_style` and `soft_wrap` default to `true` under `[editor]`.
 
 ### Navigate within a file
 
-Use the arrows or `h j k l` to move left, down, up, and right in Normal or Visual mode. Prefix a motion with a count, for example `5j`.
+In Normal or Visual mode, use the arrows or `h`, `j`, `k`, and `l` to move left, down, up, and right. Type a number first to repeat a movement. For example, `5j` moves down five rows.
+
+Long lines wrap to fit the editor. Vertical movements follow screen rows. Line numbers, jumps, and saved text follow the original file. Use `:set nowrap` to scroll sideways or `:set wrap` to restore wrapping for all files in this session.
 
 | Destination | Keys |
-|---|---|
-| Line start, first nonblank, line end | `0`, `^`, `$`. `Home` and `End` also move within the line. |
-| Word start, word end, previous word | `w`, `e`, `b`. Uppercase `W E B` uses whitespace boundaries. |
-| Previous or next paragraph boundary | `{` / `}`. |
-| File start, file end, numbered line | `gg`, `G`, or `:56` to visit line 56. |
-| Matching bracket or symbol definition | `%` for the bracket, `gd` to look up a definition. |
-| Top, middle, or bottom visible line | `H`, `M`, `L`. `Ctrl+U`/`Ctrl+D` scrolls half a page and moves the cursor. |
-| Place the cursor line at top, centre, bottom | `zt`, `zz`, `zb`. |
-| A character on this line | `f`/`F` then the character searches forward/back. `t`/`T` stops just before/after it. `;` repeats and `,` reverses. |
-| Text in this buffer | Type `/` and the search term, then `Enter`. `Esc` cancels. `*`/`#` searches forward/back for the whole word at the cursor. `n` repeats the search and `N` reverses it. |
+| --- | --- |
+| Line start, first nonblank character, or line end | `0`, `^`, or `$`. **Home** and **End** also move within the line. |
+| Next word, word end, or previous word | `w`, `e`, or `b`. Use `W`, `E`, or `B` to treat everything between spaces as one word. |
+| Previous or next paragraph | `{` or `}` |
+| File start, file end, or a line number | `gg`, `G`, or a command such as `:56` for line 56 |
+| Matching bracket or definition | `%` or `gd` |
+| Top, middle, or bottom visible line | `H`, `M`, or `L` |
+| Half a page up or down | **Ctrl+U** or **Ctrl+D** |
+| Move the current line to the top, middle, or bottom of the screen | `zt`, `zz`, or `zb` |
+| Previous or next location in Normal mode | **Ctrl+O** or **Ctrl+I**. Some terminals send **Tab** for **Ctrl+I**. |
+
+To find text in the file, type `/` followed by the text and press **Enter**. **Esc** cancels. Use `*` or `#` to find the whole word under the cursor forward or backward. Press `n` to repeat the search or `N` to reverse it.
+
+To find a character on this line, press `f` or `F` and the character to search forward or backward. Use `t` or `T` to stop one position short. Press `;` to repeat or `,` to reverse.
+
+In the default theme, functions and methods are gold, types blue, keywords lavender, strings green, and numbers peach. The current line is shaded. Markdown code blocks with a recognized language use that language's colors. Press `S` outside Insert mode to switch code colors on or off.
 
 ## Review changes, switch panes, or quit
 
-Run `:changes` to focus Git review. With a clean working tree, the pane shows up to 24 recent commits. The ahead and behind counts compare your branch with its locally recorded upstream. Use ↑/↓, `j`/`k` or a click to select a recent commit and preview its patch. Press Enter or → to expand the patch, PageUp/PageDown to scroll and Esc or ← to return to the list.
+Run `:changes` to inspect saved changes in Git. Use **↑** and **↓**, `k` and `j`, or a click to select a file or commit. Press `r` to refresh immediately. The pane also refreshes automatically.
 
-Use `[` and `]` or the arrows around the hunk counter to move between changes. The filename stays visible as the patch scrolls. In commit history, `,` and `.` go to the previous and next file, `<` and `>` jump ten files, and `g` and `G` go to the first and last file. Use Alt+←/→ to pan long lines.
+### Review uncommitted changes
 
-When the working tree has changes, each file row shows two Git status characters. The first describes the staged copy, the second the working copy. `MM` means a file has both staged and unstaged edits, `??` marks an untracked file, and `UU` marks a conflict where both sides modified the file. Select with `j`/`k`, Up/Down, or a click. Use `PageUp`/`PageDown` to read the patch and `Enter` to open the selected path. The pane refreshes automatically. Press `r` to refresh immediately.
+Two characters beside a file show its Git status. The first describes changes **staged** for the next commit. The second describes edits made since staging.
 
-Drag across a patch to select its text. Selection copies to the yank register and available system clipboard. Press `y` or Ctrl+C to copy again. Alt+←/→ pans long lines, and dragging past the edge scrolls the patch. Choose **f Follow up** or press `f` to open an unsent Agent Chat draft with the selected file or commit, hunk, and excerpt. Pasting into focused Changes adds the pasted question to that draft. The source file and Git index stay unchanged. In an active swarm, check the task shown in the composer before sending.
+- `MM` means the file has both staged and unstaged edits.
+- `??` means Git does not track the file yet.
+- `UU` means both sides changed the file and Git needs you to resolve a conflict.
+
+Press **Enter** to open the selected file. For a practice project, [compare staged and unstaged edits](SMOKE_TEST.md#read-a-staged-and-an-unstaged-change).
+
+### Browse recent commits
+
+When you have no local changes, **Changes** shows up to 24 recent commits. The ahead and behind counts compare your branch with Git's last local record of the branch it tracks.
+
+Press **Enter** or **→** to expand a commit's changes. Press **Esc** or **←** to return. Within a commit, use `,` and `.` for the previous and next file, `<` and `>` to move ten files, or `g` and `G` for the first and last file.
+
+### Ask about a change
+
+1. Press **PageUp** or **PageDown** to scroll. Use `[` and `]` or the arrows beside the change counter to visit each group of changed lines. Use **Alt+←** or **Alt+→** to read long lines.
+2. Drag to select text. Dragging past the edge scrolls. nit copies the selection into its own clipboard and the system clipboard when available. Use `y` or **Ctrl+C** to copy again.
+3. Click **Follow up** or press `f`. The unsent draft includes the file or commit, the group of changes, and your selection. Pasting a question with **Changes** selected also adds it to the draft.
+4. Check the recipient and task in **Agent Chat** before sending. Creating the draft leaves your files and staged changes intact.
+
+### Move between panes
+
+Click a pane, or use **Tab** and **Shift+Tab** where the current input or tab list leaves those keys available.
 
 | Task | Control |
-|---|---|
-| Move focus | Click a pane or cycle with `Tab` / `Shift+Tab` outside a local input or tab selector. Directional shortcuts are `Ctrl+H/J/K/L`. `Ctrl+1/2/3` selects Editor, Agent Ops, or Agent Chat on terminals that deliver those chords. |
-| Open a shell | `F4` opens the terminal popup. See [Terminal](TERMINAL.md) for toggling a pane, copying, and scrollback. |
-| View help or diagnostics | `F1`, `?` in Normal mode, or `:help` for shortcuts. `Ctrl+B` toggles debug information. |
-| Close a file | After a directory launch, `:q` closes the current file, then returns to another open file or the tree. `:wq` saves first. |
-| Quit the station | `Ctrl+Q`, or `:q` after a file launch. Confirm with `Y` to discard unsaved changes or `N` to stay. `:wq` saves the active file and checks for other unsaved buffers. |
+| --- | --- |
+| Move left, down, up, or right | **Ctrl+H**, **Ctrl+J**, **Ctrl+K**, or **Ctrl+L** |
+| Select Editor, Agent Ops, or Agent Chat | **Ctrl+1**, **Ctrl+2**, or **Ctrl+3** if your terminal supports them |
+| Open a [terminal](TERMINAL.md) | **F4** |
+| Open help | **F1**, `?` in Normal mode, or `:help` |
+| Show or hide debugging information | **Ctrl+B** |
+
+### Close a file or quit
+
+- If you opened a **folder**, `:q` closes the file and returns to another file or the file list. Use `:wq` to save first.
+- If you opened a **file**, `:q` quits nit. Use `:wq` to save the active file and check for other unsaved edits.
+- **Ctrl+Q** quits the station. When prompted, press **Y** to discard unsaved changes or **N** to stay.
 
 ## Verify saved code
 
-**Verification** opens in the lower-right pane. Use `:verification` to return. Click **Verify workspace** or press `v` with this pane focused to scan saved workspace files. Only agent work triggers automatic checks. Press `w` to inspect the latest agent or workspace scan, parser warnings, skipped files and modeled conditions. Select a run with Left/Right or click its timeline mark. Enter toggles its evidence. Scroll with the wheel, arrows or PageUp/PageDown, press `e` to export a record and `l` or Home to follow live results. [What the results cover](VERIFICATION.md#choose-what-to-verify)
+1. Run `:verification` to focus **Verification** in the lower right.
+2. Click **Verify workspace** or press `v` to check saved files. Saving your own edits leaves the checker idle. Agent work can trigger automatic checks.
+3. Press `w` to see which files the latest scan checked or skipped, any warnings, and which conditions nit examined.
+4. Select a run with **←** or **→**, or click it on the timeline. Press **Enter** to show or hide the evidence. Scroll with the wheel, arrows, **PageUp**, or **PageDown**.
+5. Press `e` to export a record, or `l` or **Home** to follow new results.
+
+See [what the results cover](VERIFICATION.md#choose-what-to-verify).
 
 ## Read a built-in reference
 
-Use `:skills` to open the **NitSkills** catalog. Choose a reference with Up/Down, `k`/`j`, a click, or the wheel over the list. Press `/` to filter by title, skill ID, group, or description. `Enter` keeps the results, and `Esc` clears the filter. The selected preview appears beside or below the list when space permits. Press `Enter` or click **Open** to read it in the full pane. Scroll the document with the wheel or, in the full reader, the arrows and `PageUp`/`PageDown`. Press `Esc`, Left, or Backspace, or click **Back**, to return to the catalog. Click **Use skill** or press `a` to add a reference to your Agent Chat draft. nit focuses the draft and preserves your text. Add your question and press Enter when you want to send it. The command at the top of each document prints the playbook in your shell.
+1. Run `:skills` to open **NitSkills**. Press `/` to search by title, ID, group, or description. Press **Enter** to keep the results or **Esc** to clear the filter.
+2. Choose a guide with **↑** and **↓**, `k` and `j`, a click, or the wheel. A preview appears beside or below the list if space allows.
+3. Press **Enter** or click **Open**. Scroll with the wheel, arrows, **PageUp**, or **PageDown**. Press **Esc**, **←**, or **Backspace**, or click **Back**, to return.
+4. Press `a` or click **Use skill** to add a reference to your **Agent Chat** draft. Your existing text stays in place. Add your question and press **Enter** when ready.
+
+To read the guide in a shell, run the command shown at the top of the guide.
 
 ## Work with agents
 
-In **Agent Ops**, use Left/Right to change tabs and Up/Down or `k`/`j` to select a row. The Codex group starts expanded on a standard launch so you can select a model immediately. In **Roster**, expand a model with `l`, collapse with `h`, and choose a reasoning effort or role with `Space` or `Enter`. On a model row, `Space` toggles priority. Keys `1–3` select the lab, parallel, and bulk swarm templates. Keys `4–7` select auto, general, research, and computational research. Press `Enter` on a model to focus its chat.
+### Choose an agent
 
-- **Address someone.** Type `@` to see who’s working in this chat. Running agents come first, followed by queued and waiting work. Type part of a model, role, task title or ID to filter. Use ↑/↓ to browse, then click a row or press `Tab` or `Enter` to insert it. Check the destination and press `Enter` again to send. `Esc` closes the list and keeps your text. In a plain draft like `Check the deadline @reviewer`, choosing a recipient moves the address to the front. Use `@task ` to see tasks in the current team, or `@agent ` to narrow by owner. If an agent owns several tasks, choose the specific task. If your selection disappears, use ↑/↓ to choose again.
-- **Add context.** Try `@file`, `@git`, `@verify`, `@artifact`, `@diagnostic`, `@skill` or `@mcp`. Narrow by source with `@file:main.rs`, `@tool:emit` or `@task:review`. Context items insert visible references. File suggestions come from open buffers, changes, the tree and recent searches or scans. nit does not attach file contents or run tools when you choose a suggestion.
-- **Explore locally.** Type `/` for commands. `/tools` lists the built-in MCP tools. Try `/tools emit_signal` to inspect its arguments or `/skills formal-verification` to read the guide. These lookups work without sending a prompt to a model.
-- **Send and revisit prompts.** `Enter` sends and `Shift+Enter` starts another line. Up/Down moves through multiline input, then through prompt history at its ends. `Ctrl+Up`/`Ctrl+Down` scrolls the conversation. While an agent is busy, the receipt shows whether it accepted your message on the current turn or queued it.
-- **Answer an approval request.** With Auto off, a supported agent can pause to request access. Check the agent, folder and action. Use `PgDn` to read a long request, then click **Allow once** or press `Ctrl+Y`. **Allow for turn** covers the listed permissions until the current Codex turn ends. Click **Deny**, press `Ctrl+N` or use `Esc` to refuse. Enter leaves the request open. If your terminal cannot report key releases, press `Tab` when prompted before using `Ctrl+Y` again. [Permission settings](SECURITY.md#choose-access-in-agent-chat)
-- **Follow up while an agent works.** Press Enter to send a correction to the selected conversation. With `nit --codex-runtime app-server`, a compatible Codex session can accept it on the running turn. With `NIT_CLAUDE_POOL=1`, a compatible pooled Claude session acknowledges receipt and returns an answer for that message. Other connections queue it for the next turn. Type `@queue MESSAGE` to choose the next turn yourself. Use `/followups` to check delivery and `/followups recover ID` to restore a note to the composer.
-- **Follow up with a team.** Write a normal message like `Use C17` for a single writer or `Review the error handling` for the reviewer. nit shows which task gets it. If the choice is unclear, click a task above the draft or use ↑/↓ and Enter to select it. Check the recipient, then press Enter to send. Esc returns to editing. You can also use Alt+Left or Alt+Right (Option on Mac), or type `@task TASK-ID MESSAGE`. Use `/followups` for delivery receipts and `/drafts` for unsent follow-ups saved after a routing error. [Following up on a change](SWARM.md#follow-up-on-a-change)
-- **Choose how a prompt runs.** `@single <prompt>` sends this message to the selected model. `@queue <prompt>` requests the next turn, `@new <prompt>` starts a fresh conversation, and `@all <prompt>` sends to several agents. For delegated tasks and review, see [Swarm](SWARM.md) and [Shadow](SHADOWS.md).
-- **Read a reply.** Each active agent’s latest public update wraps beneath its name. Scroll through longer updates with the rest of the chat. Messages over 16 KiB carry a cutoff notice. The update disappears when the turn ends. A heartbeat means the runner is responding. A disk change may come from another editor. The agent's edit count comes from separate file reports. In the center chat pane, use `PageUp` and `PageDown` to read a page at a time. `Ctrl+PageDown` jumps to the latest reply. Click **team updates** to show or hide a group. `Ctrl+O` toggles the last visible group.
-- **Inspect the original.** Click **Artifacts** beside the reply. In the **Artifacts** tab, click or press `Enter` to open a result. Scroll with Up/Down or `j`/`k`. Close with `Esc` or `q`.
-- **Cancel work.** In Agent Chat, `/abort`, two quick presses of `Esc`, or `Ctrl+C` with empty input cancels current work. `/abort AGENT-ID` targets one agent. In the standard station, `/abort all` cancels all running swarms and queued work. The **Missions** tab also accepts `x` on an active mission. For an active Codex MCP call, nit sends a stop request for that call. The server can ignore it. Check for workspace changes before starting conflicting work.
-- **Reconnect Codex.** In the **MCP** tab, `r` reconnects while retaining saved thread context, `s` starts the server, and `x` stops it and clears that context.
+1. Open **Agent Ops**. Use **←** and **→** to switch tabs and **↑** and **↓** or `k` and `j` to select a row.
+2. In **Roster**, press `l` to expand a model or `h` to collapse it. On a standard launch, the Codex group starts expanded.
+3. Use **Space** or **Enter** to choose a role or how much time the model spends reasoning. On a model row, **Space** changes its priority and **Enter** opens its chat.
 
-Press `F3` to inspect signals, file claims, and assumptions. Use `Tab` to switch tables, the wheel to scroll, and `Esc` to close. The commands `:signals`, `:claims`, and `:assumptions` open specific tables. See [Coordination records](SUBSTRATE.md).
+For a [team of agents](SWARM.md), keys `1` through `3` select the lab, parallel, and bulk team setups. Keys `4` through `7` select auto, general, research, and computational research.
 
-For separate conversations in a grid, use [Multipane](MULTIPANE.md). For an enabled multiway search, `Ctrl+Shift+M` opens its graph. See [Multiway search](MULTIWAY.md).
+### Address a message
+
+1. In **Agent Chat**, type `@` to list recipients. Running agents appear first, then queued and waiting work. Type part of a model, role, task title, or ID to filter.
+2. Use **↑** and **↓** to highlight a result. Click it or press **Tab** or **Enter** to insert it. **Esc** closes the list and keeps your draft.
+3. Check the recipient. Choosing a name in a draft such as `Check the deadline @reviewer` moves the address to the front. If a selection disappears, use the arrows to choose again.
+4. Press **Enter** to send. Use **Shift+Enter** for a new line. The up and down arrows move through a multiline draft, then through previous messages at either end.
+
+Use `@task` followed by a space to see team tasks, or `@agent` followed by a space to narrow by owner. If one agent owns several tasks, select the specific task.
+
+### Add a reference or look up a command
+
+Type `@file`, `@git`, `@verify`, `@artifact`, `@diagnostic`, `@skill`, or `@mcp`. Narrow the results with a name such as `@file:main.rs`, `@tool:emit`, or `@task:review`. File suggestions come from open files, Git changes, the file list, and recent searches or scans. Choosing an item inserts a visible reference without attaching file contents or running tools.
+
+Type `/` for commands. Use `/tools` to list built-in tools, `/tools emit_signal` to inspect the inputs to that tool, or `/skills formal-verification` to read a guide. These lookups stay on your computer.
+
+### Choose how a message runs
+
+| Start your message with | What happens |
+| --- | --- |
+| `@single` | Send to the selected model. |
+| `@queue` | Wait until the agent finishes its current request. |
+| `@new` | Start a fresh conversation. |
+| `@all` | Send to several agents. |
+| `@swarm` | [Divide work among a team](SWARM.md). |
+| `@shadow` | [Compare proposals before one agent acts](SHADOWS.md). |
+
+### Answer a permission request
+
+Before sending your draft, **Ctrl+N** keeps the provider's settings **and sends the draft**. **Esc** keeps it unsent.
+
+If an agent already at work asks for permission, check the folder, task, and action. Press **PageDown** to read more. **Ctrl+Y** approves the request. **Ctrl+N** or **Esc** denies it. **Enter** leaves it open. Press **Tab** if prompted before using **Ctrl+Y** again. [Check what each approval allows](SECURITY.md#choose-access-in-agent-chat).
+
+### Follow up while work continues
+
+Send a correction in the same chat. A **turn** is the work an agent does for one request. The delivery notice tells you whether the correction reached the current turn or will wait for the next one.
+
+- Compatible Codex sessions using `nit --codex-runtime app-server` can accept a correction immediately.
+- With `NIT_CLAUDE_POOL=1`, a compatible Claude session can acknowledge and answer the correction. Other connections queue it.
+- Use `/followups` to check delivery and `/followups recover ID` to restore a note. Use `/drafts` to find unsent follow-ups saved when nit could not identify a recipient.
+
+For a team, check which task nit selects for a message such as `Review the error handling`. If several tasks fit, click a task above the draft or select it with **↑**, **↓**, and **Enter**. **Esc** returns to editing. You can also use **Alt+←** or **Alt+→** (**Option** on Mac), or type `@task TASK-ID MESSAGE`. Confirm the recipient and press **Enter** to send. See [how to follow up on a change](SWARM.md#follow-up-on-a-change).
+
+### Read updates and replies
+
+- Scroll with **Ctrl+↑** or **Ctrl+↓**. In the center chat, **PageUp** and **PageDown** move by a page. **Ctrl+PageDown** returns to the latest reply.
+- Click **team updates** to show or hide a group. **Ctrl+O** shows or hides the last visible group.
+- Each agent's latest update appears under its name until the turn ends. nit marks updates it shortens at 16 KiB (16,384 bytes). A heartbeat means the program is responding. nit counts edits from the agent's file reports. A change on disk could come from another editor.
+- Click **Artifacts** beside a reply to read the original. In the **Artifacts** tab, click a result or press **Enter**. Scroll with **↑** and **↓** or `k` and `j`. Press **Esc** or `q` to close.
+
+### Stop work or reconnect
+
+| Task | Control |
+| --- | --- |
+| Cancel current work in Agent Chat | Send `/abort`, press **Esc** twice quickly, or press **Ctrl+C** with empty input. |
+| Stop one agent or mission | Send `/abort AGENT-ID`, or press `x` on an active mission in **Missions**. |
+| Stop all teams and queued work in the main station | Send `/abort all`. In a [pane grid](MULTIPANE.md), this stops only the current pane's work. |
+| Manage Codex in the **MCP** tab | `r` reconnects and keeps saved conversation details. `s` starts the server. `x` stops it and clears those details. |
+
+MCP stands for Model Context Protocol, one way nit communicates with Codex. During an active MCP request, nit asks the server to stop that request. The server may ignore it. Check for file changes before starting overlapping work.
+
+Press **F3** to see [notes shared by agents](SUBSTRATE.md). **Tab** switches tables, the wheel scrolls, and **Esc** closes the view. Use `:signals`, `:claims`, or `:assumptions` to open one table directly.
+
+When [multiway search](MULTIWAY.md) is enabled, **Ctrl+Shift+M** opens the graph of changes being compared.
