@@ -20,7 +20,7 @@ else
   fi
 fi
 
-cp README.md LICENSE NOTICE "$stage/"
+cp README.md LICENSE NOTICE THIRD-PARTY.txt "$stage/"
 # Link the exact checkout used for this binary, including prereleases.
 revision="$(git rev-parse HEAD)"
 printf 'Source code and build scripts for nit %s\nhttps://github.com/asheux/nit/archive/%s.tar.gz\n' \

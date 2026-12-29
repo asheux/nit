@@ -13,7 +13,8 @@ fn license_is_readable_offline_without_opening_a_workspace() {
     let terms = String::from_utf8(output.stdout).unwrap();
     assert!(terms.contains(env!("CARGO_PKG_LICENSE")));
     assert!(terms.contains(include_str!("../../../NOTICE")));
-    assert!(terms.ends_with(include_str!("../../../LICENSE")));
+    assert!(terms.contains(include_str!("../../../LICENSE")));
+    assert!(terms.contains(include_str!("../../../THIRD-PARTY.txt")));
     assert!(!home.path().join(".nit").exists());
 }
 

@@ -61,4 +61,4 @@ Press **F1** for help and **Ctrl+Q** to quit. Browse the [guides](docs/README.md
 ## License
 
 nit is free software under the [GNU General Public License, version 3 or later](LICENSE).
-Run `nit --license` in a build from this source tree to read the terms. Earlier releases through v0.2.27 remain under MIT. See [NOTICE](NOTICE) for details.
+Run `nit --license` in a build from this source tree to read the terms. See [NOTICE](NOTICE) for earlier releases and third-party terms.

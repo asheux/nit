@@ -6,6 +6,20 @@ use nit_mcp::{server, Backchannel};
 use serde_json::{json, Value};
 use std::io::Write;
 
+#[test]
+fn license_needs_no_parent_or_backchannel() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_nit-mcp-server"))
+        .arg("--license")
+        .env_remove("NIT_MCP_BACKCHANNEL_PORT")
+        .env_remove("NIT_MCP_BACKCHANNEL_SOCKET")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let terms = String::from_utf8(output.stdout).unwrap();
+    assert!(terms.contains(env!("CARGO_PKG_LICENSE")));
+    assert!(terms.contains(include_str!("../../../THIRD-PARTY.txt")));
+}
+
 fn exchange(mock: &impl Backchannel, input: &[u8]) -> Vec<Value> {
     let mut output = Vec::new();
     server::run(input, &mut output, mock, TEST_AGENT_ID).unwrap();

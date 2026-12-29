@@ -13,7 +13,13 @@ on:
 permissions:
   contents: write # gh release create / edit; tarballs ship to S3, not GH.
 
+# Keep a tag push and a manual retry from publishing the same files in parallel.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 env:
+  NIT_LICENSE: GPL-3.0-or-later
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
@@ -31,6 +37,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
+      revision: ${{ steps.resolve.outputs.revision }}
       version: ${{ steps.resolve.outputs.version }}
       is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
     steps:
@@ -40,25 +47,28 @@ jobs:
 
       - id: resolve
         name: Resolve tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF#refs/tags/}"
-          fi
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
             echo "::error::Tag '$TAG' is not a valid semver tag (expected vX.Y.Z[-pre])"
+            exit 1
+          fi
+          revision="$(git rev-parse HEAD)"
+          if [[ "$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}")" != "$revision" ]]; then
+            echo "::error::Tag $TAG must exist and point to the checked-out commit $revision."
             exit 1
           fi
           IS_PRE="false"
           [[ "$TAG" == *-* ]] && IS_PRE="true"
           {
             echo "tag=$TAG"
+            echo "revision=$revision"
             echo "version=${TAG#v}"
             echo "is_prerelease=$IS_PRE"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Verify Cargo.toml version matches tag
+      - name: Verify the release version and license
         run: |
           # Guards against the v0.1.0 → v0.1.1 mistake: tag was bumped but
           # the workspace `version = "..."` in Cargo.toml wasn't, so the
@@ -73,25 +83,43 @@ jobs:
             exit 1
           fi
           echo "Cargo.toml version (${cargo_version}) matches tag (${tag_version}) ✓"
+          if ! grep -Fxq "license = \"$NIT_LICENSE\"" Cargo.toml ||
+             ! grep -Fxq "SPDX-License-Identifier: $NIT_LICENSE" NOTICE; then
+            echo "::error::The source license must match the Homebrew formula ($NIT_LICENSE)."
+            exit 1
+          fi
 
-      - name: Create or update draft release
+      - name: Create or resume a draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          REVISION: ${{ steps.resolve.outputs.revision }}
         run: |
-          TAG="${{ steps.resolve.outputs.tag }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; reusing."
+          # The authenticated list includes drafts. A failed lookup stops
+          # the job before any release or CDN writes.
+          draft="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .draft")"
+          if [[ "$draft" == true ]]; then
+            echo "Resuming draft $TAG."
+          elif [[ -n "$draft" ]]; then
+            echo "::error::Release $TAG is already published. Use a new tag."
+            exit 1
           else
+            project="https://github.com/$GITHUB_REPOSITORY"
+            files="$project/blob/$REVISION"
             gh release create "$TAG" \
+              --verify-tag \
               --draft \
+              --notes "**[GNU GPL v3 or later]($files/LICENSE)** · [Source code and build scripts]($project/archive/$REVISION.tar.gz) · [Third-party notices]($files/THIRD-PARTY.txt)" \
               --generate-notes \
-              --title "$TAG" \
-              --target "$GITHUB_SHA"
+              --title "$TAG"
           fi
 
   build:
     name: Build ${{ matrix.target }}
     needs: create-release
+    env:
+      NIT_SOURCE_REVISION: ${{ needs.create-release.outputs.revision }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -120,6 +148,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.create-release.outputs.revision }}
           persist-credentials: false
 
       - name: Build Linux binaries on Debian 12
@@ -299,6 +328,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.create-release.outputs.revision }}
+          persist-credentials: false
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
@@ -423,7 +455,7 @@ jobs:
             desc "Terminal-native AI agent orchestrator with TUI"
             homepage "https://nit.tools"
             version "${VERSION}"
-            license "GPL-3.0-or-later"
+            license "${NIT_LICENSE}"
 
             # Single universal Mach-O covers Apple Silicon and Intel Macs.
             on_macos do
@@ -445,7 +477,7 @@ jobs:
             def install
               bin.install "nit"
               bin.install "nit-mcp-server"
-              doc.install "LICENSE", "NOTICE", "SOURCE.txt", "vendor"
+              doc.install "LICENSE", "NOTICE", "SOURCE.txt", "THIRD-PARTY.txt", "vendor"
             end
 
             test do

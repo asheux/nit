@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 nit contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Terms and prior notices: https://github.com/asheux/nit/blob/main/NOTICE
+#
 # nit installer for macOS / Linux / WSL.
 #
 # Usage:

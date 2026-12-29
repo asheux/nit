@@ -26,10 +26,7 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     if cli.license {
-        use std::io::Write;
-        let mut out = std::io::stdout().lock();
-        writeln!(out, "{}", include_str!("../../../NOTICE"))?;
-        write!(out, "{}", include_str!("../../../LICENSE"))?;
+        nit_core::license::write(std::io::stdout().lock())?;
         return Ok(());
     }
 
