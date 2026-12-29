@@ -135,7 +135,14 @@ pub fn render_buffer(
         _ => theme.input_background(focused),
     };
     let block = if pane_id == PaneId::Editor {
-        source_block(theme, focused, title, buffer.is_dirty(), area.width)
+        source_block(
+            theme,
+            focused,
+            title,
+            buffer.is_dirty(),
+            area.width,
+            buffer.is_markdown().then_some(false),
+        )
     } else {
         let color = if focused {
             theme.title_focused
@@ -235,19 +242,25 @@ fn editor_border<'a>(theme: &Theme, focused: bool) -> Block<'a> {
         .style(Style::default().bg(theme.background))
 }
 
-fn source_block(
+pub(super) fn source_block(
     theme: &Theme,
     focused: bool,
     name: &str,
     dirty: bool,
     pane_width: u16,
+    reading: Option<bool>,
 ) -> Block<'static> {
     use unicode_width::UnicodeWidthStr;
     let width = usize::from(pane_width.saturating_sub(2));
-    let save = if width >= 32 { " Ctrl+S SAVE " } else { "" };
+    let controls = if let Some(read) = reading {
+        super::markdown_reader::tabs(pane_width, read, theme)
+    } else {
+        let save = if width >= 32 { " Ctrl+S SAVE " } else { "" };
+        Line::from(Span::styled(save, theme.status_idle_style()))
+    };
     let prefix = if width >= 24 { " EDITOR " } else { "" };
     let mark = if dirty { " ●" } else { "" };
-    let room = width.saturating_sub(save.len() + prefix.len() + mark.width() + 1);
+    let room = width.saturating_sub(controls.width() + prefix.len() + mark.width() + 1);
     let mut name: String = name
         .chars()
         .map(|c| if c.is_control() { '�' } else { c })
@@ -282,9 +295,9 @@ fn source_block(
         ),
         Span::styled(mark, Style::default().fg(theme.diff_modified)),
     ]);
-    editor_border(theme, focused).title(title).title(
-        Title::from(Span::styled(save, theme.status_idle_style())).alignment(Alignment::Right),
-    )
+    editor_border(theme, focused)
+        .title(title)
+        .title(Title::from(controls).alignment(Alignment::Right))
 }
 
 #[allow(clippy::too_many_arguments)]

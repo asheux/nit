@@ -71,16 +71,46 @@ impl TableRow {
     }
 
     fn nearest(&self, x: usize) -> usize {
-        self.glyphs
+        // The closing pipe doubles as the insertion point for an empty
+        // cell. Its opening pipe would insert into the previous cell.
+        let mut start = 0;
+        let mut end = self.glyphs.len();
+        let mut caret = self.end;
+        for (i, g) in self.glyphs.iter().enumerate() {
+            if g.kind != TableKind::Pipe {
+                continue;
+            }
+            if x < g.column + g.width {
+                // Continuation guides have no source. On the guide itself
+                // the closest character can be on either side.
+                if g.column == x && g.source.is_none() {
+                    start = 0;
+                    break;
+                }
+                end = i + 1;
+                caret = None;
+                break;
+            }
+            start = i + 1;
+        }
+        // If a short cell has no text on this continuation, use the nearest
+        // character elsewhere on the same row so vertical motion progresses.
+        Self::nearest_in(&self.glyphs[start..end], caret, x)
+            .or_else(|| Self::nearest_in(&self.glyphs, self.end, x))
+            .unwrap_or(0)
+    }
+
+    fn nearest_in(glyphs: &[TableGlyph], caret: Option<(usize, usize)>, x: usize) -> Option<usize> {
+        glyphs
             .iter()
             .filter_map(|g| {
                 let col = g.source.as_ref()?.start;
                 let right = g.column + g.width.checked_sub(1)?;
                 Some((x.abs_diff(x.clamp(g.column, right)), col))
             })
-            .chain(self.end.map(|(end, pos)| (x.abs_diff(pos), end)))
+            .chain(caret.map(|(end, pos)| (x.abs_diff(pos), end)))
             .min()
-            .map_or(0, |(_, col)| col)
+            .map(|(_, col)| col)
     }
 }
 
@@ -142,7 +172,7 @@ impl EditorRow {
 }
 
 impl Buffer {
-    pub(super) fn is_markdown(&self) -> bool {
+    pub fn is_markdown(&self) -> bool {
         self.path
             .as_deref()
             .unwrap_or_else(|| Path::new(&self.name))
@@ -153,8 +183,30 @@ impl Buffer {
             })
     }
 
+    /// Apply the session preference without moving the source caret.
+    pub fn set_markdown_style(&mut self, enabled: bool) {
+        let plain = !enabled;
+        if self.plain_markdown == plain {
+            return;
+        }
+        self.plain_markdown = plain;
+        if plain {
+            // Don't maintain a table index during plain-text editing.
+            self.table_index.take();
+        }
+        if self.is_markdown() {
+            self.reflow_markdown();
+        }
+    }
+
     pub(super) fn reflow_after_rename(&mut self, was_markdown: bool) {
-        if self.wrap_offset.is_some() && was_markdown != self.is_markdown() {
+        if !self.plain_markdown && was_markdown != self.is_markdown() {
+            self.reflow_markdown();
+        }
+    }
+
+    fn reflow_markdown(&mut self) {
+        if self.wrap_offset.is_some() {
             self.wrap_offset = Some(0);
             self.cursor.desired_col = None;
             self.ensure_visible();
@@ -174,7 +226,11 @@ impl Buffer {
         width: usize,
         tab: usize,
     ) -> Option<Vec<TableRow>> {
-        if self.wrap_offset.is_none() || !text.contains('|') || !self.is_markdown() {
+        if self.wrap_offset.is_none()
+            || self.plain_markdown
+            || !text.contains('|')
+            || !self.is_markdown()
+        {
             return None;
         }
         let index = self.table_index.get_or_init(|| TableIndex::new(&self.rope));
@@ -231,8 +287,9 @@ fn layout(
     let mut rails = Vec::new();
     let mut left = 1 + columns.prefix;
     let prefix = &text[..cells[0].start];
+    let prefix_start = left - prefix.width();
     for g in display_glyphs(prefix, tab) {
-        let x = left - prefix.width() + g.column;
+        let x = prefix_start + g.column;
         if g.text == "|" {
             rails.push(x);
         }
@@ -318,10 +375,12 @@ fn layout(
         }
     }
     for row in &mut rows {
-        // Every continuation contains at least one original character.
-        let last = row.glyphs.last()?;
-        if last.bytes.end == text.len() {
-            row.end = Some((source.scalar, last.column + last.width));
+        // The final source character identifies the row. A divider without
+        // a closing pipe may have extra display-only dashes before the caret.
+        let last_source = row.glyphs.iter().rev().find_map(|g| g.source.as_ref())?;
+        if last_source.end == source.scalar {
+            let edge = row.glyphs.last()?;
+            row.end = Some((source.scalar, edge.column + edge.width));
         }
         if row.continuation {
             row.glyphs.extend(

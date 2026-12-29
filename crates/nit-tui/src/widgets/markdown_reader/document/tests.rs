@@ -1,0 +1,191 @@
+use super::*;
+
+fn page(source: &str, width: usize) -> Vec<Row> {
+    let rows = render(source, width, &Theme::default());
+    assert!(!rows.is_empty());
+    for row in &rows {
+        assert!(row.line.width() <= width.max(1), "{:?}", row.line);
+        assert!(!row.line.to_string().chars().any(char::is_control));
+    }
+    assert!(rows.windows(2).all(|pair| pair[0].source <= pair[1].source));
+    rows
+}
+
+#[test]
+fn heading_navigation_skips_rules_and_continuations() {
+    let rows = page(
+        "# Long **heading** here\r\n\r\nBody text\r\n\r\n\r\nSection\r\n---\r\n\r\n***\r\n",
+        9,
+    );
+    let headings: Vec<_> = rows
+        .iter()
+        .filter(|r| r.heading)
+        .map(|r| r.source)
+        .collect();
+    assert_eq!(headings, [0, 5]);
+    assert_eq!(rows[0].line.to_string(), "Long");
+    assert_eq!(rows[1].line.to_string(), "heading");
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.line.width() == 0 && r.source < 5)
+            .count(),
+        2
+    );
+    assert!(rows.last().unwrap().line.to_string().contains('─'));
+}
+
+#[test]
+fn explicit_breaks_inside_a_heading_keep_one_navigation_target() {
+    let rows = page("## First<br>Second\n\n# Next\n", 24);
+    assert_eq!(rows[0].line.to_string(), "First");
+    assert!(rows[1].line.to_string().starts_with("Second  ─"));
+    let headings: Vec<_> = rows
+        .iter()
+        .filter(|r| r.heading)
+        .map(|r| r.source)
+        .collect();
+    assert_eq!(headings, [0, 2]);
+}
+
+#[test]
+fn empty_list_items_and_checkboxes_keep_their_markers() {
+    let rows = page("- [x]\n- [ ]\n-\n- next\n", 24);
+    let lines: Vec<_> = rows.iter().map(|r| r.line.to_string()).collect();
+    assert_eq!(lines, ["☑", "☐", "•", "• next"]);
+    assert_eq!(
+        rows.iter().map(|r| r.source).collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+
+    // A nonempty item whose prefix didn't fit must not gain a blank row.
+    assert_eq!(page("- hi\n", 2).len(), 1);
+}
+
+#[test]
+fn table_budget_counts_sparse_rows_across_tables() {
+    let table = format!(
+        "{}\r\n{}\r\n{}\r\n",
+        "a|".repeat(256),
+        ":--|".repeat(256),
+        "v\r\n".repeat(600)
+    );
+    assert!(tables_fit(&table));
+    assert!(tables_fit(&format!(
+        "{table}{}",
+        "ordinary prose\n".repeat(1000)
+    )));
+    let source = format!("{table}{table}# Next\n");
+    assert!(!tables_fit(&source));
+    let rows = page(&source, 80);
+    assert!(rows[0].line.to_string().contains("Table limit reached"));
+    assert!(rows
+        .iter()
+        .any(|r| r.heading && r.line.to_string() == "Next"));
+}
+
+#[test]
+fn word_wrap_keeps_graphemes_and_nested_inline_styles() {
+    let rows = page("a **de*fg*hi** ~~old~~", 6);
+    assert_eq!(rows[0].line.to_string(), "a");
+    assert_eq!(rows[1].line.to_string(), "defghi");
+    let middle = &rows[1].line.spans[1];
+    assert!(middle
+        .style
+        .add_modifier
+        .contains(Modifier::BOLD | Modifier::ITALIC));
+    assert!(rows[2].line.spans[0]
+        .style
+        .add_modifier
+        .contains(Modifier::CROSSED_OUT));
+
+    let line = Line::styled("e\u{301}界👩‍💻", Color::Blue);
+    let wrapped = wrap(line, 3);
+    assert_eq!(wrapped[0].to_string(), "e\u{301}界");
+    assert_eq!(wrapped[1].to_string(), "👩‍💻");
+    let joined = Line::from(vec![
+        Span::styled("👩", Color::Blue),
+        Span::raw("\u{200d}💻!"),
+    ]);
+    let joined = wrap(joined, 2);
+    assert_eq!(joined[0].width(), 2);
+    assert_eq!(joined[0].spans[0].content, "👩‍💻");
+    assert_eq!(joined[1].to_string(), "!");
+    assert_eq!(wrapped[1].spans[0].style.fg, Some(Color::Blue));
+    assert_eq!(wrap(Line::default(), 3).len(), 1);
+}
+
+#[test]
+fn code_keeps_indent_tabs_blank_lines_and_literal_markup() {
+    let rows = page("~~~rust ignore\r\n\t**bold**\r\n\r\nend\r\n~~~\r\n", 24);
+    assert!(rows[0].line.to_string().contains("rust"));
+    assert_eq!(rows[1].line.to_string(), "│     **bold**");
+    assert_eq!(rows[2].line.to_string(), "│ ");
+    assert_eq!(rows[3].line.to_string(), "│ end");
+    assert_eq!(
+        rows.iter().map(|r| r.source).collect::<Vec<_>>(),
+        [0, 1, 2, 3, 4]
+    );
+}
+
+#[test]
+fn ordered_tasks_nested_lists_and_callouts_use_hanging_indents() {
+    let rows = page(
+        "3. First\n   - [x] ready now\n   - [ ] check\n4. Next\n\n> [!TIP]\n> Try this now\n",
+        12,
+    );
+    let lines: Vec<_> = rows.iter().map(|r| r.line.to_string()).collect();
+    for expected in [
+        "3. First",
+        "   ☑ ready",
+        "     now",
+        "   ☐ check",
+        "4. Next",
+        "│ Tip",
+        "│ Try this",
+        "│ now",
+    ] {
+        assert!(
+            lines.iter().any(|s| s == expected),
+            "{expected:?} missing in {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn links_and_images_are_inert_and_entities_cannot_inject_controls() {
+    let rows = page("[More](file:///tmp/private) ![Stats](https://example.org/i) \u{1b}&#27;\u{7} $x + y$ `let`", 80);
+    let line = &rows[0].line;
+    let text = line.to_string();
+    assert!(text.contains("More") && text.contains("Stats"));
+    assert!(!text.contains("file:") && !text.contains("https:"));
+    assert!(text.contains("x + y") && !text.contains('$'));
+    assert!(line.spans[0]
+        .style
+        .add_modifier
+        .contains(Modifier::UNDERLINED));
+    assert!(line
+        .spans
+        .iter()
+        .any(|span| span.content == "let" && span.style.bg.is_some()));
+}
+
+#[test]
+fn source_lines_track_reflow_and_styled_table_cells() {
+    let rows = page(
+        "alpha\nbeta\n\n| Item | Count |\n| --- | ---: |\n| **界** | 12 |\n",
+        24,
+    );
+    assert_eq!(rows[0].line.to_string(), "alpha beta");
+    assert!(rows.iter().any(|r| r.source == 5
+        && r.line.spans.iter().any(|s| {
+            s.content.contains('界') && s.style.add_modifier.contains(Modifier::BOLD)
+        })));
+    let narrow = page("alpha\nbeta", 5);
+    assert_eq!(narrow[1].source, 1);
+    for width in 1..12 {
+        page(
+            "> > 12. 界 abc\n\n~~~sh\n\t界\n~~~\n\n> [!IMPORTANT]\n> Read me\n",
+            width,
+        );
+    }
+}

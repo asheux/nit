@@ -89,6 +89,7 @@ mod input_state;
 mod key_dispatch;
 mod key_predicates;
 mod layout_rects;
+mod markdown;
 mod mouse;
 mod mouse_mappers;
 pub(crate) mod popup_keys;

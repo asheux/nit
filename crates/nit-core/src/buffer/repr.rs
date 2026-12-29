@@ -45,6 +45,8 @@ pub struct Buffer {
     #[serde(skip)]
     pub(super) wrap_offset: Option<usize>,
     #[serde(skip)]
+    pub(super) plain_markdown: bool,
+    #[serde(skip)]
     pub(super) table_index: std::sync::OnceLock<super::markdown::TableIndex>,
     pub(super) dirty: bool,
     #[serde(skip)]
@@ -78,6 +80,7 @@ impl Buffer {
             viewport: Viewport::default(),
             tab_width: None,
             wrap_offset: None,
+            plain_markdown: false,
             table_index: Default::default(),
             dirty: false,
             current_line_hashes: base_line_hashes.clone(),
@@ -198,13 +201,9 @@ impl Buffer {
         }
         let slice = self.rope.line(line);
         let mut len = slice.len_chars();
-        // Strip the trailing newline so col == 0..line_char_len reflects
-        // visible character width (vim semantics).
-        if len > 0 && slice.char(len - 1) == '\n' {
+        // Keep the caret on the visible line for LF, CRLF and lone CR.
+        while len > 0 && matches!(slice.char(len - 1), '\r' | '\n') {
             len -= 1;
-            if len > 0 && slice.char(len - 1) == '\r' {
-                len -= 1;
-            }
         }
         len
     }

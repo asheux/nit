@@ -69,6 +69,7 @@ fn source_title_keeps_filename_dirty_mark_and_save_hint_on_one_border() {
             "src/very/long/module/解析.rs",
             dirty,
             width,
+            None,
         )
         .render(area, &mut screen);
         (0..width)

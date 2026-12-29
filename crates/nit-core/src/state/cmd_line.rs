@@ -369,6 +369,16 @@ pub(super) fn handle_command_line(state: &mut AppState, input: &str) -> bool {
             });
             false
         }
+        ["set", "mdstyle" | "nomdstyle"] => {
+            let enabled = tokens[1] == "mdstyle";
+            state.settings.editor.markdown_style = enabled;
+            state.status = Some(if enabled {
+                "Markdown styling on".into()
+            } else {
+                "Markdown styling off".into()
+            });
+            false
+        }
         ["changes"] => {
             state.change_review.refresh = true;
             state.focus = PaneId::Changes;

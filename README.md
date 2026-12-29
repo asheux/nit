@@ -60,6 +60,12 @@ Run `nit .` in a Git project and click a file to open it.
 
 **F1** opens help. **Ctrl+Q** quits.
 
+## Read and edit Markdown
+
+Run `nit README.md` to try it. Files ending in `.md` or `.markdown` open in **Edit**, where nit aligns table columns and wraps long cells without changing the source. Press **F7** or click **Read** in the editor header to preview your unsaved changes.
+
+Use `[` and `]` to jump between headings. Press **Enter** to edit the section you’re reading or **Esc** to return to your original cursor. See [Markdown controls](docs/KEYBINDINGS.md#read-and-edit-markdown).
+
 ## Work with an agent
 
 Install the Codex or Claude Code command-line app and sign in. Start nit with `nit --agents codex .` or `nit --agents claude .`.

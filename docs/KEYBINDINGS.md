@@ -32,8 +32,6 @@ The center pane shows the open file's path. A `●` beside it means the buffer h
 
 Long lines wrap to fit the editor by default. The arrow keys and `j`/`k` move through screen rows. Line numbers, jumps to a specific line and saved text still follow the original file. In Normal mode, use `:set nowrap` for horizontal scrolling or `:set wrap` to restore wrapping. The setting applies to all files for this session.
 
-In Markdown, nit lines up table columns and wraps long cells independently. Colons in the separator row control text alignment. The extra padding and continuation guides appear only on screen. Copying or saving preserves the original Markdown. Use `:set nowrap` to see the exact spacing. Tables inside code fences and tables too wide for the pane use ordinary line wrapping.
-
 Reopening an existing path, including through a directory alias, reuses its buffer. nit refreshes clean buffers when you return to them. If another program changes a file while you have unsaved edits, nit keeps those edits and refuses to overwrite different contents on disk. Atomic saves preserve supported extended attributes on macOS and user attributes on Linux.
 
 When reading unfamiliar code in the default theme, look for gold function and method names, blue types, lavender keywords, green strings and peach numbers. The current line has a shaded background. A Markdown code fence with a recognized language tag uses that language’s colors.
@@ -50,6 +48,25 @@ When reading unfamiliar code in the default theme, look for gold function and me
 | Make a small correction | `r` followed by a character replaces one character. `~` toggles case, and `J` joins the following line. |
 | Undo and redo | `u` / `R` in Normal mode. `Ctrl+Z` or `Cmd+Z` also undoes. Add Shift to redo, or use `Ctrl+Y`. |
 | Toggle syntax colours | `S` in the focused editor outside Insert mode. |
+
+### Read and edit Markdown
+
+Files ending in `.md` or `.markdown` open in **Edit**. A small popup shows the reading shortcut without interrupting typing. Switch views with `F7` or the **Edit** and **Read** tabs in the editor header.
+
+With soft wrapping on, **Edit** aligns table columns and wraps long cells independently. Colons in the separator row control alignment. Copying and saving preserve the original spacing. Tables inside code fences and tables too wide for the pane use ordinary wrapping.
+
+In Normal mode, use `:set nomdstyle` to see the source spacing or `:set mdstyle` to restore alignment for this session. Neither command changes wrapping. The `[editor]` settings `markdown_style` and `soft_wrap` both default to `true`.
+
+**Read** works with buffers up to 1 MiB and includes unsaved changes. It renders headings, lists, task checkboxes, quotes, emphasis, links, fenced code and tables locally. It never fetches linked content.
+
+| Task in Read | Control |
+|---|---|
+| Scroll down or up | `j` / `k`, ↓ / ↑ or the mouse wheel. |
+| Page down or up | `Space` or `PageDown` to advance, `PageUp` to go back. |
+| Jump to the start or end | `Home` / `End`. |
+| Visit the previous or next heading | `[` / `]`. |
+| Edit here | `Enter` jumps to the chosen heading or, after scrolling, the top of the page. |
+| Return to the original cursor | `Esc` or `F7`. |
 
 ### Navigate within a file
 

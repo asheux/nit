@@ -77,6 +77,129 @@ fn markdown_table_source_positions_survive_reflow_and_plain_wrap_fallback() {
 }
 
 #[test]
+fn divider_end_follows_generated_dashes_without_a_closing_pipe() {
+    let mut b = editor("A|Description\n---|---\na|b");
+    b.resize_editor_viewport(3, 50, 4, true);
+    b.cursor.line = 1;
+    b.move_end();
+    b.ensure_visible();
+    let text = "---|---";
+    let row = b.wrapped_rows(1, text).next().unwrap();
+    let EditorRow::Table(part) = &row else {
+        panic!("expected an aligned divider");
+    };
+    let last = part.glyphs.last().unwrap();
+    assert!(last.source.is_none());
+    let edge = last.column + last.width;
+    assert_eq!(row.cell_at(text, 4, text.len()), edge);
+    assert_eq!(b.wrapped_hit(1, edge), (1, text.len()));
+}
+
+#[test]
+fn table_carets_and_clicks_round_trip_across_pipe_and_padding_variants() {
+    fn check(source: &str) {
+        let mut b = editor(source);
+        for width in [20, 50] {
+            b.resize_editor_viewport(20, width, 4, true);
+            for (line, text) in source.lines().enumerate() {
+                b.cursor.line = line;
+                b.move_end();
+                b.ensure_visible();
+                let end = text.chars().count();
+                let rows: Vec<_> = b.wrapped_rows(line, text).collect();
+                assert!(matches!(rows[0], EditorRow::Table(_)), "{width} {source:?}");
+                let mut containing = rows.iter().filter(|r| r.contains(end));
+                let row = containing.next().unwrap();
+                assert!(containing.next().is_none());
+                let y = b.cursor_screen_row().unwrap();
+                let x = row.cell_at(text, 4, end);
+                assert!(x <= width);
+                assert_eq!(b.wrapped_hit(y, x), (line, end), "{width} {text:?}");
+                assert_eq!(b.wrapped_hit(y, width), (line, end), "{width} {text:?}");
+                for row in &rows {
+                    for x in 0..=width {
+                        let col = row.char_at(text, 4, x);
+                        assert!(row.contains(col), "{width} {text:?} {x}");
+                        let caret = row.cell_at(text, 4, col);
+                        assert_eq!(row.char_at(text, 4, caret), col, "{width} {text:?} {x}");
+                    }
+                }
+            }
+        }
+    }
+
+    for left in ["", "|", "  | "] {
+        for right in ["", " ", "|", " |  "] {
+            for rule in ["---", ":---", "---:", ":---:"] {
+                check(&format!(
+                    "{left}A|Description{right}\n{left}---|{rule}{right}\n{left}界|abc def ghi jkl mno{right}"
+                ));
+            }
+        }
+    }
+    check("A|Description\n|---|---\n||a long wrapped line|\nempty||\n|a|b |  ");
+}
+
+#[test]
+fn empty_cell_clicks_insert_between_the_pipes_and_vertical_motion_keeps_its_goal() {
+    let text = "|1||3|";
+    let mut b = editor(&format!("|A|B|C|\n|---|---|---|\n{text}"));
+    b.resize_editor_viewport(6, 40, 4, true);
+    let row = b.wrapped_rows(2, text).next().unwrap();
+    let left = row.cell_at(text, 4, 2);
+    let right = row.cell_at(text, 4, 3);
+    assert!(right > left + 1);
+    assert_eq!(b.wrapped_hit(2, left), (2, 2));
+    for x in left + 1..=right {
+        assert_eq!(b.wrapped_hit(2, x), (2, 3));
+    }
+    b.cursor.line = 1;
+    b.cursor.col = 5;
+    b.move_down();
+    assert_eq!((b.cursor.line, b.cursor.col), (2, 3));
+    b.move_up();
+    assert_eq!((b.cursor.line, b.cursor.col), (1, 5));
+
+    (b.cursor.line, b.cursor.col) = b.wrapped_hit(2, left + 1);
+    b.insert_char('X');
+    assert_eq!(b.line_as_string(2), "|1|X|3|");
+}
+
+#[test]
+fn alignment_padding_targets_the_cell_after_the_separator() {
+    let text = "x|y|z";
+    let mut b = editor(&format!("A|Centered|Rightmost\n---|:---:|---:\n{text}"));
+    b.resize_editor_viewport(6, 40, 4, true);
+    let row = b.wrapped_rows(2, text).next().unwrap();
+    for col in [2, 4] {
+        let pipe = row.cell_at(text, 4, col - 1);
+        let letter = row.cell_at(text, 4, col);
+        assert!(letter > pipe + 1);
+        for x in pipe + 1..=letter {
+            assert_eq!(b.wrapped_hit(2, x), (2, col));
+        }
+    }
+}
+
+#[test]
+fn continuation_clicks_respect_cell_boundaries_and_stay_on_the_visible_row() {
+    let text = "|abcdefghi|abcde|";
+    let mut b = editor(&format!("|A|B|\n|---|---:|\n{text}"));
+    b.resize_editor_viewport(6, 15, 4, true);
+    let row = b.wrapped_rows(2, text).next().unwrap();
+    let pipe = row.cell_at(text, 4, 10);
+    // The second cell has only 'e' on the first continuation and no
+    // text on the second. The latter should land at the end of 'ghi'.
+    assert_eq!(b.wrapped_hit(3, pipe + 1), (2, 15));
+    assert_eq!(b.wrapped_hit(4, pipe + 1), (2, 9));
+
+    let mut b = editor("|A|B|\n|---|---:|\n|abcd|abcdefghi|");
+    b.resize_editor_viewport(6, 15, 4, true);
+    // The guide itself has 'd' on the left and 'efgh' closer on the right.
+    assert_eq!(b.wrapped_hit(3, pipe), (2, 10));
+}
+
+#[test]
 fn markdown_table_edits_and_undo_refresh_other_rows() {
     let source = "A | B\n---|---\nx | y";
     let mut b = editor(source);
@@ -116,6 +239,76 @@ fn markdown_table_refresh_uses_new_source_before_positioning_the_caret() {
     assert_eq!(b.cursor_screen_row(), Some(0));
     let row = b.wrapped_rows(0, "a|b").next().unwrap();
     assert_eq!(row.cell_at("a|b", 4, 2), 8);
+}
+
+#[test]
+fn markdown_style_reanchors_wrapped_tables_and_preserves_manual_scroll_on_redraw() {
+    let source = format!("Name|Rule\n---|---\nKey|{}", "word ".repeat(20));
+    let mut b = editor(&source);
+    b.resize_editor_viewport(2, 18, 4, true);
+    b.cursor.line = 2;
+    b.move_end();
+    b.viewport_top_on_cursor();
+    let col = b.cursor.col;
+    let aligned = b.wrap_offset().unwrap();
+    assert!(aligned > 7);
+
+    b.set_markdown_style(false);
+    assert!(b.is_markdown());
+    assert!(b.table_rows(0, "Name|Rule", 18, 4).is_none());
+    assert!(b.wrap_offset().unwrap() < aligned);
+    assert!(b.cursor_screen_row().is_some());
+    assert!(b.scroll_rows(-3, 2));
+    let scrolled = b.wrap_offset();
+    b.set_markdown_style(false);
+    assert_eq!(b.wrap_offset(), scrolled);
+    b.set_markdown_style(true);
+    assert!(b.table_rows(0, "Name|Rule", 18, 4).is_some());
+    assert!(b.cursor_screen_row().is_some());
+    assert_eq!((b.cursor.line, b.cursor.col), (2, col));
+    assert_eq!(b.content_as_string(), source);
+    assert!(!b.is_dirty());
+
+    b.resize_editor_viewport(2, 18, 4, false);
+    b.set_markdown_style(false);
+    b.set_markdown_style(true);
+    assert_eq!(b.wrap_offset(), None);
+}
+
+#[test]
+fn markdown_tables_exclude_lone_cr_from_visible_caret_positions() {
+    let source = "A|B\r---|---\r界|y\r";
+    let mut b = editor(source);
+    b.resize_editor_viewport(5, 30, 4, true);
+    for (line, text) in source.split_terminator('\r').enumerate() {
+        b.cursor.line = line;
+        b.move_end();
+        let end = text.chars().count();
+        assert_eq!(b.cursor.col, end);
+        let row = b.wrapped_rows(line, text).next().unwrap();
+        assert!(matches!(row, EditorRow::Table(_)));
+        assert_eq!(b.wrapped_hit(line, row.cell_at(text, 4, end)), (line, end));
+    }
+    assert_eq!(b.content_as_string(), source);
+}
+
+#[test]
+fn editing_list_fences_refreshes_tables_inside_and_after_the_block() {
+    let mut b = editor("- ``md\n  A|B\n  ---|---\n  ```\nX|Y\n---|---");
+    b.resize_editor_viewport(8, 40, 4, true);
+    let tables = |b: &Buffer| {
+        (
+            b.table_rows(1, "  A|B", 40, 4).is_some(),
+            b.table_rows(4, "X|Y", 40, 4).is_some(),
+        )
+    };
+    assert_eq!(tables(&b), (true, false));
+    b.cursor.col = 2;
+    b.insert_char('`');
+    assert_eq!(tables(&b), (false, true));
+    b.cursor.col = 1;
+    b.delete_forward();
+    assert_eq!(tables(&b), (true, false));
 }
 
 #[test]

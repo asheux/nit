@@ -130,7 +130,9 @@ impl TableIndex {
         if edit.old_end_point.column > old_len {
             return false;
         }
-        let prose = |s: &str| !s.contains('|') && !s.trim_start().starts_with(['`', '~']);
+        // A fence can start after a list marker. Editing just the marker or
+        // the intervening spaces can change the meaning of all later rows.
+        let prose = |s: &str| !s.contains('|') && !s.contains("```") && !s.contains("~~~");
         let was_prose = prose(&line);
         line.replace_range(edit.start_point.column..edit.old_end_point.column, text);
         // Removing the whole line between CR and LF can join the two
@@ -146,7 +148,7 @@ impl TableIndex {
             return false;
         };
         let i = row - table.first_line;
-        if i < 2 || i >= table.rows.len() || code_line(&line, &mut None) {
+        if i == 1 || i >= table.rows.len() || code_line(&line, &mut None) {
             return false;
         }
         let Some(cells) = split(&line) else {
@@ -154,6 +156,12 @@ impl TableIndex {
         };
         let bytes = table.bytes - old_len + line.len();
         if cells.len() != table.align.len() || bytes > MAX_TABLE_BYTES {
+            return false;
+        }
+        if i == 0
+            && (cells.iter().all(|r| line[r.clone()].trim().is_empty())
+                || cells.iter().all(|r| alignment(&line[r.clone()]).is_some()))
+        {
             return false;
         }
         table.bytes = bytes;
@@ -170,26 +178,62 @@ impl TableIndex {
     }
 }
 
-// Track both marker and length. A shorter run or a line with info text
-// inside a fence cannot close it.
-fn code_line(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
-    let text = line.trim_start_matches(' ');
-    if line.len() - text.len() >= 4 || text.starts_with('\t') {
-        return true;
-    }
-    let Some(marker @ (b'`' | b'~')) = text.as_bytes().first().copied() else {
-        return fence.is_some();
+struct Fence {
+    marker: u8,
+    size: usize,
+    list_indent: usize,
+}
+
+// An opening fence may be the first block of a bullet or numbered item.
+// Closing fences use the item's indentation, without repeating the marker.
+fn list_content(text: &str) -> Option<&str> {
+    let rest = if let Some(rest) = text.strip_prefix(['-', '+', '*']) {
+        rest
+    } else {
+        let digits = text.bytes().take(10).take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) {
+            return None;
+        }
+        text[digits..].strip_prefix(['.', ')'])?
     };
-    let count = text.bytes().take_while(|&b| b == marker).count();
-    let tail = &text[count..];
-    if let Some((open, size)) = *fence {
-        if open == marker && count >= size && tail.trim().is_empty() {
-            *fence = None;
+    let content = rest.trim_start_matches([' ', '\t']);
+    (1..=4)
+        .contains(&(rest.len() - content.len()))
+        .then_some(content)
+}
+
+fn code_line(line: &str, fence: &mut Option<Fence>) -> bool {
+    let text = line.trim_start_matches(' ');
+    if let Some(open) = fence {
+        // A shorter run or a line with info text cannot close a fence.
+        if line.len() - text.len() <= open.list_indent + 3
+            && text.as_bytes().first() == Some(&open.marker)
+        {
+            let tail = text.trim_start_matches(char::from(open.marker));
+            if text.len() - tail.len() >= open.size && tail.trim().is_empty() {
+                *fence = None;
+            }
         }
         return true;
     }
+    if line.len() - text.len() >= 4 || text.starts_with('\t') {
+        return true;
+    }
+    let (text, list_indent) = match list_content(text) {
+        Some(content) => (content, line.len() - content.len()),
+        None => (text, 0),
+    };
+    let Some(marker @ (b'`' | b'~')) = text.as_bytes().first().copied() else {
+        return false;
+    };
+    let count = text.bytes().take_while(|&b| b == marker).count();
+    let tail = &text[count..];
     if count >= 3 && (marker == b'~' || !tail.contains('`')) {
-        *fence = Some((marker, count));
+        *fence = Some(Fence {
+            marker,
+            size: count,
+            list_indent,
+        });
         return true;
     }
     false
@@ -310,6 +354,20 @@ mod tests {
             let tables = index(&text);
             assert_eq!(tables.0.len(), 1);
             assert_eq!(tables.0[0].first_line, text.lines().count() - 3);
+        }
+        for (prefix, marker) in [
+            ("- ", "```"),
+            ("* ", "~~~"),
+            ("1. ", "```"),
+            ("  10) ", "~~~"),
+        ] {
+            let indent = " ".repeat(prefix.len());
+            let text = format!(
+                "{prefix}{marker}md\n{indent}A|B\n{indent}---|---\n{indent}{marker}\n\n{table}"
+            );
+            let tables = index(&text);
+            assert_eq!(tables.0.len(), 1, "{text}");
+            assert_eq!(tables.0[0].first_line, 5, "{text}");
         }
         for invalid in [
             "    a|b\n    ---|---",

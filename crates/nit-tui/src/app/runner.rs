@@ -203,6 +203,7 @@ pub(super) fn run_loop(
     let mut last_resize_event: Option<(Duration, u16, u16)> = None;
     let mut needs_redraw = true;
     let mut input_state = InputState::new();
+    let mut reader = markdown::Reader::default();
     let mut stashed_event: Option<Event> = None;
     let mut buffered_keys = 0;
     let mut review_runtime = crate::change_review::ReviewRuntime::default();
@@ -396,8 +397,10 @@ pub(super) fn run_loop(
             }
             needs_redraw = true;
         }
+        needs_redraw |= reader.expire_hint();
         if let Some(next_event) = next_event.filter(|event| {
-            let consumed = approvals.consumes(event);
+            let consumed = approvals.consumes(event)
+                || reader.handle(event, state, &mut input_state, syntax, theme);
             needs_redraw |= consumed;
             !consumed
         }) {
@@ -880,7 +883,13 @@ pub(super) fn run_loop(
                                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                                     ) =>
                                 {
-                                    mouse_changed |= handle_mouse_event_with_swarm(
+                                    mouse_changed |= reader.handle(
+                                        &Event::Mouse(m),
+                                        state,
+                                        &mut input_state,
+                                        syntax,
+                                        theme,
+                                    ) || handle_mouse_event_with_swarm(
                                         &swarm,
                                         m,
                                         screen,
@@ -1338,6 +1347,7 @@ pub(super) fn run_loop(
                 popup_live_cwd.as_deref(),
                 &vitals_snapshot,
                 &mut approvals,
+                &mut reader,
             )?;
             needs_redraw = false;
             last_tick = Instant::now();
