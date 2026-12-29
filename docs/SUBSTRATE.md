@@ -65,9 +65,9 @@ Send one JSON object per line, up to 1 MiB. Use `ping` to check the connection. 
 
 When a review or test task signs off with structured findings, nit addresses a request to the mission’s existing writer. The message carries a task reference and a count. The actual finding text stays with the task until nit builds the repair prompt. A report cannot grant permission to edit.
 
-The first eligible finding reserves one repair turn. Other checks already running on that revision can contribute before the writer starts. nit groups duplicate findings by location and issue, waits for active writers, and limits the findings payload to 32 KiB or the remaining prompt budget, whichever is smaller. Inspect the source task for omitted or shortened details. A blocked write handoff prevents the repair.
+The first eligible finding reserves one repair turn. Other checks ready or running on that revision can contribute before the writer starts. nit groups duplicate findings by location and issue, waits for active writers, and limits the findings to 32 KiB or the remaining prompt budget, whichever is smaller. Inspect the source task for omitted or shortened details. A blocked write handoff prevents the repair.
 
-The [local agent board](SUBSTRATE_TESTING.md#watch-a-swarm-on-the-local-board) shows dependencies, saved messages and recorded prompt inputs. In a live mission, this mailbox handles structured findings. The replay also demonstrates simulated agents sending mentions, acknowledgements and evidence across teams.
+Agents can also [send short notes to dependent tasks](SWARM.md#send-a-note-to-the-next-task). The [local agent board](SUBSTRATE_TESTING.md#watch-a-swarm-on-the-local-board) shows the sender, recipient and which messages fit in the request. The replay separately demonstrates simulated teams replying and acknowledging messages.
 
 ## Saved state and previous missions
 

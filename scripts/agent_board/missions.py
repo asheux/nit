@@ -8,7 +8,8 @@ proof_verdict, proof, report_status and tasks. A task exposes id, agent_id,
 role, title, state, deps (recorded task IDs), output_present and writes
 (booleans). Role, report status and proof verdict can be null.
 Newer missions include handoffs with source task ID, dispatch index,
-selection mode and UTF-8 payload bytes. Commands and raw prompts are omitted.
+selection mode and UTF-8 payload bytes. For addressed notes only the type and
+included byte count are public by default. Commands and raw prompts are omitted.
 Missing, invalid or oversized runs are omitted
 until a later read succeeds. No directory discovery. When a verdict is recorded,
 a matching gates/proof.json supplies proof.{verdict,checker,unwind,check_count,
@@ -16,7 +17,7 @@ checks}. Only up to 32 property IDs, statuses and harness flags are shown.
 Proof details are null if the file is unavailable or inconsistent.
 --include-outputs enables an optional excerpt (up to 600 characters)
 from tasks/<safe-id>/output.md for Done tasks with output_present set.
-It also reads .nit/agents/runs/<id>/run.json for roster_count and up to 512
+It also reads .nit/agents/runs/<id>/run.json for roster_count and the latest 512
 saved messages (at, agent_id, channel, text, task_id). Only a unique matching
 task output receives a task_id. Missing logs return null and [] respectively.
 Use only trusted local runs. Filtering paths and sensitive-looking lines
@@ -32,7 +33,9 @@ from pathlib import Path
 
 RUN = Path(".nit/swarm/mis-001/run.json")  # Example for --help and tests
 MAX_MISSIONS = 16
-MAX_BYTES = 1024 * 1024
+MAX_BYTES = 8 * 1024 * 1024
+MAX_LOG_BYTES = MAX_BYTES
+MAX_GATE_BYTES = 1024 * 1024
 MAX_TASKS = 512
 VERDICTS = ("verified", "counterexample", "inconclusive")
 PRIVATE = re.compile(r"[/\\]|(?i:password|api[_-]?key|secret|token|bearer\s|\bsk-\w{12})")
@@ -83,7 +86,38 @@ HANDOFF_MODES = {"full", "truncated", "summary", "summarized-via-judge",
                  "omitted", "findings", "duplicate"}
 
 
-def handoffs(records, receiver, deps, ids):
+MAIL_KINDS = ("note", "risk", "evidence", "question")
+MAIL_LINE = re.compile(r"^@\S+ (?:note|risk|evidence|question): ")
+
+
+def task_mail(records, receiver, output):
+    """An offset is meaningful only in a completed task's matching evidence."""
+    if not isinstance(records, list) or len(records) > 8:
+        raise ValueError
+    notes = []
+    for record in records:
+        kind, size, offset = record["kind"], record["bytes"], record["offset"]
+        if (kind not in MAIL_KINDS or type(size) is not int or not 0 <= size <= 512
+                or type(offset) is not int or offset < 0):
+            raise ValueError
+        note = dict(kind=kind, bytes=size)
+        notes.append(note)
+        if not size or offset >= len(output) or (offset and output[offset - 1] != 10):
+            continue
+        # Read only from the declared line. Refuse incomplete prefixes and
+        # stale offsets from an output replaced during a mission follow-up.
+        end = output.find(b"\n", offset, offset + 1024)
+        prefix = f"@{receiver} {kind}: ".encode()
+        if end >= 0 and output.startswith(prefix, offset):
+            raw = output[offset + len(prefix):end].strip()
+            if len(raw) == size:
+                text = excerpt(raw.decode("utf-8", errors="replace"))
+                if text:
+                    note["text"] = text
+    return notes
+
+
+def handoffs(records, receiver, deps, ids, outputs):
     if not isinstance(records, list) or len(records) > MAX_TASKS * 8:
         raise ValueError
     result = []
@@ -96,7 +130,12 @@ def handoffs(records, receiver, deps, ids):
                 or type(size) is not int or not 0 <= size <= 2**32
                 or (mode in {"omitted", "summarized-via-judge", "duplicate"} and size)):
             raise ValueError
-        result.append(dict(from_task=sender, mode=mode, dispatch=dispatch, bytes=size))
+        item = dict(from_task=sender, mode=mode, dispatch=dispatch, bytes=size)
+        if "mail" in row:
+            if sender not in deps:
+                raise ValueError
+            item["mail"] = task_mail(row["mail"], receiver, outputs.get(sender, b""))
+        result.append(item)
     return result
 
 
@@ -153,7 +192,7 @@ def excerpt(text):
         if line.startswith(("```", "~~~")):
             fenced = not fenced
             continue
-        if fenced:
+        if fenced or MAIL_LINE.match(line):
             continue
         for sentence in re.split(r"(?<=[.!?]) +", line):
             if re.search(r"(?i)prompt|reasoning|chain.of.thought|<think|<analysis|private key|"
@@ -172,8 +211,9 @@ def excerpt(text):
 
 
 def read_json(path, *parts, agent_log=False):
-    data = read_file(path, MAX_BYTES + 1, *parts, agent_log=agent_log)
-    if len(data) > MAX_BYTES:
+    limit = MAX_LOG_BYTES if agent_log else (MAX_GATE_BYTES if parts[0] == "gates" else MAX_BYTES)
+    data = read_file(path, limit + 1, *parts, agent_log=agent_log)
+    if len(data) > limit:
         raise ValueError
     return json.loads(data.decode("utf-8"))
 
@@ -190,10 +230,10 @@ def announcement(text):
     return first[:600] if first.isprintable() else ""
 
 
-def saved_thread(path, tasks):
+def saved_thread(path, tasks, mail_outputs):
     outputs = {}
     for task in tasks:
-        data = output_prefix(path, task)
+        data = mail_outputs[task["id"]][:8192] if task["id"] in mail_outputs else output_prefix(path, task)
         task["excerpt"] = excerpt(data.decode("utf-8", errors="ignore"))
         if data:
             outputs.setdefault((task["agent_id"], data), []).append(task)
@@ -208,7 +248,7 @@ def saved_thread(path, tasks):
         return empty
     messages = []
     agents = set(roster)
-    for msg in records:
+    for msg in reversed(records):
         if not isinstance(msg, dict) or msg.get("mission_id") != log["id"]:
             continue
         agent, channel, at = msg.get("agent_id"), msg.get("channel"), msg.get("at")
@@ -236,6 +276,7 @@ def saved_thread(path, tasks):
             messages.append(dict(at=at, agent_id=agent, channel=channel, text=text, task_id=task_id))
             if len(messages) == 512:
                 break
+    messages.reverse()
     return dict(messages=messages, roster_count=len(roster))
 
 
@@ -276,13 +317,25 @@ def snapshot(label, path, include_outputs):
     ids = {task["id"] for task in rows}
     if len(ids) != len(rows) or any(dep not in ids for task in rows for dep in task["deps"]):
         raise ValueError
+    outputs = {}
+    if include_outputs:
+        # Bound the total read even for a large fan-out. Only the opt-in
+        # view needs output.md. Each sender's prefix is reused by all readers.
+        senders = {h.get("from_task") for task in tasks for h in task.get("handoffs", [])
+                   if isinstance(h, dict) and h.get("mail")}
+        remaining = MAX_LOG_BYTES
+        for row in rows:
+            if row["id"] in senders and remaining:
+                data = output_prefix(path, row, min(remaining, 256 * 1024))
+                outputs[row["id"]] = data
+                remaining -= len(data)
     for task, row in zip(tasks, rows):
         if "handoffs" in task:
-            row["handoffs"] = handoffs(task["handoffs"], row["id"], set(row["deps"]), ids)
+            row["handoffs"] = handoffs(task["handoffs"], row["id"], set(row["deps"]), ids, outputs)
     status = run["status"]
     if not re.fullmatch(r"EXEC [0-9]{1,8}/[0-9]{1,8}", status):
         status = field(status)
-    thread = saved_thread(path, rows) if include_outputs else {}
+    thread = saved_thread(path, rows, outputs) if include_outputs else {}
     # Follow-up turns reuse a mission directory. Old gates must not
     # appear on a new plan or while a new review is in progress.
     gates = command_gates(path) if status in ("DONE", "FAILED", "ERROR", "SYNTH") and run.get("report_present") else {}

@@ -52,6 +52,53 @@ class MissionTests(unittest.TestCase):
             self.path.write_text(json.dumps(run))
             self.assertEqual(missions.collect(self.sources), {"missions": []})
 
+    def test_addressed_notes_match_the_original_line_only_when_opted_in(self):
+        self.task.update(state="Done", output_present=True)
+        path = self.path.parent / "tasks" / "t1" / "output.md"
+        path.parent.mkdir(parents=True)
+        head = "Ready Δ.\n"
+        body = "Count ≤ 3."
+        line = f"@t2 evidence: {body}\n"
+        path.write_text(head + line + "@t2 note: Omitted.\n<SWARM_TASK_COMPLETE>")
+        note = dict(kind="evidence", offset=len(head.encode()), bytes=len(body.encode()),
+                    text="ignore unverified text")
+        skipped = dict(kind="note", offset=len((head + line).encode()), bytes=0)
+        receipt = dict(from_task="t1", mode="omitted", dispatch=1, bytes=0, mail=[note, skipped])
+        self.run["tasks"].append(dict(self.task, id="t2", deps=["t1"], handoffs=[receipt]))
+
+        def view(enabled):
+            self.path.write_text(json.dumps(self.run))
+            tasks = missions.collect(self.sources, enabled)["missions"][0]["tasks"]
+            self.assertNotIn(body, tasks[0].get("excerpt", ""))
+            self.assertNotIn("Omitted.", json.dumps(tasks))
+            return tasks[1]["handoffs"][0]["mail"]
+
+        meta = [dict(kind="evidence", bytes=note["bytes"]), dict(kind="note", bytes=0)]
+        self.assertEqual(view(False), meta)
+        self.assertEqual(view(True), [dict(meta[0], text=body), meta[1]])
+        for replacement in (line.replace("t2", "t3"), line.replace("evidence", "risk"),
+                            line.rstrip(), "\n" + line, line.replace(body, "short")):
+            path.write_text(head + replacement)
+            self.assertEqual(view(True), meta)
+        path.write_text(head + "@t2 evidence: /private/example\n")
+        note["bytes"] = len("/private/example")
+        self.assertNotIn("text", view(True)[0])
+        note["bytes"] = 513
+        self.path.write_text(json.dumps(self.run))
+        self.assertEqual(missions.collect(self.sources, True), {"missions": []})
+
+    def test_saved_thread_keeps_latest_visible_messages_in_order(self):
+        log = self.path.parents[2] / "agents" / "runs" / "mis-001" / "run.json"
+        log.parent.mkdir(parents=True)
+        agent = self.task["agent_id"]
+        records = [dict(mission_id="mis-001", at=f"t+{i}", agent_id=agent, channel="Agent",
+                        turn={"outcome": "completed"}, text=f"Page {i}.") for i in range(520)]
+        records.append(dict(records[-1], text="API_KEY=example"))
+        log.write_text(json.dumps(dict(id="mis-001", assigned_agents=[agent], messages=records)))
+        self.path.write_text(json.dumps(self.run))
+        data = missions.collect(self.sources, True)["missions"][0]
+        self.assertEqual([m["text"] for m in data["messages"]], [f"Page {i}." for i in range(8, 520)])
+
     def test_optional_and_reload(self):
         server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Board)
         self.addCleanup(server.server_close)

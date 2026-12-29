@@ -271,7 +271,12 @@ def fixture():
             "integrate": "Confirmed 60 g.",
             "inspect": "Confirmed 60 g.",
         }
-        body = "Private note: " + notes[key] + "\n<SWARM_TASK_COMPLETE>"
+        mail = {
+            "propose-01": "@judge risk: First batch tastes mild.",
+            "propose-02": "@judge evidence: Double the dose for four cups.",
+            "judge": "@integrate note: Weigh each serving.",
+        }.get(key, "")
+        body = "Private note: " + notes[key] + "\n" + mail + "\n<SWARM_TASK_COMPLETE>"
     emit("item.completed", item={"type": "agent_message", "phase": "final_answer", "text": body})
     emit("turn.completed", usage={"input_tokens": 8, "output_tokens": 6})
 
@@ -300,6 +305,8 @@ def check_calls(home, turn, template, writer_sandbox):
     assert f"Template: `{template}`" in prompts["plan"]
     if turn == 2:
         assert REQUEST in prompts["plan"] and ANSWERS[0] in prompts["plan"]
+        assert "First batch tastes mild." not in prompts["plan"]
+        assert "Weigh each serving." not in prompts["plan"]
     if turn == 1:
         assert prompts["integrate"].count("Use metric units.") == 1
         assert all("Use metric units." not in prompts[k] for k in (*PROPOSALS, "judge"))
@@ -311,7 +318,42 @@ def check_calls(home, turn, template, writer_sandbox):
         assert f"Mild dose {20 * turn} g." in prompts["judge"]
         assert f"Strong dose {30 * turn} g." in prompts["judge"]
         assert f"Choose {30 * turn} g." in prompts["integrate"]
+        assert prompts["judge"].count("@propose-01 risk: First batch tastes mild.") == 1
+        assert prompts["judge"].count("@propose-02 evidence: Double the dose for four cups.") == 1
+        assert prompts["integrate"].count("@judge note: Weigh each serving.") == 1
+        assert "First batch tastes mild." not in prompts["integrate"]
+        assert "Weigh each serving." not in prompts["summary"]
     assert ("Saved recipe.md." if turn == 1 else "Confirmed 60 g.") in prompts["summary"]
+
+
+def check_board(workspace, inspection):
+    """The board must report the same routes that the fixture saw in its prompts."""
+    from scripts.agent_board import missions
+
+    path = workspace / missions.RUN
+    sources = [missions.source(f"Fixture={path}")]
+    deadline = time.monotonic() + 5
+    while True:
+        runs = missions.collect(sources, include_outputs=True)["missions"]
+        if runs and runs[0]["status"] == "DONE" and any(
+                t["id"] == ("inspect" if inspection else "integrate") for t in runs[0]["tasks"]):
+            break
+        assert time.monotonic() < deadline, "The final swarm snapshot is missing"
+        time.sleep(0.05)
+
+    def mail(run):
+        return {(h["from_task"], t["id"], m["kind"]): m.get("text")
+                for t in run["tasks"] for h in t["handoffs"] for m in h.get("mail", [])}
+
+    expected = {} if inspection else {
+        ("propose-01", "judge", "risk"): "First batch tastes mild.",
+        ("propose-02", "judge", "evidence"): "Double the dose for four cups.",
+        ("judge", "integrate", "note"): "Weigh each serving.",
+    }
+    assert mail(runs[0]) == expected, mail(runs[0])
+    metadata = missions.collect(sources)["missions"][0]
+    assert mail(metadata) == dict.fromkeys(expected)
+    assert all(text not in json.dumps(metadata) for text in expected.values())
 
 
 def conversation(terminal, workspace, home, *, mode):
@@ -362,6 +404,7 @@ def conversation(terminal, workspace, home, *, mode):
         )
         assert "Checking a mild dose." not in frame and "Checking a strong dose." not in frame
         check_calls(home, turn, template, "workspace-write" if mode == "lab" else "danger-full-access")
+        check_board(workspace, inspection=turn == 2 and template == "lab")
         for path, text in OUTPUTS.items():
             assert (workspace / path).read_text() == text
         assert ("Auto swarm chose lab with 4 agents" in frame) == (mode == "auto")
@@ -409,6 +452,7 @@ def failed_delivery(terminal, workspace, home, *, mode):
 def main():
     # Only the PTY driver needs pyte. The isolated fixture uses the stdlib.
     import agent_verification
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/debug/nit"))

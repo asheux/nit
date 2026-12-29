@@ -176,6 +176,22 @@ When a task finishes, its agent puts `<SWARM_TASK_COMPLETE>` alone on the last l
 
 Use the [local agent board](SUBSTRATE_TESTING.md#watch-a-swarm-on-the-local-board) to see which results nit included in each request. When space runs short, nit shortens earlier replies and keeps the judge’s decision ahead of the proposals. Your request, the files in scope and the completion instructions stay intact.
 
+### Send a note to the next task
+
+When another task needs a result, nit lists its ID in the worker’s instructions. A worker can use that ID to leave a note just before it finishes. For example, if `review` and `build` both depend on the current task, the worker can finish with these lines.
+
+```text
+@review evidence: The timer stayed at zero for 100 frames.
+@build risk: Pausing during a jump resets the timer.
+<SWARM_TASK_COMPLETE>
+```
+
+nit includes each message in the named task’s next request. It does not start an extra turn. Two tasks can share an agent and still receive different notes. Notes stay in the sender’s saved output, so keep sensitive information out of them. A note cannot grant permission to edit or make a verification check pass.
+
+Use `note`, `risk`, `question` or `evidence`. Keep each message on one line, up to 512 bytes of text. nit considers the last eight lines of mail and removes duplicates. Only tasks that directly depend on the sender can receive mail. The separate repair task accepts [review findings](SUBSTRATE.md#how-reviews-reach-the-writer).
+
+nit takes one message per sender in plan order before taking a second. It reserves at most a quarter of the remaining space for mail, up to 16 KiB. If a message cannot fit, the board shows it as omitted. Open the sender’s `output.md` to read the original.
+
 ## Find the evidence
 
 Open `.nit/swarm/<mission-id>/` in the project. Replace `<mission-id>` with the ID in **Missions**.

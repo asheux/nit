@@ -811,6 +811,20 @@ footer button {
 #dag g[role]:focus-visible {
     outline: 0;
 }
+#dense {
+    position: absolute;
+    bottom: 5px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: var(--bg);
+    color: var(--muted);
+    padding: 3px 8px;
+    border-radius: 4px;
+    width: max-content;
+    max-width: 96%;
+    overflow-wrap: anywhere;
+    pointer-events: none;
+}
 #notice {
     position: absolute;
     top: 47%;
@@ -829,6 +843,10 @@ footer button {
 .failed {
     color: #ff977b;
 }
+.skipped,
+.omitted {
+    color: var(--amber);
+}
 #find {
     display: flex;
     gap: 8px;
@@ -844,11 +862,50 @@ footer button {
     height: 36px;
 }
 #stream {
+    position: relative;
     overflow: auto;
+    overflow-anchor: none;
     overscroll-behavior: contain;
     min-height: 0;
     scrollbar-width: thin;
     scrollbar-color: #334453 transparent;
+}
+#stream .messageGroup {
+    padding: 9px 20px;
+    background: #111f2b;
+    border-bottom: 1px solid var(--border);
+    color: #b4c6d6;
+    font-size: 12px;
+    font-weight: 600;
+}
+#stream .mail .line button {
+    text-align: left;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+#stream .mail .line button.claude {
+    color: var(--violet);
+}
+#stream .mail > span {
+    font: 12px/1.55 var(--mono);
+}
+#stream .mail .included,
+#stream .dispatchNote .included {
+    color: var(--green);
+}
+#stream .mail .trace {
+    margin-top: 6px;
+}
+#stream .dispatchNote {
+    max-width: min(49vw, 235px);
+    font-size: 12px;
+}
+#stream .dispatchNote p {
+    margin-block: 2px;
+    font-size: 12px;
+}
+#stream .handoff:has(.dispatchNote) {
+    grid-template-columns: 4ch minmax(0, 1fr) minmax(0, 60%);
 }
 #stream article:first-child {
     background: transparent;

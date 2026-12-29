@@ -185,6 +185,7 @@
                         role="group"
                     ></svg>
                     <p id="notice"></p>
+                    <small id="dense" hidden></small>
                 </div>
                 <div class="legend">
                     <span><b class="running"></b>Running</span
@@ -206,11 +207,13 @@
             </section>
             <aside>
                 <div class="tabs">
-                    <button id="tasks" aria-pressed="true">
+                    <button id="tasks" aria-pressed="false">
                         Tasks <span id="total"></span></button
-                    ><button id="messages">
+                    ><button id="messages" aria-pressed="true">
                         Messages <span id="outputs"></span></button
-                    ><button id="checks">Verification</button>
+                    ><button id="checks" aria-pressed="false">
+                        Verification
+                    </button>
                 </div>
                 <div id="find">
                     <input
@@ -221,8 +224,19 @@
                     /><select id="phase" aria-label="Task state">
                         <option value="">All states</option>
                     </select>
+                    <select id="mailFilter" aria-label="Filter messages" hidden>
+                        <option value="">All messages</option>
+                        <option value="mail">Task mail</option>
+                        <option value="included">In prompt</option>
+                        <option value="omitted">Omitted</option>
+                        <option value="question">Questions</option>
+                        <option value="evidence">Evidence</option>
+                        <option value="risk">Risks</option>
+                        <option value="note">Notes</option>
+                        <option value="saved">Saved replies</option>
+                    </select>
                 </div>
-                <button id="newPosts" hidden>↑ New messages</button>
+                <button id="newPosts" hidden>Show new messages</button>
                 <div id="stream" tabindex="0"></div>
             </aside>
         </main>

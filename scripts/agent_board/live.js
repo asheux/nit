@@ -1,4 +1,122 @@
 "use strict";
+
+// A receipt records what went into one prompt. Neither the selected output
+// nor an addressed note implies that the recipient read it.
+const selectedBytes = (h) =>
+    h.bytes + (h.mail || []).reduce((sum, m) => sum + m.bytes, 0);
+
+function taskRoutes(tasks) {
+    const byId = new Map(tasks.map((t) => [t.id, t]));
+    const links = [],
+        mail = [];
+    for (const task of tasks) {
+        // A repair may include findings from a reviewer downstream of it.
+        // These routes belong in the history, never in the planned DAG.
+        const sources = new Map(task.deps.map((id) => [id, []]));
+        for (const h of task.handoffs || []) {
+            if (!sources.has(h.from_task)) sources.set(h.from_task, []);
+            sources.get(h.from_task).push(h);
+            for (const message of h.mail || [])
+                mail.push({
+                    from: byId.get(h.from_task),
+                    to: task,
+                    dispatch: h.dispatch,
+                    ...message,
+                });
+        }
+        for (const [from, history] of sources)
+            links.push({
+                from,
+                to: task.id,
+                history,
+                known: Array.isArray(task.handoffs),
+                included: history.some((h) => selectedBytes(h) > 0),
+            });
+    }
+    return { byId, links, mail };
+}
+
+function matchesMail(m, filter, focus) {
+    if (focus && m.from.id !== focus && m.to.id !== focus) return false;
+    if (filter === "included") return m.bytes > 0;
+    if (filter === "omitted") return m.bytes === 0;
+    return !filter || filter === "mail" || filter === m.kind;
+}
+
+function layoutTasks(tasks, w, h) {
+    const depths = new Map(),
+        seen = new Set(),
+        byId = new Map(tasks.map((t) => [t.id, t]));
+    function depth(t) {
+        if (!t || seen.has(t.id)) return 0;
+        if (depths.has(t.id)) return depths.get(t.id);
+        seen.add(t.id);
+        const level = t.deps.length
+            ? 1 + Math.max(...t.deps.map((id) => depth(byId.get(id))))
+            : 0;
+        seen.delete(t.id);
+        depths.set(t.id, level);
+        return level;
+    }
+    const stages = [];
+    for (const t of tasks) (stages[depth(t)] ??= []).push(t);
+    // A wide fan-out (e.g. 160 proposals) in a single column shrinks
+    // every label to a few pixels. Wrap the stage into balanced lanes
+    // when that gives the whole graph a larger scale on this screen.
+    const columns = stages.filter(Boolean);
+    const tallest = Math.max(...columns.map((c) => c.length));
+    let rows = tallest,
+        lanes,
+        width,
+        height,
+        scale = 0;
+    for (let n = tallest; n >= 1; n--) {
+        const count = columns.reduce((s, c) => s + Math.ceil(c.length / n), 0);
+        const W = Math.max(670, w, count * 148 + 90);
+        const H = Math.max(320, h, n * 22 + 68);
+        const fit = Math.min((w || 670) / W, (h || 320) / H);
+        if (fit > scale) {
+            scale = fit;
+            rows = n;
+            lanes = count;
+            width = W;
+            height = H;
+        }
+        if (count > columns.length && W > (w || 670) / scale) break;
+    }
+    const points = new Map();
+    const step = (width - 236) / Math.max(1, lanes - 1);
+    const centers = [];
+    let lane = 0;
+    columns.forEach((col, i) => {
+        const count = Math.ceil(col.length / rows);
+        const length = Math.ceil(col.length / count);
+        const gap = Math.min(75, (height - 68) / length);
+        const x = lanes === 1 ? width / 2 : 118 + step * lane;
+        centers.push(x + (step * (count - 1)) / 2);
+        col.forEach((t, j) => {
+            const index = Math.floor(j / length);
+            const align =
+                i === 0
+                    ? "left"
+                    : i === columns.length - 1
+                      ? "right"
+                      : "middle";
+            points.set(t.id, {
+                x: x + step * index,
+                y: height / 2 + 11 + ((j % length) - (length - 1) / 2) * gap,
+                align,
+                compact: align !== "middle" || gap < 49 || col.length > 6,
+            });
+        });
+        lane += count;
+    });
+    return { points, width, height, columns, centers, step, scale };
+}
+
+if (typeof module !== "undefined")
+    module.exports = { taskRoutes, matchesMail, selectedBytes, layoutTasks };
+
 function startBoard() {
     let current,
         previous,
@@ -9,7 +127,7 @@ function startBoard() {
         runs = [];
     const selector = $("source"),
         graph = $("dag");
-    const alive = (m) => m?.terminal?.workers || [];
+    let workers = new Map();
     const colors = {
         Running: "#55e2da",
         Done: "#70dca9",
@@ -28,14 +146,18 @@ function startBoard() {
     function openTask(id) {
         active = id;
         if (id) detail = "tasks";
-        $("look").value = $("phase").value = "";
+        $("look").value = $("phase").value = $("mailFilter").value = "";
+        messageRows.clear();
+        $("newPosts").hidden = true;
         render();
         $("stream").scrollTop = 0;
     }
+    // Cached message cards only need an ID, not a full historical snapshot.
+    const goToTask = (id) => () => openTask(id);
     const focus = (id) => openTask(active === id ? "" : id);
     const tasks = () => current.tasks;
     function display(t) {
-        const live = alive(current).find((w) => w.id === t.id);
+        const live = workers.get(t.id);
         if (live) return live.waiting ? "Approval" : "Running";
         return t.state;
     }
@@ -44,6 +166,9 @@ function startBoard() {
             term = current.terminal;
         const assigned = new Set(ts.map((t) => t.agent_id)).size;
         const done = ts.filter((t) => t.state === "Done").length;
+        const failed = ts.filter((t) => t.state === "Failed").length;
+        const skipped = ts.filter((t) => t.state === "Skipped").length;
+        const finished = done + failed + skipped;
         const working = ts.filter(
             (t) => display(t) === "Running" || display(t) === "Approval",
         );
@@ -61,12 +186,16 @@ function startBoard() {
         const agentCount = current.roster_count
             ? current.roster_count + " agents"
             : assigned + " assigned";
-        $("progress").textContent =
-            agentCount +
-            " · " +
-            (ts.length
-                ? done + "/" + ts.length + " tasks done"
-                : current.status);
+        $("progress").textContent = [
+            agentCount,
+            ts.length
+                ? finished + "/" + ts.length + " finished"
+                : current.status,
+            failed && failed + " failed",
+            skipped && skipped + " skipped",
+        ]
+            .filter(Boolean)
+            .join(" · ");
         $("now").hidden = isFinal(current);
         $("now").className = term?.approval
             ? "approval"
@@ -74,10 +203,10 @@ function startBoard() {
               ? "online"
               : "";
         $("fraction").max = ts.length || 1;
-        $("fraction").value = done;
+        $("fraction").value = finished;
         $("state").textContent =
             phase + (count > 1 ? " · " + count + " active" : "");
-        const first = alive(current)[0];
+        const first = term?.workers[0];
         const metrics = [];
         if (first?.elapsed && count === 1)
             metrics.push(first.elapsed + " elapsed");
@@ -143,23 +272,9 @@ function startBoard() {
     ]);
     const bytes = (n) => n.toLocaleString() + " B";
     let links = [],
+        mail = [],
+        byId = new Map(),
         recorded = false;
-    // Keep the planned DAG for layout. A repair can carry findings back from
-    // a downstream reviewer without making that reviewer a prerequisite.
-    function linksTo(task) {
-        const sources = new Map(task.deps.map((id) => [id, []]));
-        for (const h of task.handoffs || []) {
-            if (!sources.has(h.from_task)) sources.set(h.from_task, []);
-            sources.get(h.from_task).push(h);
-        }
-        return Array.from(sources, ([from, history]) => ({
-            from,
-            to: task.id,
-            history,
-            known: Array.isArray(task.handoffs),
-            included: history.some((h) => h.bytes > 0),
-        }));
-    }
     function neighbors(id) {
         const related = new Set([id]);
         if (id)
@@ -176,51 +291,9 @@ function startBoard() {
                   " · " +
                   modes.get(h.mode) +
                   " · " +
-                  bytes(h.bytes)
+                  bytes(h.bytes) +
+                  (h.mail || []).map((m) => "\n" + mailSummary(m)).join("")
             : "Planned dependency";
-    }
-    function position(tasks, w, h) {
-        const depths = new Map(),
-            seen = new Set(),
-            byId = new Map(tasks.map((t) => [t.id, t]));
-        function depth(t) {
-            if (!t || seen.has(t.id)) return 0;
-            if (depths.has(t.id)) return depths.get(t.id);
-            seen.add(t.id);
-            const level = t.deps.length
-                ? 1 + Math.max(...t.deps.map((id) => depth(byId.get(id))))
-                : 0;
-            seen.delete(t.id);
-            depths.set(t.id, level);
-            return level;
-        }
-        const columns = [];
-        for (const t of tasks) (columns[depth(t)] ??= []).push(t);
-        const width = Math.max(670, w, columns.length * 158);
-        const height = Math.max(
-            320,
-            h,
-            Math.max(...columns.map((c) => c.length)) * 22 + 66,
-        );
-        const points = new Map();
-        const step = (width - 236) / Math.max(1, columns.length - 1);
-        columns.forEach((col, i) => {
-            const gap = Math.min(75, (height - 68) / col.length);
-            col.forEach((t, j) =>
-                points.set(t.id, {
-                    x: columns.length === 1 ? width / 2 : 118 + step * i,
-                    y: height / 2 + 10 + (j - (col.length - 1) / 2) * gap,
-                    align:
-                        i === 0
-                            ? "left"
-                            : i === columns.length - 1
-                              ? "right"
-                              : "middle",
-                    gap,
-                }),
-            );
-        });
-        return { points, width, height, columns, step };
     }
     let zoom = 1,
         dx = 0,
@@ -246,7 +319,8 @@ function startBoard() {
         view();
     }
     function magnify(factor) {
-        zoom = Math.min(6, Math.max(1, zoom * factor));
+        const max = frame ? Math.max(6, 1.4 / frame.scale) : 6;
+        zoom = Math.min(max, Math.max(1, zoom * factor));
         if (zoom === 1) reset();
         else view();
     }
@@ -272,27 +346,52 @@ function startBoard() {
         view();
     };
     graph.onlostpointercapture = () => (drag = null);
+    let lastDrawing;
     function draw() {
         if (!current) return;
         const ts = tasks();
+        // Heartbeats, message events and saved output updates can arrive
+        // several times a second. Keep the SVG and keyboard focus in place.
+        const drawing = JSON.stringify([
+            current.label,
+            graph.clientWidth,
+            graph.clientHeight,
+            active,
+            ts.map((t) => [
+                t.id,
+                t.deps,
+                t.role,
+                t.title,
+                t.agent_id,
+                display(t),
+                t.handoffs,
+            ]),
+        ]);
+        if (lastDrawing === drawing) return;
+        lastDrawing = drawing;
+        const previousFocus = document.activeElement?.dataset?.task;
         graph.replaceChildren();
+        const dense = links.length > 1500;
+        $("dense").hidden = !dense;
+        if (dense)
+            $("dense").textContent = active
+                ? "Showing connections for " + active
+                : "Select a task to explore " +
+                  links.length.toLocaleString() +
+                  " connections";
         $("notice").textContent = ts.length
             ? ""
             : current.status === "PLAN"
               ? "Planning the mission. Waiting for nit to publish task assignments."
               : "No task assignments recorded.";
         if (!ts.length) return;
-        const { points, width, height, columns, step } = (frame = position(
-            ts,
-            graph.clientWidth,
-            graph.clientHeight,
-        ));
+        const { points, width, height, columns, centers, step } = (frame =
+            layoutTasks(ts, graph.clientWidth, graph.clientHeight));
         view();
         const related = neighbors(active);
         const edges = svg("g", {}, graph);
         const marks = svg("g", {}, graph);
         columns.forEach((col, i) => {
-            const p = points.get(col[0].id);
             const roles = [...new Set(col.map((t) => t.role || "task"))];
             const label =
                 roles.length > 1
@@ -302,7 +401,12 @@ function startBoard() {
                     : roles[0];
             svg(
                 "text",
-                { x: p.x, y: 22, class: "small", "text-anchor": "middle" },
+                {
+                    x: centers[i],
+                    y: 22,
+                    class: "small",
+                    "text-anchor": "middle",
+                },
                 marks,
                 label.toUpperCase() + " · " + col.length,
             );
@@ -315,6 +419,7 @@ function startBoard() {
                 b = points.get(to);
             if (!a || !b) continue;
             const hot = active === from || active === to;
+            if (dense && !hot) continue;
             const color = hot
                 ? included || !recorded
                     ? "#66ebe0"
@@ -390,6 +495,7 @@ function startBoard() {
                 "g",
                 {
                     role: "button",
+                    "data-task": t.id,
                     tabindex: 0,
                     transform: "translate(" + b.x + " " + b.y + ")",
                     opacity: !active || related.has(t.id) ? 1 : 0.21,
@@ -436,10 +542,7 @@ function startBoard() {
                       ? "GPT"
                       : t.agent_id.split("#")[0].slice(0, 7)) +
                 (name ? " " + name : "");
-            const compact =
-                b.align !== "middle" ||
-                b.gap < 49 ||
-                columns.some((c) => c.length > 6 && c.includes(t));
+            const compact = b.compact;
             const label = compact
                 ? id.length < 6
                     ? id + "   " + tag
@@ -493,8 +596,27 @@ function startBoard() {
                     focus(t.id);
                 }
             };
+            if (t.id === previousFocus) group.focus({ preventScroll: true });
         }
     }
+    const mailSummary = (m) =>
+        m.kind[0].toUpperCase() +
+        m.kind.slice(1) +
+        (m.bytes ? " · In prompt · " + bytes(m.bytes) : " · Omitted");
+
+    function mailContent(parent, m) {
+        const meta = el(
+            "span",
+            mailSummary(m),
+            m.bytes ? "included" : "omitted",
+        );
+        meta.title = m.bytes
+            ? "Selected for the prompt. Reading is unknown."
+            : "No room in this prompt.";
+        parent.append(meta);
+        if (m.text) parent.append(el("p", m.text, "mailText"));
+    }
+
     function handoffDetails(row, task) {
         const adjacent = links.filter(
             (l) => l.from === task.id || l.to === task.id,
@@ -503,17 +625,17 @@ function startBoard() {
         const section = el("section", null, "handoffs");
         const heading = el("h3", "Prompt handoffs");
         const history = adjacent.flatMap((l) => l.history);
-        const total = history.reduce((sum, h) => sum + h.bytes, 0);
+        const total = history.reduce((sum, h) => sum + selectedBytes(h), 0);
         if (history.length) heading.append(el("span", bytes(total)));
         section.append(heading);
         for (const incoming of [true, false]) {
             for (const l of adjacent) {
                 if ((l.to === task.id) !== incoming) continue;
                 const other = incoming ? l.from : l.to,
-                    peer = tasks().find((t) => t.id === other);
+                    peer = byId.get(other);
                 const line = el("div", null, "handoff");
                 const link = peer
-                    ? action(other, () => openTask(other))
+                    ? action(other, goToTask(other))
                     : el("span", other);
                 if (peer)
                     link.title = peer.title + " · " + short(peer.agent_id);
@@ -533,10 +655,19 @@ function startBoard() {
                     );
                     entry.append(
                         dispatch,
-                        el("span", modes.get(h.mode)),
+                        el(
+                            "span",
+                            (h.mail?.length ? "Output · " : "") +
+                                modes.get(h.mode),
+                        ),
                         el("span", bytes(h.bytes)),
                     );
                     attempts.append(entry);
+                    for (const m of h.mail || []) {
+                        const note = el("div", null, "dispatchNote");
+                        mailContent(note, m);
+                        attempts.append(note);
+                    }
                 }
                 line.append(attempts);
                 section.append(line);
@@ -545,106 +676,186 @@ function startBoard() {
         section.append(
             el(
                 "small",
-                "Bytes selected by nit for each dispatch. A dashed line means no direct bytes were recorded.",
+                "Output and mail selected for each prompt. A dashed line means no direct bytes were recorded. Reading is unknown.",
             ),
         );
         row.append(section);
     }
+    function mailRow(m) {
+        const row = el("article", null, "mail");
+        const header = el("div", null, "line");
+        for (const task of [m.from, m.to]) {
+            const who = action(
+                short(task.agent_id),
+                goToTask(task.id),
+                task.agent_id.startsWith("claude") ? "claude" : "codex",
+            );
+            who.title = task.id + " · " + task.title;
+            if (task === m.to) header.append(el("span", "→"));
+            header.append(who);
+        }
+        row.append(header);
+        mailContent(row, m);
+        row.append(
+            action(
+                m.from.id +
+                    " → " +
+                    m.to.id +
+                    " · Dispatch " +
+                    m.dispatch +
+                    " ↗",
+                goToTask(m.to.id),
+                "trace",
+            ),
+        );
+        return row;
+    }
+
+    function savedRow(m, task) {
+        const row = el("article");
+        const header = el("div", null, "line");
+        const broadcast = m.channel === "Broadcast";
+        const model = el(
+            "strong",
+            broadcast ? "nit · broadcast" : short(m.agent_id),
+            broadcast
+                ? ""
+                : m.agent_id.startsWith("claude")
+                  ? "claude"
+                  : "codex",
+        );
+        model.title = m.agent_id;
+        const tick = el("span", m.at);
+        tick.title = "nit mission clock";
+        header.append(model, tick);
+        row.append(header, el("p", m.text));
+        row.title = "Excerpt from the saved mission thread";
+        if (task)
+            row.append(
+                action(
+                    task.id + " · " + task.title + " ↗",
+                    goToTask(task.id),
+                    "trace",
+                ),
+            );
+        return row;
+    }
+
+    // Reuse matching rows across updates. The saved log is a sliding window:
+    // an incoming message and an expired one can leave its length unchanged.
+    let messageRows = new Map(),
+        unread;
+    function renderMessages(pane, q, focused) {
+        const filter = $("mailFilter").value;
+        const rows = new Map(),
+            seen = new Map();
+        const matches = (...fields) =>
+            !q || fields.join(" ").toLowerCase().includes(q);
+        const route = (task) => [
+            task.id,
+            task.agent_id,
+            task.title,
+            short(task.agent_id),
+        ];
+        const add = (fields, build) => {
+            const key = JSON.stringify(fields);
+            const n = seen.get(key) || 0;
+            seen.set(key, n + 1);
+            const id = n + key;
+            rows.set(id, messageRows.get(id) || build());
+        };
+        let count = 0;
+        for (const m of mail) {
+            if (!matchesMail(m, filter, active)) continue;
+            const fields = [
+                ...route(m.from),
+                ...route(m.to),
+                m.dispatch,
+                m.kind,
+                m.bytes,
+                m.text,
+            ];
+            if (!matches(...fields)) continue;
+            if (!count++)
+                add(["mail"], () => el("h3", "Task mail", "messageGroup"));
+            add(fields, () => mailRow(m));
+        }
+        if ((!filter || filter === "saved") && current.messages) {
+            let saved = 0;
+            for (const m of [...current.messages].reverse()) {
+                if (active && !focused.has(m.task_id)) continue;
+                const task = byId.get(m.task_id);
+                const fields = [
+                    m.at,
+                    m.agent_id,
+                    m.channel,
+                    m.text,
+                    m.task_id,
+                    task?.title,
+                    short(m.agent_id),
+                ];
+                if (!matches(...fields)) continue;
+                if (!saved++ && count)
+                    add(["saved"], () =>
+                        el("h3", "Saved messages", "messageGroup"),
+                    );
+                add(fields, () => savedRow(m, task));
+            }
+        }
+        if (!rows.size) {
+            const empty =
+                !current.messages && filter === "saved"
+                    ? "Saved replies are disabled for this board."
+                    : q || active || filter
+                      ? "No matching messages."
+                      : isFinal(current)
+                        ? "No messages recorded."
+                        : "Waiting for task mail" +
+                          (current.messages ? " or a saved reply." : ".");
+            add([empty], () => el("p", empty, "empty"));
+        }
+        const top = pane.scrollTop;
+        const reading = top > 15 && messageRows.size;
+        const anchor =
+            reading &&
+            Array.from(messageRows.values()).find(
+                (row) =>
+                    row.isConnected && row.offsetTop + row.offsetHeight > top,
+            );
+        const before = anchor && anchor.offsetTop;
+        let added;
+        for (const [id, row] of messageRows) if (!rows.has(id)) row.remove();
+        if (!messageRows.size) pane.replaceChildren();
+        let i = 0;
+        for (const [id, row] of rows) {
+            if (!messageRows.has(id) && row.tagName === "ARTICLE")
+                added ??= row;
+            if (pane.children[i] !== row)
+                pane.insertBefore(row, pane.children[i] || null);
+            i++;
+        }
+        if (anchor?.isConnected) {
+            pane.scrollTop = top + anchor.offsetTop - before;
+        } else if (!reading) pane.scrollTop = 0;
+        if (
+            messageRows.size &&
+            added &&
+            (added.offsetTop < pane.scrollTop ||
+                added.offsetTop >= pane.scrollTop + pane.clientHeight)
+        ) {
+            unread = added;
+            $("newPosts").hidden = false;
+        } else if (!unread?.isConnected) $("newPosts").hidden = true;
+        messageRows = rows;
+    }
+
     function renderList() {
         if (!current) return;
         const stream = $("stream");
         const q = $("look").value.toLowerCase().trim().replace(/^@/, "");
         const focused = neighbors(active);
+        if (detail === "messages") return renderMessages(stream, q, focused);
         const rows = [];
-        if (detail === "messages") {
-            if (!current.messages) {
-                stream.replaceChildren(
-                    el(
-                        "p",
-                        "Saved messages are disabled for this board.",
-                        "empty",
-                    ),
-                );
-                return;
-            }
-            const posts = current.messages;
-            for (const m of [...posts].reverse()) {
-                if (active && !focused.has(m.task_id)) continue;
-                if (
-                    q &&
-                    ![
-                        m.text,
-                        m.agent_id,
-                        m.task_id || "",
-                        m.channel,
-                        short(m.agent_id),
-                    ]
-                        .join(" ")
-                        .toLowerCase()
-                        .includes(q)
-                )
-                    continue;
-                const row = el("article");
-                const header = el("div", null, "line");
-                const model = el(
-                    "strong",
-                    m.channel === "Broadcast"
-                        ? "nit · broadcast"
-                        : short(m.agent_id),
-                    m.channel === "Broadcast"
-                        ? ""
-                        : m.agent_id.startsWith("claude")
-                          ? "claude"
-                          : "codex",
-                );
-                model.title = m.agent_id;
-                const tick = el("span", m.at);
-                tick.title = "nit mission clock";
-                header.append(model, tick);
-                const text = m.text
-                    .replace(/^#{1,6} +/gm, "")
-                    .replaceAll("**", "")
-                    .replaceAll(String.fromCharCode(96), "");
-                const clipped =
-                    text.length >= 580
-                        ? text.slice(
-                              0,
-                              Math.max(465, text.lastIndexOf(".", 575) + 1),
-                          ) + "…"
-                        : text;
-                row.append(header, el("p", clipped));
-                row.title = "Excerpt from the saved mission thread";
-                const t = tasks().find((t) => t.id === m.task_id);
-                if (t) {
-                    const trace = action(
-                        t.id + " · " + t.title + " ↗",
-                        () => openTask(t.id),
-                        "trace",
-                    );
-                    trace.title = recorded
-                        ? "View task and prompt handoffs"
-                        : "View task and dependencies";
-                    row.append(trace);
-                }
-                rows.push(row);
-            }
-            stream.replaceChildren(
-                ...(rows.length
-                    ? rows
-                    : [
-                          el(
-                              "p",
-                              active
-                                  ? "No saved messages for this selection."
-                                  : q
-                                    ? "No matching messages."
-                                    : "Waiting for a saved agent reply or a nit broadcast.",
-                              "empty",
-                          ),
-                      ]),
-            );
-            return;
-        }
         const priority = (t) =>
             ["Running", "Approval"].includes(display(t))
                 ? 0
@@ -802,17 +1013,23 @@ function startBoard() {
         if (recorded) {
             const history = links.flatMap((l) => l.history);
             stats.handoff_records = history.length;
-            stats.direct_payloads = history.filter((h) => h.bytes > 0).length;
+            stats.direct_payloads = history.filter(
+                (h) => selectedBytes(h) > 0,
+            ).length;
             stats.bytes_selected = history
-                .reduce((sum, h) => sum + h.bytes, 0)
+                .reduce((sum, h) => sum + selectedBytes(h), 0)
                 .toLocaleString();
+            if (mail.length) {
+                stats.mail_in_prompts = mail.filter((m) => m.bytes > 0).length;
+                stats.mail_omitted = mail.length - stats.mail_in_prompts;
+            }
             for (const [mode, name] of modes) {
                 const count = history.filter((h) => h.mode === mode).length;
-                if (count) stats[name] = count;
+                if (count) stats["Output · " + name] = count;
             }
         }
         const caption = recorded
-            ? "Handoffs measure the output nit selected for local prompts, including repeat dispatches. Provider receipt and reading are unknown."
+            ? "Handoffs measure output and mail selected for local prompts, including repeat dispatches. Provider receipt and reading are unknown."
             : "This run records dependencies only. Prompt handoff data is unavailable.";
         report("Mission report", caption, {
             ...stats,
@@ -830,12 +1047,16 @@ function startBoard() {
         if (!current) return;
         const ts = tasks();
         recorded = ts.some((t) => Array.isArray(t.handoffs));
-        links = ts.flatMap(linksTo);
+        workers = new Map(
+            (current.terminal?.workers || []).map((w) => [w.id, w]),
+        );
+        ({ links, byId, mail } = taskRoutes(ts));
         $("planned").hidden = recorded;
         $("payloadKey").hidden = !recorded;
         if (active && !ts.some((t) => t.id === active)) active = "";
         $("total").textContent = ts.length;
-        $("outputs").textContent = current.messages?.length || 0;
+        $("outputs").textContent =
+            (current.messages?.length || 0) + mail.length;
         activity();
         $("reset").hidden = !active;
 
@@ -853,12 +1074,16 @@ function startBoard() {
         $("sim").className = "observed";
         for (const id of ["tasks", "messages", "checks"])
             $(id).setAttribute("aria-pressed", id === detail);
-        if (detail !== "messages") $("newPosts").hidden = true;
+        if (detail !== "messages") {
+            $("newPosts").hidden = true;
+            messageRows.clear();
+        }
         $("find").hidden = detail === "checks";
         $("phase").hidden = detail === "messages";
+        $("mailFilter").hidden = detail !== "messages";
         $("look").placeholder =
             detail === "messages"
-                ? "Search saved messages or @agent"
+                ? "Search messages or @agent"
                 : "Search tasks, agents or roles";
         $("look").setAttribute("aria-label", $("look").placeholder);
         for (const state of new Set(ts.map(display)))
@@ -889,6 +1114,9 @@ function startBoard() {
         }
         simulation?.then((sim) => sim?.hide());
         if (!current) {
+            messageRows.clear();
+            lastDrawing = undefined;
+            $("dense").hidden = $("newPosts").hidden = true;
             $("now").hidden = true;
             $("sim").textContent = "Disconnected";
             $("sim").className = "offline";
@@ -902,17 +1130,19 @@ function startBoard() {
             $("run").textContent = "";
             return;
         }
-        touch();
         $("stats").onclick = missionReport;
         render();
+        showSync();
     }
     selector.onchange = () => {
         chooseFirst = false;
+        previous = null;
+        messageRows.clear();
         $("stream").scrollTop = 0;
         $("newPosts").hidden = true;
         detail = "messages";
         active = "";
-        $("look").value = "";
+        $("look").value = $("mailFilter").value = "";
         $("phase").replaceChildren(new Option("All states", ""));
         reset();
         select();
@@ -924,12 +1154,23 @@ function startBoard() {
             render();
             $("stream").scrollTop = 0;
         };
-    $("look").oninput = $("phase").onchange = renderList;
+    $("look").oninput =
+        $("phase").onchange =
+        $("mailFilter").onchange =
+            () => {
+                $("newPosts").hidden = true;
+                messageRows.clear();
+                $("stream").scrollTop = 0;
+                renderList();
+            };
     new ResizeObserver(draw).observe(graph);
     let stream, watchdog, reconnect;
     function touch() {
         clearTimeout(watchdog);
         watchdog = setTimeout(lost, 11500);
+        showSync();
+    }
+    function showSync() {
         if (current && !isFinal(current)) {
             $("sync").textContent =
                 (current.terminal ? "Terminal + snapshot" : "Snapshot") +
@@ -947,9 +1188,10 @@ function startBoard() {
         stream?.close();
         clearTimeout(watchdog);
         clearTimeout(reconnect);
+        runs = [];
+        if (previous !== undefined) previous = null;
         if (selector.value) {
             current = null;
-            previous = null;
             selectOffline();
         }
         reconnect = setTimeout(connect, 1200);
@@ -961,13 +1203,11 @@ function startBoard() {
         $("sim").className = "offline";
         $("sync").textContent = "Disconnected · last known state";
         $("live").classList.add("staleView");
+        $("live").inert = true;
         $("progress").textContent = "Last known state";
     }
     function load(missions) {
         const first = previous === undefined;
-        const key = JSON.stringify(missions, (k, v) =>
-            ["heartbeat", "elapsed", "output_age"].includes(k) ? undefined : v,
-        );
         runs = missions;
         for (const m of runs)
             if (!Array.from(selector.options).some((o) => o.value === m.label))
@@ -980,25 +1220,17 @@ function startBoard() {
             chooseFirst = false;
         }
         $("live").classList.remove("staleView");
+        $("live").inert = false;
+        const key =
+            JSON.stringify(runs.find((m) => m.label === selector.value)) || "";
         if (key !== previous && (first || selector.value)) {
-            const oldSize = current?.messages?.length || 0;
-            const pane = $("stream"),
-                top = pane.scrollTop,
-                height = pane.scrollHeight;
             select();
-            if (
-                detail === "messages" &&
-                top > 15 &&
-                current?.messages?.length > oldSize
-            ) {
-                pane.scrollTop = top + pane.scrollHeight - height;
-                $("newPosts").hidden = false;
-            }
         }
         previous = key;
         touch();
     }
     function connect() {
+        watchdog = setTimeout(lost, 11500);
         stream = new EventSource("/events");
         stream.onerror = lost;
         stream.onmessage = (e) => load(JSON.parse(e.data).missions);
@@ -1015,6 +1247,7 @@ function startBoard() {
             const changed = key(mission.terminal) !== key(terminal);
             mission.terminal = terminal;
             if (current?.label === label) {
+                previous = null;
                 current = mission;
                 if (changed) render();
                 else activity();
@@ -1024,10 +1257,17 @@ function startBoard() {
     }
     $("newPosts").onclick = () => {
         $("newPosts").hidden = true;
-        $("stream").scrollTop = 0;
+        $("stream").scrollTop = unread?.isConnected ? unread.offsetTop : 0;
     };
     $("stream").onscroll = () => {
-        if ($("stream").scrollTop < 10) $("newPosts").hidden = true;
+        const pane = $("stream");
+        if (
+            !$("newPosts").hidden &&
+            unread?.isConnected &&
+            unread.offsetTop >= pane.scrollTop &&
+            unread.offsetTop < pane.scrollTop + pane.clientHeight
+        )
+            $("newPosts").hidden = true;
     };
     connect();
 }
