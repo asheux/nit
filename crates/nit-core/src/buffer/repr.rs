@@ -44,6 +44,8 @@ pub struct Buffer {
     pub(super) tab_width: Option<u8>,
     #[serde(skip)]
     pub(super) wrap_offset: Option<usize>,
+    #[serde(skip)]
+    pub(super) table_index: std::sync::OnceLock<super::markdown::TableIndex>,
     pub(super) dirty: bool,
     #[serde(skip)]
     pub(super) base_line_hashes: Vec<u64>,
@@ -76,6 +78,7 @@ impl Buffer {
             viewport: Viewport::default(),
             tab_width: None,
             wrap_offset: None,
+            table_index: Default::default(),
             dirty: false,
             current_line_hashes: base_line_hashes.clone(),
             changed_lines: None,
@@ -165,11 +168,14 @@ impl Buffer {
         (idx > 0).then(|| self.rope.char(idx - 1))
     }
     pub fn set_path(&mut self, path: PathBuf) {
+        let markdown = self.is_markdown();
         self.disk_present = None;
         self.path = Some(path);
+        self.reflow_after_rename(markdown);
     }
     /// Retarget the same document without resetting the saved text or undo log.
     pub fn follow_rename(&mut self, path: PathBuf) {
+        let markdown = self.is_markdown();
         if let Some(name) = path.file_name() {
             self.name = name.to_string_lossy().into_owned();
         }
@@ -177,8 +183,12 @@ impl Buffer {
         // A previous watcher tick may have observed the old name disappear.
         self.disk_present = Some(true);
         self.record_full_reparse();
+        self.reflow_after_rename(markdown);
     }
     pub fn set_viewport_size(&mut self, height: usize, width: usize) {
+        if self.viewport.width != width {
+            self.clear_table_widths();
+        }
         self.viewport.height = height;
         self.viewport.width = width;
     }

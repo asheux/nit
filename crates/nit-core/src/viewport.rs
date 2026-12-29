@@ -2,6 +2,7 @@
 //! `ensure_visible` cursor-following invariant.
 
 mod wrap;
+pub(crate) use wrap::wrap_cell;
 pub use wrap::{wrap_rows, WrapRow};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

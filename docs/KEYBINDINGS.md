@@ -32,6 +32,8 @@ The center pane shows the open file's path. A `●` beside it means the buffer h
 
 Long lines wrap to fit the editor by default. The arrow keys and `j`/`k` move through screen rows. Line numbers, jumps to a specific line and saved text still follow the original file. In Normal mode, use `:set nowrap` for horizontal scrolling or `:set wrap` to restore wrapping. The setting applies to all files for this session.
 
+In Markdown, nit lines up table columns and wraps long cells independently. Colons in the separator row control text alignment. The extra padding and continuation guides appear only on screen. Copying or saving preserves the original Markdown. Use `:set nowrap` to see the exact spacing. Tables inside code fences and tables too wide for the pane use ordinary line wrapping.
+
 Reopening an existing path, including through a directory alias, reuses its buffer. nit refreshes clean buffers when you return to them. If another program changes a file while you have unsaved edits, nit keeps those edits and refuses to overwrite different contents on disk. Atomic saves preserve supported extended attributes on macOS and user attributes on Linux.
 
 When reading unfamiliar code in the default theme, look for gold function and method names, blue types, lavender keywords, green strings and peach numbers. The current line has a shaded background. A Markdown code fence with a recognized language tag uses that language’s colors.

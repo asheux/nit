@@ -1,5 +1,6 @@
 use crate::theme::Theme;
-use nit_core::viewport::{DisplayGlyph, WrapRow};
+use nit_core::buffer::{EditorRow, TableKind, TableRow};
+use nit_core::viewport::DisplayGlyph;
 use nit_core::{find_matching_bracket, BracketMatch, Buffer, LineDiffStatus, Mode, PaneId};
 use nit_syntax::{hash_line_bytes, map_line_segments_to_chars, HighlightSnapshot, SegmentMapError};
 use ratatui::{
@@ -35,7 +36,7 @@ pub struct CursorPlacement {
 
 struct LineData {
     content: String,
-    wrapped: Vec<WrapRow>,
+    wrapped: Vec<EditorRow>,
     base_style: Style,
     is_cursor_line: bool,
     mapped_segments: Option<Vec<nit_syntax::MappedLineSegment>>,
@@ -406,8 +407,9 @@ fn map_snapshot_for_line(
     }
 }
 
-/// A paragraph can be much larger than the screen. Keep one style per
-/// visible scalar and intersect syntax, search and visual ranges with it.
+/// Bound the style buffer to the source range covered by the visible rows.
+/// Table columns wrap independently, so the last row can end earlier in
+/// the source than the first.
 struct VisibleStyles {
     first: usize,
     cells: Vec<Style>,
@@ -415,11 +417,18 @@ struct VisibleStyles {
 
 impl VisibleStyles {
     fn new(data: &LineData) -> Self {
-        let first = data.wrapped.first().map_or(0, |r| r.start_char());
+        let first = data
+            .wrapped
+            .iter()
+            .map(EditorRow::start_char)
+            .min()
+            .unwrap_or(0);
         let end = data
             .wrapped
-            .last()
-            .map_or_else(|| data.content.chars().count(), |r| r.end_char());
+            .iter()
+            .map(EditorRow::end_char)
+            .max()
+            .unwrap_or_else(|| data.content.chars().count());
         Self {
             first,
             cells: vec![data.base_style; end - first],
@@ -512,20 +521,11 @@ fn render_lines<'a>(
             continue;
         }
 
-        for &part in &data.wrapped {
+        for part in &data.wrapped {
             let here = data.is_cursor_line && part.contains(buffer.cursor.col);
-            let mut style = data.base_style;
             if here {
                 let x = part.cell_at(&data.content, tab_width, buffer.cursor.col);
                 cursor = Some((x, lines.len()));
-                if selection.is_none() {
-                    style = style.bg(theme.cursor_line_bg);
-                    for cell in styles.range(part.start_char(), part.end_char()) {
-                        if cell.bg == Some(content_bg) {
-                            *cell = cell.bg(theme.cursor_line_bg);
-                        }
-                    }
-                }
             }
             let mut spans = if part.is_continuation() {
                 // No repeated numbers or change markers on soft breaks.
@@ -536,21 +536,110 @@ fn render_lines<'a>(
             } else {
                 gutter()
             };
-            if part.padding > 0 {
-                spans.push(Span::styled(" ".repeat(part.padding), style));
+            let active = here && selection.is_none();
+            match part {
+                EditorRow::Text(text) => {
+                    let mut style = data.base_style;
+                    if active {
+                        style = style.bg(theme.cursor_line_bg);
+                        for cell in styles.range(text.start_char(), text.end_char()) {
+                            if cell.bg == Some(content_bg) {
+                                *cell = cell.bg(theme.cursor_line_bg);
+                            }
+                        }
+                    }
+                    if text.padding > 0 {
+                        spans.push(Span::styled(" ".repeat(text.padding), style));
+                    }
+                    spans.extend(glyph_spans(
+                        text.glyphs(&data.content, tab_width),
+                        &styles.cells,
+                        styles.first,
+                        0,
+                        content_width + 1,
+                        style,
+                    ));
+                }
+                EditorRow::Table(row) => {
+                    append_table_row(
+                        &mut spans,
+                        row,
+                        data,
+                        &styles,
+                        content_width + 1,
+                        active,
+                        theme,
+                    );
+                }
             }
-            spans.extend(glyph_spans(
-                part.glyphs(&data.content, tab_width),
-                &styles.cells,
-                styles.first,
-                0,
-                content_width + 1,
-                style,
-            ));
             lines.push(Line::from(spans));
         }
     }
     (lines, cursor)
+}
+
+fn append_table_row(
+    spans: &mut Vec<Span<'static>>,
+    row: &TableRow,
+    data: &LineData,
+    styles: &VisibleStyles,
+    width: usize,
+    active: bool,
+    theme: &Theme,
+) {
+    let mut push = |text: &str, style: Style| {
+        if let Some(last) = spans.last_mut().filter(|span| span.style == style) {
+            last.content.to_mut().push_str(text);
+        } else {
+            spans.push(Span::styled(text.to_owned(), style));
+        }
+    };
+    let spaces = " ".repeat(width);
+    let mut column = 0;
+    for glyph in &row.glyphs {
+        if glyph.column >= width {
+            break;
+        }
+        if glyph.width == 0 {
+            continue;
+        }
+        if column < glyph.column {
+            push(&spaces[..glyph.column - column], data.base_style);
+        }
+        // Only actual source glyphs inherit syntax, selection or cursor
+        // shading. Adjacent screen cells can be far apart in the source.
+        let mut style = if let Some(source) = &glyph.source {
+            let mut style = styles.cells[source.start - styles.first];
+            if active && style.bg == data.base_style.bg {
+                style = style.bg(theme.cursor_line_bg);
+            }
+            style
+        } else {
+            data.base_style.fg(theme.border)
+        };
+        if glyph.kind == TableKind::Header {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if style.fg == data.base_style.fg {
+            style = match glyph.kind {
+                TableKind::Header => style.fg(theme.hl.heading),
+                TableKind::Pipe => style.fg(theme.muted),
+                TableKind::Divider => style.fg(theme.hl.comment),
+                TableKind::Body => style,
+            };
+        }
+        let cells = glyph.width.min(width - glyph.column);
+        let text = glyph.text(&data.content);
+        if text == "\t" || cells < glyph.width {
+            push(&spaces[..cells], style);
+        } else {
+            push(text, style);
+        }
+        column = glyph.column + cells;
+    }
+    if column < width {
+        push(&spaces[..width - column], data.base_style);
+    }
 }
 
 fn apply_search_highlights(

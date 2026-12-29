@@ -2,6 +2,7 @@
 //! AppState via state_for_test* and drives the key/mouse handler.
 
 use super::*;
+use ratatui::buffer::Buffer as Screen;
 
 #[test]
 fn editor_paste_normalizes_crlf_text() {
@@ -792,4 +793,112 @@ fn soft_wrap_scrolls_and_drags_within_a_single_line_only_in_the_editor() {
     scratchpad.move_end();
     scratchpad.ensure_visible();
     assert!(scratchpad.viewport.offset_col > 0);
+}
+
+const READER_TABLE: &str = concat!(
+    "| Key | Rule | Note |\r\n",
+    "| --- | --- | --- |\r\n",
+    "| A | π ≤ 2 | sum ∑ |\r\n",
+    "| 界 | `a\\|b` | This explanation spans more than a full pane of text before TARGET |\r\n",
+);
+
+fn table_screen(
+    name: &str,
+    wrap: bool,
+    term: Option<&str>,
+) -> (AppState, Screen, editor_view::CursorPlacement) {
+    use ratatui::backend::TestBackend;
+    let mut state = state_for_test();
+    let mut buffer = nit_core::Buffer::from_str(name, READER_TABLE, Some(name.into()));
+    buffer.resize_editor_viewport(16, 40, 4, wrap);
+    *state.editor_buffer_mut() = buffer;
+    if let Some(term) = term {
+        apply_action(&mut state, Action::SearchPromptOpen);
+        for ch in term.chars() {
+            apply_action(&mut state, Action::SearchPromptInput(ch));
+        }
+        apply_action(&mut state, Action::SearchPromptExecute);
+    }
+    let mut terminal = Terminal::new(TestBackend::new(49, 18)).unwrap();
+    let mut cursor = None;
+    terminal
+        .draw(|frame| {
+            cursor = editor_view::render_editor_with_search(
+                frame,
+                frame.size(),
+                state.editor_buffer(),
+                &state.workspace_root,
+                None,
+                None,
+                state.focus,
+                state.mode,
+                &Theme::default(),
+                4,
+                term.map(|term| editor_view::SearchHighlight {
+                    term,
+                    whole_word: false,
+                    case_insensitive: false,
+                    live: false,
+                }),
+            );
+        })
+        .unwrap();
+    let cursor = cursor.expect("visible caret");
+    (state, terminal.backend().buffer().clone(), cursor)
+}
+
+fn table_pipes(screen: &Screen, row: u16) -> Vec<u16> {
+    (8..48)
+        .filter(|&x| screen.get(x, row).symbol() == "|")
+        .collect()
+}
+
+#[test]
+fn markdown_table_aligns_source_pipes_only_in_wrapped_markdown() {
+    for (name, wrap, aligned) in [
+        ("rules.md", true, true),
+        ("rules.md", false, false),
+        ("rules.txt", true, false),
+    ] {
+        let (_, screen, _) = table_screen(name, wrap, None);
+        let header = table_pipes(&screen, 1);
+        let body = table_pipes(&screen, 3);
+        assert_eq!(header.len(), 4);
+        assert_eq!(body.len(), 4);
+        assert_eq!(header == body, aligned, "{name} wrap={wrap}");
+    }
+}
+
+#[test]
+fn markdown_table_reflows_last_cell_and_maps_search_and_clicks_to_source() {
+    let (mut state, screen, cursor) = table_screen("rules.md", true, Some("TARGET"));
+    let pipes = table_pipes(&screen, 1);
+    let row = |y| {
+        (8..48)
+            .map(|x| screen.get(x, y).symbol())
+            .collect::<String>()
+    };
+    assert!(row(3).contains("π ≤ 2"));
+    assert!(row(4).contains('界') && row(4).contains("`a\\|b`"));
+    assert!(pipes[..3].iter().all(|&x| screen.get(x, 4).symbol() == "|"));
+    assert!(cursor.y > 4);
+    assert!(cursor.x > pipes[2] && cursor.x + 6 <= pipes[3]);
+    let hit: String = (cursor.x..cursor.x + 6)
+        .map(|x| screen.get(x, cursor.y).symbol())
+        .collect();
+    assert_eq!(hit, "TARGET");
+    let source = READER_TABLE.lines().nth(3).unwrap();
+    let col = source.split_once("TARGET").unwrap().0.chars().count();
+    assert_eq!(state.editor_buffer().cursor.col, col);
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: cursor.x + 2,
+        row: cursor.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    set_buffer_cursor_from_mouse(&mut state, PaneId::Editor, click, screen.area, 4, false);
+    let buffer = state.editor_buffer();
+    assert_eq!((buffer.cursor.line, buffer.cursor.col), (3, col + 2));
+    assert_eq!(buffer.content_as_string(), READER_TABLE);
+    assert!(!buffer.is_dirty());
 }
