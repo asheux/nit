@@ -174,25 +174,27 @@ pub(super) fn build_scoped_planner_prompt(
         out.push_str(id);
         out.push('\n');
     }
-    if template != SwarmTemplate::Lab {
-        if !role_hints.is_empty() {
-            out.push_str("- Match roster roles (all = flexible):\n");
-            for (id, role) in role_hints {
-                out.push_str(&format!("  - {id}: {role}\n"));
-            }
+    let mut assigned_roles = role_hints
+        .iter()
+        .filter(|(_, role)| role != "all" && !(read_only && role == "integrate"))
+        .peekable();
+    if assigned_roles.peek().is_some() {
+        out.push_str("- Give these workers only matching tasks. Other workers are flexible.\n");
+        for (id, role) in assigned_roles {
+            out.push_str(&format!("  - {id}: {role}\n"));
         }
-        if !priority_agent_ids.is_empty() {
-            out.push_str("- Priority agents: ");
-            out.push_str(&priority_agent_ids.join(", "));
-            out.push('\n');
-        }
+    }
+    if template != SwarmTemplate::Lab && !priority_agent_ids.is_empty() {
+        out.push_str("- Priority agents: ");
+        out.push_str(&priority_agent_ids.join(", "));
+        out.push('\n');
     }
     out.push_str("- Use unique task ids and acyclic deps on existing ids. Give inputs and success criteria.\n");
     out.push_str("- Split independent outputs. Batch related cases. Leave spare workers idle.\n");
     out.push_str("- Read-only roles: analyze facts or data, draft content in a reply, check against criteria. Use propose for alternatives, judge to choose, integrate to save files, review for critique and test for executable checks. Only use needed stages.\n");
     if read_only {
         out.push_str(
-            "Set writes=false on every task. For content, use draft followed by check. Return the requested result in the answer.\n",
+            "This turn is read-only. Set writes=false on every task. For content, use draft followed by check. Return the requested result in the answer.\n",
         );
     } else {
         let intent = super::intent::writer_intent(root_prompt);

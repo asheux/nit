@@ -768,6 +768,18 @@ footer button {
     color: var(--muted);
     margin-left: 14px;
 }
+#selfChecks,
+#stream .selfCheck {
+    color: var(--amber);
+    font-size: 12px;
+}
+#selfChecks {
+    background: #38291d;
+    padding: 3px 8px;
+}
+#selfChecks:hover {
+    text-decoration: underline;
+}
 #reset {
     margin-left: auto;
     color: var(--cyan);

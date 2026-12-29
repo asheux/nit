@@ -23,6 +23,22 @@ def read_status(path, mission):
     return parse(screen, mission)
 
 
+def approval_status(screen, mission_id):
+    if "Approval required" not in screen or not ("Allow once" in screen or "Allow for turn" in screen):
+        return False, None
+    # The approval dialog can cover another mission. Match whole pinned
+    # fields so a clone never puts its parent or a sibling on hold.
+    missions = re.findall(r"(?:^|[│┃])[ \t]*Mission[ \t]+(mis-\d+|Direct chat)(?=[ \t│┃]|$)",
+                          screen, re.M)
+    if missions and set(missions) != {mission_id}:
+        return False, None
+    agents = re.findall(r"(?:^|[│┃])[ \t]*Agent[ \t]+(?:Codex|Claude)[ \t]+·[ \t]+"
+                        r"([\w@#.:+-]+)(?=[ \t]*(?:[│┃]|$))", screen, re.M)
+    if not agents:
+        agents = re.findall(r"^Agent ([\w@#.:+-]+) Approval required\b", screen, re.M)
+    return True, agents[0] if len(agents) == 1 else None
+
+
 def parse(screen, mission):
     lines = screen.splitlines()
     if len(lines) < 3 or not re.search(r"\b" + re.escape(mission["id"]) + r"\b", screen):
@@ -30,7 +46,7 @@ def parse(screen, mission):
     header = lines[1]
     count = re.search(r"(\d+) agents? active", header)
     heartbeat = re.search(r"Heartbeat (\d+(?:\.\d+)?s)", header)
-    approval = "Approval required" in screen and "Allow once" in screen
+    approval, pending_agent = approval_status(screen, mission["id"])
     if not count and "Agents idle" not in header:
         return None
     result = dict(active=int(count[1]) if count else 0,
@@ -52,7 +68,7 @@ def parse(screen, mission):
         short = agent.replace("#swarm-" + mission["id"] + "-clone-", "#clone-")
         profile = r"[│┃]" + re.escape(short) + r"\s+([0-9hms]+)\s+([0-9hms]+|--)\s+([0-9hms]+|--)"
         timings = re.search(profile, screen, re.I)
-        waiting = approval and any("Agent " in line and agent in line for line in lines)
+        waiting = agent == pending_agent
         if timings or waiting:
             result["workers"].append(dict(id=task["id"], elapsed=timings[1] if timings else None,
                                           waiting=waiting, output_age=timings[3] if timings else None))

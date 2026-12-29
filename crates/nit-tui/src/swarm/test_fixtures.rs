@@ -385,6 +385,7 @@ fn planner_routes_work_and_preserves_unicode_across_rosters() {
                     assert_eq!(prompt.matches("engine.c").count(), 1);
                     assert!(prompt.contains(&format!("  - worker-{}\n", count - 1)));
                     assert!(!prompt.contains("  - worker-0\n"));
+                    assert_eq!(prompt.contains("This turn is read-only"), read_only);
                     assert_eq!(prompt.contains("writes=false on every task"), read_only);
                     if read_only {
                         for marker in [

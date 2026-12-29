@@ -137,25 +137,39 @@ pub(super) fn parse_task_artifacts(task_id: &str, message: &str) -> Option<Swarm
     (!merged.is_empty()).then_some(merged)
 }
 
-fn parse_task_artifacts_value(
-    task_id: &str,
-    value: &serde_json::Value,
-    prefix: &str,
-) -> Option<SwarmTaskArtifacts> {
-    let object = value.as_object()?;
-    let typed = object
+fn typed_artifacts(value: &serde_json::Value) -> bool {
+    value
         .get("type")
         .and_then(|value| value.as_str())
-        .is_some_and(|value| value.eq_ignore_ascii_case("swarm_artifacts"));
+        .is_some_and(|value| value.eq_ignore_ascii_case("swarm_artifacts"))
+}
+
+// Mail must recognize the same envelope before validating its contents.
+// A wrong owner or version cannot turn a private note into shared prose.
+pub(super) fn artifact_body<'a>(
+    value: &'a serde_json::Value,
+    prefix: &str,
+) -> Option<&'a serde_json::Map<String, serde_json::Value>> {
+    let object = value.as_object()?;
     // Only JSON fences support legacy handoffs without a type. Inline
     // examples with an unrelated "artifacts" field are not file claims.
-    if !typed {
+    if !typed_artifacts(value) {
         let opener = prefix.trim_end().lines().next_back()?;
         if !super::json::opens_json_fence(opener) || !object.contains_key("artifacts") {
             return None;
         }
     }
-    if typed
+    object.get("artifacts").unwrap_or(value).as_object()
+}
+
+fn parse_task_artifacts_value(
+    task_id: &str,
+    value: &serde_json::Value,
+    prefix: &str,
+) -> Option<SwarmTaskArtifacts> {
+    let source_obj = artifact_body(value, prefix)?;
+    let object = value.as_object()?;
+    if typed_artifacts(value)
         && object
             .get("version")
             .and_then(|value| value.as_u64())
@@ -179,9 +193,6 @@ fn parse_task_artifacts_value(
             .map(ToString::to_string),
         ..SwarmTaskArtifacts::default()
     };
-
-    let source = object.get("artifacts").unwrap_or(value);
-    let source_obj = source.as_object()?;
 
     parsed.files = parse_artifact_files(source_obj.get("files"));
     parsed.diffs = parse_artifact_diffs(source_obj.get("diffs"));

@@ -102,7 +102,6 @@
                         <option value="conflict">Conflicts</option>
                         <option value="stale">Invalidations</option>
                         <option value="evidence">Evidence</option>
-                        <option value="offer">Offers</option>
                         <option value="reply">Replies</option>
                         <option value="ack">Acknowledgments</option>
                         <option value="done">Completed</option>
@@ -162,6 +161,11 @@
                     <div>
                         <h2>Task network</h2>
                         <span id="progress"></span>
+                        <button
+                            id="selfChecks"
+                            title="Show tasks where a worker checked its own input"
+                            hidden
+                        ></button>
                     </div>
                     <button id="reset" hidden>Clear focus ×</button>
                 </div>
@@ -239,6 +243,7 @@
                         <option value="evidence">Evidence</option>
                         <option value="risk">Risks</option>
                         <option value="note">Notes</option>
+                        <option value="offer">Offers</option>
                         <option value="saved">Saved replies</option>
                     </select>
                     <select id="claimFilter" aria-label="Filter claims" hidden>

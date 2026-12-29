@@ -6,6 +6,7 @@ const {
     taskRoutes,
     assignment,
     matchesTask,
+    selfChecked,
     matchesMail,
     selectedBytes,
     stageLabel,
@@ -13,6 +14,29 @@ const {
     layoutTasks,
     selectClaims,
 } = require("./live.js");
+
+test("self-check warnings survive retries without requiring a transfer", () => {
+    const task = { id: "proof", agent_id: "a", role: "review" };
+    const check = { from_agent: "a", to_agent: "a", reason: "Self-check" };
+    for (const schedule of [
+        undefined,
+        [],
+        [{ ...check, reason: "Independent check" }],
+    ]) {
+        task.schedule = schedule;
+        assert.equal(selfChecked(task), false);
+        assert.equal(matchesTask(task, "Done", "self-checked", ""), false);
+        assert.equal(matchesTask(task, "Done", "Done", ""), true);
+    }
+    task.schedule = [check, { ...check, reason: "Retain context" }];
+    assert.equal(selfChecked(task), true);
+    assert.ok(matchesTask(task, "Done", "self-checked", "review"));
+    assert.ok(!matchesTask(task, "Done", "self-checked", "unknown"));
+    assert.ok(!matchesTask(task, "Done", "reassigned", ""));
+    task.schedule.unshift({ ...check, from_agent: "b", reason: "Idle worker" });
+    assert.ok(matchesTask(task, "Done", "self-checked", ""));
+    assert.ok(matchesTask(task, "Done", "reassigned", ""));
+});
 
 test("spare workers are separate from the planner and distinct task owners", () => {
     const tasks = ["a", "b", "b"].map((agent_id) => ({ agent_id }));
@@ -105,6 +129,8 @@ test("addressed mail is visible without task output text, including omitted atte
     assert.ok(!matchesMail(mail[0], "included", "b"));
     assert.ok(matchesMail(mail[1], "included", "b"));
     assert.ok(matchesMail(mail[1], "question", ""));
+    assert.ok(matchesMail({ ...mail[0], kind: "offer" }, "offer", ""));
+    assert.ok(!matchesMail(mail[0], "offer", ""));
     assert.ok(!matchesMail(mail[1], "mail", "c"));
     assert.ok(!matchesMail(mail[0], "saved", ""));
     assert.equal(selectedBytes(target.handoffs[1]), 12);

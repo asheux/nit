@@ -246,7 +246,7 @@ def schedule_view(records, owner):
     history = []
     for row in records:
         before, after = field(row["from_agent"]), field(row["to_agent"])
-        reason, depth = row["reason"], row["depth"]
+        reason, depth = row.get("reason", "Assignment"), row["depth"]
         if (not isinstance(reason, str) or type(depth) is not int or not 1 <= depth <= MAX_TASKS
                 or not all(re.fullmatch(r"[\w@#.:+-]+", agent) for agent in (before, after))):
             raise ValueError

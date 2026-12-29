@@ -64,6 +64,13 @@ fn path_mention(token: &str) -> bool {
 
 fn role_hint(word: &str) -> Option<&'static str> {
     match word {
+        // Use names here. In "check the draft" the draft is the object,
+        // not a request to send the message to its author.
+        "analyst" => Some("analyze"),
+        "drafter" => Some("draft"),
+        "checker" => Some("check"),
+        "researcher" => Some("research"),
+        "proposer" => Some("propose"),
         "reviewer" | "review" | "audit" => Some("review"),
         "tester" | "test" | "tests" | "testing" => Some("test"),
         "writer" | "integrator" | "implementer" => Some("writer"),
@@ -122,7 +129,10 @@ impl SwarmRuntime {
             })
             .collect();
         if tokens.iter().any(|t| {
-            (t.starts_with("task-") || t.starts_with('@'))
+            let numbered = t
+                .strip_prefix('t')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+            (t.starts_with("task-") || t.starts_with('@') || numbered)
                 && !run.tasks.iter().any(|task| task.id == *t)
         }) {
             return Err(clarify(&live));
@@ -222,14 +232,23 @@ impl SwarmRuntime {
 
         // A component like "terminal" or "simulation" can select between
         // parallel writers. Never use task output or a model's private text.
-        if request.is_none() || request == Some("writer") {
-            let query: HashSet<_> = words(&lower).filter(|w| topic(w)).collect();
+        {
+            let query: HashSet<_> = words(&lower)
+                .filter(|w| topic(w) && role_hint(w).is_none())
+                .collect();
             // Intersect hits by word. A common term cannot override a more
             // specific match, and two disjoint subjects require a choice.
             let mut topics: HashMap<String, HashSet<&str>> = HashMap::new();
             // Keep completed titles in the index. If the named component's
             // writer finished, the remaining writer is not a substitute.
             for task in &run.tasks {
+                // A checker can refer to the author's topic. Only use
+                // titles within the requested role to pick between peers.
+                if request
+                    .is_some_and(|role| role != "writer" && task.role.as_deref() != Some(role))
+                {
+                    continue;
+                }
                 let label = format!("{} {}", task.id, task.title).to_lowercase();
                 for word in words(&label).filter(|w| query.contains(w)) {
                     topics

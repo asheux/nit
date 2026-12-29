@@ -327,3 +327,48 @@ fn cancel_paste_and_closed_task_never_forward_the_draft() {
     assert_eq!(state.agents.chat_input, format!("{note} Please."));
     assert!(swarm.followups.is_empty());
 }
+
+#[test]
+fn role_addresses_respect_topics_and_never_fall_through_to_the_last_worker() {
+    let (mut swarm, mut state, _dir) = fixture();
+    let tasks = &mut swarm.runs.get_mut(MID).unwrap().tasks;
+    for (i, (t, (role, title))) in tasks
+        .iter_mut()
+        .zip([
+            ("draft", "French label"),
+            ("draft", "English label"),
+            ("analyze", "Price sheet"),
+            ("check", "Price sheet and both labels"),
+        ])
+        .enumerate()
+    {
+        t.writes = false;
+        t.id = format!("t{}", i + 1);
+        t.role = Some(role.into());
+        t.title = title.into();
+    }
+    for (text, id) in [
+        ("Please ask the analyst to compare prices", "t3"),
+        ("Checker, confirm the price sheet", "t4"),
+        ("Drafter, shorten the French label", "t1"),
+        ("Tell the drafter to shorten the English label", "t2"),
+    ] {
+        assert_eq!(
+            swarm.infer_followup(&state, MID, text).unwrap().unwrap().0,
+            id
+        );
+    }
+    swarm.runs.get_mut(MID).unwrap().tasks[0].state = crate::swarm::SwarmTaskState::Done;
+    for text in [
+        "Drafter, shorten the French label",
+        "Ask the analyst and the checker to compare totals",
+        "Tell t99 to shorten the English label",
+        "Ask the researcher about the price sheet",
+        "Drafter, tell t3 to continue",
+    ] {
+        state.agents.chat_input = text.into();
+        assert!(!send(&mut swarm, &mut state), "{text}");
+        assert_eq!(state.agents.chat_input, text);
+        assert!(swarm.followups.is_empty());
+    }
+}

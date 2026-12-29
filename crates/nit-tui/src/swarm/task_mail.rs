@@ -77,7 +77,7 @@ fn directive(line: &str) -> Option<(&str, &'static str, &str)> {
 }
 
 /// Both providers sometimes finish with the required artifact block
-/// *after* their addressed notes. Only skip an actual typed handoff, never
+/// *after* their addressed notes. Only skip an actual handoff, never
 /// arbitrary prose or an example inside a code fence. Return byte offsets
 /// into the untouched worker output for both stripping and delivery.
 fn mail_lines(text: &str) -> Vec<(usize, &str)> {
@@ -98,38 +98,60 @@ fn mail_lines(text: &str) -> Vec<(usize, &str)> {
 fn mail_tail<'a>(text: &'a str, start: usize, mail: &mut Vec<(usize, &'a str)>) {
     let previous = mail.len();
     let mut end = text.len();
-    let mut artifact = false;
-    let mut lines = text[start..].split_inclusive('\n').rev();
-    while let Some(line) = lines.next() {
+    let mut boundary = end;
+    // Each gap is inspected at most once. Never try parsing the whole
+    // remaining reply separately at each opening brace.
+    for line in text[start..].split_inclusive('\n').rev() {
+        let next = end;
         end -= line.len();
-        if line.trim().is_empty() {
+        if directive(line).is_none() {
             continue;
         }
-        if directive(line).is_some() {
-            mail.push((end, line));
-            continue;
-        }
-        if artifact || line.trim() != "```" {
+        if !only_handoffs(&text[next..boundary]) {
             break;
         }
-        let close = end;
-        for inner in lines.by_ref() {
-            end -= inner.len();
-            if inner.trim_start().starts_with("```") {
-                if super::json::opens_json_fence(inner) {
-                    let json = &text[end + inner.len()..close];
-                    artifact = serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
-                        v["type"] == "swarm_artifacts" && v["artifacts"].is_object()
-                    });
-                }
-                break;
-            }
-        }
-        if !artifact {
-            break;
-        }
+        mail.push((end, line));
+        boundary = end;
     }
     mail[previous..].reverse();
+}
+
+fn only_handoffs(mut text: &str) -> bool {
+    text = text.trim_start();
+    while !text.is_empty() {
+        let (opener, json) = if super::json::opens_json_fence(text) {
+            let Some((line, body)) = text.split_once('\n') else {
+                return false;
+            };
+            (line, body.trim_start())
+        } else {
+            ("", text)
+        };
+        if !json.starts_with('{') {
+            return false;
+        }
+        let mut values = serde_json::Deserializer::from_str(json).into_iter::<serde_json::Value>();
+        let Some(Ok(value)) = values.next() else {
+            return false;
+        };
+        if super::artifacts::artifact_body(&value, opener).is_none() {
+            return false;
+        }
+        text = &json[values.byte_offset()..];
+        if !opener.is_empty() {
+            let Some((suffix, rest)) = text.split_once('\n') else {
+                return false;
+            };
+            let rest = rest.trim_start();
+            let (close, after) = rest.split_once('\n').unwrap_or((rest, ""));
+            if !suffix.trim().is_empty() || close.trim() != "```" {
+                return false;
+            }
+            text = after;
+        }
+        text = text.trim_start();
+    }
+    true
 }
 
 /// Never leak addressed messages into shared dependency text or interpret

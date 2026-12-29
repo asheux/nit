@@ -46,10 +46,25 @@ of eight places. The remaining three can take other work. Ten facts in
 a catalog can belong to one label. Give the team a list headed `Tickets:`
 only when you intend separate assignments.
 
-For a `check`, nit avoids assigning a worker the inputs it will check.
-If the owner produced a direct input, nit looks for an eligible idle peer.
-If the task is pinned or no such peer is available, the board marks the
-result **Self-check**. Different workers can use the same model.
+For a `check`, nit follows the inputs back through earlier tasks. If a
+worker wrote a draft and someone else summarized it, both contributed to
+the summary. nit looks for a third worker to check it. A worker who
+contributed can still check their own work if pinned or if no eligible
+peer is free. The board flags this as **Self-check**, including for
+reviews and tests. Different workers can use the same model.
+
+If two reviewers each have a specific file to review in a parallel plan,
+each gets results from their assigned writer. A reviewer with no writer
+assigned waits for all the writers. Your workspace can override this
+behavior with its own role dependencies.
+
+## Send a follow-up to the right person
+
+During a mission, try “Drafter, shorten the French label” or “Ask the
+analyst to compare prices.” nit uses the role and task titles to narrow
+the list. If a message could go to several workers, or the matching task
+has finished, nit keeps your draft so you can pick the recipient. Use
+`@task t2 Shorten the French label` to name the exact task.
 
 A reply-only draft in a code project can skip tests inferred from the
 folder when the work consists of analysis, drafting and checking. Explicit
@@ -82,9 +97,13 @@ first choice when idle. A worker cannot volunteer to check its own work.
 - Writers keep their files. Lab and bulk still run a single writer at a time.
   Parallel writers keep their existing assignments. Judges, reviewers,
   testers and custom roles stay with their assigned workers.
-- Role assignments, operator follow-ups and retries stay attached to their
-  owners. A stopped worker cannot pick up someone else's work. A failed turn
-  does not discard unrelated prompts on the same worker.
+- nit checks each task against roles you set in the roster. If a plan puts
+  a new draft on a worker you assigned to checking, nit looks for another
+  writer for that reply. If nobody qualifies and nothing else can proceed,
+  nit reports the conflict and skips the tasks that depend on the draft.
+- Operator follow-ups and retries stay with their owners. A stopped
+  worker cannot pick up someone else's work. A failed turn does not
+  discard unrelated prompts on the same worker.
 - Once nit sends a request, it stays put. A provider can still queue it.
   The worker count on the board can exceed the number of simultaneous
   model calls.

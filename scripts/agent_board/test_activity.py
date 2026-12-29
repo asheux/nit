@@ -11,6 +11,32 @@ else:
 
 
 class ActivityTests(unittest.TestCase):
+    def test_approval_is_for_exact_agent_and_mission_only(self):
+        parent = "gpt-fixture"
+        clone = parent + "#swarm-mis-012-clone-01"
+        m = dict(id="mis-012", tasks=[
+            dict(id="base", agent_id=parent, state="Queued"),
+            dict(id="clone", agent_id=clone, state="Running")])
+
+        def status(agent, mission="mis-012", label="Allow for turn"):
+            return activity.parse(
+                "nit\n1 agent active\nmission=mis-012\n│ Agent Chat │\n"
+                "╭─ Approval required ─╮\n│ Action   Run a command │\n"
+                f"│ Agent    Codex · {agent}   │\n│ Mission  {mission} │\n"
+                f"│ Ctrl+Y  {label}   Ctrl+N  Deny │\n", m)
+
+        for label in ("Allow once", "Allow for turn", "Allow for turn (locked)"):
+            data = status(clone, label=label)
+            self.assertTrue(data["approval"])
+            self.assertEqual(data["workers"], [
+                dict(id="clone", elapsed=None, output_age=None, waiting=True)])
+        self.assertEqual(status(parent)["workers"][0]["id"], "base")
+        for other in ("mis-013", "Direct chat"):
+            self.assertFalse(status(clone, other)["approval"])
+            self.assertEqual(status(clone, other)["workers"], [])
+        for uncertain in (parent + "…", clone + "0", parent + " extra"):
+            self.assertEqual(status(uncertain)["workers"], [])
+
     def test_only_live_recognized_fields_from_the_expected_mission(self):
         agent = "gpt-6.3-astra#swarm-mis-012-clone-04"
         m = dict(status="EXEC 0/1", id="mis-012",

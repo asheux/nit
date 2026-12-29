@@ -926,12 +926,13 @@ fn compute_role_hints(
     integrator_agent_id: Option<&str>,
     mission_kind: SwarmMissionKind,
 ) -> Vec<(String, String)> {
-    if !matches!(template, SwarmTemplate::Parallel | SwarmTemplate::Bulk) {
-        return Vec::new();
-    }
     let mut role_hints: Vec<(String, String)> = agents
         .iter()
         .filter(|id| id.as_str() != planner_agent_id)
+        .filter(|id| {
+            template != SwarmTemplate::Lab
+                || direct_role_hint_for_agent(&state.agents.swarm_role_by_agent_id, id).is_some()
+        })
         .map(|id| {
             (
                 id.clone(),

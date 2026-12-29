@@ -17,6 +17,37 @@ fn task_mail_preserves_documentation_and_cannot_declare_artifacts() {
     );
 }
 
+#[test]
+fn mail_tail_stops_at_prose_examples_and_unrelated_json() {
+    for example in [
+        "Here is the sample output.",
+        r#"{"artifacts":{"notes":["plain untyped example"]}}"#,
+        "```json\n{\"example\":true}\n```",
+        "```json\n{\"artifacts\":{}}\n```\nMore explanation.",
+        "{ malformed }",
+    ] {
+        let shared = format!("@check note: example only\n{example}\n");
+        let response = format!("{shared}@check risk: real note\n<SWARM_TASK_COMPLETE>");
+        assert_eq!(
+            task_mail::ordinary(&response),
+            format!("{shared}<SWARM_TASK_COMPLETE>")
+        );
+    }
+}
+
+#[test]
+fn rejected_artifact_metadata_does_not_publish_private_notes() {
+    for field in [r#""version":2"#, r#""task_id":"other""#] {
+        let json = format!(r#"{{"type":"swarm_artifacts",{field},"notes":["wrong"]}}"#);
+        let response = format!("@check note: private\n{json}\n<SWARM_TASK_COMPLETE>");
+        assert!(parse_task_artifacts("part0", &response).is_none());
+        assert_eq!(
+            task_mail::ordinary(&response),
+            format!("{json}\n<SWARM_TASK_COMPLETE>")
+        );
+    }
+}
+
 fn fan_in(n: usize) -> (AppState, SwarmRuntime) {
     let mut state = make_state_for_retry();
     let mut run = test_run(MID, state.workspace_root.clone());
@@ -258,6 +289,64 @@ fn checks_around_an_artifact_reach_only_their_addressed_task() {
     for (index, (offset, _)) in output.match_indices("@check").enumerate() {
         assert_eq!(saved[index]["offset"], offset);
         assert_eq!(saved[index]["aggregated"], true);
+    }
+}
+
+#[test]
+fn mail_and_offers_stay_private_across_plain_legacy_and_mixed_handoffs() {
+    let plain = r#"{"type":"swarm_artifacts","version":1,"artifacts":{"notes":["public result"]}}"#;
+    let legacy = "```JSON\r\n{\"artifacts\":{\"notes\":[\"public result\"]}}\r\n  ```";
+    let mixed = format!("{plain}\n{legacy}");
+    for artifact in [
+        plain,
+        legacy,
+        mixed.as_str(),
+        r#"{
+            "type":"SWARM_ARTIFACTS",
+            "task_id":"part0",
+            "notes":["public result with } and \"{\""]
+        }"#,
+    ] {
+        let (mut state, mut runtime) = fan_in(1);
+        let run = runtime.runs.get_mut(MID).unwrap();
+        run.tasks[1].role = Some("propose".into());
+        run.tasks.push(make_task(
+            "peer",
+            "gpt-fixture-0",
+            Some("judge"),
+            vec!["part0"],
+        ));
+        let output = format!(
+            "Shared Δ\r\n@check note: private first\r\n@check offer: context\r\n\r\n\
+             {artifact}\r\n@check risk: private last\r\n<SWARM_TASK_COMPLETE>"
+        );
+        let turns = runtime.handle_event(&mut state, &finish(0, &output));
+        assert_eq!(turns.len(), 2);
+        let run = &runtime.runs[MID];
+        assert!(run.tasks[0].parsed_artifacts.is_some());
+        assert!(run.mail.offered("part0", "check"));
+        assert!(!run.mail.offered("part0", "peer"));
+        let received = turns.iter().find(|d| d.agent_id == RECEIVER).unwrap();
+        for note in [
+            "note: private first",
+            "offer: context",
+            "risk: private last",
+        ] {
+            assert_eq!(
+                received.prompt.matches(&format!("@part0 {note}")).count(),
+                1
+            );
+        }
+        let peer = turns.iter().find(|d| d.agent_id != RECEIVER).unwrap();
+        let synthesis = build_synthesis_prompt(&state, run);
+        for shared in [&peer.prompt, &synthesis] {
+            assert!(shared.contains("public result"));
+            assert!(!shared.contains("private") && !shared.contains("@check offer:"));
+        }
+        let mail = serde_json::to_value(&run.handoffs["check"][0].mail).unwrap();
+        for (i, (offset, _)) in output.match_indices("@check").enumerate() {
+            assert_eq!(mail[i]["offset"], offset);
+        }
     }
 }
 

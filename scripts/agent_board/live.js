@@ -52,12 +52,17 @@ const short = (id) =>
 
 const moved = (d) => d.from_agent !== d.to_agent;
 const reassigned = (task) => task.schedule?.some(moved) ?? false;
+const selfChecked = (task) =>
+    task.schedule?.some((d) => d.reason === "Self-check") ?? false;
 const assignment = (d) =>
     (moved(d) ? short(d.from_agent) + " → " : "") + short(d.to_agent);
 
 function matchesTask(t, state, filter, query) {
-    if (filter === "reassigned" ? !reassigned(t) : filter && filter !== state)
-        return false;
+    if (filter === "reassigned") {
+        if (!reassigned(t)) return false;
+    } else if (filter === "self-checked") {
+        if (!selfChecked(t)) return false;
+    } else if (filter && filter !== state) return false;
     if (!query) return true;
     const matches = (...fields) =>
         fields.join(" ").toLowerCase().includes(query);
@@ -206,6 +211,7 @@ if (typeof module !== "undefined")
         taskRoutes,
         matchesMail,
         matchesTask,
+        selfChecked,
         assignment,
         selectedBytes,
         stageLabel,
@@ -235,10 +241,11 @@ function startBoard() {
         /^(DONE|ERROR|FAILED|BLOCKED|ABORTED|CANCELLED|PARTIAL)/i.test(
             m.status,
         );
-    function openTask(id) {
+    function openTask(id, filter = "") {
         active = id;
-        if (id) detail = "tasks";
-        $("look").value = $("phase").value = $("mailFilter").value = "";
+        if (id || filter) detail = "tasks";
+        $("look").value = $("mailFilter").value = "";
+        $("phase").value = filter;
         $("claimFilter").value = "";
         messageRows.clear();
         $("newPosts").hidden = true;
@@ -1144,6 +1151,14 @@ function startBoard() {
                 el("span", t.output_present ? "Output saved" : ""),
             );
             row.append(agent);
+            if (selfChecked(t))
+                row.append(
+                    el(
+                        "div",
+                        "Self-check · This worker contributed to the input.",
+                        "selfCheck",
+                    ),
+                );
             if (transfer && t.id !== active)
                 row.append(
                     el("div", "Reassigned · " + transfer.reason, "transfer"),
@@ -1259,6 +1274,8 @@ function startBoard() {
         }
         if (tasks().some((t) => t.schedule?.length))
             stats.tasks_reassigned = tasks().filter(reassigned).length;
+        const selfChecks = tasks().filter(selfChecked).length;
+        if (selfChecks) stats.tasks_with_self_checks = selfChecks;
         if (recorded) {
             const history = links.flatMap((l) => l.history);
             stats.handoff_records = history.length;
@@ -1370,17 +1387,25 @@ function startBoard() {
                     : "Search tasks, agents or roles";
         $("look").setAttribute("aria-label", $("look").placeholder);
         const phase = $("phase");
-        const moves = ts.filter(reassigned).length;
-        let option = phase.querySelector('[value="reassigned"]');
-        if (moves) {
-            if (!option) {
-                option = new Option("Reassigned", "reassigned");
-                phase.add(option, 1);
+        const selfChecks = ts.filter(selfChecked).length;
+        $("selfChecks").hidden = !selfChecks;
+        $("selfChecks").textContent =
+            selfChecks + (selfChecks === 1 ? " self-check" : " self-checks");
+        for (const [key, label, count] of [
+            ["reassigned", "Reassigned", ts.filter(reassigned).length],
+            ["self-checked", "Self-checks", selfChecks],
+        ]) {
+            let option = phase.querySelector('[value="' + key + '"]');
+            if (count) {
+                if (!option) {
+                    option = new Option(label, key);
+                    phase.add(option, 1);
+                }
+                option.text = label + " (" + count + ")";
+            } else if (option) {
+                if (option.selected) phase.value = "";
+                option.remove();
             }
-            option.text = "Reassigned (" + moves + ")";
-        } else if (option) {
-            if (option.selected) phase.value = "";
-            option.remove();
         }
         for (const state of new Set(ts.map(display)))
             if (!Array.from($("phase").options).some((o) => o.value === state))
@@ -1415,7 +1440,7 @@ function startBoard() {
             $("claims").hidden = $("claimFilter").hidden = true;
             lastDrawing = undefined;
             $("dense").hidden = $("newPosts").hidden = true;
-            $("now").hidden = true;
+            $("now").hidden = $("selfChecks").hidden = true;
             $("sim").textContent = "Disconnected";
             $("sim").className = "offline";
             $("sync").textContent = "Waiting for nit";
@@ -1448,6 +1473,7 @@ function startBoard() {
         select();
     };
     $("reset").onclick = () => focus("");
+    $("selfChecks").onclick = () => openTask("", "self-checked");
     for (const id of ["tasks", "messages", "claims", "checks"])
         $(id).onclick = () => {
             detail = id;

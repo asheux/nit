@@ -329,3 +329,112 @@ fn model_limit_is_not_evidence_for_a_dependent_draft() {
 }
 
 include!("swarm_deliverables.rs");
+
+#[test]
+fn a_check_cannot_be_routed_back_to_the_author_through_a_summary() {
+    for (owner, expected, why) in [
+        ("a", "c", "Independent check"),
+        ("b", "c", "Independent check"),
+    ] {
+        let (state, mut run) = team(&["a", "b", "c"]);
+        let mut draft = make_task("story", "a", Some("draft"), vec![]);
+        let mut digest = make_task("brief", "b", Some("analyze"), vec!["story"]);
+        draft.state = SwarmTaskState::Done;
+        digest.state = SwarmTaskState::Done;
+        let mut check = make_task("facts", owner, Some("check"), vec!["brief"]);
+        check.state = SwarmTaskState::Ready;
+        run.tasks = vec![draft, digest, check];
+        let wave = dispatch_ready_tasks_in(&state, &mut run);
+        assert_eq!(wave[0].agent_id, expected);
+        assert_eq!(run.schedule.history("facts")[0].reason, why);
+    }
+}
+
+#[test]
+fn a_checker_cannot_volunteer_for_an_earlier_draft_and_a_reviewer_is_labeled_honestly() {
+    let (state, mut run) = team(&["a", "b", "c", "d"]);
+    let mut live = ready("live", "a");
+    live.state = SwarmTaskState::Running;
+    let draft = ready("story", "a");
+    let digest = make_task("brief", "b", Some("analyze"), vec!["story"]);
+    let check = make_task("facts", "c", Some("check"), vec!["brief"]);
+    run.tasks = vec![live, draft, digest, check];
+    // b is already assigned the next task. Reserve it here so only c and d can substitute.
+    run.verifier_agent_id = Some("b".into());
+    assert_eq!(dispatch_ready_tasks_in(&state, &mut run)[0].agent_id, "d");
+    for role in ["review", "test"] {
+        let (state, mut run) = team(&["a", "b"]);
+        let mut writer = make_writer_task("write", "a", Some("integrate"), true);
+        writer.state = SwarmTaskState::Done;
+        let mut inspect = make_task("inspect", "a", Some(role), vec!["write"]);
+        inspect.state = SwarmTaskState::Ready;
+        run.tasks = vec![writer, inspect];
+        assert_eq!(dispatch_ready_tasks_in(&state, &mut run)[0].agent_id, "a");
+        assert_eq!(run.schedule.history("inspect")[0].reason, "Self-check");
+    }
+}
+
+#[test]
+fn role_mismatch_after_planning_never_assigns_a_draft_to_its_designated_checker() {
+    for has_peer in [true, false] {
+        let (mut state, mut run) = team(if has_peer { &["a", "b"] } else { &["a"] });
+        state
+            .agents
+            .swarm_role_by_agent_id
+            .insert("a".into(), "check".into());
+        let mut draft = make_task("story", "a", Some("draft"), vec![]);
+        draft.state = SwarmTaskState::Ready;
+        let check = make_task("facts", "a", Some("check"), vec!["story"]);
+        run.tasks = vec![draft, check];
+        let wave = dispatch_ready_tasks_in(&state, &mut run);
+        if has_peer {
+            assert_eq!(wave[0].agent_id, "b");
+            assert_eq!(run.schedule.history("story")[0].reason, "Role correction");
+            run.tasks[0].state = SwarmTaskState::Done;
+            refresh_task_readiness(&mut run);
+            assert_eq!(dispatch_ready_tasks_in(&state, &mut run)[0].agent_id, "a");
+        } else {
+            assert!(wave.is_empty());
+            assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+            assert_eq!(run.tasks[1].state, SwarmTaskState::Skipped);
+            assert!(run.report_output.unwrap().contains("No eligible worker"));
+        }
+    }
+}
+
+#[test]
+fn parallel_reviews_keep_their_own_inputs_and_explicit_workspace_rules_win() {
+    for strict in [false, true] {
+        let (mut state, mut run) = team(&["a", "b", "c", "d", "e"]);
+        let dir = tempfile::tempdir().unwrap();
+        state.workspace_root = dir.path().into();
+        run.spawn_cwd = state.workspace_root.clone();
+        if strict {
+            std::fs::create_dir(dir.path().join(".nit")).unwrap();
+            std::fs::write(
+                dir.path().join(".nit/config.toml"),
+                r#"[swarm.role_deps]
+review = ["integrate"]
+test = ["integrate"]
+"#,
+            )
+            .unwrap();
+        }
+        run.template = SwarmTemplate::Parallel;
+        run.root_prompt = "Create the story and the map.".into();
+        run.integrator_agent_id = Some("a".into());
+        let map = make_writer_task("map", "a", Some("integrate"), true);
+        let story = make_writer_task("story", "b", Some("integrate"), true);
+        let review = make_task("editor", "c", Some("review"), vec!["story"]);
+        let test = make_task("walk", "d", Some("test"), vec!["map"]);
+        let full = make_task("all", "e", Some("review"), vec![]);
+        prepare_deliverables(&mut state, &mut run, vec![map, story, review, test, full]);
+        assert_eq!(run.tasks[2].deps.len(), if strict { 2 } else { 1 });
+        assert_eq!(run.tasks[3].deps.len(), if strict { 2 } else { 1 });
+        assert_eq!(run.tasks[4].deps.len(), 2);
+        super::delivery::skip_dependents(&mut run, "map");
+        assert_eq!(run.tasks[2].state == SwarmTaskState::Skipped, strict);
+        assert_eq!(run.tasks[3].state, SwarmTaskState::Skipped);
+        assert_eq!(run.tasks[4].state, SwarmTaskState::Skipped);
+    }
+}

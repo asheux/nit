@@ -70,6 +70,9 @@ class MissionTests(unittest.TestCase):
                 self.assertEqual(task([decision], enabled)["schedule"], [decision])
             unknown = dict(changed, reason="See /private/task")
             self.assertEqual(task([unknown], enabled)["schedule"], [dict(changed, reason="Assignment")])
+            missing = changed.copy()
+            del missing["reason"]
+            self.assertEqual(task([missing], enabled)["schedule"], [dict(changed, reason="Assignment")])
             self.assertEqual(task([], enabled)["schedule"], [])
         for bad in [dict(depth=0), dict(depth=True), dict(depth=513), dict(from_agent="api_key"),
                     dict(from_agent="/private/input"), dict(to_agent=before), dict(reason=[])]:

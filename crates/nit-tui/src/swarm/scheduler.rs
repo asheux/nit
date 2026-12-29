@@ -134,7 +134,40 @@ struct Worker {
     idle: bool,
     spare: bool,
     reserved: bool,
-    checking: HashSet<String>,
+    checking: HashSet<usize>,
+}
+
+// A summary or handoff between an author and a check does not make the
+// author independent. Follow only this task's own inputs, once per wave.
+fn check_inputs(tasks: &[SwarmTask], ids: &HashMap<&str, usize>) -> HashMap<usize, HashSet<usize>> {
+    let mut inputs = HashMap::new();
+    let mut stack = Vec::new();
+    for (index, task) in tasks.iter().enumerate() {
+        if task.state.is_terminal()
+            || !matches!(
+                task.role
+                    .as_deref()
+                    .and_then(normalize_role_label)
+                    .as_deref(),
+                Some("check" | "test" | "review" | "tester" | "reviewer" | "verify" | "verifier")
+            )
+        {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        stack.push(index);
+        while let Some(i) = stack.pop() {
+            for dep in &tasks[i].deps {
+                if let Some(&upstream) = ids.get(dep.as_str()) {
+                    if upstream != index && seen.insert(upstream) {
+                        stack.push(upstream);
+                    }
+                }
+            }
+        }
+        inputs.insert(index, seen);
+    }
+    inputs
 }
 
 fn workers(
@@ -142,6 +175,7 @@ fn workers(
     run: &SwarmRun,
     ready: &[usize],
     occupied: &HashSet<&str>,
+    inputs: &HashMap<usize, HashSet<usize>>,
 ) -> Vec<Worker> {
     let lanes: HashMap<_, _> = state
         .into_iter()
@@ -180,17 +214,12 @@ fn workers(
         .collect();
     // A future checker can still help with unrelated work. Keep it from
     // taking exactly the inputs that it is supposed to check.
-    let mut checks = HashMap::<&str, HashSet<String>>::new();
-    for task in run.tasks.iter().filter(|t| {
-        !t.state.is_terminal()
-            && t.role
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case("check"))
-    }) {
+    let mut checks = HashMap::<&str, HashSet<usize>>::new();
+    for (&index, sources) in inputs {
         checks
-            .entry(task.agent_id.as_str())
+            .entry(run.tasks[index].agent_id.as_str())
             .or_default()
-            .extend(task.deps.iter().cloned());
+            .extend(sources);
     }
     let mut seen = HashSet::new();
     // Existing owners can still use nit's normal per-worker queue. Only
@@ -230,6 +259,7 @@ struct Job {
     choices: Vec<usize>,
     offers: HashSet<usize>,
     owner_is_author: bool,
+    role_conflict: bool,
 }
 
 fn rank(
@@ -256,6 +286,7 @@ fn job(
     workers: &[Worker],
     ids: &HashMap<&str, usize>,
     roster: &HashSet<&str>,
+    sources: Option<&HashSet<usize>>,
 ) -> Job {
     let task = &run.tasks[index];
     let role = task
@@ -263,6 +294,14 @@ fn job(
         .as_deref()
         .and_then(normalize_role_label)
         .unwrap_or_default();
+    let owner_role = state
+        .and_then(|s| direct_role_hint_for_agent(&s.agents.swarm_role_by_agent_id, &task.agent_id))
+        .filter(|hint| run.mission_kind.allows_role(hint))
+        .filter(|hint| {
+            hint != "integrate"
+                || run.integrator_agent_id.as_deref() == Some(&task.agent_id)
+                    && run.tasks.iter().any(|t| t.writes)
+        });
     let pinned = !transferable(task)
         || task.retries > 0
         || task.output.is_some()
@@ -271,17 +310,13 @@ fn job(
         || !roster.contains(task.agent_id.as_str())
         || task.failed
         || run.handoffs.contains_key(&task.id)
-        || state.is_some_and(|s| {
-            direct_role_hint_for_agent(&s.agents.swarm_role_by_agent_id, &task.agent_id).is_some()
-        });
-    let mut inputs = HashSet::new();
-    if role == "check" {
-        for dependency in &task.deps {
-            if let Some(&i) = ids.get(dependency.as_str()) {
-                inputs.insert(run.tasks[i].agent_id.as_str());
-            }
-        }
-    }
+        || owner_role.as_ref() == Some(&role);
+    let role_conflict = !pinned && owner_role.is_some();
+    let inputs: HashSet<_> = sources
+        .into_iter()
+        .flatten()
+        .map(|&i| run.tasks[i].agent_id.as_str())
+        .collect();
     let offered_by: HashSet<_> = task
         .deps
         .iter()
@@ -293,10 +328,12 @@ fn job(
     let mut offers = HashSet::new();
     for (slot, worker) in workers.iter().enumerate() {
         if task.agent_id == worker.id {
-            choices.push(slot);
+            if !role_conflict {
+                choices.push(slot);
+            }
         } else if !pinned
             && !worker.reserved
-            && !worker.checking.contains(&task.id)
+            && !worker.checking.contains(&index)
             && !inputs.contains(worker.id.as_str())
             && worker.idle
             && roster.contains(worker.id.as_str())
@@ -327,6 +364,7 @@ fn job(
         index,
         urgency: 0,
         owner_is_author,
+        role_conflict,
         pinned,
         choices,
         offers,
@@ -350,6 +388,9 @@ fn reason(
         };
     }
     if worker.id != task.agent_id {
+        if job.role_conflict {
+            return "Role correction";
+        }
         if job.offers.contains(&slot) {
             return "Agent request";
         }
@@ -412,20 +453,39 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
         }
         return vec![];
     }
-    let workers = workers(state, run, &ready, &occupied);
     let ids: HashMap<_, _> = run
         .tasks
         .iter()
         .enumerate()
         .map(|(i, t)| (t.id.as_str(), i))
         .collect();
+    let inputs = check_inputs(&run.tasks, &ids);
+    let workers = workers(state, run, &ready, &occupied, &inputs);
     let depth = depths(&run.tasks, &ids);
     let roster = run.agent_ids.iter().map(String::as_str).collect();
     let mut jobs: Vec<_> = ready
         .into_iter()
-        .map(|i| job(state, run, i, &workers, &ids, &roster))
-        .filter(|j| !j.choices.is_empty())
+        .map(|i| job(state, run, i, &workers, &ids, &roster, inputs.get(&i)))
         .collect();
+    // A legacy or exhausted plan can disagree with an explicit roster
+    // role. Wait for another wave while peers are working. If nothing can
+    // advance, surface the conflict instead of sending it to the wrong lane.
+    if occupied.is_empty() && jobs.iter().all(|j| j.choices.is_empty()) {
+        for job in jobs.iter().filter(|j| j.role_conflict) {
+            let task = &mut run.tasks[job.index];
+            let id = task.id.clone();
+            let message = format!(
+                "No eligible worker for task '{id}' ({}). Check the roster roles or select a flexible worker.",
+                task.role.as_deref().unwrap_or("unassigned")
+            );
+            task.state = State::Failed;
+            task.failed = true;
+            task.output = Some(message.clone());
+            run.report_output.get_or_insert(message);
+            super::delivery::skip_dependents(run, &id);
+        }
+    }
+    jobs.retain(|j| !j.choices.is_empty());
     // A ready task waiting for its owner is not a dispatch. Only read
     // the evidence files once we know there is actual work to send.
     if jobs.is_empty() && !run.mail.writer_finished {

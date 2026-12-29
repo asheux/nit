@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::intent::OperatorIntent;
 use super::{analyze_swarm_dag, normalize_role_label, SwarmMissionKind, SwarmTask, SwarmTemplate};
@@ -71,6 +71,7 @@ pub fn validate_plan(ctx: &ValidationContext<'_>) -> Vec<Violation> {
     if read_only && ctx.template == SwarmTemplate::Bulk {
         violations.extend(invariant_no_unknown_deps(ctx));
         violations.extend(invariant_acyclic(ctx));
+        violations.extend(invariant_role_hint_honored(ctx, read_only));
         violations.extend(invariant_artifacts_field_shape(ctx));
         return violations;
     }
@@ -752,52 +753,40 @@ fn invariant_min_proposers(ctx: &ValidationContext<'_>) -> Vec<Violation> {
 }
 
 fn invariant_role_hint_honored(ctx: &ValidationContext<'_>, read_only: bool) -> Vec<Violation> {
-    let mut violations = Vec::new();
-    for (agent_id, expected) in ctx.role_hints.iter() {
-        let expected_norm = normalize_role_label(expected);
-        let Some(expected_norm) = expected_norm else {
+    // A hint constrains every assignment to that worker. It does not
+    // require an assignment or let a matching task excuse a second role.
+    let mut conflicts = BTreeMap::new();
+    for task in ctx.tasks {
+        let agent = task.agent_id.as_str();
+        let Some(expected) = super::direct_role_hint_for_agent(ctx.role_hints, agent) else {
             continue;
         };
-        if (read_only && expected_norm == "integrate")
-            || !ctx.mission_kind.allows_role(&expected_norm)
-        {
+        if (read_only && expected == "integrate") || !ctx.mission_kind.allows_role(&expected) {
             continue;
         }
-        let matched = ctx.tasks.iter().any(|task| {
-            task.agent_id.as_str() == agent_id.as_str()
-                && task_role(task).as_deref() == Some(expected_norm.as_str())
-        });
-        if matched || !ctx.tasks.iter().any(|task| &task.agent_id == agent_id) {
-            // Hints constrain the work assigned. They do not create demand.
+        let assigned = task_role(task);
+        if assigned.as_deref() == Some(expected.as_str()) {
             continue;
         }
-        // If the agent has any task at all but with a different role, that's
-        // the more interesting case to surface.
-        let assigned_role = ctx
-            .tasks
-            .iter()
-            .find(|t| t.agent_id.as_str() == agent_id.as_str())
-            .and_then(task_role);
-        let human = match assigned_role.as_deref() {
-            Some(other) => format!(
-                "Agent `{agent_id}` has role hint `{expected_norm}` but was assigned a task with role `{other}`."
-            ),
-            None => format!(
-                "Agent `{agent_id}` has role hint `{expected_norm}` but the plan assigns it no task with that role."
-            ),
-        };
-        violations.push(Violation {
+        // Keep one repair per worker. Identify the first conflicting task
+        // so resolving one conflict counts as progress in the repair loop.
+        let conflict = conflicts.entry(agent).or_insert_with(|| Violation {
             id: "INV-14 role_hint_honored",
-            task_id: None,
-            agent_id: Some(agent_id.clone()),
+            task_id: Some(task.id.clone()),
+            agent_id: Some(agent.to_owned()),
             severity: Severity::MustFix,
-            human,
+            human: format!("Agent `{agent}` is assigned to `{expected}` in the roster."),
             hint: format!(
-                "Assign agent `{agent_id}` a task with `role={expected_norm}` (its roster hint)."
+                "Keep only `role={expected}` work on `{agent}`. Reassign conflicting tasks to suitable workers. Leave `{agent}` idle if no work matches."
             ),
         });
+        conflict.human.push_str(&format!(
+            " Task `{}` has role `{}`.",
+            task.id,
+            assigned.as_deref().unwrap_or("<none>")
+        ));
     }
-    violations
+    conflicts.into_values().collect()
 }
 
 fn invariant_no_proposer_to_proposer_dep(ctx: &ValidationContext<'_>) -> Vec<Violation> {

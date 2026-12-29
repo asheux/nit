@@ -497,6 +497,7 @@ pub(super) fn would_create_cycle(
 fn apply_role_deps(
     tasks: &mut [SwarmTask],
     role_deps: &HashMap<String, Vec<String>>,
+    scoped_reviews: bool,
 ) -> RoleDepStats {
     let mut stats = RoleDepStats::default();
     if tasks.is_empty() || role_deps.is_empty() {
@@ -543,6 +544,19 @@ fn apply_role_deps(
                 let Some(producer_task_ids) = tasks_by_role.get(producer_role) else {
                     continue;
                 };
+                // A parallel reviewer assigned a specific output should not
+                // receive unrelated drafts or depend on their successful delivery.
+                // Missing writer edges and explicit workspace rules still apply.
+                if scoped_reviews
+                    && matches!(consumer_role.as_str(), "review" | "test")
+                    && producer_role == "integrate"
+                    && tasks[consumer_idx]
+                        .deps
+                        .iter()
+                        .any(|id| id != consumer_task_id && producer_task_ids.contains(id))
+                {
+                    continue;
+                }
                 for producer_task_id in producer_task_ids.iter() {
                     if producer_task_id == consumer_task_id {
                         continue;
@@ -762,7 +776,7 @@ pub(super) fn apply_role_dependency_ordering(
         }
     };
 
-    let stats = apply_role_deps(tasks, &role_deps);
+    let stats = apply_role_deps(tasks, &role_deps, multi_integrator && source == "built-in");
     if stats.added > 0 || stats.skipped_cycle > 0 {
         warnings.push(format_role_ordering_summary(source, inferred_roles, stats));
     }
