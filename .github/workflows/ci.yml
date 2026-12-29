@@ -57,6 +57,9 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
+      - name: Check third-party notices against Cargo.lock
+        run: python3 scripts/third_party.py --check
+
       - name: cargo doc
         # Smoke test: catches doc compile errors but does not yet deny warnings,
         # because the workspace currently emits broken-link warnings that are

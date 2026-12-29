@@ -15,6 +15,7 @@ pub mod genome_storage;
 pub mod guard_check;
 pub mod io;
 pub mod languages;
+pub mod license;
 pub mod metabolism;
 pub mod mission_memory;
 pub mod mode;

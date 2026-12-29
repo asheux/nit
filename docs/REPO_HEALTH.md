@@ -41,6 +41,17 @@ In the `nit` folder, run the checks that apply to your change.
 
 If you have `just` and `cargo-deny` installed, `just ci` runs all four types of checks.
 
+## When you update a dependency
+
+Run `python3 scripts/third_party.py` from the root of the project. Review
+and commit the updated `THIRD-PARTY.txt` with `Cargo.lock`. If a package
+omits its license file, add its original notice and a link to the upstream
+source under “Additional notices from upstream projects”. Use a line such as
+`Upstream: package-name-1.2.3` to identify the exact version.
+
+Run `python3 scripts/third_party.py --check` to confirm the notices match
+the dependencies. The release archives and both executables include them.
+
 ## Test a pull request on Apple silicon
 
 GitHub runs the macOS tests on Intel and builds the test programs for Apple silicon. To run them on your own Apple silicon Mac, review the changes first. Build scripts and tests run with your account’s permissions.

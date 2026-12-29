@@ -12,6 +12,8 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+NOTICES = (Path("LICENSE"), Path("NOTICE"), Path("THIRD-PARTY.txt"))
+
 
 def check_notices(archive, name):
     """Check the download itself, including notices outside the executable directory."""
@@ -24,20 +26,21 @@ def check_notices(archive, name):
             with bundle.extractfile(member) as stream:
                 return stream.read()
 
-        for file in (Path("LICENSE"), Path("NOTICE"), *Path("vendor").rglob("LICENSE*")):
+        for file in (*NOTICES, *Path("vendor").rglob("LICENSE*")):
             if read(file.as_posix()) != file.read_bytes():
                 raise RuntimeError(f"Packaged {file} differs from the checkout")
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         source = f"https://github.com/asheux/nit/archive/{revision}.tar.gz"
         if source.encode() not in read("SOURCE.txt").splitlines():
             raise RuntimeError("The source link must match the release checkout")
+        return source
 
 
 def check(root):
     tag, target = os.environ["TAG"], os.environ["TARGET"]
     name = f"nit-{tag}-{target}"
     archive = f"{name}.{os.environ['ARCHIVE']}"
-    check_notices(Path("dist") / archive, name)
+    source = check_notices(Path("dist") / archive, name)
     mirror = root / "mirror"
     folder = mirror / tag
     folder.mkdir(parents=True)
@@ -62,11 +65,13 @@ def check(root):
         executable = binary + suffix
         if not filecmp.cmp(dest / executable, Path("dist") / name / executable, shallow=False):
             raise RuntimeError(f"Installed {binary} differs from the staged binary")
+        terms = subprocess.check_output([dest / executable, "--license"], env=env, timeout=30)
+        if source.encode() not in terms.splitlines():
+            raise RuntimeError(f"Installed {binary} has no matching source link")
+        for file in NOTICES:
+            if file.read_bytes() not in terms:
+                raise RuntimeError(f"Installed {binary} --license is missing {file}")
     subprocess.run([dest / ("nit" + suffix), "--version"], check=True, env=env, timeout=30)
-    terms = subprocess.check_output([dest / ("nit" + suffix), "--license"], env=env, timeout=30)
-    for file in ("LICENSE", "NOTICE"):
-        if Path(file).read_bytes() not in terms:
-            raise RuntimeError(f"Installed nit --license is missing {file}")
     # Starting on a closed input stream exercises the second binary's runtime
     # dependencies without connecting to an editor or opening a real socket.
     env.update(NIT_MCP_BACKCHANNEL_PORT="1", NIT_MCP_BACKCHANNEL_SOCKET=str(root / "unused"))

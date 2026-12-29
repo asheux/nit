@@ -1,0 +1,14 @@
+version = 1
+
+# File-level notices for nit, including proof inputs that must stay byte-identical.
+# External components retain their own notices in vendor/ and THIRD-PARTY.txt.
+[[annotations]]
+path = [
+    ".editorconfig", ".gitignore", ".github/**", "CLAUDE.md", "Cargo.toml",
+    "Cargo.lock", "README.md", "REUSE.toml", "deny.toml", "justfile",
+    "rust-toolchain.toml", "assets/**", "crates/**", "docs/**", "examples/**",
+    "install.sh", "install.ps1", "scripts/**",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 nit contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"

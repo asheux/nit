@@ -1,20 +1,32 @@
-nit
+nit — a terminal editor for orchestrating AI coding agents
 Copyright (c) 2026 nit contributors
 SPDX-License-Identifier: GPL-3.0-or-later
 
-You may redistribute and modify nit under the GNU General Public License
-as published by the Free Software Foundation, either version 3 or, at
-your option, any later version. nit comes without any warranty. See
-LICENSE for the full terms.
+On 30 December 2026, nit contributors changed the license for nit as a
+whole to the GNU General Public License, version 3 or later.
 
-Source code is available at https://github.com/asheux/nit.
-Release archives include a link to the matching source in SOURCE.txt.
+nit is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your
+option) any later version.
+
+nit is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
+for more details.
+
+You should have received a copy of the GNU General Public License
+along with nit. If not, see <https://www.gnu.org/licenses/>.
+
+The full license is in LICENSE. Source and build instructions are at
+https://github.com/asheux/nit. Release archives include the matching
+source link in SOURCE.txt. Both nit and nit-mcp-server accept --license.
 
 Earlier contributions
 ---------------------
 
-The following notice applies to code originally distributed under the
-MIT license. Earlier MIT releases retain their original terms.
+Releases through v0.2.27 retain their original MIT terms. We preserve
+the following notice for the code received under those terms.
 
 MIT License
 
@@ -38,8 +50,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Bundled code
-------------
+Third-party code
+----------------
 
-Third-party components retain their own licenses. See the license files
-under vendor/ for the components bundled in this repository.
+Libraries and syntax grammars retain their own terms. THIRD-PARTY.txt
+lists dependency versions, source locations and copyright notices.
+The original notices for code bundled under vendor/ are also in that
+directory.

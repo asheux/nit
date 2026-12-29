@@ -12,6 +12,7 @@ mkdir -p "$out"
 docker run --rm --user "$(id -u):$(id -g)" \
   --mount "type=bind,src=$PWD,dst=/src,readonly" \
   --mount "type=bind,src=$out,dst=/out" --workdir /src \
+  -e NIT_SOURCE_REVISION="${NIT_SOURCE_REVISION:-$(git rev-parse HEAD)}" \
   -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target \
   -e CARGO_NET_RETRY=10 -e RUSTUP_TOOLCHAIN=1.88.0 -e TARGET="$TARGET" \
   "$image" bash -euo pipefail -c '

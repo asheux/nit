@@ -223,6 +223,13 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
                 ("Ctrl+↑/↓", " scroll chat thread"),
             ],
         ),
+        (
+            "LICENSE",
+            &[
+                ("nit © 2026 contributors", " GPLv3 or later · no warranty"),
+                ("nit --license", " run in a terminal for terms and notices"),
+            ],
+        ),
     ];
 
     let total: usize = sections.iter().map(|(_, rows)| rows.len() + 1).sum();
@@ -289,6 +296,7 @@ mod tests {
             .map(|line| line.to_string())
             .collect();
         for (key, words) in [
+            ("nit --license", &["terminal", "notices"][..]),
             ("F6", &["Chat / Editor"][..]),
             ("Ctrl+T", &["focus NITTree", "return to center"][..]),
             ("Enter / click", &["open a file", "directory"][..]),
