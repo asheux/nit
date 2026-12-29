@@ -5,6 +5,16 @@ use nit_core::Buffer;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+impl Row {
+    pub(super) fn source_at(&self, column: usize) -> usize {
+        self.source_breaks
+            .iter()
+            .rev()
+            .find(|&&(start, _)| start <= column)
+            .map_or(self.source, |&(_, line)| line)
+    }
+}
+
 impl Page {
     pub(crate) fn edit_target(&self, buffer: &Buffer) -> (usize, usize) {
         let line = self.source();
@@ -26,12 +36,13 @@ impl Page {
         let raw = buffer.line_as_string(line);
         let mut first = self.anchor;
         while first > 0
+            && self.rows[first].source == line
             && self.rows[first].continuation.is_some()
-            && self.rows[first - 1].source == line
+            && self.rows[first - 1].source_at(usize::MAX) == line
         {
             first -= 1;
         }
-        let column = literal_column(&self.rows[first..=self.anchor], self.column, &raw)
+        let column = literal_column(&self.rows[first..=self.anchor], line, self.column, &raw)
             .or_else(|| span_column(row, self.column, &raw));
         (line, column.unwrap_or(0))
     }
@@ -39,7 +50,7 @@ impl Page {
 
 // Match from the beginning of the source line, so repeated words at different
 // wrap positions remain distinct. Every cell of an expanded tab maps to the tab.
-fn literal_column(rows: &[Row], column: usize, source: &str) -> Option<usize> {
+fn literal_column(rows: &[Row], line: usize, column: usize, source: &str) -> Option<usize> {
     let mut input = source
         .chars()
         .enumerate()
@@ -52,9 +63,13 @@ fn literal_column(rows: &[Row], column: usize, source: &str) -> Option<usize> {
         })
         .peekable();
 
-    let mut target = None;
     for (i, row) in rows.iter().enumerate() {
-        let (indent, space) = row.continuation.unwrap_or_default();
+        let (indent, space) = if row.source == line {
+            row.continuation.unwrap_or_default()
+        } else {
+            let &(start, _) = row.source_breaks.iter().find(|&&(_, src)| src == line)?;
+            (start, false)
+        };
         if space {
             while matches!(input.peek(), Some((_, ' ' | '\u{3000}'))) {
                 input.next();
@@ -71,11 +86,12 @@ fn literal_column(rows: &[Row], column: usize, source: &str) -> Option<usize> {
                 }
             }
             if i + 1 == rows.len() && left == column {
-                target = Some(at);
+                // A later space may represent a soft break into the next source line.
+                return Some(at);
             }
         }
     }
-    target
+    None
 }
 
 // Markdown hides delimiters around headings, emphasis, link labels and code.
@@ -123,6 +139,19 @@ mod tests {
         assert_eq!(target("a界e\u{301}z", 10, 0, 2), (0, 1));
         assert_eq!(target("a界e\u{301}z", 10, 0, 4), (0, 4));
         assert_eq!(target("~~~\n\tabcdef\n~~~", 7, 2, 4), (1, 4));
+    }
+
+    #[test]
+    fn folded_lines_keep_their_own_source_columns() {
+        let text = "alpha\nbeta\ngamma";
+        assert_eq!(target(text, 20, 0, 3), (0, 3));
+        assert_eq!(target(text, 20, 0, 7), (1, 1));
+        assert_eq!(target(text, 20, 0, 13), (2, 2));
+        assert_eq!(target("界\nbeta", 20, 0, 4), (1, 1));
+        assert_eq!(target("alpha\n**beta**", 20, 0, 7), (1, 3));
+        assert_eq!(target("> alpha\n> beta", 20, 0, 9), (1, 3));
+        // The first occurrence is on the previous display row, after "a ".
+        assert_eq!(target("a\ntest test", 7, 1, 2), (1, 7));
     }
 
     #[test]

@@ -171,7 +171,7 @@ fn stacked(rows: Vec<Record>, width: usize, theme: &Theme) -> Vec<Row> {
         for i in 0..cells.len().max(labels.len()) {
             let mut text = Text::default();
             if let Some(label) = labels.get(i).filter(|l| l.width() > 0) {
-                text.append(label, header(theme));
+                text.append(label, header(theme), *source);
                 text.push("  ", Style::default(), *source);
             } else if numbered || repeat {
                 text.push(&format!("{}  ", i + 1), header(theme), *source);
@@ -182,12 +182,11 @@ fn stacked(rows: Vec<Record>, width: usize, theme: &Theme) -> Vec<Row> {
                 } else {
                     Style::default().fg(theme.foreground)
                 };
-                text.append(cell, base);
+                text.append(cell, base, *source);
             } else {
                 text.push("—", Style::default().fg(theme.muted), *source);
             }
             for mut row in text.rows(width, false) {
-                row.source = *source;
                 row.continuation = None;
                 out.push(row);
                 if out.len() > ROW_LIMIT {

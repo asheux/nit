@@ -40,6 +40,7 @@ pub(super) fn plain_row(source: usize, line: Line<'static>) -> Row {
 pub(super) fn decoration(source: usize, line: Line<'static>) -> Row {
     Row {
         source,
+        source_breaks: Vec::new(),
         content: 0..0,
         line,
         heading: false,
@@ -305,6 +306,9 @@ impl Document {
             for link in &mut row.links {
                 link.start += indent;
                 link.end += indent;
+            }
+            for (column, _) in &mut row.source_breaks {
+                *column += indent;
             }
             spans.append(&mut row.line.spans);
             row.line.spans = spans;

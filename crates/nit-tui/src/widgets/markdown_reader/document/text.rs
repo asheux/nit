@@ -29,6 +29,9 @@ impl Run {
     fn emit(&self, row: &mut Row, content: &str) {
         let start = row.content.end;
         let end = start + width_of(content);
+        if row.source_at(start) != self.source {
+            row.source_breaks.push((start, self.source));
+        }
         row.content.end = end;
         row.line
             .push_span(Span::styled(content.to_owned(), self.style));
@@ -135,12 +138,13 @@ impl Text {
         self.value.len() + std::mem::size_of_val(self.runs.as_slice())
     }
 
-    pub fn append(&mut self, other: &Self, base: Style) {
+    pub fn append(&mut self, other: &Self, base: Style, source: usize) {
         let offset = self.value.len();
         self.value.push_str(&other.value);
         self.runs.extend(other.runs.iter().map(|run| Run {
             end: offset + run.end,
             style: base.patch(run.style),
+            source,
             ..run.clone()
         }));
     }

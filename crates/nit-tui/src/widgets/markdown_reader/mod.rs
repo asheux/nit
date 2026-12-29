@@ -35,6 +35,8 @@ struct Row {
     // On a soft wrap, omit this many prefix cells and restore the word gap.
     continuation: Option<(usize, bool)>,
     source: usize,
+    // (display cell, source line) only where prose folds another line into this row.
+    source_breaks: Vec<(usize, usize)>,
     line: Line<'static>,
     heading: bool,
 }
@@ -274,8 +276,11 @@ impl Page {
     }
 
     pub(crate) fn source(&self) -> usize {
-        self.original_line
-            .unwrap_or_else(|| self.rows.get(self.anchor).map_or(0, |row| row.source))
+        self.original_line.unwrap_or_else(|| {
+            self.rows
+                .get(self.anchor)
+                .map_or(0, |row| row.source_at(self.column))
+        })
     }
 
     pub(crate) fn scroll(&mut self, delta: isize) {
