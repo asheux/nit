@@ -176,6 +176,22 @@ fn fuzzy_path_ranking_prefers_exact_names_and_highlights_filename_bytes() {
 }
 
 #[test]
+fn fuzzy_path_matches_whole_characters_and_returns_byte_offsets() {
+    let mut indices = Vec::new();
+    // These paths contain each query byte in order, but not the character.
+    for (path, query) in [("一化.txt", "世"), ("àΩ.txt", "é")] {
+        assert!(score_path(path, query.as_bytes(), &mut indices).is_none());
+    }
+
+    let path = "工具/世界.txt";
+    // Prefer the filename, then fall back to the full path.
+    for (query, hits) in [("世t", ["世", "t"]), ("具界", ["具", "界"])] {
+        score_path(path, query.as_bytes(), &mut indices).unwrap();
+        assert_eq!(indices, hits.map(|ch| path.find(ch).unwrap()));
+    }
+}
+
+#[test]
 fn fuzzy_query_is_rescored_when_late_index_batches_finish() {
     let mut state = FuzzyState {
         index_generation: 4,

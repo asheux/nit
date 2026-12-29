@@ -677,17 +677,37 @@ fn score_into(hay: &[u8], needle: &[u8], indices: &mut Vec<usize>) -> Option<i64
     if needle.is_empty() {
         return Some(0);
     }
+    // Score in characters, but return byte offsets into the original path.
+    if hay.is_ascii() {
+        return score_chars(
+            hay.iter().copied().enumerate(),
+            needle.iter().copied(),
+            hay.len(),
+            indices,
+        );
+    }
+    let hay = std::str::from_utf8(hay).ok()?;
+    let needle = std::str::from_utf8(needle).ok()?;
+    score_chars(
+        hay.char_indices(),
+        needle.chars(),
+        hay.chars().count(),
+        indices,
+    )
+}
+
+fn score_chars<T: Eq>(
+    hay: impl Iterator<Item = (usize, T)>,
+    needle: impl Iterator<Item = T>,
+    len: usize,
+    indices: &mut Vec<usize>,
+) -> Option<i64> {
+    let mut chars = hay.enumerate();
     let mut score: i64 = 0;
-    let mut h = 0usize;
     let mut last = None;
-    for &n in needle {
-        while h < hay.len() && hay[h] != n {
-            h += 1;
-        }
-        if h >= hay.len() {
-            return None;
-        }
-        indices.push(h);
+    for n in needle {
+        let (h, (offset, _)) = chars.find(|(_, (_, ch))| *ch == n)?;
+        indices.push(offset);
         if let Some(prev) = last {
             if h == prev + 1 {
                 score += 15;
@@ -700,10 +720,9 @@ fn score_into(hay: &[u8], needle: &[u8], indices: &mut Vec<usize>) -> Option<i64
             score -= h as i64;
         }
         last = Some(h);
-        h += 1;
     }
-    score += (needle.len() as i64) * 20;
-    score -= (hay.len() as i64) / 10;
+    score += (indices.len() as i64) * 20;
+    score -= (len as i64) / 10;
     Some(score)
 }
 

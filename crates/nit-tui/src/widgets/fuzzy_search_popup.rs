@@ -6,6 +6,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::fuzzy_preview_runner::PreviewModel;
 use crate::theme::Theme;
@@ -290,23 +291,30 @@ fn render_file_row(item: &SearchResultFile, selected: bool, theme: &Theme) -> Li
 
     let mut highlight = item.matched_indices.clone();
     highlight.sort_unstable();
-    highlight.dedup();
     let mut hi_pos = 0usize;
     let mut cur_style = row_style;
     let mut buf = String::new();
-    for (pos, ch) in item.rel_path.chars().enumerate() {
-        let is_hit = highlight.get(hi_pos).copied().is_some_and(|v| v == pos);
-        if is_hit {
+    // Ratatui renders spans separately. Keep a base and its combining marks together.
+    for (pos, grapheme) in item.rel_path.grapheme_indices(true) {
+        let start = hi_pos;
+        while highlight
+            .get(hi_pos)
+            .is_some_and(|&idx| idx < pos + grapheme.len())
+        {
             hi_pos += 1;
         }
-        let next_style = if is_hit { match_style } else { row_style };
+        let next_style = if hi_pos != start {
+            match_style
+        } else {
+            row_style
+        };
         if next_style != cur_style {
             if !buf.is_empty() {
                 spans.push(Span::styled(std::mem::take(&mut buf), cur_style));
             }
             cur_style = next_style;
         }
-        buf.push(ch);
+        buf.push_str(grapheme);
     }
     if !buf.is_empty() {
         spans.push(Span::styled(buf, cur_style));
@@ -442,3 +450,7 @@ fn scroll_state(len: usize, scroll: usize, selected: usize, height: usize) -> (u
     scroll = scroll.min(max_scroll);
     (scroll, selected)
 }
+
+#[cfg(test)]
+#[path = "../tests/fuzzy_search_popup.rs"]
+mod tests;

@@ -202,7 +202,8 @@ fn global_archive_popup_fuzzy_search_filters_entries() {
             "updated_at": "t+5",
             "messages": [
                 {"at":"t+1","channel":"Agent","text":"Please fix the auth bug"},
-                {"at":"t+2","channel":"Agent","agent_id":"codex-1","mission_id":"mis-890","text":"Fixed the authentication issue"}
+                {"at":"t+2","channel":"Agent","agent_id":"codex-1","mission_id":"mis-890","text":"Fixed the authentication issue"},
+                {"at":"t+3","channel":"Agent","text":"please check 世界.txt"}
             ],
             "patches": [],
             "evidence": []
@@ -221,7 +222,7 @@ fn global_archive_popup_fuzzy_search_filters_entries() {
         "",
         SavedRunHistoryFilter::All,
     );
-    assert!(all.len() >= 2); // At least the 2 messages.
+    assert!(all.len() >= 3); // At least the 3 messages.
 
     // Fuzzy query "auth": should match.
     let filtered = agent_ops_view::filter_global_archive(
@@ -231,6 +232,14 @@ fn global_archive_popup_fuzzy_search_filters_entries() {
     );
     assert!(!filtered.is_empty());
     assert!(filtered.len() <= all.len());
+
+    // A literal part of a longer term can have no BM25 hits and a negative fuzzy score.
+    let index = &state.agents.global_archive_index;
+    for query in ["世", "世界"] {
+        let hits = agent_ops_view::filter_global_archive(index, query, SavedRunHistoryFilter::All);
+        assert_eq!(hits.len(), 1, "query: {query}");
+        assert!(index[hits[0].1].preview.contains("世界.txt"));
+    }
 
     // Fuzzy query "zzzznonexistent": should match nothing.
     let empty = agent_ops_view::filter_global_archive(

@@ -3563,8 +3563,8 @@ pub fn filter_global_archive(
             .map(|(s, _)| s)
             .unwrap_or(0);
 
-            // Must match on at least one signal.
-            if bm25 <= 0.0 && fuzzy <= 0 {
+            // A literal substring can miss whole tokens and score below zero on position.
+            if bm25 <= 0.0 && fuzzy <= 0 && !entry.search_hay.contains(needle.as_str()) {
                 return None;
             }
 
