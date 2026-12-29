@@ -1039,8 +1039,13 @@ fn collect_dependency_payload(
             SwarmTaskState::Skipped => "SKIPPED",
             _ => "PENDING",
         };
-        let label = format!("{} [{}] (agent {})", dep.id, status, dep.agent_id);
-        let (mut text, mode) = dependency_payload_text(run, dep, needs_full_output);
+        let mut label = format!("{} [{}] (agent {})", dep.id, status, dep.agent_id);
+        let revised =
+            dep.state == SwarmTaskState::Done && run.mail.updated_by_operator.contains(dep_id);
+        if revised {
+            label.push_str(" [Operator follow-up delivered here. Preserve task-specific updates. Flag conflicts instead of silently reverting them.]");
+        }
+        let (mut text, mode) = dependency_payload_text(run, dep, needs_full_output || revised);
         receipt.mode = mode;
         if let Some((end, _)) = per_dep_cap.and_then(|cap| text.char_indices().nth(cap)) {
             receipt.bytes = end;

@@ -454,3 +454,47 @@ fn explicit_queue_and_task_survive_the_shared_chat_submit_path() {
     assert_eq!(receipt(&dir).status, Status::Failed);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn revised_draft_reaches_its_checker_and_final_reply_without_forwarding_the_receipt() {
+    let (mut runtime, mut state, dir) = fixture();
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks[0].role = Some("draft".into());
+    run.tasks[1].role = Some("check".into());
+    run.tasks[1].deps = vec!["task-00".into()];
+    run.tasks[1].state = SwarmTaskState::Pending;
+    let note = "Private drafting instructions for the northbound notice";
+    runtime
+        .queue_operator_followup(&state, MID, Some("task-00"), note, None)
+        .unwrap();
+    let first = runtime
+        .handle_event(&mut state, &completed("a"))
+        .pop()
+        .unwrap();
+    assert!(first.prompt.contains(note));
+    assert!(runtime.runs[MID].mail.updated_by_operator.is_empty());
+    let (tx, rx) = std::sync::mpsc::channel();
+    report_provider_followup_input(&tx, "a", Some(MID), &first.prompt);
+    runtime.handle_event(&mut state, &rx.try_recv().unwrap());
+    let mut revised = completed("a");
+    if let AgentBusEvent::TurnCompleted { message, .. } = &mut revised {
+        *message = "Northbound. Bring a blue ticket.\n<SWARM_TASK_COMPLETE>".into();
+    }
+    let check = runtime.handle_event(&mut state, &revised).pop().unwrap();
+    assert_eq!(receipt(&dir).status, Status::Delivered);
+    assert_eq!(check.agent_id, "b");
+    assert!(check.prompt.contains("Operator follow-up delivered here"));
+    let final_reply = runtime
+        .handle_event(&mut state, &completed("b"))
+        .pop()
+        .unwrap();
+    assert!(final_reply
+        .prompt
+        .contains("later instructions to these tasks: task-00."));
+    for prompt in [check.prompt, final_reply.prompt] {
+        assert!(prompt.contains("Bring a blue ticket."));
+        assert!(!prompt.contains(note));
+        assert!(!prompt.contains("[nit-followup "));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

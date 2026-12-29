@@ -66,6 +66,12 @@ the list. If a message could go to several workers, or the matching task
 has finished, nit keeps your draft so you can pick the recipient. Use
 `@task t2 Shorten the French label` to name the exact task.
 
+When the worker finishes that turn, nit marks the updated result for
+the next workers and the planner writing the final answer. Only the
+targeted worker gets your original message and attachments. The worker
+can include the requested changes in its reply. A delivery receipt
+confirms the turn finished. Check the final wording to see what changed.
+
 A reply-only draft in a code project can skip tests inferred from the
 folder when the work consists of analysis, drafting and checking. Explicit
 project checks and required proofs still apply. Ask for “No edits” when

@@ -580,6 +580,7 @@ impl SwarmRuntime {
         {
             if matches!(r.status, Status::Submitted | Status::Accepted) {
                 if success {
+                    run.mail.updated_by_operator.insert(task.id.clone());
                     transition(
                         &inbox.root,
                         &inbox.notices,

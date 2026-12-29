@@ -18,6 +18,9 @@ use std::{
 #[derive(Default)]
 pub(super) struct TaskMail {
     board: Option<Board>,
+    // Only the task owner sees the receipt. Let consumers recognize an
+    // updated result without copying the operator's text or attachments.
+    pub(super) updated_by_operator: HashSet<String>,
     pub(super) evidence: super::evidence::Tracker,
     pub(super) writer_finished: bool,
     // Index both ends by task ID. A worker can own several tasks, and a

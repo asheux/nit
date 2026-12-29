@@ -473,6 +473,7 @@ pub(crate) fn role_contract_lines(role: &str) -> &'static [&'static str] {
         ],
         "check" => &[
             "Compare the result with each acceptance criterion. Read the original inputs yourself when available. Report met, unmet or unknown with supporting evidence or a concrete counterexample. This is advisory. Do not start verification or request a retry.",
+            "Check the actual drafts, including task-specific updates. Give findings, not a replacement draft. Flag uncertainty about later details rather than removing them.",
             REPLY_ONLY,
         ],
         "propose" => &[
@@ -961,6 +962,23 @@ pub(super) fn build_synthesis_prompt(state: &AppState, run: &SwarmRun) -> String
         out.push_str("\n\nSynthesis notes:\n");
         out.push_str(extra.trim());
         out.push('\n');
+    }
+    if !run.mail.updated_by_operator.is_empty() {
+        let mut updated = run
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.state == SwarmTaskState::Done && run.mail.updated_by_operator.contains(&t.id)
+            })
+            .peekable();
+        if updated.peek().is_some() {
+            out.push_str("\nThe operator gave later instructions to these tasks:");
+            for task in updated {
+                out.push(' ');
+                out.push_str(&task.id);
+            }
+            out.push_str(". Preserve their updated details only in the corresponding outputs. Use the revised drafts as the source for final wording, even when a check omits a detail. Flag unresolved conflicts. A follow-up is not proof of correctness.\n");
+        }
     }
     out.push_str(
         "\nReport actual results, failed gates, missing tests and open work. Text only.\n",
