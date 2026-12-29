@@ -15,7 +15,7 @@ If you already have nit, CBMC and a copy of the repository, [find a counterexamp
 1. [Install nit](../README.md#install) and open a new terminal. Get the example files if you need a checkout.
 
    ```sh
-   git clone --depth 1 --branch v0.2.26 https://github.com/asheux/nit.git nit-examples
+   git clone --depth 1 --branch v0.2.27 https://github.com/asheux/nit.git nit-examples
    cd nit-examples
    ```
 
