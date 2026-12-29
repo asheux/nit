@@ -83,7 +83,9 @@ Hold **Ctrl** or **Alt** with **←** or **→** to move by word, or with **Back
 
 Files ending in `.md` or `.markdown` open in **Edit**. Press **F7** or click **Read** in the header to preview your file, including unsaved changes. You can keep typing in Edit while the shortcut reminder is visible.
 
-**Read** works with files up to 1 MiB (1,048,576 bytes). It shows headings, lists, checkboxes, quotes, emphasis, links, code blocks, and tables. nit formats the page on your computer without fetching linked content.
+**Read** shows headings, lists, checkboxes, quotes, emphasis, links, code blocks, and tables. nit formats the page on your computer without fetching linked content.
+
+You can open files up to 1 MiB (1,048,576 bytes) in **Read**. The preview stops after 50,000 rows, including wrapped lines. If you reach that limit, press **Enter** to continue in **Edit**.
 
 | In Read | Control |
 | --- | --- |
