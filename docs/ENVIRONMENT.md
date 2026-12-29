@@ -8,6 +8,42 @@ NIT_TUI_FPS=30 nit .
 
 For a PowerShell session, use `$env:NIT_TUI_FPS = "30"` before launching nit. Remove the variable to restore the default (`Remove-Item Env:NIT_TUI_FPS` in PowerShell).
 
+## Install, update or remove nit
+
+Choose an [install command](../README.md#install) for your system. The downloads include the editor (`nit`) and its companion server (`nit-mcp-server`).
+
+| System | Supported processors |
+| --- | --- |
+| macOS | Apple silicon and Intel in one download |
+| Linux and WSL | x86-64 and ARM64 with glibc 2.36 or newer |
+| Windows | x86-64 and ARM64 |
+
+On Linux or WSL, run `getconf GNU_LIBC_VERSION` to check your version. On older systems, [build nit from source](REPO_HEALTH.md#build-the-editor-you-will-test).
+
+### Check the installer
+
+The scripts verify the download against the release checksum before replacing either program. To read the shell script before running it, use a temporary directory and run each command separately.
+
+```sh
+curl -fsSL https://download.nit.tools/install.sh -o install.sh
+less install.sh
+bash install.sh
+```
+
+Open a new terminal and run `nit --version`. If the command isn't found, try the full path printed by the installer. Set `NIT_NO_MODIFY_PATH=1` before installing if you prefer to manage your own PATH.
+
+### Update
+
+Run `nit update` for the latest stable release. If you set `NIT_INSTALL_DIR` when installing, keep it set when updating. For Homebrew installations, nit runs `brew upgrade asheux/tap/nit`.
+
+### Uninstall
+
+- **Homebrew** — Run `brew uninstall asheux/tap/nit`.
+- **macOS, Linux or WSL script** — Delete `nit` and `nit-mcp-server` from `~/.nit/bin` or your chosen directory. Remove the block between `# >>> nit >>>` and `# <<< nit <<<` from your shell configuration if present.
+- **Windows script** — Delete `nit.exe` and `nit-mcp-server.exe` from `%USERPROFILE%\.nit\bin` or your chosen directory. Remove that directory from your user PATH if the installer added it.
+
+These steps leave your project files in place.
+
 ## Display, logs, and update checks
 
 | Variable | Default | When to use it |
