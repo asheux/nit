@@ -496,8 +496,14 @@ pub(super) fn run_loop(
                     }
                     if state.fuzzy_search.open {
                         let screen = terminal.size().unwrap_or_default();
-                        if handle_fuzzy_search_key(&key, state, syntax, &mut fuzzy_runtime, screen)
-                        {
+                        if handle_fuzzy_search_key(
+                            &key,
+                            state,
+                            syntax,
+                            &mut fuzzy_runtime,
+                            &mut reader,
+                            screen,
+                        ) {
                             needs_redraw = true;
                             continue;
                         }
@@ -794,6 +800,7 @@ pub(super) fn run_loop(
                                     syntax,
                                     state,
                                     &mut fuzzy_runtime,
+                                    &mut reader,
                                     &mut input_state,
                                     &mut clipboard,
                                     theme,
@@ -853,6 +860,7 @@ pub(super) fn run_loop(
                         syntax,
                         state,
                         &mut fuzzy_runtime,
+                        &mut reader,
                         &mut input_state,
                         &mut clipboard,
                         theme,
@@ -904,6 +912,7 @@ pub(super) fn run_loop(
                                         syntax,
                                         state,
                                         &mut fuzzy_runtime,
+                                        &mut reader,
                                         &mut input_state,
                                         &mut clipboard,
                                         theme,

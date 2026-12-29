@@ -281,6 +281,55 @@ fn markdown_reader_releases_keys_immediately_after_a_same_file_search_jump() {
 }
 
 #[test]
+fn markdown_reader_opens_content_matches_at_the_saved_edit_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("manual.md");
+    let source = format!("Title\n\n# Title\n\n{}", "Body\n\n".repeat(40));
+    fs::write(&path, &source).unwrap();
+    let mut e = Editor::new(&source);
+    e.state.workspace_root = root.path().to_owned();
+    e.state.editor_buffer_mut().set_path(path.clone());
+    let mut runtime = FuzzySearchRuntime::new(&e.theme, e.state.settings.highlight.clone());
+
+    for (line, col, snippet) in [(1, 1, "Title"), (3, 3, "# Title")] {
+        if line > 1 {
+            e.state.editor_buffer_mut().cursor = nit_core::Cursor::new(line - 1, col - 1);
+            assert!(e.key(KeyCode::F(7)));
+        }
+        let origin = e.state.current_jump_entry();
+        assert!(e.key(KeyCode::End));
+        assert!(!e.draw(56, 14).contains("Title"));
+        let find = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert!(!e.event(Event::Key(find)));
+        let action = map_key_to_action(find, &e.state, &mut e.input).unwrap();
+        apply_action(&mut e.state, action);
+        e.state.fuzzy_search.query = "Title".into();
+        e.state.fuzzy_search.match_results = vec![nit_core::SearchResultMatch {
+            rel_path: "manual.md".into(),
+            abs_path: path.clone(),
+            line,
+            col,
+            snippet: snippet.into(),
+            match_start: col - 1,
+            match_len: 5,
+        }];
+        assert!(handle_fuzzy_search_key(
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut e.state,
+            &mut e.syntax,
+            &mut runtime,
+            &mut e.reader,
+            Rect::new(0, 0, 56, 14),
+        ));
+        assert!(!e.state.fuzzy_search.open);
+        assert_eq!(e.state.current_jump_entry(), origin);
+        assert!(!e.reader.reading);
+        assert!(!e.key(KeyCode::Char('i')));
+    }
+    runtime.shutdown();
+}
+
+#[test]
 fn markdown_reader_does_not_steal_clicks_from_replacement_panes_before_redraw() {
     let mut e = Editor::new("hello");
     assert!(e.reader.reading);

@@ -89,6 +89,7 @@ fn handle_mouse_event(
         &mut SyntaxRuntime::new(state.settings.highlight.clone()),
         state,
         fuzzy_runtime,
+        &mut markdown::Reader::default(),
         input_state,
         clipboard,
         theme,

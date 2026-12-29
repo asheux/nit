@@ -86,6 +86,14 @@ impl Reader {
         }
     }
 
+    pub(super) fn reveal_search_match(&mut self, state: &AppState) {
+        // A match can land exactly at the saved Edit cursor, even in a new file.
+        self.observe(state);
+        if self.reading {
+            self.leave();
+        }
+    }
+
     pub(super) fn position(&self) -> Option<(usize, usize)> {
         self.reading.then(|| self.page.point())
     }

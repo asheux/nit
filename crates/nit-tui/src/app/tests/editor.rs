@@ -600,6 +600,7 @@ fn content_search_records_one_jump_within_and_across_files() {
             &mut state,
             &mut syntax,
             &mut runtime,
+            &mut markdown::Reader::default(),
             ratatui::layout::Rect::new(0, 0, 120, 40)
         ));
         let destination = state.current_jump_entry();

@@ -24,6 +24,7 @@ pub(super) fn handle_mouse_event_with_swarm(
     syntax: &mut SyntaxRuntime,
     state: &mut AppState,
     fuzzy_runtime: &mut FuzzySearchRuntime,
+    reader: &mut markdown::Reader,
     input_state: &mut InputState,
     clipboard: &mut Option<Clipboard>,
     theme: &Theme,
@@ -47,6 +48,7 @@ pub(super) fn handle_mouse_event_with_swarm(
                             state,
                             syntax,
                             fuzzy_runtime,
+                            reader,
                             screen,
                         );
                     }
