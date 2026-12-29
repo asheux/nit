@@ -1,4 +1,5 @@
 use crate::theme::Theme;
+use nit_core::viewport::{DisplayGlyph, WrapRow};
 use nit_core::{find_matching_bracket, BracketMatch, Buffer, LineDiffStatus, Mode, PaneId};
 use nit_syntax::{hash_line_bytes, map_line_segments_to_chars, HighlightSnapshot, SegmentMapError};
 use ratatui::{
@@ -34,6 +35,7 @@ pub struct CursorPlacement {
 
 struct LineData {
     content: String,
+    wrapped: Vec<WrapRow>,
     base_style: Style,
     is_cursor_line: bool,
     mapped_segments: Option<Vec<nit_syntax::MappedLineSegment>>,
@@ -148,7 +150,9 @@ pub fn render_buffer(
     let actual_lines = buffer.lines_len();
     let total_lines = actual_lines.max(1);
     let line_num_width = total_lines.to_string().len().max(DEFAULT_LINE_NUM_WIDTH);
-    let gutter_width = line_num_width + GUTTER_PAD_CHARS;
+    // Wrapped coordinates include the selectable gap after the separator.
+    let gutter_width =
+        line_num_width + GUTTER_PAD_CHARS - usize::from(buffer.wrap_offset().is_some());
     let start = buffer.viewport.offset_line;
     let height = buffer.viewport.height.max(1);
     let content_width = buffer.viewport.width.max(1);
@@ -182,7 +186,7 @@ pub fn render_buffer(
     }
 
     let bracket_pair = bracket_pair_for_render(buffer, &line_data, mode);
-    let lines = render_lines(
+    let (lines, cursor) = render_lines(
         buffer,
         theme,
         content_bg,
@@ -204,10 +208,7 @@ pub fn render_buffer(
     frame.render_widget(paragraph, area);
 
     if show_cursor && focused {
-        let row = buffer.cursor.line.checked_sub(start)?;
-        let line = &line_data.get(row)?.content;
-        let (column, _) = nit_core::viewport::cursor_cells(line, buffer.cursor.col, tab_width);
-        let col = column.checked_sub(buffer.viewport.offset_col)?;
+        let (col, row) = cursor?;
         let inner_width = usize::from(area.width.saturating_sub(2)).saturating_sub(gutter_width);
         if col >= inner_width || row >= usize::from(area.height.saturating_sub(2)) {
             return None;
@@ -301,11 +302,27 @@ fn collect_line_data(
     let mut line_data: Vec<LineData> = Vec::with_capacity(height);
     let mut highlight_error: Option<SegmentMapError> = None;
 
-    for row in 0..height {
-        let line_idx = start + row;
+    let mut remaining = height;
+    while remaining > 0 {
+        let line_idx = start + line_data.len();
         let content = line_text_at(buffer, line_idx, total_lines);
         let is_cursor_line = line_idx == buffer.cursor.line;
-        let base_style = base_line_style(theme, content_bg, is_cursor_line, selection_active);
+        let wrapped: Vec<_> = if let Some(skip) = buffer.wrap_offset() {
+            buffer
+                .wrapped_rows(line_idx, &content)
+                .skip(if line_idx == start { skip } else { 0 })
+                .take(remaining)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        remaining -= wrapped.len().max(1);
+        let base_style = base_line_style(
+            theme,
+            content_bg,
+            is_cursor_line && wrapped.is_empty(),
+            selection_active,
+        );
         let diff_status = diff_statuses
             .get(line_idx)
             .copied()
@@ -317,6 +334,7 @@ fn collect_line_data(
 
         line_data.push(LineData {
             content,
+            wrapped,
             base_style,
             is_cursor_line,
             mapped_segments,
@@ -331,10 +349,9 @@ fn line_text_at(buffer: &Buffer, line_idx: usize, total_lines: usize) -> String 
     if line_idx >= total_lines {
         return String::new();
     }
-    let mut content = buffer.line_as_string(line_idx).replace('\r', "");
-    if content.ends_with('\n') {
-        content.pop();
-    }
+    let mut content = buffer.line_as_string(line_idx);
+    let len = content.trim_end_matches(['\r', '\n']).len();
+    content.truncate(len);
     content
 }
 
@@ -389,6 +406,33 @@ fn map_snapshot_for_line(
     }
 }
 
+/// A paragraph can be much larger than the screen. Keep one style per
+/// visible scalar and intersect syntax, search and visual ranges with it.
+struct VisibleStyles {
+    first: usize,
+    cells: Vec<Style>,
+}
+
+impl VisibleStyles {
+    fn new(data: &LineData) -> Self {
+        let first = data.wrapped.first().map_or(0, |r| r.start_char());
+        let end = data
+            .wrapped
+            .last()
+            .map_or_else(|| data.content.chars().count(), |r| r.end_char());
+        Self {
+            first,
+            cells: vec![data.base_style; end - first],
+        }
+    }
+
+    fn range(&mut self, start: usize, end: usize) -> &mut [Style] {
+        let lo = start.saturating_sub(self.first).min(self.cells.len());
+        let hi = end.saturating_sub(self.first).min(self.cells.len());
+        &mut self.cells[lo..hi.max(lo)]
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_lines<'a>(
     buffer: &Buffer,
@@ -404,12 +448,12 @@ fn render_lines<'a>(
     selection: Option<(usize, usize)>,
     search: Option<SearchHighlight<'_>>,
     bracket_pair: Option<BracketRender>,
-) -> Vec<Line<'a>> {
-    let mut lines: Vec<Line> = Vec::with_capacity(line_data.len());
+) -> (Vec<Line<'a>>, Option<(usize, usize)>) {
+    let mut cursor = None;
+    let mut lines: Vec<Line> = Vec::with_capacity(buffer.viewport.height);
     for (row, data) in line_data.iter().enumerate() {
         let line_idx = start + row;
-        let char_count = data.content.chars().count();
-        let mut styles = vec![data.base_style; char_count];
+        let mut styles = VisibleStyles::new(data);
         if let Some(mapped) = data.mapped_segments.as_ref() {
             apply_syntax_spans(mapped, &mut styles, theme);
         }
@@ -420,7 +464,6 @@ fn render_lines<'a>(
             line_idx,
             actual_lines,
             selection,
-            char_count,
             theme,
         );
         apply_bracket_pair_highlight(&mut styles, line_idx, bracket_pair, theme);
@@ -441,26 +484,77 @@ fn render_lines<'a>(
             LineDiffStatus::Unchanged => "│",
         };
 
-        let mut spans = vec![
-            Span::styled(ln_text, ln_style),
-            Span::styled(format!("{diff_indicator} "), diff_sep_style),
-        ];
+        let gutter = || {
+            vec![
+                Span::styled(ln_text.clone(), ln_style),
+                Span::styled(diff_indicator, diff_sep_style),
+            ]
+        };
+        if data.wrapped.is_empty() {
+            if data.is_cursor_line {
+                let (column, _) =
+                    nit_core::viewport::cursor_cells(&data.content, buffer.cursor.col, tab_width);
+                cursor = column
+                    .checked_sub(buffer.viewport.offset_col)
+                    .map(|x| (x, lines.len()));
+            }
+            let mut spans = gutter();
+            spans.push(Span::styled(" ", diff_sep_style));
+            spans.extend(build_spans(
+                &data.content,
+                &styles.cells,
+                buffer.viewport.offset_col,
+                content_width,
+                tab_width,
+                data.base_style,
+            ));
+            lines.push(Line::from(spans));
+            continue;
+        }
 
-        spans.extend(build_spans(
-            &data.content,
-            &styles,
-            buffer.viewport.offset_col,
-            content_width,
-            tab_width,
-            data.base_style,
-        ));
-        lines.push(Line::from(spans));
+        for &part in &data.wrapped {
+            let here = data.is_cursor_line && part.contains(buffer.cursor.col);
+            let mut style = data.base_style;
+            if here {
+                let x = part.cell_at(&data.content, tab_width, buffer.cursor.col);
+                cursor = Some((x, lines.len()));
+                if selection.is_none() {
+                    style = style.bg(theme.cursor_line_bg);
+                    for cell in styles.range(part.start_char(), part.end_char()) {
+                        if cell.bg == Some(content_bg) {
+                            *cell = cell.bg(theme.cursor_line_bg);
+                        }
+                    }
+                }
+            }
+            let mut spans = if part.is_continuation() {
+                // No repeated numbers or change markers on soft breaks.
+                vec![Span::styled(
+                    format!(" {:>line_num_width$} │", ""),
+                    theme.status_idle_style().bg(content_bg),
+                )]
+            } else {
+                gutter()
+            };
+            if part.padding > 0 {
+                spans.push(Span::styled(" ".repeat(part.padding), style));
+            }
+            spans.extend(glyph_spans(
+                part.glyphs(&data.content, tab_width),
+                &styles.cells,
+                styles.first,
+                0,
+                content_width + 1,
+                style,
+            ));
+            lines.push(Line::from(spans));
+        }
     }
-    lines
+    (lines, cursor)
 }
 
 fn apply_search_highlights(
-    styles: &mut [Style],
+    styles: &mut VisibleStyles,
     buffer: &Buffer,
     line_idx: usize,
     actual_lines: usize,
@@ -483,16 +577,14 @@ fn apply_search_highlights(
     for (m_start, m_end) in matches {
         let is_current =
             cursor_on_line && buffer.cursor.col >= m_start && buffer.cursor.col < m_end;
-        for idx in m_start..m_end.min(styles.len()) {
-            let mut style = styles[idx]
-                .bg(theme.selection_bg)
-                .add_modifier(Modifier::BOLD);
+        for cell in styles.range(m_start, m_end) {
+            let mut style = cell.bg(theme.selection_bg).add_modifier(Modifier::BOLD);
             if is_current {
                 // Reverse-video the active match so the operator can see
                 // which hit `Enter` will commit when the `/` prompt is open.
                 style = style.add_modifier(Modifier::REVERSED);
             }
-            styles[idx] = style;
+            *cell = style;
         }
     }
 }
@@ -558,7 +650,7 @@ fn cursor_in_string_or_comment(line: &LineData, col: usize) -> bool {
 }
 
 fn apply_bracket_pair_highlight(
-    styles: &mut [Style],
+    styles: &mut VisibleStyles,
     line_idx: usize,
     pair: Option<BracketRender>,
     theme: &Theme,
@@ -574,22 +666,20 @@ fn apply_bracket_pair_highlight(
         if target_line != line_idx {
             continue;
         }
-        let Some(slot) = styles.get_mut(col) else {
-            continue;
-        };
-        *slot = slot
-            .bg(theme.bracket_match)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        if let Some(slot) = styles.range(col, col + 1).first_mut() {
+            *slot = slot
+                .bg(theme.bracket_match)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        }
     }
 }
 
 fn apply_selection_highlight(
-    styles: &mut [Style],
+    styles: &mut VisibleStyles,
     buffer: &Buffer,
     line_idx: usize,
     actual_lines: usize,
     selection: Option<(usize, usize)>,
-    char_count: usize,
     theme: &Theme,
 ) {
     if line_idx >= actual_lines {
@@ -603,13 +693,8 @@ fn apply_selection_highlight(
     if end <= line_start || start >= line_end {
         return;
     }
-    let sel_start = start.saturating_sub(line_start).min(char_count);
-    let sel_end = end.saturating_sub(line_start).min(char_count);
-    if sel_end <= sel_start {
-        return;
-    }
-    for idx in sel_start..sel_end.min(styles.len()) {
-        styles[idx] = styles[idx].bg(theme.selection_bg);
+    for cell in styles.range(start.saturating_sub(line_start), end - line_start) {
+        *cell = cell.bg(theme.selection_bg);
     }
 }
 
@@ -660,16 +745,13 @@ fn diff_sep_style(sep_style: Style, status: LineDiffStatus, theme: &Theme) -> St
 
 fn apply_syntax_spans(
     segments: &[nit_syntax::MappedLineSegment],
-    styles: &mut [Style],
+    styles: &mut VisibleStyles,
     theme: &Theme,
 ) {
     for seg in segments {
-        if seg.start >= seg.end || seg.start >= styles.len() {
-            continue;
-        }
         let style = theme.highlight_style(seg.group);
-        for idx in seg.start..seg.end.min(styles.len()) {
-            styles[idx] = styles[idx].patch(style);
+        for cell in styles.range(seg.start, seg.end) {
+            *cell = cell.patch(style);
         }
     }
 }
@@ -682,11 +764,29 @@ fn build_spans(
     tab_width: usize,
     base_style: Style,
 ) -> Vec<Span<'static>> {
+    glyph_spans(
+        nit_core::viewport::display_glyphs(line, tab_width),
+        styles,
+        0,
+        offset_col,
+        width,
+        base_style,
+    )
+}
+
+fn glyph_spans<'a>(
+    glyphs: impl Iterator<Item = DisplayGlyph<'a>>,
+    styles: &[Style],
+    first_char: usize,
+    offset_col: usize,
+    width: usize,
+    base_style: Style,
+) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut current_style = base_style;
     let mut buffer = String::new();
     let visible_end = offset_col.saturating_add(width);
-    for glyph in nit_core::viewport::display_glyphs(line, tab_width) {
+    for glyph in glyphs {
         if glyph.column >= visible_end {
             break;
         }
@@ -694,7 +794,7 @@ fn build_spans(
         if end <= offset_col || glyph.width == 0 {
             continue;
         }
-        let style = styles[glyph.char_index];
+        let style = styles[glyph.char_index - first_char];
         if style != current_style {
             if !buffer.is_empty() {
                 spans.push(Span::styled(std::mem::take(&mut buffer), current_style));

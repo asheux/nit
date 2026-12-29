@@ -685,3 +685,111 @@ fn editor_search_render_and_mouse_agree_on_cells_after_tabs_and_clusters() {
         );
     }
 }
+
+#[test]
+fn soft_wrap_keeps_search_cursor_and_clicks_aligned_across_resize() {
+    use ratatui::backend::TestBackend;
+
+    let mut state = state_for_test();
+    state.focus = PaneId::Editor;
+    state.mode = Mode::Normal;
+    let prefix = "alpha beta gamma 界👩‍💻\te\u{301}";
+    let text = format!("{prefix}TARGET\r\nnext");
+    *state.editor_buffer_mut() = nit_core::Buffer::from_str("plan.md", &text, None);
+    state
+        .editor_buffer_mut()
+        .resize_editor_viewport(4, 18, 4, true);
+    apply_action(&mut state, Action::SearchPromptOpen);
+    for ch in "TARGET".chars() {
+        apply_action(&mut state, Action::SearchPromptInput(ch));
+    }
+    apply_action(&mut state, Action::SearchPromptExecute);
+
+    let theme = Theme::default();
+    let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+    for (width, row) in [(18_u16, 2), (44, 1), (18, 2)] {
+        let area = Rect::new(7, 2, width + 9, 6);
+        state
+            .editor_buffer_mut()
+            .resize_editor_viewport(4, width.into(), 4, true);
+        let mut cursor = None;
+        terminal
+            .draw(|frame| {
+                cursor = editor_view::render_editor_with_search(
+                    frame,
+                    area,
+                    state.editor_buffer(),
+                    &state.workspace_root,
+                    None,
+                    None,
+                    state.focus,
+                    state.mode,
+                    &theme,
+                    4,
+                    Some(editor_view::SearchHighlight {
+                        term: "TARGET",
+                        whole_word: false,
+                        case_insensitive: false,
+                        live: false,
+                    }),
+                );
+            })
+            .unwrap();
+        let cursor = cursor.expect("search hit stays visible");
+        assert_eq!(cursor.y, area.y + row);
+        let screen = terminal.backend().buffer();
+        for (i, ch) in "TARGET".chars().enumerate() {
+            let cell = screen.get(cursor.x + i as u16, cursor.y);
+            assert_eq!(cell.symbol(), ch.to_string());
+            assert_eq!(cell.bg, theme.selection_bg);
+        }
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: cursor.x,
+            row: cursor.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        state.editor_buffer_mut().cursor.col = 0;
+        set_buffer_cursor_from_mouse(&mut state, PaneId::Editor, click, area, 4, false);
+        assert_eq!(state.editor_buffer().cursor.line, 0);
+        assert_eq!(state.editor_buffer().cursor.col, prefix.chars().count());
+        assert_eq!(state.editor_buffer().viewport.offset_col, 0);
+    }
+    assert_eq!(state.editor_buffer().content_as_string(), text);
+    assert!(!state.editor_buffer().is_dirty());
+}
+
+#[test]
+fn soft_wrap_scrolls_and_drags_within_a_single_line_only_in_the_editor() {
+    let text = "one two three four five six seven eight nine ten eleven twelve";
+    let area = Rect::new(5, 1, 21, 4);
+    let mouse = |row| MouseEvent {
+        kind: MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+        column: area.x + 8,
+        row: area.y + 1 + row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let hit = |buffer: &nit_core::Buffer, row| {
+        mouse_to_buffer_pos(mouse(row), area, buffer, 4, false).unwrap()
+    };
+    let mut editor = nit_core::Buffer::from_str("plan.md", text, None);
+    editor.resize_editor_viewport(2, 12, 4, true);
+    let second = hit(&editor, 1);
+    assert_eq!(second, (0, "one two ".len()));
+    scroll_buffer(&mut editor, 1);
+    editor.resize_editor_viewport(2, 12, 4, true);
+    assert_eq!(hit(&editor, 0), second);
+    assert_eq!(editor.cursor.col, 0);
+    scroll_buffer(&mut editor, -1);
+    assert_eq!(hit(&editor, 0), (0, 0));
+    auto_scroll_buffer_for_drag(mouse(2), area, &mut editor);
+    assert_eq!(hit(&editor, 0), second);
+
+    let mut scratchpad = nit_core::Buffer::from_str("notes.md", text, None);
+    scratchpad.resize_viewport(2, 12, 4);
+    scroll_buffer(&mut scratchpad, 1);
+    assert_eq!(hit(&scratchpad, 0), (0, 0));
+    scratchpad.move_end();
+    scratchpad.ensure_visible();
+    assert!(scratchpad.viewport.offset_col > 0);
+}

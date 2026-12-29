@@ -1,6 +1,9 @@
 //! Editor viewport — line/col offsets, visible dimensions, and the
 //! `ensure_visible` cursor-following invariant.
 
+mod wrap;
+pub use wrap::{wrap_rows, WrapRow};
+
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Viewport {
     pub offset_line: usize,
@@ -52,11 +55,18 @@ pub struct DisplayGlyph<'a> {
 }
 
 pub fn display_glyphs(line: &str, tab_width: usize) -> impl Iterator<Item = DisplayGlyph<'_>> {
+    display_glyphs_from(line, tab_width, 0)
+}
+
+fn display_glyphs_from(
+    line: &str,
+    tab_width: usize,
+    mut column: usize,
+) -> impl Iterator<Item = DisplayGlyph<'_>> {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
 
     let tab = tab_width.max(1);
-    let mut column = 0;
     let mut char_index = 0;
     line.graphemes(true).map(move |text| {
         let width = if text == "\t" {

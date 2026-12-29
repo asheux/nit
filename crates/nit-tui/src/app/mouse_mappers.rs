@@ -403,19 +403,11 @@ pub(crate) fn auto_scroll_buffer_for_drag(
     if inner_height == 0 {
         return;
     }
-    let total_lines = buffer.lines_len().max(1);
-    let max_offset = total_lines.saturating_sub(inner_height as usize);
     let bottom = inner_y.saturating_add(inner_height);
     if mouse.row < inner_y {
-        let delta = (inner_y - mouse.row).max(1) as usize;
-        buffer.viewport.offset_line = buffer.viewport.offset_line.saturating_sub(delta);
+        buffer.scroll_rows(-((inner_y - mouse.row) as isize), inner_height.into());
     } else if mouse.row >= bottom {
-        let delta = (mouse.row - bottom + 1).max(1) as usize;
-        buffer.viewport.offset_line = buffer
-            .viewport
-            .offset_line
-            .saturating_add(delta)
-            .min(max_offset);
+        buffer.scroll_rows((mouse.row - bottom + 1) as isize, inner_height.into());
     }
 }
 
@@ -485,6 +477,7 @@ pub(super) fn set_buffer_cursor_from_mouse(
     };
     buffer.cursor.line = line;
     buffer.cursor.col = col;
+    buffer.cursor.desired_col = None;
     buffer.ensure_visible();
 }
 
@@ -521,6 +514,11 @@ pub(super) fn mouse_to_buffer_pos(
         mouse.row.saturating_sub(inner_y) as usize
     };
 
+    if buffer.wrap_offset().is_some() {
+        let from_separator = mouse.column.saturating_sub(content_x - 1);
+        return Some(buffer.wrapped_hit(row, from_separator.into()));
+    }
+    let display_col = mouse.column.saturating_sub(content_x) as usize;
     let line_idx = buffer
         .viewport
         .offset_line
@@ -528,7 +526,6 @@ pub(super) fn mouse_to_buffer_pos(
         .min(total_lines.saturating_sub(1));
 
     let line = buffer.line_as_string(line_idx);
-    let display_col = mouse.column.saturating_sub(content_x) as usize;
     let target = buffer.viewport.offset_col.saturating_add(display_col);
     let col = rendered_char_idx(line.trim_end_matches(['\r', '\n']), target, tab_width);
     Some((line_idx, col))

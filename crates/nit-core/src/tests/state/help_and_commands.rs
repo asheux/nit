@@ -29,6 +29,29 @@ fn verification_is_the_default_and_commands_focus_each_monitor_view() {
 }
 
 #[test]
+fn wrap_commands_change_the_session_without_editing_the_file() {
+    let (root, mut state) = empty_state("cmd-wrap");
+    let path = root.join("draft.md");
+    let text = "one two three four\r\n";
+    *state.editor_buffer_mut() = Buffer::from_str("draft.md", text, Some(path.clone()));
+    state.editor_buffer_mut().cursor.col = 9;
+    let cursor = state.editor_buffer().cursor;
+    assert!(state.settings.editor.soft_wrap);
+    for (command, enabled) in [
+        (":set nowrap", false),
+        ("set nowrap", false),
+        (":set wrap", true),
+    ] {
+        assert!(!handle_command_line(&mut state, command));
+        assert_eq!(state.settings.editor.soft_wrap, enabled);
+        assert_eq!(state.editor_buffer().cursor, cursor);
+        assert_eq!(state.editor_buffer().content_as_string(), text);
+        assert!(!state.editor_buffer().is_dirty());
+        assert!(!path.exists());
+    }
+}
+
+#[test]
 fn changes_refreshes_and_focuses_git_review() {
     let (_root, mut state) = empty_state("cmd-changes");
     assert!(!state.change_review.refresh);

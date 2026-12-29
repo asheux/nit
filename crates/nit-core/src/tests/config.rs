@@ -17,6 +17,19 @@ fn settings_default_round_trips_through_toml() {
 }
 
 #[test]
+fn editor_wrap_defaults_on_for_legacy_configs_and_preserves_an_opt_out() {
+    let mut editor: crate::EditorConfig = toml::from_str("tab_width = 8").unwrap();
+    assert_eq!(editor.tab_width, 8);
+    assert!(editor.soft_wrap);
+
+    editor.soft_wrap = false;
+    let saved = toml::to_string(&editor).unwrap();
+    let restored: crate::EditorConfig = toml::from_str(&saved).unwrap();
+    assert!(!restored.soft_wrap);
+    assert_eq!(restored.tab_width, 8);
+}
+
+#[test]
 fn settings_tolerates_missing_optional_keys() {
     // Older configs predating `swarm`, `genome`, and `intake_enabled` must
     // still deserialize — `#[serde(default)]` provides the back-compat hooks.
