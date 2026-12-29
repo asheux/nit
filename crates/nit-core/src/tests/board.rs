@@ -158,13 +158,25 @@ fn history_eviction_respects_unread_mail_and_does_not_prune_other_missions() {
             .publish(&mut state, "dev", &i.to_string(), post(Kind::Done, &[]))
             .unwrap();
     }
-    assert_eq!(
-        board.publish(&mut state, "dev", "next", post(Kind::Done, &[])),
-        Err(BoardError::Full)
-    );
-    assert_eq!(board.drain("test").unwrap()[0].id, first.id);
+    // A slow reader must not stall unrelated work. Retain their unread
+    // request and its retry key, then retire the oldest consumed post.
+    let second = board.history().nth(1).unwrap().id.clone();
     board
-        .publish(&mut state, "dev", "next", post(Kind::Done, &[]))
+        .publish(&mut state, "test", "next", post(Kind::Request, &["dev"]))
+        .unwrap();
+    assert!(board.get(&second).is_none());
+    assert!(!state.signals.contains_key(&second));
+    assert_eq!(board.drain("dev").unwrap()[0].key, "next");
+    let retry = board
+        .publish(&mut state, "dev", "0", post(Kind::Request, &["test"]))
+        .unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.id, first.id);
+    let inbox = board.drain("test").unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].id, first.id);
+    board
+        .publish(&mut state, "dev", "after-read", post(Kind::Done, &[]))
         .unwrap();
     assert_eq!(board.history().count(), MAX_HISTORY);
     assert_eq!(state.signals.len(), MAX_HISTORY + 1);
@@ -176,7 +188,7 @@ fn history_eviction_respects_unread_mail_and_does_not_prune_other_missions() {
     // Evicting the retained message must not delete the new signal.
     let next = board.history().next().unwrap().id.clone();
     state.signals.remove(&next);
-    state.signal_counter = 2;
+    state.signal_counter = 3;
     let replacement = other
         .publish(&mut state, "dev", "2", post(Kind::Done, &[]))
         .unwrap();
@@ -186,6 +198,137 @@ fn history_eviction_respects_unread_mail_and_does_not_prune_other_missions() {
         .unwrap();
     assert!(board.get(&next).is_none());
     assert_eq!(state.signals[&next].payload["board"]["mission"], "b");
+}
+
+#[test]
+fn full_history_needs_every_recipient_of_one_post_to_read_before_reuse() {
+    let roster: Vec<_> = (0..MAX_MEMBERS).map(|n| format!("worker-{n}")).collect();
+    let mut board = Board::new("mission", roster.iter().map(String::as_str)).unwrap();
+    let mut state = SubstrateState::new();
+    assert_eq!(MAX_MEMBERS * MAX_INBOX, MAX_HISTORY * MAX_MENTIONS);
+    // 512 mailboxes, 32,768 pending deliveries. Free the second team's
+    // mailboxes out of order while every other team is offline.
+    for (team, members) in roster.chunks(MAX_MENTIONS).enumerate() {
+        let to: Vec<_> = members.iter().map(String::as_str).collect();
+        for seq in 0..MAX_INBOX {
+            board
+                .publish(
+                    &mut state,
+                    &roster[0],
+                    &format!("{team}-{seq}"),
+                    post(Kind::Request, &to),
+                )
+                .unwrap();
+        }
+    }
+    let second = &roster[MAX_MENTIONS..2 * MAX_MENTIONS];
+    let next = post(Kind::Done, &[&second[0]]);
+    let oldest = board.history().nth(MAX_INBOX).unwrap().id.clone();
+    let check_delivery = |team, agent: &String, messages: Vec<Message>| {
+        assert_eq!(messages.len(), MAX_INBOX);
+        for (seq, message) in messages.into_iter().enumerate() {
+            assert_eq!(message.key, format!("{team}-{seq}"));
+            assert!(message.post.mentions.contains(agent));
+        }
+    };
+    for (i, agent) in second.iter().enumerate() {
+        check_delivery(1, agent, board.drain(agent).unwrap());
+        if i + 1 < second.len() {
+            assert_eq!(
+                board.publish(&mut state, &roster[0], "new", next.clone()),
+                Err(BoardError::Full)
+            );
+            assert_eq!(state.signal_counter, MAX_HISTORY as u64);
+            assert!(board.drain(&second[0]).unwrap().is_empty());
+        }
+    }
+    let new = board.publish(&mut state, &roster[0], "new", next).unwrap();
+    assert!(!new.duplicate);
+    assert_eq!(board.drain(&second[0]).unwrap()[0].id, new.id);
+    assert_eq!(board.history().count(), MAX_HISTORY);
+    assert_eq!(board.history().next().unwrap().key, "0-0");
+    assert_eq!(board.history().next_back().unwrap().key, "new");
+    assert!(board.get(&oldest).is_none());
+    for (team, members) in roster.chunks(MAX_MENTIONS).enumerate() {
+        if team != 1 {
+            for agent in members {
+                check_delivery(team, agent, board.drain(agent).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn reply_at_capacity_does_not_evict_its_parent_or_alias_a_new_request_after_restore() {
+    let mut state = SubstrateState::new();
+    let mut board = Board::new("m", ["dev", "test", "peer"]).unwrap();
+    let request = post(Kind::Request, &["test"]);
+    let first = board
+        .publish(&mut state, "dev", "first", request.clone())
+        .unwrap();
+    board.drain("test").unwrap();
+    for i in 1..MAX_HISTORY {
+        board
+            .publish(&mut state, "dev", &i.to_string(), post(Kind::Done, &[]))
+            .unwrap();
+    }
+    let mut reply = post(Kind::Reply, &["dev", "peer"]);
+    reply.reply_to = Some(first.id.clone());
+    board
+        .publish(&mut state, "test", "reply", reply.clone())
+        .unwrap();
+    // Both recipients can follow the parent, even across further evictions.
+    for agent in ["dev", "peer"] {
+        board
+            .publish(&mut state, "test", agent, post(Kind::Done, &[]))
+            .unwrap();
+        let received = board.drain(agent).unwrap().pop().unwrap();
+        let parent = board
+            .get(received.post.reply_to.as_deref().unwrap())
+            .unwrap()
+            .key
+            .as_str();
+        assert_eq!(parent, "first");
+    }
+    board
+        .publish(&mut state, "dev", "later", post(Kind::Done, &[]))
+        .unwrap();
+    assert!(board.get(&first.id).is_none());
+
+    // Restoring a previous counter must never silently reattach a delayed
+    // reply to a new request with the same author and participants.
+    state.signal_counter = 0;
+    let last = board.publish(&mut state, "dev", "last", request).unwrap();
+    assert_ne!(last.id, first.id);
+    assert_eq!(
+        board.publish(&mut state, "test", "late", reply),
+        Err(BoardError::InvalidParent)
+    );
+}
+
+#[test]
+fn eviction_preserves_a_reconciled_signal_even_for_the_same_mission_key() {
+    let mut state = SubstrateState::new();
+    let mut board = Board::new("m", ["dev"]).unwrap();
+    for i in 0..MAX_HISTORY {
+        board
+            .publish(&mut state, "dev", &i.to_string(), post(Kind::Done, &[]))
+            .unwrap();
+    }
+    let mut branch = SubstrateState::new();
+    let mut other = Board::new("m", ["dev"]).unwrap();
+    let mut report = post(Kind::Done, &[]);
+    report.text = "New result".into();
+    let replacement = other.publish(&mut branch, "dev", "0", report).unwrap();
+    state = SubstrateState::reconcile(&state, &branch);
+    board
+        .publish(&mut state, "dev", "new", post(Kind::Done, &[]))
+        .unwrap();
+    assert!(board.get(&replacement.id).is_none());
+    assert_eq!(
+        state.signals[&replacement.id].payload["board"]["post"]["text"],
+        "New result"
+    );
 }
 
 #[test]

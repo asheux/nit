@@ -5,7 +5,7 @@
 
 use super::{Signal, SignalId, SignalKind, SignalTarget, SubstrateState};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Component, Path};
 
 pub const MAX_HISTORY: usize = 2048;
@@ -16,6 +16,7 @@ pub const MAX_MENTIONS: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    Note,
     Claim,
     Conflict,
     Request,
@@ -33,7 +34,7 @@ impl Kind {
             Self::Request => SignalKind::HelpNeeded,
             Self::Stale => SignalKind::Warning,
             Self::Done => SignalKind::DoneMarker,
-            Self::Claim | Self::Evidence | Self::Reply | Self::Ack => SignalKind::Lead,
+            Self::Note | Self::Claim | Self::Evidence | Self::Reply | Self::Ack => SignalKind::Lead,
         }
     }
 }
@@ -89,14 +90,25 @@ pub enum BoardError {
     IdExhausted,
 }
 
-/// The deduplication window is the retained history, keyed by author and
-/// caller-supplied request key. Reading a post does not remove its history.
+struct Entry {
+    message: Message,
+    // One reference per undelivered copy of this message or a direct reply.
+    // No chain of ancestors can be pinned by a single unread delivery.
+    pending: usize,
+}
+
+/// A slow reader pins their unread posts and the parent of each reply.
+/// The oldest unpinned post retires with its (author, request key) record.
 pub struct Board {
     mission: String,
-    history: VecDeque<SignalId>,
-    messages: HashMap<SignalId, Message>,
-    keys: HashMap<(String, String), SignalId>,
-    inboxes: HashMap<String, VecDeque<SignalId>>,
+    // Use the signal counter as a compact, ordered handle. No per-recipient
+    // string allocations, and no scan over unread posts to find a victim.
+    next_counter: u64,
+    history: BTreeMap<u64, Entry>,
+    evictable: BTreeSet<u64>,
+    ids: HashMap<SignalId, u64>,
+    keys: HashMap<(String, String), u64>,
+    inboxes: HashMap<String, VecDeque<u64>>,
 }
 
 fn field(value: &str, limit: usize) -> bool {
@@ -124,19 +136,21 @@ impl Board {
         }
         Ok(Self {
             mission: mission.to_owned(),
-            history: VecDeque::new(),
-            messages: HashMap::new(),
+            next_counter: 0,
+            history: BTreeMap::new(),
+            evictable: BTreeSet::new(),
+            ids: HashMap::new(),
             keys: HashMap::new(),
             inboxes,
         })
     }
 
     pub fn get(&self, id: &str) -> Option<&Message> {
-        self.messages.get(id)
+        Some(&self.history[self.ids.get(id)?].message)
     }
 
     pub fn history(&self) -> impl DoubleEndedIterator<Item = &Message> {
-        self.history.iter().map(|id| &self.messages[id])
+        self.history.values().map(|entry| &entry.message)
     }
 
     /// Drain only the selected mailbox. Downloading a message and sending a
@@ -148,8 +162,35 @@ impl Board {
             .ok_or(BoardError::UnknownAgent)?;
         Ok(inbox
             .drain(..)
-            .map(|id| self.messages[&id].clone())
+            .map(|seq| {
+                let message = self.history[&seq].message.clone();
+                let parent = message.post.reply_to.as_ref().map(|id| self.ids[id]);
+                for index in std::iter::once(seq).chain(parent) {
+                    let entry = self.history.get_mut(&index).unwrap();
+                    entry.pending -= 1;
+                    if entry.pending == 0 {
+                        self.evictable.insert(index);
+                    }
+                }
+                message
+            })
             .collect())
+    }
+
+    fn retire(&mut self, state: &mut SubstrateState, seq: u64) {
+        self.evictable.remove(&seq);
+        let Entry { message, pending } = self.history.remove(&seq).unwrap();
+        debug_assert_eq!(pending, 0);
+        self.ids.remove(&message.id);
+        // Reconciliation can replace a signal even within the same mission,
+        // with the same sender and request key but a different observation.
+        if state.signals.get(&message.id).is_some_and(|signal| {
+            signal.kind == message.post.kind.signal()
+                && signal.payload == serde_json::json!({"board": message})
+        }) {
+            state.signals.remove(&message.id);
+        }
+        self.keys.remove(&(message.from, message.key));
     }
 
     /// A retry of an accepted post returns its original signal id without
@@ -195,12 +236,13 @@ impl Board {
         post.mentions.sort_unstable();
         post.mentions.dedup();
         let identity = (from.to_owned(), key.to_owned());
-        if let Some(id) = self.keys.get(&identity) {
-            if self.messages[id].post != post {
+        if let Some(seq) = self.keys.get(&identity) {
+            let original = &self.history[seq].message;
+            if original.post != post {
                 return Err(BoardError::KeyReused);
             }
             return Ok(Receipt {
-                id: id.clone(),
+                id: original.id.clone(),
                 duplicate: true,
             });
         }
@@ -223,44 +265,39 @@ impl Board {
         {
             return Err(BoardError::Full);
         }
-        if self.history.len() == MAX_HISTORY {
-            let id = &self.history[0];
-            let old = &self.messages[id];
-            if old
-                .post
-                .mentions
-                .iter()
-                .any(|to| self.inboxes[to].front() == Some(id))
-            {
-                return Err(BoardError::Full);
-            }
-        }
-        // A restored substrate may have a stale counter, and a pruned
-        // signal may still have unread mail. Reserve before evicting so an
-        // exhausted counter leaves history, retries and the feed untouched.
+        let parent = post.reply_to.as_ref().map(|id| self.ids[id]);
+        let retire = if self.history.len() == MAX_HISTORY {
+            // Never orphan a reply as part of publishing it. At most the
+            // first two evictable entries need inspection.
+            Some(
+                self.evictable
+                    .iter()
+                    .copied()
+                    .find(|&seq| Some(seq) != parent)
+                    .ok_or(BoardError::Full)?,
+            )
+        } else {
+            None
+        };
+        // A restored counter must not reuse even an expired ID: a delayed
+        // reply could otherwise attach to an unrelated new conversation.
+        // Reserve before evicting so exhaustion leaves all indexes intact.
         let initial_counter = state.signal_counter;
-        let id = loop {
-            if state.signal_counter == u64::MAX {
+        state.signal_counter = initial_counter.max(self.next_counter);
+        let (seq, id) = loop {
+            let seq = state.signal_counter;
+            if seq == u64::MAX {
                 state.signal_counter = initial_counter;
                 return Err(BoardError::IdExhausted);
             }
             let next = state.next_signal_id(from);
-            if !state.signals.contains_key(&next) && !self.messages.contains_key(&next) {
-                break next;
+            if !state.signals.contains_key(&next) {
+                break (seq, next);
             }
         };
-        if self.history.len() == MAX_HISTORY {
-            let expired = self.history.pop_front().unwrap();
-            let old = self.messages.remove(&expired).unwrap();
-            // If the feed was restored or reconciled, the ID may now
-            // identify another mission's signal.
-            if state.signals.get(&expired).is_some_and(|signal| {
-                let entry = &signal.payload["board"];
-                entry["mission"] == self.mission && entry["key"] == old.key
-            }) {
-                state.signals.remove(&expired);
-            }
-            self.keys.remove(&(old.from, old.key));
+        self.next_counter = state.signal_counter;
+        if let Some(seq) = retire {
+            self.retire(state, seq);
         }
         let message = Message {
             id: id.clone(),
@@ -286,11 +323,18 @@ impl Board {
             payload: serde_json::json!({"board": message}),
         });
         for to in &message.post.mentions {
-            self.inboxes.get_mut(to).unwrap().push_back(id.clone());
+            self.inboxes.get_mut(to).unwrap().push_back(seq);
         }
-        self.history.push_back(id.clone());
-        self.keys.insert(identity, id.clone());
-        self.messages.insert(id.clone(), message);
+        let pending = message.post.mentions.len();
+        if pending == 0 {
+            self.evictable.insert(seq);
+        } else if let Some(parent) = parent {
+            self.history.get_mut(&parent).unwrap().pending += pending;
+            self.evictable.remove(&parent);
+        }
+        self.keys.insert(identity, seq);
+        self.ids.insert(id.clone(), seq);
+        self.history.insert(seq, Entry { message, pending });
         Ok(Receipt {
             id,
             duplicate: false,
