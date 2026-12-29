@@ -15,6 +15,10 @@ pub(crate) use codex::{CodexApprovalPolicyArg, CodexRuntimeArg, CodexSandboxArg}
     subcommand_precedence_over_arg = true
 )]
 pub(crate) struct Cli {
+    /// Print the license and copyright notices, then exit
+    #[arg(long, exclusive = true)]
+    pub license: bool,
+
     /// File or directory to open
     pub path: Option<PathBuf>,
 

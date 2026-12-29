@@ -3,7 +3,7 @@ name = "nit-tui"
 version = "0.1.0"
 description = "Terminal editor, widgets, agent runners and swarm orchestration for Nit"
 edition = "2021"
-license = "MIT"
+license.workspace = true
 rust-version.workspace = true
 
 [dependencies]

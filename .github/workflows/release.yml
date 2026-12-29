@@ -423,7 +423,7 @@ jobs:
             desc "Terminal-native AI agent orchestrator with TUI"
             homepage "https://nit.tools"
             version "${VERSION}"
-            license "MIT"
+            license "GPL-3.0-or-later"
 
             # Single universal Mach-O covers Apple Silicon and Intel Macs.
             on_macos do
@@ -445,6 +445,7 @@ jobs:
             def install
               bin.install "nit"
               bin.install "nit-mcp-server"
+              doc.install "LICENSE", "NOTICE", "SOURCE.txt", "vendor"
             end
 
             test do
