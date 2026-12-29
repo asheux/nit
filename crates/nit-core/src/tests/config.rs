@@ -30,6 +30,18 @@ fn editor_wrap_defaults_on_for_legacy_configs_and_preserves_an_opt_out() {
 }
 
 #[test]
+fn markdown_style_defaults_on_for_legacy_configs_and_preserves_an_opt_out() {
+    let mut editor: crate::EditorConfig = toml::from_str("soft_wrap = false").unwrap();
+    assert!(editor.markdown_style);
+
+    editor.markdown_style = false;
+    let saved = toml::to_string(&editor).unwrap();
+    let restored: crate::EditorConfig = toml::from_str(&saved).unwrap();
+    assert!(!restored.markdown_style);
+    assert!(!restored.soft_wrap);
+}
+
+#[test]
 fn settings_tolerates_missing_optional_keys() {
     // Older configs predating `swarm`, `genome`, and `intake_enabled` must
     // still deserialize — `#[serde(default)]` provides the back-compat hooks.

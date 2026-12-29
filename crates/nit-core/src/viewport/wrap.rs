@@ -77,11 +77,31 @@ pub fn wrap_rows(
     tab: usize,
     end_caret: bool,
 ) -> impl Iterator<Item = WrapRow> + '_ {
+    wrap(line, width, tab, end_caret, true)
+}
+
+// Cell boundaries already supply indentation. Keep the whole column
+// available on every continuation, even for lists or a full-width tab.
+pub(crate) fn wrap_cell(
+    line: &str,
+    width: usize,
+    tab: usize,
+) -> impl Iterator<Item = WrapRow> + '_ {
+    wrap(line, width, tab, false, false)
+}
+
+fn wrap(
+    line: &str,
+    width: usize,
+    tab: usize,
+    end_caret: bool,
+    indent: bool,
+) -> impl Iterator<Item = WrapRow> + '_ {
     let width = width.clamp(1, usize::MAX - 1);
     // Most source lines fit in one row. Printable ASCII has one cell per
     // byte, so these need neither a grapheme scan nor prefix analysis.
     let fits = line.len() < width && line.bytes().all(|b| (b' '..=b'~').contains(&b));
-    let (prefix, hanging) = if fits {
+    let (prefix, hanging) = if fits || !indent {
         (0, 0)
     } else {
         continuation_indent(line, width, tab)

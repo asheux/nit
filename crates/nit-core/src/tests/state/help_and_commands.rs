@@ -52,6 +52,30 @@ fn wrap_commands_change_the_session_without_editing_the_file() {
 }
 
 #[test]
+fn mdstyle_commands_leave_wrapping_and_markdown_source_intact() {
+    let (root, mut state) = empty_state("cmd-mdstyle");
+    let text = "A | B\r\n---|---\r\nx | y\r\n";
+    *state.editor_buffer_mut() = Buffer::from_str("draft.md", text, Some(root.join("draft.md")));
+    state.editor_buffer_mut().cursor.col = 4;
+    let cursor = state.editor_buffer().cursor;
+    assert!(state.settings.editor.markdown_style);
+    for (command, styled, wrapped) in [
+        (":set nomdstyle", false, true),
+        ("set nomdstyle", false, true),
+        (":set nowrap", false, false),
+        (":set mdstyle", true, false),
+        (":set wrap", true, true),
+    ] {
+        assert!(!handle_command_line(&mut state, command));
+        assert_eq!(state.settings.editor.markdown_style, styled);
+        assert_eq!(state.settings.editor.soft_wrap, wrapped);
+        assert_eq!(state.editor_buffer().cursor, cursor);
+        assert_eq!(state.editor_buffer().content_as_string(), text);
+        assert!(!state.editor_buffer().is_dirty());
+    }
+}
+
+#[test]
 fn changes_refreshes_and_focuses_git_review() {
     let (_root, mut state) = empty_state("cmd-changes");
     assert!(!state.change_review.refresh);

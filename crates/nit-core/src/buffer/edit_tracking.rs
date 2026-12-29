@@ -16,14 +16,17 @@ impl Buffer {
         }
         let (start_byte, start_point) = self.byte_and_point(start_char);
         let (new_end_byte, new_end_point) = advance_point(start_byte, start_point, text);
-        self.push_edit(BufferEdit {
-            start_byte,
-            old_end_byte: start_byte,
-            new_end_byte,
-            start_point,
-            old_end_point: start_point,
-            new_end_point,
-        });
+        self.push_edit(
+            BufferEdit {
+                start_byte,
+                old_end_byte: start_byte,
+                new_end_byte,
+                start_point,
+                old_end_point: start_point,
+                new_end_point,
+            },
+            text,
+        );
     }
 
     pub(super) fn record_delete(&mut self, start_char: usize, end_char: usize) {
@@ -32,14 +35,17 @@ impl Buffer {
         }
         let (start_byte, start_point) = self.byte_and_point(start_char);
         let (old_end_byte, old_end_point) = self.byte_and_point(end_char);
-        self.push_edit(BufferEdit {
-            start_byte,
-            old_end_byte,
-            new_end_byte: start_byte,
-            start_point,
-            old_end_point,
-            new_end_point: start_point,
-        });
+        self.push_edit(
+            BufferEdit {
+                start_byte,
+                old_end_byte,
+                new_end_byte: start_byte,
+                start_point,
+                old_end_point,
+                new_end_point: start_point,
+            },
+            "",
+        );
     }
 
     pub(super) fn record_full_reparse(&mut self) {
@@ -47,6 +53,7 @@ impl Buffer {
         self.changed_lines = None;
         self.pending_edits.clear();
         self.full_reparse = true;
+        self.table_index.take();
         self.bump_version();
     }
 
@@ -58,7 +65,12 @@ impl Buffer {
         self.clamp_col();
     }
 
-    fn push_edit(&mut self, edit: BufferEdit) {
+    fn push_edit(&mut self, edit: BufferEdit, replacement: &str) {
+        if let Some(index) = self.table_index.get_mut() {
+            if !index.apply_edit(&self.rope, &edit, replacement) {
+                self.table_index.take();
+            }
+        }
         // A single-line edit preserves row indices. A split, join or earlier
         // line-count change requires a fresh hash vector before the next diff.
         let row = edit.start_point.row;

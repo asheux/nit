@@ -99,6 +99,30 @@ fn delete_to_end_then_p_pastes_inline_char_wise() {
 }
 
 #[test]
+fn visual_table_rows_keep_their_line_breaks_when_yanked_or_cut() {
+    for eol in ["\r", "\r\n", "\n"] {
+        for action in [Action::YankSelection, Action::DeleteSelection] {
+            let mut state = state_with(&format!("A|B{eol}C|D{eol}E|F"));
+            state.mode = Mode::Visual;
+            let buf = state.editor_buffer_mut();
+            buf.set_selection_anchor();
+            buf.cursor.line = 1;
+            buf.cursor.col = 2;
+            apply_action(&mut state, action);
+            assert_eq!(
+                state.yank_register(),
+                Some(YankRegister::LineWise(format!("A|B{eol}C|D")))
+            );
+        }
+        let mut state = state_with(&format!("A|B{eol}E|F"));
+        state.editor_buffer_mut().cursor.line = 1;
+        state.set_yank_register(YankRegister::CharWise("C|D".into()));
+        apply_action(&mut state, Action::PasteLineAbove);
+        assert_eq!(text(&state), format!("A|B{eol}C|D{eol}E|F"));
+    }
+}
+
+#[test]
 fn yank_selection_visual_paste_inline() {
     let mut state = state_with("foobar\n");
     state.mode = Mode::Visual;

@@ -1,7 +1,7 @@
 //! Only the visible window uses screen rows. File edits, syntax, search and
 //! selections continue to use the rope's logical line and scalar columns.
-use super::Buffer;
-use crate::viewport::{wrap_rows, WrapRow};
+use super::{Buffer, EditorRow};
+use crate::viewport::wrap_rows;
 use std::borrow::Cow;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,12 +34,11 @@ impl Buffer {
         let anchor = if reflow && top.part != 0 {
             let text = self.row_text(top.line);
             let first = self.wrapped_rows(top.line, &text).nth(top.part);
-            first.map(WrapRow::start_char)
+            first.map(|row| row.start_char())
         } else {
             None
         };
-        self.set_viewport_size(height, width);
-        self.tab_width = Some(tab);
+        self.set_viewport_metrics(height, width, tab);
         self.wrap_offset = wrap.then_some(0);
         self.cursor.desired_col = None;
         if let Some(col) = anchor {
@@ -50,7 +49,15 @@ impl Buffer {
         }
     }
 
-    fn row_text(&self, line: usize) -> Cow<'_, str> {
+    pub(super) fn set_viewport_metrics(&mut self, height: usize, width: usize, tab: u8) {
+        if self.tab_width != Some(tab) {
+            self.clear_table_widths();
+        }
+        self.set_viewport_size(height, width);
+        self.tab_width = Some(tab);
+    }
+
+    pub(super) fn row_text(&self, line: usize) -> Cow<'_, str> {
         let slice = self.rope.line(line);
         slice.slice(..self.line_char_len(line)).into()
     }
@@ -59,13 +66,18 @@ impl Buffer {
         &self,
         line: usize,
         text: &'a str,
-    ) -> impl Iterator<Item = WrapRow> + 'a {
+    ) -> impl Iterator<Item = EditorRow> + 'a {
+        let width = self.viewport.width;
+        let tab = self.tab_width.unwrap_or(4).into();
+        let table = self.table_rows(line, text, width, tab);
+        let plain = table.is_none();
         let end_caret = line == self.cursor.line && self.cursor.col == self.line_char_len(line);
-        wrap_rows(
-            text,
-            self.viewport.width,
-            self.tab_width.unwrap_or(4).into(),
-            end_caret,
+        table.into_iter().flatten().map(EditorRow::Table).chain(
+            plain
+                .then_some(())
+                .into_iter()
+                .flat_map(move |_| wrap_rows(text, width, tab, end_caret))
+                .map(EditorRow::Text),
         )
     }
 

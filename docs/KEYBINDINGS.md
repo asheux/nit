@@ -49,6 +49,25 @@ When reading unfamiliar code in the default theme, look for gold function and me
 | Undo and redo | `u` / `R` in Normal mode. `Ctrl+Z` or `Cmd+Z` also undoes. Add Shift to redo, or use `Ctrl+Y`. |
 | Toggle syntax colours | `S` in the focused editor outside Insert mode. |
 
+### Read and edit Markdown
+
+Files ending in `.md` or `.markdown` open in **Edit**. A small popup shows the reading shortcut without interrupting typing. Switch views with `F7` or the **Edit** and **Read** tabs in the editor header.
+
+With soft wrapping on, **Edit** aligns table columns and wraps long cells independently. Colons in the separator row control alignment. Copying and saving preserve the original spacing. Tables inside code fences and tables too wide for the pane use ordinary wrapping.
+
+In Normal mode, use `:set nomdstyle` to see the source spacing or `:set mdstyle` to restore alignment for this session. Neither command changes wrapping. The `[editor]` settings `markdown_style` and `soft_wrap` both default to `true`.
+
+**Read** works with buffers up to 1 MiB and includes unsaved changes. It renders headings, lists, task checkboxes, quotes, emphasis, links, fenced code and tables locally. It never fetches linked content.
+
+| Task in Read | Control |
+|---|---|
+| Scroll down or up | `j` / `k`, ↓ / ↑ or the mouse wheel. |
+| Page down or up | `Space` or `PageDown` to advance, `PageUp` to go back. |
+| Jump to the start or end | `Home` / `End`. |
+| Visit the previous or next heading | `[` / `]`. |
+| Edit here | `Enter` jumps to the chosen heading or, after scrolling, the top of the page. |
+| Return to the original cursor | `Esc` or `F7`. |
+
 ### Navigate within a file
 
 Use the arrows or `h j k l` to move left, down, up, and right in Normal or Visual mode. Prefix a motion with a count, for example `5j`.

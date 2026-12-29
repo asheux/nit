@@ -151,6 +151,30 @@ fn paste_line_below_undo_restores_exactly() {
 }
 
 #[test]
+fn linewise_paste_keeps_blank_rows_at_mixed_line_endings() {
+    for (source, payload, expected) in [
+        ("A\n\nB", "X\r", "A\nX\r\n\nB"),
+        ("A\rB", "\nX\n", "A\r\r\nX\nB"),
+        ("A\rB", "\n", "A\r\r\nB"),
+        ("A\r\n\nB", "X\r\n", "A\r\nX\r\n\nB"),
+    ] {
+        for above in [false, true] {
+            let mut buffer = buf(source);
+            if above {
+                buffer.cursor.line = 1;
+                buffer.paste_line_above(payload);
+            } else {
+                buffer.paste_line_below(payload);
+            }
+            assert_eq!(buffer.content_as_string(), expected);
+            assert_eq!(buffer.cursor.line, 1);
+            assert!(buffer.undo());
+            assert_eq!(buffer.content_as_string(), source);
+        }
+    }
+}
+
+#[test]
 fn paste_line_empty_payload_is_noop() {
     let mut buffer = buf("first\nsecond\n");
     buffer.cursor.line = 0;

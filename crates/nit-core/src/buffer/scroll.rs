@@ -7,8 +7,7 @@ impl Buffer {
             || self.viewport.width != width
             || self.tab_width != Some(tab_width)
         {
-            self.set_viewport_size(height, width);
-            self.tab_width = Some(tab_width);
+            self.set_viewport_metrics(height, width, tab_width);
             self.ensure_visible();
         }
     }
