@@ -236,7 +236,7 @@ SCHEDULE_REASONS = {
     "Planned owner", "Writer ownership", "Reserved role", "Critical path",
     "Conflicting checks", "Failed check", "Recheck changed file", "Idle worker",
     "Role match", "Previous success", "Backend unavailable", "Independent review",
-    "Agent request", "Retain context", "Self-check", "Independent check",
+    "Agent request", "Retain context", "Self-check", "Independent check", "Role correction",
 }
 
 

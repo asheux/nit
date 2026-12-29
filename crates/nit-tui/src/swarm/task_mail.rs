@@ -122,13 +122,23 @@ fn mail_tail<'a>(text: &'a str, start: usize, mail: &mut Vec<(usize, &'a str)>) 
 fn only_handoffs(mut text: &str) -> bool {
     text = text.trim_start();
     while !text.is_empty() {
-        let (opener, json) = if super::json::opens_json_fence(text) {
+        let (opener, fence, json) = if text.starts_with(['`', '~']) {
             let Some((line, body)) = text.split_once('\n') else {
                 return false;
             };
-            (line, body.trim_start())
+            let marker = char::from(line.as_bytes()[0]);
+            let info = line.trim_start_matches(marker);
+            let fence = &line[..line.len() - info.len()];
+            if fence.len() < 3
+                || !(info.trim().is_empty()
+                    || info.trim().eq_ignore_ascii_case("json")
+                    || super::json::opens_json_fence(line))
+            {
+                return false;
+            }
+            (line, fence, body.trim_start())
         } else {
-            ("", text)
+            ("", "", text)
         };
         if !json.starts_with('{') {
             return false;
@@ -137,17 +147,23 @@ fn only_handoffs(mut text: &str) -> bool {
         let Some(Ok(value)) = values.next() else {
             return false;
         };
-        if super::artifacts::artifact_body(&value, opener).is_none() {
+        // Typed handoffs are recognized in plain Markdown fences too. A
+        // rejected container must not turn nearby mail into shared output.
+        if super::artifacts::artifact_envelope(&value, opener).is_none() {
             return false;
         }
         text = &json[values.byte_offset()..];
-        if !opener.is_empty() {
+        if !fence.is_empty() {
             let Some((suffix, rest)) = text.split_once('\n') else {
                 return false;
             };
             let rest = rest.trim_start();
             let (close, after) = rest.split_once('\n').unwrap_or((rest, ""));
-            if !suffix.trim().is_empty() || close.trim() != "```" {
+            let close = close.trim();
+            if !suffix.trim().is_empty()
+                || !close.starts_with(fence)
+                || !close.bytes().all(|c| c == fence.as_bytes()[0])
+            {
                 return false;
             }
             text = after;

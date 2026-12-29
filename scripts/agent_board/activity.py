@@ -41,7 +41,15 @@ def approval_status(screen, mission_id):
 
 def parse(screen, mission):
     lines = screen.splitlines()
-    if len(lines) < 3 or not re.search(r"\b" + re.escape(mission["id"]) + r"\b", screen):
+    if len(lines) < 3:
+        return None
+    # The thread and the roster can mention other missions. Prefer the
+    # selected chat's context line, including the explicit no-mission value.
+    selected = re.findall(r"(?:^|[│┃])[ \t]*mission=(mis-\d+|--)(?=[ \t│┃]|$)", screen, re.M)
+    if selected:
+        if set(selected) != {mission["id"]}:
+            return None
+    elif lines[2].strip() != mission["id"]:
         return None
     header = lines[1]
     count = re.search(r"(\d+) agents? active", header)
@@ -61,10 +69,17 @@ def parse(screen, mission):
             break
     if not result["active"]:
         return result
+    # Terminal rows identify a worker. Several ready tasks can share that
+    # worker, so only attribute the row to a uniquely identifiable turn.
+    by_agent = {}
     for task in mission["tasks"]:
-        if task["state"] not in ("Queued", "Running", "Dispatched"):
+        if task["state"] in ("Queued", "Running", "Dispatched"):
+            by_agent.setdefault(task["agent_id"], []).append(task)
+    for agent, tasks in by_agent.items():
+        candidates = [t for t in tasks if t["state"] == "Running"] or tasks
+        if len(candidates) != 1:
             continue
-        agent = task["agent_id"]
+        task = candidates[0]
         short = agent.replace("#swarm-" + mission["id"] + "-clone-", "#clone-")
         profile = r"[│┃]" + re.escape(short) + r"\s+([0-9hms]+)\s+([0-9hms]+|--)\s+([0-9hms]+|--)"
         timings = re.search(profile, screen, re.I)

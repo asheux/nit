@@ -102,16 +102,7 @@ fn waiting_task_receives_its_note_on_first_dispatch_and_provider_failure_stays_r
     let (tx, rx) = std::sync::mpsc::channel();
     report_provider_followup_input(&tx, "b", Some(MID), &dispatch.prompt);
     runtime.handle_event(&mut state, &rx.try_recv().unwrap());
-    runtime.handle_event(
-        &mut state,
-        &AgentBusEvent::TurnFailed {
-            agent_id: "b".into(),
-            mission_id: Some(MID.into()),
-            thread_id: None,
-            token_count: None,
-            message: "Provider unavailable".into(),
-        },
-    );
+    runtime.handle_event(&mut state, &provider_failure("b"));
     let failure = receipt(&dir);
     assert_eq!(failure.status, Status::Failed);
     assert_eq!(failure.text, "Test unicode empty input");
@@ -318,6 +309,182 @@ fn start_followup(note: &str, read_only: bool) -> (SwarmRuntime, AppState, PathB
     report_provider_followup_input(&tx, "a", Some(MID), &answer[0].prompt);
     rt.handle_event(&mut state, &rx.try_recv().unwrap());
     (rt, state, dir)
+}
+
+fn provider_failure(agent: &str) -> AgentBusEvent {
+    AgentBusEvent::TurnFailed {
+        agent_id: agent.into(),
+        mission_id: Some(MID.into()),
+        thread_id: None,
+        token_count: None,
+        message: "Provider unavailable".into(),
+    }
+}
+
+#[test]
+fn failed_followup_neither_restarts_the_original_write_nor_sends_a_review() {
+    for (note, read_only) in [
+        ("Fix the zero-item invoice", false),
+        ("No edits. Explain the invoice.", true),
+    ] {
+        let (mut rt, mut state, dir) = start_followup(note, read_only);
+        assert!(rt
+            .handle_event(&mut state, &provider_failure("a"))
+            .is_empty());
+        let run = &rt.completed_runs[MID];
+        assert_eq!(run.tasks[2].state, SwarmTaskState::Failed);
+        assert_eq!(run.tasks[2].retries, 0);
+        assert_eq!(run.tasks[3].state, SwarmTaskState::Skipped);
+        assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+        assert!(run.report_output.as_deref().unwrap().contains("/followups"));
+        let saved = receipt(&dir);
+        assert_eq!(saved.status, Status::Failed);
+        assert_eq!(saved.text, note);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn stopping_a_worker_skips_checks_on_both_active_and_queued_work() {
+    use crate::swarm::SwarmTask;
+    for reason in [
+        nit_core::OPERATOR_CANCEL_TURN_MESSAGE,
+        crate::codex_runner::MCP_STOP_CONNECTION_LOST,
+    ] {
+        let (mut rt, mut state, dir) = fixture();
+        let run = rt.runs.get_mut(MID).unwrap();
+        run.agent_ids.push("c".into());
+        let mut next = SwarmTask::pending(
+            "later".into(),
+            "a".into(),
+            Some("integrate".into()),
+            vec![],
+            true,
+        );
+        next.state = SwarmTaskState::Ready;
+        run.tasks.push(next);
+        for id in ["task-00", "later", "review-later"] {
+            run.tasks.push(SwarmTask::pending(
+                format!("review-{id}"),
+                "c".into(),
+                Some("review".into()),
+                vec![id.into()],
+                false,
+            ));
+        }
+        rt.queue_operator_followup(&state, MID, Some("later"), "Correct the date", None)
+            .unwrap();
+        let mut stop = provider_failure("a");
+        if let AgentBusEvent::TurnFailed { message, .. } = &mut stop {
+            *message = reason.into();
+        }
+        assert!(rt.handle_event(&mut state, &stop).is_empty());
+        let run = &rt.runs[MID];
+        assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+        assert_eq!(run.tasks[1].state, SwarmTaskState::Running);
+        assert!(run.tasks[2..]
+            .iter()
+            .all(|task| task.state == SwarmTaskState::Skipped));
+        assert_eq!(receipt(&dir).status, Status::Failed);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn unsent_note_rides_an_ordinary_writer_retry() {
+    let (mut rt, mut state, dir) = fixture();
+    let writer = &mut rt.runs.get_mut(MID).unwrap().tasks[0];
+    writer.role = Some("integrate".into());
+    writer.writes = true;
+    let note = "Keep the old dates";
+    rt.queue_operator_followup(&state, MID, Some("task-00"), note, None)
+        .unwrap();
+    let retry = rt.handle_event(&mut state, &provider_failure("a"));
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].agent_id, "a");
+    assert_eq!(retry[0].prompt.matches(note).count(), 1);
+    assert_eq!(receipt(&dir).status, Status::Submitted);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn queued_correction_preserves_earlier_guidance_without_resubmitting_it() {
+    let (mut rt, mut state, dir) = fixture();
+    let source = Source {
+        path: "tickets.md".into(),
+        hunk: Some("+Northbound".into()),
+        ..Default::default()
+    };
+    let first = "Keep the blue ticket";
+    let second = "Move departure to seven";
+    rt.queue_operator_followup(&state, MID, Some("task-00"), first, Some(&source))
+        .unwrap();
+    let turn = rt.handle_event(&mut state, &completed("a"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    report_provider_followup_input(&tx, "a", Some(MID), &turn[0].prompt);
+    rt.handle_event(&mut state, &rx.try_recv().unwrap());
+
+    rt.queue_operator_followup(&state, MID, Some("task-00"), second, None)
+        .unwrap();
+    let next = rt.handle_event(&mut state, &completed("a"));
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].agent_id, "a");
+    assert_eq!(rt.runs[MID].tasks[0].retries, 0);
+    let prompt = &next[0].prompt;
+    assert!(prompt.find(first).unwrap() < prompt.find(second).unwrap());
+    assert!(prompt.contains("tickets.md\n+Northbound"));
+    let notes = &rt.followups[MID].entries;
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0].status, Status::Delivered);
+    assert_eq!(notes[1].status, Status::Submitted);
+    assert_eq!(prompt.matches("[nit-followup ").count(), 1);
+    assert!(prompt.contains(&format!("[nit-followup {}]", notes[1].id)));
+
+    report_provider_followup_input(&tx, "a", Some(MID), prompt);
+    rt.handle_event(&mut state, &rx.try_recv().unwrap());
+    assert!(rt.handle_event(&mut state, &completed("a")).is_empty());
+    assert!(rt.followups[MID]
+        .entries
+        .iter()
+        .all(|r| r.status == Status::Delivered));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unsigned_followup_keeps_the_note_and_source_without_another_receipt() {
+    let (mut rt, mut state, dir) = fixture();
+    let source = Source {
+        path: "fees.rs".into(),
+        revision: Some("abc123".into()),
+        hunk: Some("+invoice.total".into()),
+        ..Default::default()
+    };
+    let note = "Explain the rounding rule";
+    rt.queue_operator_followup(&state, MID, Some("task-00"), note, Some(&source))
+        .unwrap();
+    let turn = rt.handle_event(&mut state, &completed("a"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    report_provider_followup_input(&tx, "a", Some(MID), &turn[0].prompt);
+    rt.handle_event(&mut state, &rx.try_recv().unwrap());
+    let mut partial = completed("a");
+    if let AgentBusEvent::TurnCompleted { message, .. } = &mut partial {
+        *message = "Partial reply".into();
+    }
+    for _ in 0..2 {
+        let retry = rt.handle_event(&mut state, &partial);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].agent_id, "a");
+        assert!(retry[0].prompt.contains(note));
+        assert!(retry[0]
+            .prompt
+            .contains("fees.rs at abc123\n+invoice.total"));
+        assert!(!retry[0].prompt.contains("[nit-followup "));
+        assert_eq!(rt.followups[MID].entries.len(), 1);
+        assert_eq!(receipt(&dir).status, Status::Delivered);
+    }
+    rt.handle_event(&mut state, &completed("a"));
+    assert_eq!(rt.runs[MID].tasks[0].state, SwarmTaskState::Done);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

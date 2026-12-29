@@ -27,7 +27,7 @@ python3 -B scripts/agent_board/serve.py \
   --without-proofs
 ```
 
-Open [localhost:4178](http://localhost:4178/). The board checks for changes every 250 ms and skips snapshots over 8 MiB. It cannot launch agents or approve edits. Repeat `--mission` to compare runs.
+Open [localhost:4178](http://localhost:4178/). The board checks for changes every 250 ms and skips snapshots over 8 MiB. It cannot launch agents or approve edits. To compare runs, repeat `--mission` with a different label for each run.
 
 - Open **Tasks** to see what nit included in each request. Byte counts measure the included text. They cannot tell you whether an agent read it.
 - In **Messages**, search [task notes](SWARM.md#send-a-note-to-the-next-task) by sender, task or type. **In prompt** means nit included the text. **In summary** means nit summarized the result. **Omitted** means it left the note out.
@@ -39,7 +39,7 @@ By default, nit sets no limit on the number or size of task notes. You can [limi
 ### Choose what the board shows
 
 - Add `--include-outputs` to see filtered claim names, file names, methods and excerpts from saved replies. Use it only with trusted data. Filtering can miss sensitive text. The board may omit excerpts from large or changed files.
-- To show heartbeat and approval status, use `--terminal "Game=/path/to/screen.txt"` with a regularly refreshed plain-text snapshot of the matching single-pane nit screen. Status expires after five seconds.
+- To show heartbeat and approval status, use `--terminal "Game=/path/to/screen.txt"` with a regularly refreshed plain-text snapshot of the matching single-pane nit screen. Status expires after five seconds. If several tasks share a worker, the board shows an approval on a task only when it can identify which one is active.
 - Omit `--mission` for the scripted replay. It runs 160 simulated agents in 32 teams without provider calls. With CBMC installed, omit `--without-proofs` to check four example cooldown functions against failing controls. This flag affects only the replay. Live missions display their own recorded checks.
 
 ### Try a conflicting report

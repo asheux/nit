@@ -1,5 +1,6 @@
 use super::*;
 use crate::swarm::graph_exec::dispatch_task_prompt;
+use crate::swarm::types::HandoffMode;
 
 const MID: &str = "mis-4178";
 const RECEIVER: &str = "claude-review";
@@ -22,6 +23,9 @@ fn mail_tail_stops_at_prose_examples_and_unrelated_json() {
     for example in [
         "Here is the sample output.",
         r#"{"artifacts":{"notes":["plain untyped example"]}}"#,
+        "```\n{\"artifacts\":{}}\n```",
+        "~~~json\n{\"type\":\"swarm_artifacts\"}\n```",
+        "````\n{\"type\":\"swarm_artifacts\"}\n```",
         "```json\n{\"example\":true}\n```",
         "```json\n{\"artifacts\":{}}\n```\nMore explanation.",
         "{ malformed }",
@@ -37,7 +41,12 @@ fn mail_tail_stops_at_prose_examples_and_unrelated_json() {
 
 #[test]
 fn rejected_artifact_metadata_does_not_publish_private_notes() {
-    for field in [r#""version":2"#, r#""task_id":"other""#] {
+    for field in [
+        r#""version":2"#,
+        r#""task_id":"other""#,
+        r#""artifacts":null"#,
+        r#""artifacts":[]"#,
+    ] {
         let json = format!(r#"{{"type":"swarm_artifacts",{field},"notes":["wrong"]}}"#);
         let response = format!("@check note: private\n{json}\n<SWARM_TASK_COMPLETE>");
         assert!(parse_task_artifacts("part0", &response).is_none());
@@ -104,6 +113,81 @@ fn dispatch_sources(run: &mut SwarmRun, count: usize) -> tempfile::TempDir {
     }
     assert_eq!(graph_exec::dispatch_ready_tasks(run).len(), count);
     dir
+}
+
+#[test]
+fn checker_gets_both_original_and_revised_drafts_even_with_artifact_summaries() {
+    let (mut state, mut runtime) = fan_in(2);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks[0].role = Some("draft".into());
+    run.tasks[1].role = Some("draft".into());
+    run.tasks[2].role = Some("check".into());
+    run.mail.updated_by_operator.insert("part1".into());
+    let notes = [
+        "North Quay at 09:15.",
+        "South Point at 09:45. Show your orange pass.",
+    ];
+    let mut turns = Vec::new();
+    for (i, note) in notes.iter().enumerate() {
+        let output = format!(
+            "{note}\n{{\"type\":\"swarm_artifacts\",\"summary\":\"Draft complete.\"}}\n\
+             @check risk: inspect route {i}\n<SWARM_TASK_COMPLETE>"
+        );
+        turns.extend(runtime.handle_event(&mut state, &finish(i, &output)));
+    }
+    let run = &runtime.runs[MID];
+    assert!(run.tasks[..2].iter().all(|t| t.parsed_artifacts.is_some()));
+    let receipts = &run.handoffs["check"];
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts.iter().all(|r| r.mode == HandoffMode::Full));
+    assert_eq!(turns.len(), 1);
+    let prompt = &turns[0].prompt;
+    let synthesis = build_synthesis_prompt(&state, run);
+    for (i, note) in notes.iter().enumerate() {
+        assert_eq!(prompt.matches(note).count(), 1);
+        assert_eq!(prompt.matches(&format!("inspect route {i}")).count(), 1);
+        assert!(synthesis.contains(note));
+    }
+    assert!(!synthesis.contains("inspect route"));
+    assert_eq!(
+        prompt.matches("Operator follow-up delivered here").count(),
+        1
+    );
+}
+
+#[test]
+fn reply_only_results_reach_the_next_task_with_limits_and_addresses_intact() {
+    for (source, recipient) in [
+        ("analyze", "draft"),
+        ("draft", "analyze"),
+        ("check", "draft"),
+        ("integrate", "check"),
+    ] {
+        let (mut state, mut runtime) = fan_in(1);
+        let run = runtime.runs.get_mut(MID).unwrap();
+        run.tasks[0].role = Some(source.into());
+        run.tasks[1].role = Some(recipient.into());
+        run.tasks
+            .push(make_task("peer", RECEIVER, Some(recipient), vec!["part0"]));
+        let output = format!(
+            "Exhibit Δ {}\n{{\"type\":\"swarm_artifacts\",\"summary\":\"Done.\"}}\n\
+             @check note: address only\n<SWARM_TASK_COMPLETE>",
+            "文".repeat(9000)
+        );
+        runtime.handle_event(&mut state, &finish(0, &output));
+        let run = runtime.runs.get_mut(MID).unwrap();
+        let original = dispatch_task_prompt(run, 1);
+        assert!(original.contains("Exhibit Δ") && original.contains("address only"));
+        assert_eq!(original.matches('文').count(), 9000);
+        run.prompt_budgets.insert(recipient.into(), 8192);
+        let peer = dispatch_task_prompt(run, 2);
+        assert!(peer.len() <= 8192 && peer.contains("Exhibit Δ"));
+        assert!(!peer.contains("address only"));
+        assert_eq!(
+            run.handoffs["peer"].last().unwrap().mode,
+            HandoffMode::Truncated
+        );
+    }
 }
 
 #[test]
@@ -293,14 +377,46 @@ fn checks_around_an_artifact_reach_only_their_addressed_task() {
 }
 
 #[test]
+fn invalid_legacy_artifacts_leave_adjacent_mail_addressed_only_to_the_recipient() {
+    for body in ["null", "[]"] {
+        let (mut state, mut runtime) = fan_in(1);
+        let run = runtime.runs.get_mut(MID).unwrap();
+        run.tasks.push(make_task(
+            "peer",
+            "gpt-fixture-0",
+            Some("judge"),
+            vec!["part0"],
+        ));
+        let reply = format!(
+            "Public result\n@check note: private\n```json\n{{\"artifacts\":{body}}}\n```\n<SWARM_TASK_COMPLETE>"
+        );
+        let turns = runtime.handle_event(&mut state, &finish(0, &reply));
+        let run = &runtime.runs[MID];
+        assert!(run.tasks[0].parsed_artifacts.is_none());
+        assert_eq!(turns.len(), 2);
+        for turn in &turns {
+            assert!(turn.prompt.contains("Public result"));
+            assert_eq!(turn.prompt.contains("private"), turn.agent_id == RECEIVER);
+        }
+        assert!(!build_synthesis_prompt(&state, run).contains("private"));
+    }
+}
+
+#[test]
 fn mail_and_offers_stay_private_across_plain_legacy_and_mixed_handoffs() {
     let plain = r#"{"type":"swarm_artifacts","version":1,"artifacts":{"notes":["public result"]}}"#;
     let legacy = "```JSON\r\n{\"artifacts\":{\"notes\":[\"public result\"]}}\r\n  ```";
     let mixed = format!("{plain}\n{legacy}");
+    let bare = format!("```\n{plain}\n```");
+    let labeled = format!("``` Json\n{plain}\n```");
+    let tilde = format!("~~~json\n{plain}\n~~~~");
     for artifact in [
         plain,
         legacy,
         mixed.as_str(),
+        bare.as_str(),
+        labeled.as_str(),
+        tilde.as_str(),
         r#"{
             "type":"SWARM_ARTIFACTS",
             "task_id":"part0",

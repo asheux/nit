@@ -453,6 +453,7 @@ function startBoard() {
         // several times a second. Keep the SVG and keyboard focus in place.
         const drawing = JSON.stringify([
             current.label,
+            !ts.length && current.status === "PLAN",
             graph.clientWidth,
             graph.clientHeight,
             active,

@@ -11,6 +11,31 @@ else:
 
 
 class ActivityTests(unittest.TestCase):
+    def test_one_worker_does_not_put_its_whole_queue_on_hold(self):
+        screen = ("nit\n1 agent active\n│mission=mis-001     ctx=98%\n"
+                  "│worker  16s  1s  3s\nAgent worker Approval required Allow once")
+        running = dict(id="r", agent_id="worker", state="Running")
+        queued = dict(id="q", agent_id="worker", state="Queued")
+        expected = dict(id="r", elapsed="16s", output_age="3s", waiting=True)
+        for tasks in ([queued, running], [running, queued]):
+            view = activity.parse(screen, dict(id="mis-001", tasks=tasks))
+            self.assertEqual(view["workers"], [expected])
+        for state in ("Queued", "Running"):
+            tasks = [dict(queued, state=state), dict(running, state=state)]
+            view = activity.parse(screen, dict(id="mis-001", tasks=tasks))
+            self.assertTrue(view["approval"])
+            self.assertEqual(view["workers"], [])
+
+    def test_another_mission_mentioned_in_the_thread_is_not_the_active_one(self):
+        screen = ("nit\n1 agent active\n│mission=mis-001     ctx=98%\n"
+                  "│worker  16s  1s  3s\nCheck mis-002 and mis-003 too")
+        task = dict(id="r", agent_id="worker", state="Running")
+        self.assertIsNotNone(activity.parse(screen, dict(id="mis-001", tasks=[task])))
+        for mid in ("mis-002", "mis-003"):
+            self.assertIsNone(activity.parse(screen, dict(id=mid, tasks=[task])))
+        self.assertIsNone(activity.parse(screen.replace("=mis-001", "=--"),
+                                         dict(id="mis-002", tasks=[task])))
+
     def test_approval_is_for_exact_agent_and_mission_only(self):
         parent = "gpt-fixture"
         clone = parent + "#swarm-mis-012-clone-01"

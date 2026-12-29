@@ -1,8 +1,10 @@
 """Run with python3 -m unittest scripts.agent_board.test_missions."""
 import argparse
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Thread
@@ -27,6 +29,15 @@ class MissionTests(unittest.TestCase):
         self.run = dict(id="mis-001", template="lab", status="ACTIVE",
                         gate_selection="auto:none", proof_verdict=None, proof_required=False,
                         report_status=None, tasks=[self.task])
+
+    def test_board_labels_identify_one_mission_and_one_terminal(self):
+        args = ["--mission", f"North={self.path}", "--terminal", "North=screen"]
+        _, terminals = serve.parse_args(args)
+        self.assertEqual(terminals, {"North": Path("screen")})
+        for duplicate in (["--mission", f" North ={self.path}"], ["--terminal", "North=other"]):
+            with self.subTest(duplicate=duplicate), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                serve.parse_args(args + duplicate)
+            self.assertEqual(error.exception.code, 2)
 
     def test_prompt_receipts_and_gate_results_are_scoped(self):
         first = dict(from_task="t1", mode="summary", dispatch=1, bytes=42)
@@ -65,7 +76,7 @@ class MissionTests(unittest.TestCase):
         for enabled in (False, True):
             history = [dict(first, prompt="hidden"), dict(changed, notes="hidden")]
             self.assertEqual(task(history, enabled)["schedule"], [first, changed])
-            for reason in ("Self-check", "Independent check"):
+            for reason in ("Self-check", "Independent check", "Role correction"):
                 decision = dict(changed, reason=reason)
                 self.assertEqual(task([decision], enabled)["schedule"], [decision])
             unknown = dict(changed, reason="See /private/task")

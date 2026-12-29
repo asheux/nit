@@ -187,6 +187,9 @@ fn workers(
         .iter()
         .map(|&i| run.tasks[i].agent_id.as_str())
         .collect();
+    // A writer suggested before planning may be the only independent
+    // checker available when the plan turns out to need no file edits.
+    let reserve_writer = run.has_fixed_integrator() || run.tasks.iter().any(|t| t.writes);
     let reserved: HashSet<_> = run
         .tasks
         .iter()
@@ -208,7 +211,11 @@ fn workers(
                 )
         })
         .map(|t| t.agent_id.as_str())
-        .chain(run.integrator_agent_id.as_deref())
+        .chain(
+            run.integrator_agent_id
+                .as_deref()
+                .filter(|_| reserve_writer),
+        )
         .chain(run.verifier_agent_id.as_deref())
         .chain(std::iter::once(run.planner_agent_id.as_str()))
         .collect();

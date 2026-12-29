@@ -53,6 +53,11 @@ contributed can still check their own work if pinned or if no eligible
 peer is free. The board flags this as **Self-check**, including for
 reviews and tests. Different workers can use the same model.
 
+If the work stays in chat, a worker who was suggested for file edits can
+check a draft instead. A writer you chose stays reserved. The checker gets
+the draft text, even when its author also sent a summary. Any limits you
+set on the amount of text still apply.
+
 If two reviewers each have a specific file to review in a parallel plan,
 each gets results from their assigned writer. A reviewer with no writer
 assigned waits for all the writers. Your workspace can override this
@@ -62,7 +67,8 @@ behavior with its own role dependencies.
 
 During a mission, try “Drafter, shorten the French label” or “Ask the
 analyst to compare prices.” nit uses the role and task titles to narrow
-the list. If a message could go to several workers, or the matching task
+the list. “Drafter, shorten the Pier 2 notice” can pick out one of two
+notices. If a message could go to several workers, or the matching task
 has finished, nit keeps your draft so you can pick the recipient. Use
 `@task t2 Shorten the French label` to name the exact task.
 
@@ -70,6 +76,11 @@ For a live task, nit sends your message and attachments to the assigned
 worker. It marks the worker’s updated result for the next workers and
 the planner writing the final answer. A delivery receipt confirms the
 turn finished. Check the final wording to see what changed.
+
+If you send a second correction, nit includes your earlier guidance for
+that task. If the worker fails after receiving a correction, nit stops
+the tasks that needed its result. Open `/followups` and check for partial
+edits before sending the request again.
 
 If you follow up on a finished writer while other tasks are still running,
 nit can create a new task for that writer. A separate reviewer also gets

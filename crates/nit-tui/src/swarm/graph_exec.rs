@@ -1003,6 +1003,12 @@ fn collect_dependency_payload(
 ) -> (Vec<Dependency>, Vec<usize>) {
     let needs_full_output = task_uses_full_output_budget(task.role.as_deref(), task.writes);
     let skip_proposers = needs_full_output && judge_with_artifacts_in_deps(run, task);
+    // A checker needs the actual text regardless of who produced it. Keep
+    // this independent of judge compaction and the user's prompt limits.
+    let checking = task
+        .role
+        .as_deref()
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("check"));
     let effective_dep_count = effective_dep_count_for_payload(run, task);
     let per_dep_cap = (run.prompt_budget_defaults.effective_budget(
         task.role.as_deref(),
@@ -1045,7 +1051,11 @@ fn collect_dependency_payload(
         if revised {
             label.push_str(" [Operator follow-up delivered here. Preserve task-specific updates. Flag conflicts instead of silently reverting them.]");
         }
-        let (mut text, mode) = dependency_payload_text(run, dep, needs_full_output || revised);
+        // For reply-only tasks the prose *is* the deliverable. An optional
+        // artifact summary can omit facts, wording or individual findings.
+        let reply = matches!(role.as_deref(), Some("analyze" | "draft" | "check"));
+        let (mut text, mode) =
+            dependency_payload_text(run, dep, needs_full_output || checking || reply || revised);
         receipt.mode = mode;
         if let Some((end, _)) = per_dep_cap.and_then(|cap| text.char_indices().nth(cap)) {
             receipt.bytes = end;

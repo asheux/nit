@@ -15,9 +15,39 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|w| !w.is_empty())
 }
 
+fn topic_words(text: &str) -> impl Iterator<Item = &str> {
+    // Keep C, C++ and C# distinct when they name parallel assignments.
+    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '+' | '#'))
+        .map(|w| w.trim_start_matches(['+', '#']))
+        .filter(|w| !w.is_empty())
+}
+
+fn address_filler(word: &str) -> bool {
+    matches!(
+        word,
+        "please"
+            | "can"
+            | "you"
+            | "could"
+            | "the"
+            | "just"
+            | "ask"
+            | "tell"
+            | "would"
+            | "will"
+            | "we"
+            | "have"
+            | "hey"
+            | "hi"
+            | "hello"
+            | "kindly"
+    )
+}
+
 fn topic(word: &str) -> bool {
     (word.len() >= 4 || matches!(word, "ui" | "api" | "cli"))
         && !intent::write_verb(word)
+        && !address_filler(word)
         && !matches!(
             word,
             "this"
@@ -27,9 +57,7 @@ fn topic(word: &str) -> bool {
                 | "only"
                 | "also"
                 | "your"
-                | "have"
                 | "make"
-                | "please"
                 | "should"
                 | "instead"
                 | "there"
@@ -52,6 +80,24 @@ fn topic(word: &str) -> bool {
                 | "and"
                 | "does"
         )
+}
+
+// A short name or number needs context in both the title and the request.
+// "Pier 2" identifies a task. "Add 2 lines" and "go ahead" do not.
+fn title_phrases(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    let short = |w: &str| {
+        w.len() < 4
+            && !address_filler(w)
+            && !intent::write_verb(w)
+            && !matches!(
+                w,
+                "us" | "to" | "of" | "in" | "on" | "at" | "by" | "and" | "for" | "a" | "an"
+            )
+    };
+    topic_words(text)
+        .zip(topic_words(text).skip(1))
+        // "Pier A" is a label, whereas "a notice" is usually just prose.
+        .filter(move |&(a, b)| (topic(a) && (short(b) || b == "a")) || (short(a) && topic(b)))
 }
 
 fn path_mention(token: &str) -> bool {
@@ -138,12 +184,7 @@ impl SwarmRuntime {
             return Err(clarify(&live));
         }
         let lower = text.to_lowercase();
-        let mut terms = words(&lower).filter(|s| {
-            !matches!(
-                *s,
-                "please" | "can" | "you" | "could" | "the" | "just" | "ask" | "tell"
-            )
-        });
+        let mut terms = words(&lower).filter(|s| !address_filler(s));
         let lead = terms.next().unwrap_or("");
         let prefix = matches!(
             lead,
@@ -233,9 +274,21 @@ impl SwarmRuntime {
         // A component like "terminal" or "simulation" can select between
         // parallel writers. Never use task output or a model's private text.
         {
-            let query: HashSet<_> = words(&lower)
+            let query: HashSet<_> = topic_words(&lower)
                 .filter(|w| topic(w) && role_hint(w).is_none())
                 .collect();
+            // Keep exact abbreviations in titles only. In particular "tell us"
+            // and generated IDs like "task-2" must not imply a recipient.
+            let names: HashSet<_> = topic_words(text)
+                .filter(|w| {
+                    *w == "C"
+                        || (2..=3).contains(&w.len())
+                            && w.bytes()
+                                .all(|c| c.is_ascii_uppercase() || matches!(c, b'+' | b'#'))
+                            && !intent::write_verb(&w.to_ascii_lowercase())
+                })
+                .collect();
+            let phrases: HashSet<_> = title_phrases(&lower).collect();
             // Intersect hits by word. A common term cannot override a more
             // specific match, and two disjoint subjects require a choice.
             let mut topics: HashMap<String, HashSet<&str>> = HashMap::new();
@@ -249,8 +302,18 @@ impl SwarmRuntime {
                 {
                     continue;
                 }
-                let label = format!("{} {}", task.id, task.title).to_lowercase();
-                for word in words(&label).filter(|w| query.contains(w)) {
+                let id = task.id.to_lowercase();
+                let title = task.title.to_lowercase();
+                let id_hits = words(&id).filter(|w| query.contains(w));
+                let title_hits = topic_words(&title).filter(|w| query.contains(w));
+                let exact = topic_words(&task.title).filter(|w| names.contains(w));
+                for pair in title_phrases(&title).filter(|p| phrases.contains(p)) {
+                    topics
+                        .entry(format!("{} {}", pair.0, pair.1))
+                        .or_default()
+                        .insert(task.id.as_str());
+                }
+                for word in id_hits.chain(title_hits).chain(exact) {
                     topics
                         .entry(word.to_owned())
                         .or_default()

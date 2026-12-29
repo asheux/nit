@@ -133,6 +133,67 @@ fn choosing_another_agent_keeps_the_unsent_draft() {
 }
 
 #[test]
+fn roster_switch_preserves_a_task_address_and_a_restored_drafts_choice_requirement() {
+    use crate::multipane::{dispatch::with_pane_aliased, setup::materialise_pane_lane};
+    let mid = "mis-001";
+    for needs_choice in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = fixture_state_no_backend();
+        state.workspace_root = dir.path().to_owned();
+        let mut swarm = crate::swarm::test_runtime_with_running_tasks(
+            mid,
+            &[("drafter", "draft"), ("checker", "check")],
+        );
+        swarm.set_test_workspace(mid, dir.path());
+        materialise_pane_lane(&mut state, 0, "claude-haiku-4-5").unwrap();
+        let pane = focused_pane_mut(&mut state).unwrap();
+        pane.cwd = dir.path().to_owned();
+        pane.mission_id = Some(mid.into());
+        pane.chat_input = "Keep the blue ticket".into();
+        pane.swarm_draft_target = Some(nit_core::SwarmDraftTarget {
+            mission_id: mid.into(),
+            task_id: Some("task-00".into()),
+            needs_choice,
+            ..Default::default()
+        });
+
+        revert_focused_pane_to_roster(&mut state);
+        materialise_pane_lane(&mut state, 0, "gpt-5").unwrap();
+        let submitted = with_pane_aliased(&mut state, 0, |state| {
+            assert_eq!(crate::app::followup_mission(state, &swarm), Some(mid));
+            crate::app::submit_chat_input_and_dispatch(
+                state,
+                &mut VitalsState::default(),
+                None,
+                None,
+                &mut swarm,
+                &mut crate::shadow::ShadowRuntime::default(),
+            )
+        });
+        assert_eq!(submitted, !needs_choice);
+        let pane = focused_pane_mut(&mut state).unwrap();
+        if needs_choice {
+            assert_eq!(pane.chat_input, "Keep the blue ticket");
+            assert!(pane.swarm_draft_target.as_ref().unwrap().needs_choice);
+            assert!(!nit_core::followups::directory(dir.path(), mid).exists());
+            clear_focused_pane_input(&mut state);
+            assert!(focused_pane_mut(&mut state)
+                .unwrap()
+                .swarm_draft_target
+                .is_none());
+        } else {
+            assert!(pane.chat_input.is_empty() && pane.swarm_draft_target.is_none());
+            assert!(state
+                .agents
+                .messages
+                .iter()
+                .any(|m| m.mission_id.as_deref() == Some(mid)
+                    && m.text.starts_with("Queued for task-00")));
+        }
+    }
+}
+
+#[test]
 fn abort_with_no_selection_emits_system_message() {
     let mut state = fixture_state_no_backend();
     let before = state.agents.messages.len();

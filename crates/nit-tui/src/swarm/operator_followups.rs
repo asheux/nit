@@ -490,18 +490,31 @@ impl SwarmRuntime {
                 .push_str(&format!("\n[nit-task-turn {nonce}]"));
             return;
         };
-        for receipt in inbox.entries.iter_mut().filter(|r| {
-            r.task_id == task.id && r.agent_id == task.agent_id && r.status == Status::Pending
-        }) {
-            state
-                .agents
-                .followup_workspaces
-                .entry(mid.clone())
-                .or_insert_with(|| run.spawn_cwd.clone());
-            dispatch.prompt.push_str(&format!(
-                "\n\n[nit-followup {}]\nOperator follow-up for task {}:\n{}",
-                receipt.id, task.id, receipt.text
-            ));
+        for receipt in inbox
+            .entries
+            .iter_mut()
+            .filter(|r| r.task_id == task.id && r.agent_id == task.agent_id)
+        {
+            match receipt.status {
+                Status::Pending => {
+                    state
+                        .agents
+                        .followup_workspaces
+                        .entry(mid.clone())
+                        .or_insert_with(|| run.spawn_cwd.clone());
+                    dispatch.prompt.push_str(&format!(
+                        "\n\n[nit-followup {}]\nOperator follow-up for task {}:\n",
+                        receipt.id, task.id
+                    ));
+                }
+                // Any continuation can start a fresh session, including a
+                // second note after sign-off. Preserve guidance in order.
+                Status::Delivered => dispatch.prompt.push_str(
+                    "\n\nEarlier operator guidance for this task. Preserve it without repeating completed actions.\n",
+                ),
+                _ => continue,
+            }
+            dispatch.prompt.push_str(&receipt.text);
             if let Some(source) = &receipt.source {
                 dispatch
                     .prompt
@@ -512,6 +525,9 @@ impl SwarmRuntime {
                 if let Some(hunk) = &source.hunk {
                     dispatch.prompt.push_str(&format!("\n{hunk}"));
                 }
+            }
+            if receipt.status == Status::Delivered {
+                continue;
             }
             transition(
                 &inbox.root,

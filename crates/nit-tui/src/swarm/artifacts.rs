@@ -145,8 +145,8 @@ fn typed_artifacts(value: &serde_json::Value) -> bool {
 }
 
 // Mail must recognize the same envelope before validating its contents.
-// A wrong owner or version cannot turn a private note into shared prose.
-pub(super) fn artifact_body<'a>(
+// A wrong owner, version or body cannot turn a private note into shared prose.
+pub(super) fn artifact_envelope<'a>(
     value: &'a serde_json::Value,
     prefix: &str,
 ) -> Option<&'a serde_json::Map<String, serde_json::Value>> {
@@ -159,7 +159,7 @@ pub(super) fn artifact_body<'a>(
             return None;
         }
     }
-    object.get("artifacts").unwrap_or(value).as_object()
+    Some(object)
 }
 
 fn parse_task_artifacts_value(
@@ -167,8 +167,8 @@ fn parse_task_artifacts_value(
     value: &serde_json::Value,
     prefix: &str,
 ) -> Option<SwarmTaskArtifacts> {
-    let source_obj = artifact_body(value, prefix)?;
-    let object = value.as_object()?;
+    let object = artifact_envelope(value, prefix)?;
+    let source_obj = object.get("artifacts").unwrap_or(value).as_object()?;
     if typed_artifacts(value)
         && object
             .get("version")

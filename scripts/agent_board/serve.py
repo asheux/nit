@@ -115,7 +115,7 @@ class Board(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-if __name__ == "__main__":
+def parse_args(args=None):
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--port", type=int, default=4178)
     cli.add_argument("--nit", type=Path, default=ROOT / "target/debug/nit")
@@ -127,15 +127,25 @@ if __name__ == "__main__":
                      help="show filtered excerpts of completed tasks in trusted local missions")
     cli.add_argument("--terminal", action="append", default=[], metavar="LABEL=PATH",
                      help="optional status from a fresh plain-text single-pane nit screen")
-    flags = cli.parse_args()
+    flags = cli.parse_args(args)
+    labels = {label for label, _ in flags.mission}
+    if len(labels) != len(flags.mission):
+        cli.error("each --mission needs a unique label")
     terminals = {}
     for entry in flags.terminal:
         key, _, path = entry.partition("=")
-        if not path or key not in dict(flags.mission):
+        if not path or key not in labels:
             cli.error("--terminal needs a matching --mission label and a path")
+        if key in terminals:
+            cli.error("provide only one --terminal per mission label")
         terminals[key] = Path(path)
     if len(flags.mission) > missions.MAX_MISSIONS:
         cli.error(f"provide at most {missions.MAX_MISSIONS} missions")
+    return flags, terminals
+
+
+if __name__ == "__main__":
+    flags, terminals = parse_args()
     run = simulate(flags.nit.resolve(), flags.example.resolve(), not flags.without_proofs)
     with ThreadingHTTPServer(("127.0.0.1", flags.port), Board) as server:
         server.terminals = terminals

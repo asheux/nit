@@ -174,9 +174,14 @@ impl SwarmRuntime {
             SwarmStage::Planning if agent_id == run.planner_agent_id => {
                 handle_failed_planning(state, outcome, &mut run, agent_id, message)
             }
-            SwarmStage::Executing => {
-                handle_failed_executing(state, outcome, &mut run, agent_id, message)
-            }
+            SwarmStage::Executing => handle_failed_executing(
+                state,
+                outcome,
+                &mut run,
+                agent_id,
+                message,
+                self.followups.get(mid),
+            ),
             SwarmStage::Verifying => {
                 handle_failed_verifying(state, outcome, &mut run, agent_id, message)
             }
@@ -240,7 +245,7 @@ fn handle_completed_planning(
         &run.root_prompt,
         &available,
         run.integrator_agent_id.as_deref(),
-        run.integrator_locked || matches!(run.launch, super::SwarmLaunch::Inferred(_)),
+        run.has_fixed_integrator(),
         multi_integrator,
     );
 
@@ -291,7 +296,7 @@ fn stash_plan_json(run: &mut SwarmRun, planner_message: &str) {
 /// can yield to an authorized implementation task, never just a planner label.
 fn planned_integrator<'a>(run: &'a SwarmRun, parsed: &'a ParsedSwarmPlan) -> Option<&'a str> {
     let suggested = run.integrator_agent_id.as_deref();
-    if run.integrator_locked || matches!(run.launch, super::SwarmLaunch::Inferred(_)) {
+    if run.has_fixed_integrator() {
         return suggested;
     }
     parsed
@@ -1180,23 +1185,34 @@ fn handle_failed_executing(
     run: &mut SwarmRun,
     agent_id: &str,
     message: &str,
+    inbox: Option<&super::operator_followups::Inbox>,
 ) -> RunFate {
     let agent_has_writes = state
         .genome_turn_modified
         .get(agent_id)
         .is_some_and(|files| !files.is_empty());
 
+    let active = run.tasks.iter().find(|task| {
+        task.agent_id == agent_id
+            && matches!(
+                task.state,
+                SwarmTaskState::Running | SwarmTaskState::Dispatched
+            )
+    });
+    // A pending note rides the first retry. Once a correction was sent,
+    // restarting from the original task could undo it or repeat a write.
+    let mut notes = inbox
+        .into_iter()
+        .flat_map(|inbox| &inbox.entries)
+        .filter(|r| r.agent_id == agent_id && active.is_some_and(|t| t.id == r.task_id))
+        .peekable();
+    let has_followup = notes.peek().is_some();
+    let retry_keeps_notes = notes.all(|r| r.status == nit_core::followups::Status::Pending);
     let lost = message == crate::codex_runner::MCP_STOP_CONNECTION_LOST;
     if lost || message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
         // A sibling may still be writing remotely. As with a targeted
         // stop, don't silently reopen this lane for another task or retry.
-        let Some(active) = run.tasks.iter().find(|task| {
-            task.agent_id == agent_id
-                && matches!(
-                    task.state,
-                    SwarmTaskState::Running | SwarmTaskState::Dispatched
-                )
-        }) else {
+        let Some(active) = active else {
             return RunFate::Active;
         };
         let warning = if lost {
@@ -1210,13 +1226,25 @@ fn handle_failed_executing(
                 active.id
             )
         };
+        // The planner can double as a reviewer. Let independent tasks
+        // finish, but never send synthesis back to a stopped planner.
+        if run.planner_agent_id == agent_id {
+            run.report_output.get_or_insert_with(|| warning.clone());
+        }
         super::push_system_alert_to_mission(state, &run.mission_id, warning);
+        // Other workers may depend on either the active task or an
+        // independent queued one. Block those paths before readiness runs.
+        let mut stopped = vec![active.id.clone()];
         for task in &mut run.tasks {
             if task.agent_id == agent_id
                 && matches!(task.state, SwarmTaskState::Pending | SwarmTaskState::Ready)
             {
                 task.state = SwarmTaskState::Skipped;
+                stopped.push(task.id.clone());
             }
+        }
+        for id in stopped {
+            super::delivery::skip_dependents(run, &id);
         }
         if run.integrator_agent_id.as_deref() == Some(agent_id) {
             run.integrator_agent_id = None;
@@ -1224,7 +1252,7 @@ fn handle_failed_executing(
         if run.verifier_agent_id.as_deref() == Some(agent_id) {
             run.verifier_agent_id = None;
         }
-    } else if try_retry_failed_task(state, run, agent_id, message) {
+    } else if retry_keeps_notes && try_retry_failed_task(state, run, agent_id, message) {
         // Another writer may have blocked the handoff while this task was
         // running. Readiness can then skip the retry and finish the graph.
         return advance_execution(state, outcome, run);
@@ -1249,6 +1277,12 @@ fn handle_failed_executing(
         } else if let Some(reason) = completed.incomplete_signoff {
             let report = format!(
                 "Task '{}' failed sign-off because its continuation failed ({reason}).",
+                completed.task_id
+            );
+            fail_signoff(state, run, &completed.task_id, report);
+        } else if has_followup {
+            let report = format!(
+                "Task '{}' failed with an operator follow-up. Check /followups and any partial work before resending.",
                 completed.task_id
             );
             fail_signoff(state, run, &completed.task_id, report);

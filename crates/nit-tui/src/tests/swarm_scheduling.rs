@@ -213,12 +213,66 @@ fn stopped_worker_stays_out_and_failure_preserves_other_queues() {
 }
 
 #[test]
+fn stopping_a_planner_during_review_never_restarts_it_for_synthesis() {
+    for failure in [
+        nit_core::OPERATOR_CANCEL_TURN_MESSAGE,
+        crate::codex_runner::MCP_STOP_CONNECTION_LOST,
+    ] {
+        let (mut state, mut run) = team(&["a", "b"]);
+        run.planner_agent_id = "b".into();
+        run.tasks = vec![ready("peer", "a"), ready("review", "b")];
+        run.tasks[1].role = Some("review".into());
+        for task in &mut run.tasks {
+            task.state = SwarmTaskState::Running;
+        }
+        let mut runtime = SwarmRuntime::default();
+        runtime.runs.insert("wave".into(), run);
+        let stop = AgentBusEvent::TurnFailed {
+            agent_id: "b".into(),
+            mission_id: Some("wave".into()),
+            thread_id: None,
+            token_count: None,
+            message: failure.into(),
+        };
+        assert!(runtime.handle_event(&mut state, &stop).is_empty());
+        assert_eq!(runtime.runs["wave"].tasks[0].state, SwarmTaskState::Running);
+        let finish = AgentBusEvent::TurnCompleted {
+            agent_id: "a".into(),
+            mission_id: Some("wave".into()),
+            thread_id: None,
+            token_count: None,
+            message: "Peer finished.\n<SWARM_TASK_COMPLETE>".into(),
+        };
+        assert!(runtime.handle_event(&mut state, &finish).is_empty());
+        let result = &runtime.completed_runs["wave"];
+        assert_eq!(result.tasks[0].state, SwarmTaskState::Done);
+        assert_eq!(result.report_status.as_deref(), Some("FAILED"));
+    }
+}
+
+#[test]
 fn check_uses_a_peer_or_discloses_self_check_and_ignores_producer_offers() {
-    for (ids, expected, reason) in [
-        (&["a", "b"][..], "b", "Independent check"),
-        (&["a"][..], "a", "Self-check"),
+    use SwarmLaunch::{Inferred, Requested};
+    let pair = &["a", "b"][..];
+    for (ids, suggested_writer, locked, launch, expected, reason) in [
+        (pair, None, false, Requested, "b", "Independent check"),
+        (pair, Some("b"), false, Requested, "b", "Independent check"),
+        (pair, Some("b"), true, Requested, "a", "Self-check"),
+        (
+            pair,
+            Some("b"),
+            false,
+            Inferred("multi-part request"),
+            "a",
+            "Self-check",
+        ),
+        (&["a"][..], None, false, Requested, "a", "Self-check"),
     ] {
         let (state, mut run) = team(ids);
+        run.launch = launch;
+        run.root_prompt = "No edits. Write a label in chat and check it.".into();
+        run.integrator_agent_id = suggested_writer.map(str::to_owned);
+        run.integrator_locked = locked;
         let mut input = ready("label", "a");
         input.role = Some("draft".into());
         input.state = SwarmTaskState::Done;

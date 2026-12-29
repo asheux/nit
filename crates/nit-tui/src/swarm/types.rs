@@ -1051,6 +1051,10 @@ pub(super) struct SwarmRun {
 }
 
 impl SwarmRun {
+    pub(super) fn has_fixed_integrator(&self) -> bool {
+        self.integrator_locked || matches!(self.launch, super::SwarmLaunch::Inferred(_))
+    }
+
     // A repository marker alone is not a reason to run project commands for
     // a writing assignment. Keep configured checks and explicit testing work.
     // Recompute for each plan so a follow-up edit gets the normal checks.
