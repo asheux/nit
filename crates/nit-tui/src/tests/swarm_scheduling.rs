@@ -457,6 +457,43 @@ fn role_mismatch_after_planning_never_assigns_a_draft_to_its_designated_checker(
 }
 
 #[test]
+fn swapped_draft_and_check_roles_recover_without_using_a_pinned_checker_as_author() {
+    for (ids, pin_check, author, checker) in [
+        (&["a", "b"][..], false, "a", "b"),
+        (&["a", "b", "c"][..], true, "c", "a"),
+    ] {
+        let (mut state, mut run) = team(ids);
+        for (agent, role) in [("a", "draft"), ("b", "check")] {
+            state
+                .agents
+                .swarm_role_by_agent_id
+                .insert(agent.into(), role.into());
+        }
+        let mut draft = make_task("story", "b", Some("draft"), vec![]);
+        draft.state = SwarmTaskState::Ready;
+        let check = make_task("facts", "a", Some("check"), vec!["story"]);
+        run.tasks = vec![draft, check];
+        if pin_check {
+            run.schedule.pin("facts");
+        }
+
+        let wave = dispatch_ready_tasks_in(&state, &mut run);
+        assert_eq!(wave.len(), 1);
+        assert_eq!(wave[0].agent_id, author);
+        assert_eq!(wave[0].task_role.as_deref(), Some("draft"));
+        assert!(wave[0].read_only);
+        run.tasks[0].state = SwarmTaskState::Done;
+        refresh_task_readiness(&mut run);
+        let wave = dispatch_ready_tasks_in(&state, &mut run);
+        assert_eq!(wave.len(), 1);
+        assert_eq!(wave[0].agent_id, checker);
+        assert_eq!(wave[0].task_role.as_deref(), Some("check"));
+        assert!(wave[0].read_only);
+        assert_ne!(run.tasks[0].agent_id, run.tasks[1].agent_id);
+    }
+}
+
+#[test]
 fn parallel_reviews_keep_their_own_inputs_and_explicit_workspace_rules_win() {
     for strict in [false, true] {
         let (mut state, mut run) = team(&["a", "b", "c", "d", "e"]);

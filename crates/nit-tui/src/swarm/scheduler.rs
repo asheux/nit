@@ -170,11 +170,54 @@ fn check_inputs(tasks: &[SwarmTask], ids: &HashMap<&str, usize>) -> HashMap<usiz
     inputs
 }
 
+#[derive(PartialEq, Eq)]
+enum Ownership {
+    Pinned,
+    Flexible,
+    RoleConflict,
+}
+
+fn ownership(
+    state: Option<&AppState>,
+    run: &SwarmRun,
+    task: &SwarmTask,
+    roster: &HashSet<&str>,
+) -> Ownership {
+    if !transferable(task)
+        || task.retries > 0
+        || task.output.is_some()
+        || run.schedule.pinned.contains(&task.id)
+        || run.schedule.decisions.contains_key(&task.id)
+        || !roster.contains(task.agent_id.as_str())
+        || task.failed
+        || run.handoffs.contains_key(&task.id)
+    {
+        return Ownership::Pinned;
+    }
+    let Some(hint) = state
+        .and_then(|s| direct_role_hint_for_agent(&s.agents.swarm_role_by_agent_id, &task.agent_id))
+        .filter(|hint| run.mission_kind.allows_role(hint))
+        .filter(|hint| {
+            hint != "integrate"
+                || run.integrator_agent_id.as_deref() == Some(&task.agent_id)
+                    && run.tasks.iter().any(|t| t.writes)
+        })
+    else {
+        return Ownership::Flexible;
+    };
+    if task.role.as_deref().and_then(normalize_role_label) == Some(hint) {
+        Ownership::Pinned
+    } else {
+        Ownership::RoleConflict
+    }
+}
+
 fn workers(
     state: Option<&AppState>,
     run: &SwarmRun,
     ready: &[usize],
     occupied: &HashSet<&str>,
+    roster: &HashSet<&str>,
     inputs: &HashMap<usize, HashSet<usize>>,
 ) -> Vec<Worker> {
     let lanes: HashMap<_, _> = state
@@ -223,6 +266,11 @@ fn workers(
     // taking exactly the inputs that it is supposed to check.
     let mut checks = HashMap::<&str, HashSet<usize>>::new();
     for (&index, sources) in inputs {
+        // If the checker must move, its planned owner can draft the input.
+        // The actual checker will be chosen against the updated authors.
+        if ownership(state, run, &run.tasks[index], roster) == Ownership::RoleConflict {
+            continue;
+        }
         checks
             .entry(run.tasks[index].agent_id.as_str())
             .or_default()
@@ -301,24 +349,9 @@ fn job(
         .as_deref()
         .and_then(normalize_role_label)
         .unwrap_or_default();
-    let owner_role = state
-        .and_then(|s| direct_role_hint_for_agent(&s.agents.swarm_role_by_agent_id, &task.agent_id))
-        .filter(|hint| run.mission_kind.allows_role(hint))
-        .filter(|hint| {
-            hint != "integrate"
-                || run.integrator_agent_id.as_deref() == Some(&task.agent_id)
-                    && run.tasks.iter().any(|t| t.writes)
-        });
-    let pinned = !transferable(task)
-        || task.retries > 0
-        || task.output.is_some()
-        || run.schedule.pinned.contains(&task.id)
-        || run.schedule.decisions.contains_key(&task.id)
-        || !roster.contains(task.agent_id.as_str())
-        || task.failed
-        || run.handoffs.contains_key(&task.id)
-        || owner_role.as_ref() == Some(&role);
-    let role_conflict = !pinned && owner_role.is_some();
+    let owner = ownership(state, run, task, roster);
+    let pinned = owner == Ownership::Pinned;
+    let role_conflict = owner == Ownership::RoleConflict;
     let inputs: HashSet<_> = sources
         .into_iter()
         .flatten()
@@ -467,9 +500,9 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
         .map(|(i, t)| (t.id.as_str(), i))
         .collect();
     let inputs = check_inputs(&run.tasks, &ids);
-    let workers = workers(state, run, &ready, &occupied, &inputs);
-    let depth = depths(&run.tasks, &ids);
     let roster = run.agent_ids.iter().map(String::as_str).collect();
+    let workers = workers(state, run, &ready, &occupied, &roster, &inputs);
+    let depth = depths(&run.tasks, &ids);
     let mut jobs: Vec<_> = ready
         .into_iter()
         .map(|i| job(state, run, i, &workers, &ids, &roster, inputs.get(&i)))
@@ -478,6 +511,7 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
     // role. Wait for another wave while peers are working. If nothing can
     // advance, surface the conflict instead of sending it to the wrong lane.
     if occupied.is_empty() && jobs.iter().all(|j| j.choices.is_empty()) {
+        let mut failed = Vec::new();
         for job in jobs.iter().filter(|j| j.role_conflict) {
             let task = &mut run.tasks[job.index];
             let id = task.id.clone();
@@ -489,7 +523,10 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
             task.failed = true;
             task.output = Some(message.clone());
             run.report_output.get_or_insert(message);
-            super::delivery::skip_dependents(run, &id);
+            failed.push(id);
+        }
+        if !failed.is_empty() {
+            super::delivery::skip_dependents_of(run, failed.iter().map(String::as_str));
         }
     }
     jobs.retain(|j| !j.choices.is_empty());

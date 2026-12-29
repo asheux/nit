@@ -95,6 +95,7 @@ HANDOFF_MODES = {"full", "truncated", "summary", "summarized-via-judge",
 
 MAIL_KINDS = ("note", "risk", "evidence", "question", "offer")
 MAIL_LINE = re.compile(r"^@\S+ (?:" + "|".join(MAIL_KINDS) + r"): ")
+HANDOFF_END = re.compile(r"[ \t]*(?:\r?\n|$)")
 
 
 def task_mail(records, receiver, output, previews=None):
@@ -131,8 +132,13 @@ def task_mail(records, receiver, output, previews=None):
             raw = output[offset + len(prefix):end].removesuffix(b"\r") if end >= 0 else b""
             if kind == "offer" and raw != b"context":
                 raw = b""
-            raw = raw.strip()
-            previews[offset] = (len(raw), excerpt(raw.decode("utf-8", errors="replace")))
+            # nit trims Unicode whitespace before recording the UTF-8 byte
+            # count. Python also strips four separators nit rejects as controls.
+            try:
+                body = "" if re.search(rb"[\x1c-\x1f]", raw) else raw.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                body = ""
+            previews[offset] = (len(body.encode("utf-8")), excerpt(body))
         length, text = previews[offset]
         if length == size and text:
             note["text"] = text
@@ -288,19 +294,60 @@ def output_prefix(path, task, limit=8192):
         return b""
 
 
+def prose_lines(text):
+    """Skip complete handoffs without treating their fields as prose."""
+    text = text[:8192]
+    first = len(text) - len(text.lstrip())
+    cursor = skip_until = 0
+    fence = None
+    for raw in text.splitlines(keepends=True):
+        start, cursor = cursor, cursor + len(raw)
+        if start < skip_until:
+            continue
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = None
+            continue
+        if not line or MAIL_LINE.match(line):
+            continue
+        if line.startswith(("```", "~~~")):
+            info = line.lstrip(line[0])
+            fence = line[:len(line) - len(info)]
+            if start > first or not line.startswith("```json"):
+                continue
+            # A leading JSON fence previously suppressed the whole reply.
+            # Resume only after a recognized handoff and the closing fence.
+            offset = cursor
+        elif line.startswith("{"):
+            offset = start
+        elif line.startswith("[{"):
+            return
+        else:
+            yield line
+            continue
+        while offset < len(text) and text[offset].isspace():
+            offset += 1
+        try:
+            value, skip_until = json.JSONDecoder().raw_decode(text, offset)
+        except (ValueError, RecursionError):
+            return
+        # Only a JSON fence supports a legacy envelope without a type.
+        if not isinstance(value, dict):
+            return
+        kind = value.get("type")
+        typed = isinstance(kind, str) and kind.lower() == "swarm_artifacts"
+        if not typed and not (fence and "artifacts" in value):
+            return
+        if not HANDOFF_END.match(text, skip_until):
+            return
+
+
 def excerpt(text):
     # Keep prose only. Stop at the first prompt or reasoning boundary, even
     # if the closing marker lies beyond this bounded prefix.
-    if text.lstrip().startswith(("{", "[{", "```json")):
-        return ""
-    lines, fenced = [], False
-    for line in text[:8192].splitlines():
-        line = line.strip()
-        if line.startswith(("```", "~~~")):
-            fenced = not fenced
-            continue
-        if fenced or MAIL_LINE.match(line):
-            continue
+    lines = []
+    for line in prose_lines(text):
         for sentence in re.split(r"(?<=[.!?]) +", line):
             if re.search(r"(?i)prompt|reasoning|chain.of.thought|<think|<analysis|private key|"
                          r"^(?:[#* ]*)(?:system|user|assistant|developer|analysis|thinking)\b", sentence):

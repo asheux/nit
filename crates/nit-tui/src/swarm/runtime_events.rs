@@ -1243,9 +1243,7 @@ fn handle_failed_executing(
                 stopped.push(task.id.clone());
             }
         }
-        for id in stopped {
-            super::delivery::skip_dependents(run, &id);
-        }
+        super::delivery::skip_dependents_of(run, stopped.iter().map(String::as_str));
         if run.integrator_agent_id.as_deref() == Some(agent_id) {
             run.integrator_agent_id = None;
         }

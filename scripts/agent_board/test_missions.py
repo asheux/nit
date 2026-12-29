@@ -126,6 +126,39 @@ class MissionTests(unittest.TestCase):
         self.path.write_text(json.dumps(self.run))
         self.assertEqual(missions.collect(self.sources, True), {"missions": []})
 
+    def test_mail_lengths_match_unicode_trimmed_utf8(self):
+        body = "Route Δ."
+        note = {"kind": "risk", "bytes": len(body.encode()), "offset": 0}
+        meta = {"kind": "risk", "bytes": note["bytes"]}
+        for space in (" ", "\u00a0", "\u2009", "\u3000"):
+            raw = f"@t2 risk: {space}{body}{space}\r\n".encode()
+            self.assertEqual(missions.task_mail([note], "t2", raw), [dict(meta, text=body)])
+        for invalid in (b"\x1c", b"\xff"):
+            raw = b"@t2 risk: " + invalid + body.encode() + b"\n"
+            self.assertEqual(missions.task_mail([note], "t2", raw), [meta])
+        offer = {"kind": "offer", "bytes": 7, "offset": 0}
+        self.assertEqual(missions.task_mail([offer], "t2", "@t2 offer: context\u00a0\n".encode()),
+                         [{"kind": "offer", "bytes": 7}])
+
+    def test_handoffs_do_not_replace_prose_or_publish_json_as_messages(self):
+        data = {"type": "SWARM_ARTIFACTS", "task_id": "t1", "version": 1,
+                "artifacts": {"notes": ['Internal } and "{"']}}
+        payload = json.dumps(data, indent=2)
+        mail = "@t2 risk: private last\r\n<SWARM_TASK_COMPLETE>"
+        for block in (payload, f"```json\n{payload}\n```", f"~~~json\n{payload}\n~~~~",
+                      f"``` Json\n{payload}\n```", f"```\n{payload}\n```",
+                      '```json\n{"artifacts":{"notes":["internal"]}}\n```'):
+            with self.subTest(block=block):
+                before = f"Shared Δ\r\n@t2 note: private first\r\n{block}\r\n{mail}"
+                after = f"  {block}\r\nShared Δ\r\n{mail}"
+                self.assertEqual(missions.excerpt(before), "Shared Δ")
+                self.assertEqual(missions.excerpt(after), "Shared Δ")
+        self.assertEqual(missions.excerpt(payload + "\nShared Δ\nPrompt: hidden\nHidden"), "Shared Δ")
+        for bad in ('{"artifacts":{}}', '{"example":true}', '```json\n{}\n```',
+                    payload[:-1], payload + " trailing text", "```json\n" + payload,
+                    '{"type":"swarm_artifacts","body":"' + ("x" * 8300) + '"}'):
+            self.assertEqual(missions.excerpt(bad + "\nHidden"), "")
+
     def test_offers_accept_only_the_fixed_context_note(self):
         note = dict(kind="offer", offset=0, bytes=7)
         meta = dict(kind="offer", bytes=7)
