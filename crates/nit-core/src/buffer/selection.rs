@@ -37,14 +37,14 @@ impl Buffer {
     }
 
     /// Linewise yank ("Y" in vim) of the cursor's line. The result is always
-    /// `\n`-terminated so a paste re-creates the trailing newline even when
+    /// newline-terminated so a paste re-creates the trailing newline even when
     /// the source line was the buffer's last (newline-less) line.
     pub fn yank_line(&self) -> String {
         let line = self.clamped_cursor_line();
         let start = self.rope.line_to_char(line);
         let end = self.line_char_end(line);
         let mut text = self.rope.slice(start..end).to_string();
-        if !text.ends_with('\n') {
+        if !text.ends_with(['\r', '\n']) {
             text.push_str(self.line_ending());
         }
         text

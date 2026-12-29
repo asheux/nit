@@ -242,7 +242,7 @@ impl Buffer {
         } else {
             String::new()
         };
-        if !removed.ends_with('\n') {
+        if !removed.ends_with(['\r', '\n']) {
             removed.push_str(self.line_ending());
         }
         let new_total = self.rope.len_lines();

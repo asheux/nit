@@ -380,3 +380,52 @@ fn incremental_table_edits_match_a_fresh_document() {
         }
     }
 }
+
+#[test]
+fn pasted_table_keeps_the_caret_at_the_end_of_the_last_row() {
+    let mut b = editor("");
+    b.resize_editor_viewport(12, 24, 4, true);
+    let source = "Name|City\r---|---\rMira|京都";
+    b.insert_str(source);
+    assert_eq!((b.cursor.line, b.cursor.col), (2, 7));
+    b.insert_char('!');
+    assert_eq!(b.content_as_string(), format!("{source}!"));
+    let text = "Mira|京都!";
+    let row = b.wrapped_rows(2, text).next().unwrap();
+    assert!(matches!(row, EditorRow::Table(_)));
+    assert_eq!(b.wrapped_hit(2, row.cell_at(text, 4, 8)), (2, 8));
+}
+
+#[test]
+fn cell_padding_and_separators_do_not_split_graphemes() {
+    for line in ["a| \u{301}b", "a|\u{301}b", "a\u{600}|b", "a\u{600} |b"] {
+        let mut b = editor(&format!("A|B\n---|---\n{line}"));
+        b.resize_editor_viewport(5, 24, 4, true);
+        let row = b.wrapped_rows(2, line).next().unwrap();
+        for glyph in display_glyphs(line, 4) {
+            let x = row.cell_at(line, 4, glyph.char_index);
+            for i in 0..glyph.text.chars().count() {
+                assert_eq!(row.cell_at(line, 4, glyph.char_index + i), x, "{line:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn editing_a_cr_table_preserves_row_breaks_and_source_positions() {
+    let source = "Key|Value\r---|---\ra|b\rc|d";
+    let mut b = editor(source);
+    b.resize_editor_viewport(10, 24, 4, true);
+    b.cursor.line = 2;
+    b.open_line_above();
+    assert_eq!(b.content_as_string(), "Key|Value\r---|---\r\ra|b\rc|d");
+    assert!(b.undo());
+    let row = b.yank_line();
+    assert_eq!(row, "a|b\r");
+    b.paste_line_below(&row);
+    assert_eq!(b.content_as_string(), "Key|Value\r---|---\ra|b\ra|b\rc|d");
+    assert_eq!(b.delete_line(), row);
+    assert_eq!(b.content_as_string(), source);
+    b.paste_line_above(&row);
+    assert_eq!(b.content_as_string(), "Key|Value\r---|---\ra|b\ra|b\rc|d");
+}

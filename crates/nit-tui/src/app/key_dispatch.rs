@@ -4,7 +4,7 @@ use arboard::Clipboard;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use nit_core::{
     actions::Action, apply_action, AgentChannel, AgentMessage, AgentOpsTab, AppState, JumpEntry,
-    Mode, PaneId, Prompt, SearchMode, YankKind,
+    Mode, PaneId, Prompt, SearchMode, YankRegister,
 };
 
 use crate::{syntax::SyntaxRuntime, vitals::VitalsState};
@@ -201,12 +201,7 @@ pub(super) fn handle_editor_buffer_shortcuts(
             state.notes_buffer().yank_selection()
         };
         if let Some(text) = text.filter(|t| !t.is_empty()) {
-            state.yank_kind = if text.contains('\n') {
-                YankKind::Line
-            } else {
-                YankKind::Char
-            };
-            state.yank = Some(text.clone());
+            state.set_yank_register(YankRegister::from_selection(text.clone()));
             if let Some(cb) = clipboard.as_mut() {
                 let _ = cb.set_text(text);
             }
@@ -281,12 +276,7 @@ pub(super) fn handle_editor_buffer_shortcuts(
         };
 
         if let Some(text) = selection_text {
-            state.yank_kind = if text.contains('\n') {
-                YankKind::Line
-            } else {
-                YankKind::Char
-            };
-            state.yank = Some(text.clone());
+            state.set_yank_register(YankRegister::from_selection(text.clone()));
             if let Some(cb) = clipboard.as_mut() {
                 let _ = cb.set_text(text);
             }
@@ -1465,12 +1455,7 @@ pub(super) fn handle_selection_autocopy(
     }
     input_state.last_selection = Some(signature);
     if let Some(text) = buffer.yank_selection() {
-        state.yank_kind = if text.contains('\n') {
-            YankKind::Line
-        } else {
-            YankKind::Char
-        };
-        state.yank = Some(text.clone());
+        state.set_yank_register(YankRegister::from_selection(text.clone()));
         if let Some(cb) = clipboard.as_mut() {
             let _ = cb.set_text(text);
         }
@@ -1488,12 +1473,7 @@ pub(super) fn prepare_clipboard_paste(
     if let Some(cb) = clipboard.as_mut() {
         if let Ok(text) = cb.get_text() {
             if !text.is_empty() {
-                state.yank = Some(text);
-                state.yank_kind = if state.yank.as_ref().is_some_and(|t| t.contains('\n')) {
-                    YankKind::Line
-                } else {
-                    YankKind::Char
-                };
+                state.set_yank_register(YankRegister::from_selection(text));
             }
         }
     }

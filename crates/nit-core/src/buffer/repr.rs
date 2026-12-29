@@ -219,10 +219,10 @@ impl Buffer {
         } else {
             return "\n";
         };
-        if end >= 2 && rope.char(end - 2) == '\r' && rope.char(end - 1) == '\n' {
-            "\r\n"
-        } else {
-            "\n"
+        match rope.char(end - 1) {
+            '\r' => "\r",
+            '\n' if end >= 2 && rope.char(end - 2) == '\r' => "\r\n",
+            _ => "\n",
         }
     }
     pub(in crate::buffer) fn char_index(&self) -> usize {

@@ -78,7 +78,13 @@ For a coding task, approve workspace edits in Agent Chat. The **Auto** switch re
 
 [Agent guide](docs/ARCHITECTURE.md) · [Permissions](docs/SECURITY.md) · [Practice a review](docs/SMOKE_TEST.md)
 
-## What's new in v0.2.25
+## What's new in v0.2.26
+
+Press **F7** in a Markdown file to read it with formatted headings, task lists, quotes, links, code blocks and tables. Changes appear in Read even before you save. Use `[` and `]` to find a section and **Enter** to edit it.
+
+In Edit, long table cells wrap within their columns. To see the original spacing while keeping prose wrapped, use `:set nomdstyle`. Restore alignment with `:set mdstyle`.
+
+### Previously in v0.2.25
 
 Long lines now wrap to fit the editor as you resize it. Markdown lists and quotes keep their indentation, and long links break at punctuation when possible. The underlying file and its line numbers stay the same.
 

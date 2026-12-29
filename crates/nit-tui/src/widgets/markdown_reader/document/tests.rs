@@ -189,3 +189,58 @@ fn source_lines_track_reflow_and_styled_table_cells() {
         );
     }
 }
+
+#[test]
+fn fenced_code_and_headings_follow_editor_line_endings() {
+    for eol in [
+        "\n", "\r\n", "\r", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+    ] {
+        let source = ["~~~text", "one", "two", "~~~", "# After"].join(eol);
+        let rows = page(&source, 20);
+        assert_eq!(rows[1].line.to_string(), "│ one", "{eol:?}");
+        assert_eq!(rows[2].line.to_string(), "│ two", "{eol:?}");
+        assert!(rows[4].heading);
+        assert_eq!(rows[4].source, 4);
+        assert_eq!(rows[4].line.to_string(), "After");
+    }
+}
+
+#[test]
+fn rules_use_the_cells_written_by_the_terminal_buffer() {
+    let rows = page("## لا\n~~~لا\n~~~\n", 8);
+    assert_eq!(rows[0].line.to_string(), "لا  ────");
+    assert_eq!(rows[1].line.to_string(), "╭─ لا ──");
+}
+
+#[test]
+fn wrapping_skips_only_complete_space_graphemes() {
+    for space in [" ", "\u{3000}"] {
+        let cluster = format!("{space}\u{301}");
+        let rows = wrap(Line::from(format!("x {cluster}y")), 2);
+        assert_eq!(rows[0].to_string(), "x");
+        assert!(rows[1].to_string().starts_with(&cluster));
+    }
+}
+
+#[test]
+fn edit_here_tracks_wrapped_multiline_inline_code() {
+    use super::super::Page;
+    use nit_core::Buffer;
+    use ratatui::layout::Rect;
+
+    for (width, source) in [
+        (7, "`one\ntwo\nthree`"),
+        (7, "`` one\ntwo\nthree ``"),
+        (9, "> `one\n> two\n> three`"),
+        (9, "- `` one\n  two\n  three ``"),
+        (11, "> - `one\n>   two\n>   three`"),
+    ] {
+        let buffer = Buffer::from_str("guide.md", source, None);
+        let mut page = Page::default();
+        page.open(&buffer, Rect::new(0, 0, width, 3), &Theme::default());
+        page.scroll(1);
+        assert_eq!(page.source(), 1);
+        page.scroll(1);
+        assert_eq!(page.source(), 2);
+    }
+}

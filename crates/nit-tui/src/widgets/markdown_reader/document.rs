@@ -15,8 +15,26 @@ use ratatui::{
 };
 use std::mem;
 use text::Text;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub(super) const ROW_LIMIT: usize = 50_000;
+
+// Buffer::set_line advances by grapheme. Measuring an entire span at once
+// can count a ligature such as Arabic lam-alef as a single terminal cell.
+pub(super) fn display_width(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|span| {
+            let text = &span.content;
+            if text.is_ascii() {
+                text.len()
+            } else {
+                text.graphemes(true).map(UnicodeWidthStr::width).sum()
+            }
+        })
+        .sum()
+}
 
 pub(super) fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     let mut text = Text::default();
@@ -90,14 +108,14 @@ pub(super) fn render(source: &str, width: usize, theme: &Theme) -> Vec<Row> {
         | Options::ENABLE_GFM
         | Options::ENABLE_MATH
         | Options::ENABLE_FOOTNOTES;
-    let breaks: Vec<_> = source
-        .bytes()
-        .enumerate()
-        .filter_map(|(i, b)| {
-            (b == b'\n' || (b == b'\r' && source.as_bytes().get(i + 1) != Some(&b'\n')))
-                .then_some(i)
-        })
-        .collect();
+    // Match Ropey's source lines even for separators the Markdown parser
+    // treats as ordinary text. Keep offsets and parsing on the same copy.
+    const OTHER_BREAKS: [char; 6] = ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
+    let normalized = source
+        .contains(OTHER_BREAKS)
+        .then(|| source.replace("\r\n", "\n").replace(OTHER_BREAKS, "\n"));
+    let source = normalized.as_deref().unwrap_or(source);
+    let breaks: Vec<_> = source.match_indices('\n').map(|(i, _)| i).collect();
     let line_at = |offset| breaks.partition_point(|&i| i < offset);
     let mut doc = Document {
         width: width.clamp(1, 512),
@@ -151,8 +169,9 @@ pub(super) fn render(source: &str, width: usize, theme: &Theme) -> Vec<Row> {
             Event::End(tag) => doc.end(tag, line_at(range.end.saturating_sub(1)), theme),
             Event::Text(s) if doc.code => doc.literal(&s, line, style),
             Event::Text(s) => doc.text.push(&s, style, line),
-            Event::Code(s) => doc.text.push(
+            Event::Code(s) => doc.text.push_code(
                 &s,
+                &source[range],
                 style.fg(theme.hl.emphasis).bg(theme.list_background),
                 line,
             ),
@@ -354,7 +373,7 @@ impl Document {
                 title.push("╭─ ", Style::default().fg(theme.border), line);
                 title.push(language, bold.fg(theme.hl.r#type), line);
                 let mut row = title.rows(width, true).next().unwrap().1;
-                let room = width.saturating_sub(row.width());
+                let room = width.saturating_sub(display_width(&row));
                 if room >= 2 {
                     row.push_span(Span::styled(
                         format!(" {}", "─".repeat(room - 1)),
@@ -420,7 +439,7 @@ impl Document {
                     );
                 } else if level == HeadingLevel::H2 {
                     if let Some(last) = self.rows[start..].last_mut() {
-                        let room = self.width.saturating_sub(last.line.width());
+                        let room = self.width.saturating_sub(display_width(&last.line));
                         if room >= 6 {
                             last.line.push_span(Span::styled(
                                 format!("  {}", "─".repeat(room - 2)),

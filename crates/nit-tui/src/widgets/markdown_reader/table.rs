@@ -1,5 +1,5 @@
 //! A physical row always points back to the record it came from.
-use super::document::{wrap, ROW_LIMIT};
+use super::document::{display_width, wrap, ROW_LIMIT};
 use crate::theme::Theme;
 use pulldown_cmark::Alignment;
 use ratatui::{
@@ -38,7 +38,7 @@ fn column_widths(rows: &[Record], width: usize) -> Option<Vec<usize>> {
     let mut widths = vec![1; n];
     for (_, cells) in rows {
         for (w, cell) in widths.iter_mut().zip(cells) {
-            *w = (*w).max(cell.width());
+            *w = (*w).max(display_width(cell));
         }
     }
     // Keep compact fields intact. If even a short word in a prose column
@@ -60,7 +60,7 @@ fn column_widths(rows: &[Record], width: usize) -> Option<Vec<usize>> {
         let height = cells
             .iter()
             .zip(&widths)
-            .map(|(cell, &w)| cell.width().div_ceil(w))
+            .map(|(cell, &w)| display_width(cell).div_ceil(w))
             .max()
             .unwrap_or(0)
             .max(1);
@@ -103,7 +103,7 @@ fn grid(
             .into_iter()
             .zip(widths)
             .map(|(cell, &w)| {
-                let parts = if cell.width() <= w {
+                let parts = if display_width(&cell) <= w {
                     vec![cell]
                 } else {
                     wrap(cell, w)
@@ -126,7 +126,7 @@ fn grid(
                     .get_mut(i)
                     .and_then(Iterator::next)
                     .unwrap_or_default();
-                let space = w.saturating_sub(part.width());
+                let space = w.saturating_sub(display_width(&part));
                 let left = match align.get(i) {
                     Some(Alignment::Center) => space / 2,
                     Some(Alignment::Right) => space,
@@ -241,6 +241,23 @@ mod tests {
         let style = output[0].1.spans[0].style;
         assert_eq!(style.fg, Some(t.accent));
         assert!(style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn script_ligatures_do_not_shift_columns_or_clip_final_values() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let rows = vec![row(0, &["A", "B"]), row(2, &["لا", "Z"])];
+        let output = render(rows.clone(), &[], 6, &Theme::default());
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 3));
+        for (y, (_, line)) in output.iter().enumerate() {
+            buffer.set_line(0, y as u16, line, 6);
+        }
+        assert_eq!(buffer.get(3, 0).symbol(), "│");
+        assert_eq!(buffer.get(3, 1).symbol(), "┼");
+        assert_eq!(buffer.get(3, 2).symbol(), "│");
+        assert_eq!(buffer.get(5, 2).symbol(), "Z");
+        assert!(column_widths(&rows, 5).is_none());
     }
 
     #[test]

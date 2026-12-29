@@ -1,10 +1,8 @@
 //! A transient reader for the active source document. No generated text is
 //! ever installed into the buffer or sent to undo, saving, or verification.
 use super::*;
-use crate::widgets::markdown_reader::{self, Page};
+use crate::widgets::markdown_reader::{self, Page, MAX_BYTES};
 use crossterm::event::MouseButton;
-
-const MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Reader {
@@ -16,6 +14,14 @@ pub(super) struct Reader {
     show_hint: bool,
     hint_until: Option<Instant>,
     hint_rect: Option<Rect>,
+}
+
+fn editor_visible(state: &AppState) -> bool {
+    if state.station_chat_center() {
+        state.station_center_tab() == nit_core::StationCenterTab::Editor
+    } else {
+        !state.file_tree.open
+    }
 }
 
 fn modal(state: &AppState) -> bool {
@@ -44,15 +50,14 @@ impl Reader {
                 ..Self::default()
             };
         }
+        // A same-file search jump can be followed by input before the next draw.
+        if self.reading && self.origin != (buffer.cursor.line, buffer.cursor.col) {
+            self.reading = false;
+        }
     }
 
     pub(super) fn sync(&mut self, state: &AppState, area: Rect) {
         self.observe(state);
-        // A same-file jump from global search should reveal the actual match.
-        let caret = state.editor_buffer().cursor;
-        if self.reading && self.origin != (caret.line, caret.col) {
-            self.reading = false;
-        }
         self.area = area;
         self.hint_rect = None;
     }
@@ -107,6 +112,26 @@ impl Reader {
             Some("Markdown Read supports files up to 1 MiB. Edit remains available.".into());
     }
 
+    // The scratchpad shares the editor's mode and Vim key state. Restore
+    // Normal before forwarding any shortcuts after the reader regains focus.
+    fn normal_mode(state: &mut AppState, input: &mut InputState) {
+        state.mode = Mode::Normal;
+        input.normal_last_char = None;
+        input.pending_editor_op = None;
+        state.pending_count = None;
+    }
+
+    fn finish_insert(state: &mut AppState, input: &mut InputState, syntax: &mut SyntaxRuntime) {
+        // Only a live Insert chord belongs to this buffer. Opening a file
+        // can leave a deferred character from the previous document.
+        if let Some(c) = input
+            .take_pending_insert()
+            .filter(|_| state.mode == Mode::Insert)
+        {
+            apply_action_with_syntax(state, syntax, Action::InsertChar(c));
+        }
+    }
+
     fn toggle(
         &mut self,
         state: &mut AppState,
@@ -118,23 +143,17 @@ impl Reader {
             self.reading = false;
             return;
         }
-        // A pending j/k insert chord must reach the source before we snapshot it.
-        if let Some(c) = input.take_pending_insert() {
-            apply_action_with_syntax(state, syntax, Action::InsertChar(c));
-        }
+        Self::finish_insert(state, input, syntax);
         if state.editor_buffer().bytes_len() > MAX_BYTES {
             self.too_large(state);
             return;
         }
         // Switching the view is not Vim's Esc motion (which backs up a cell).
-        state.mode = Mode::Normal;
+        Self::normal_mode(state, input);
         let buffer = state.editor_buffer_mut();
         buffer.break_undo_group();
         buffer.clear_selection();
         self.origin = (buffer.cursor.line, buffer.cursor.col);
-        input.normal_last_char = None;
-        input.pending_editor_op = None;
-        state.pending_count = None;
         reset_ui_selection(state, input);
         self.page.open(state.editor_buffer(), self.area, theme);
         self.reading = true;
@@ -157,13 +176,24 @@ impl Reader {
         theme: &Theme,
     ) -> bool {
         self.observe(state);
-        if self.document.is_none() || modal(state) {
+        // Focus or the center tab can change before the cached area is redrawn.
+        if self.document.is_none() || modal(state) || !editor_visible(state) {
             return false;
         }
-        let focused = state.focus == PaneId::Editor && !state.tree_focused();
+        let focused = state.focus == PaneId::Editor;
         match event {
             Event::Key(key) if focused && key.kind != KeyEventKind::Release => {
                 self.show_hint = false;
+                if self.reading {
+                    Self::normal_mode(state, input);
+                }
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('p' | 'P' | 'f' | 'F'))
+                {
+                    // The picker leaves Insert before the chord timeout runs.
+                    Self::finish_insert(state, input, syntax);
+                    return false;
+                }
                 if key.code == KeyCode::F(7) && key.modifiers.is_empty() {
                     if key.kind == KeyEventKind::Press {
                         self.toggle(state, input, syntax, theme);
@@ -178,6 +208,9 @@ impl Reader {
             }
             Event::Mouse(m) if point_in_rect(m.column, m.row, self.area) => {
                 if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    if !self.reading && state.editor_buffer().bytes_len() > MAX_BYTES {
+                        return false;
+                    }
                     let clicked_hint = self
                         .hint_rect
                         .take()
@@ -193,6 +226,10 @@ impl Reader {
                     if self.reading || tab.is_some() {
                         if !focused {
                             state.focus_pane(PaneId::Editor);
+                        }
+                        if self.reading {
+                            Self::normal_mode(state, input);
+                            reset_ui_selection(state, input);
                         }
                         if tab.is_some_and(|read| read != self.reading) {
                             self.toggle(state, input, syntax, theme);
@@ -210,8 +247,8 @@ impl Reader {
         match mouse.kind {
             MouseEventKind::ScrollUp => self.page.scroll(-3),
             MouseEventKind::ScrollDown => self.page.scroll(3),
-            MouseEventKind::Moved => return false,
-            _ => {}
+            // A drag begun in another pane still belongs to that pane.
+            _ => return false,
         }
         true
     }
@@ -221,6 +258,7 @@ impl Reader {
             || ctrl_nav_dir(key).is_some()
             || is_job_pause_key(key)
             || is_help_toggle_key(key)
+            || key.code == KeyCode::F(3)
             || popup_keys::is_terminal_popup_toggle_key(key)
             || crate::pty::is_terminal_toggle_key(key)
             || popup_keys::is_multiway_popup_toggle_key(key)
@@ -231,7 +269,11 @@ impl Reader {
             match key.code {
                 KeyCode::Char('d') => self.page.page(1),
                 KeyCode::Char('u') => self.page.page(-1),
-                KeyCode::Char('s' | 'q' | 't' | 'p' | 'P' | 'f' | 'F' | 'b' | 'B') => return false,
+                KeyCode::Char('s' | 'q' | 't' | 'b' | 'B')
+                    if key.modifiers == KeyModifiers::CONTROL =>
+                {
+                    return false
+                }
                 _ => {}
             }
             return true;
@@ -247,13 +289,14 @@ impl Reader {
             KeyCode::End | KeyCode::Char('G') => self.page.scroll(isize::MAX),
             KeyCode::Char('[') => self.page.seek_heading(false),
             KeyCode::Char(']') => self.page.seek_heading(true),
-            KeyCode::Char(':' | '/')
-                if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() =>
+            _ if (is_command_prompt_open_key(key)
+                && key.modifiers.difference(KeyModifiers::SHIFT).is_empty())
+                || (key.code == KeyCode::Char('/') && key.modifiers.is_empty()) =>
             {
                 self.edit_here(state);
                 return false;
             }
-            KeyCode::Tab | KeyCode::BackTab if state.mode == Mode::Normal => return false,
+            KeyCode::Tab | KeyCode::BackTab => return false,
             _ => {}
         }
         true

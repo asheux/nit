@@ -1,6 +1,7 @@
 //! Cell widths for one Markdown table at the current viewport size.
 use super::{markdown::Table, Buffer};
 use crate::viewport::display_glyphs;
+use unicode_segmentation::GraphemeCursor;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug)]
@@ -38,12 +39,30 @@ impl Columns {
                 let raw = line.get(range.clone())?;
                 let body = raw.strip_prefix(' ').unwrap_or(raw);
                 let body = body.strip_suffix(' ').unwrap_or(body);
-                let mut size = 0;
-                for glyph in display_glyphs(body, tab) {
-                    let min = if glyph.text == "\t" { tab } else { glyph.width };
-                    widths[i] = widths[i].max(min);
-                    size = glyph.column + glyph.width;
-                }
+                // Widths are remeasured after each edit. Printable ASCII is
+                // one cell per byte and needs no grapheme or tab scan.
+                let size = if raw.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+                    body.len()
+                } else {
+                    // A combining mark can attach to a pipe or padding space.
+                    // Ordinary wrapping keeps these clusters intact.
+                    let start = range.start + usize::from(raw.starts_with(' '));
+                    for at in [range.start, start, start + body.len(), range.end] {
+                        if !GraphemeCursor::new(at, line.len(), true)
+                            .is_boundary(line, 0)
+                            .ok()?
+                        {
+                            return None;
+                        }
+                    }
+                    let mut size = 0;
+                    for glyph in display_glyphs(body, tab) {
+                        let min = if glyph.text == "\t" { tab } else { glyph.width };
+                        widths[i] = widths[i].max(min);
+                        size = glyph.column + glyph.width;
+                    }
+                    size
+                };
                 if row == 0 {
                     header_word[i] = body
                         .split_whitespace()

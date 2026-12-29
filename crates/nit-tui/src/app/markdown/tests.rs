@@ -162,6 +162,12 @@ fn markdown_reader_obeys_focus_and_modal_ownership_even_between_frames() {
     });
     e.state.focus = PaneId::FileTree;
     assert!(!e.key(KeyCode::Char('x')));
+    assert!(!e.event(Event::Mouse(MouseEvent {
+        column: 10,
+        row: 4,
+        kind: MouseEventKind::Up(MouseButton::Left),
+        modifiers: KeyModifiers::NONE,
+    })));
     assert!(e.click(10, 4));
     assert!(e.key(KeyCode::Char('x')));
     e.reader.sync(&e.state, Rect::default());
@@ -188,8 +194,95 @@ fn markdown_reader_keeps_the_end_in_view_when_rewrapped() {
 fn markdown_reader_keeps_large_buffers_editable() {
     let mut e = Editor::new(&"hi\n".repeat(MAX_BYTES / 3 + 1));
     assert!(e.reader.hint_rect.is_none());
+    assert!(!e.click(48, 0));
+    assert!(e.state.status.is_none());
     assert!(e.key(KeyCode::F(7)));
     assert!(!e.reader.reading);
     assert!(e.state.status.as_deref().unwrap().contains("1 MiB"));
     assert!(!e.key(KeyCode::Char('i')));
+}
+
+#[test]
+fn markdown_reader_owns_edit_mode_after_returning_from_scratchpad() {
+    let mut e = Editor::new("keep this");
+    assert!(e.key(KeyCode::F(7)));
+    e.state.agents.dock_tab = AgentOpsTab::Scratchpad;
+    e.state.focus_pane(PaneId::JobOutput);
+    e.state.mode = Mode::Insert;
+    assert!(!e.key(KeyCode::Char('x')));
+    assert!(e.click(10, 4));
+    let help = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE);
+    assert!(!e.event(Event::Key(help)));
+    let action = map_key_to_action(help, &e.state, &mut e.input).unwrap();
+    apply_action(&mut e.state, action);
+    assert_eq!(e.state.editor_buffer().content_as_string(), "keep this");
+    assert!(e.state.show_help);
+    assert!(e.reader.reading);
+}
+
+#[test]
+fn markdown_reader_never_inserts_a_pending_chord_from_another_document() {
+    let mut e = Editor::new("first");
+    e.state.mode = Mode::Insert;
+    let j = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
+    assert_eq!(map_key_to_action(j, &e.state, &mut e.input), None);
+    assert!(e.input.pending_insert.is_some());
+    let picker = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert!(!e.event(Event::Key(picker)));
+    let action = map_key_to_action(picker, &e.state, &mut e.input).unwrap();
+    apply_action(&mut e.state, action);
+    assert_eq!(e.state.editor_buffer().content_as_string(), "jfirst");
+    *e.state.editor_buffer_mut() = Buffer::from_str("other.md", "second", None);
+    e.state.fuzzy_search.close();
+    assert!(e.key(KeyCode::F(7)));
+    assert_eq!(e.state.editor_buffer().content_as_string(), "second");
+    assert!(!e.state.editor_buffer().is_dirty());
+    assert!(e.input.pending_insert.is_none());
+}
+
+#[test]
+fn markdown_reader_routes_command_and_global_overlay_shortcuts() {
+    let mut e = Editor::new("# One\n\n## Two");
+    assert!(e.key(KeyCode::F(7)));
+    assert!(!e.key(KeyCode::F(3)));
+    // Only plain Ctrl+B toggles diagnostics. Other modifiers could otherwise
+    // resolve to a word motion in the source.
+    assert!(e.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('b'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT
+    ))));
+    assert!(e.reader.reading);
+    assert!(e.key(KeyCode::Char(']')));
+    let command = KeyEvent::new(KeyCode::Char(';'), KeyModifiers::SHIFT);
+    assert!(!e.event(Event::Key(command)));
+    assert_eq!(
+        map_key_to_action(command, &e.state, &mut e.input),
+        Some(Action::CommandPromptOpen)
+    );
+    assert!(!e.reader.reading);
+    assert_eq!(e.state.editor_buffer().cursor.line, 2);
+}
+
+#[test]
+fn markdown_reader_releases_keys_immediately_after_a_same_file_search_jump() {
+    let mut e = Editor::new("One\n\nTwo");
+    assert!(e.key(KeyCode::F(7)));
+    e.state.editor_buffer_mut().go_to_line(3);
+    assert!(!e.key(KeyCode::Char('i')));
+    assert!(!e.reader.reading);
+}
+
+#[test]
+fn markdown_reader_does_not_steal_clicks_from_replacement_panes_before_redraw() {
+    let mut e = Editor::new("hello");
+    assert!(e.key(KeyCode::F(7)));
+    e.state.toggle_file_tree();
+    assert!(!e.click(10, 4));
+    assert!(e.state.tree_focused());
+    e.state.center_tab = Some(nit_core::StationCenterTab::Editor);
+    e.state
+        .select_station_center(nit_core::StationCenterTab::Chat);
+    assert!(!e.click(10, 4));
+    assert_eq!(e.state.focus, PaneId::Notes);
+    assert!(e.reader.reading);
 }

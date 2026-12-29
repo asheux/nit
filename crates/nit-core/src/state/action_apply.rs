@@ -416,12 +416,7 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
             };
             match yank {
                 Some(text) => {
-                    let register = if text.contains('\n') {
-                        YankRegister::LineWise(text)
-                    } else {
-                        YankRegister::CharWise(text)
-                    };
-                    state.set_yank_register(register);
+                    state.set_yank_register(YankRegister::from_selection(text));
                 }
                 None => state.clear_yank_register(),
             }
@@ -435,8 +430,7 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
         }
         Action::DeleteSelection => {
             // Vim's `d` in visual mode yanks the selection before removing
-            // it (so `dd` then `p` can re-paste). Linewise vs char-wise is
-            // decided by the same `\n` heuristic the yank path uses.
+            // it, using the same register kind as an explicit yank.
             let captured = if let Some(buf) = state.focused_buffer_mut() {
                 let yank = buf.yank_selection();
                 let changed = buf.delete_selection();
@@ -448,12 +442,7 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
                 None
             };
             if let Some(text) = captured {
-                let register = if text.contains('\n') {
-                    YankRegister::LineWise(text)
-                } else {
-                    YankRegister::CharWise(text)
-                };
-                state.set_yank_register(register);
+                state.set_yank_register(YankRegister::from_selection(text));
             }
             state.mode = Mode::Normal;
         }
@@ -479,16 +468,7 @@ pub fn apply_action(state: &mut AppState, action: Action) -> ActionOutcome {
         Action::PasteLineAbove => {
             let register = state.yank_register();
             if let (Some(register), Some(buf)) = (register, state.focused_buffer_mut()) {
-                match register {
-                    YankRegister::LineWise(text) => buf.paste_line_above(&text),
-                    YankRegister::CharWise(text) => {
-                        let mut padded = text;
-                        if !padded.ends_with('\n') {
-                            padded.push('\n');
-                        }
-                        buf.paste_line_above(&padded);
-                    }
-                }
+                buf.paste_line_above(register.as_str());
                 buf.ensure_visible();
             }
         }

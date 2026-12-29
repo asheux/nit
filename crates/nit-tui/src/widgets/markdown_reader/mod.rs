@@ -18,6 +18,8 @@ use ratatui::{
 
 use super::editor_view::source_block;
 
+pub(crate) const MAX_BYTES: usize = 1024 * 1024;
+
 struct Row {
     source: usize,
     line: Line<'static>,
@@ -83,6 +85,11 @@ pub(crate) fn hint(
         area.bottom() - 4
     };
     let rect = Rect::new(area.right() - width - 1, y, width, 3);
+    // In a seven-row pane a three-row hint can straddle the caret
+    // at either edge. The border still advertises the shortcut.
+    if cursor_y.is_some_and(|row| (rect.y..rect.bottom()).contains(&row)) {
+        return None;
+    }
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.accent))
@@ -129,8 +136,23 @@ impl Page {
     pub(crate) fn open(&mut self, buffer: &Buffer, area: Rect, theme: &Theme) {
         self.at_end = false;
         self.reflow(buffer, area, theme);
-        let caret = Self::row_at(&self.rows, buffer.cursor.line);
-        let start = Self::row_at(&self.rows, buffer.viewport.offset_line);
+        let offset = buffer.viewport.offset_line;
+        let part = buffer.wrap_offset().unwrap_or_default();
+        let start_col = if part == 0 {
+            0
+        } else {
+            buffer.wrapped_hit(0, 0).1
+        };
+        let start = self.position(buffer, offset, start_col);
+        // Scrolling with the wheel doesn't move the edit caret. Prefer the
+        // portion on screen when the user has scrolled away from it.
+        if buffer.viewport.height > 0 && buffer.cursor_screen_row().is_none() {
+            self.top = start.min(self.last_top());
+            self.anchor = start;
+            self.original_line = Some(offset);
+            return;
+        }
+        let caret = self.position(buffer, buffer.cursor.line, buffer.cursor.col);
         self.top = if caret >= start && caret < start + self.height {
             start
         } else {
@@ -139,6 +161,21 @@ impl Page {
         .min(self.last_top());
         self.anchor = caret;
         self.original_line = Some(buffer.cursor.line);
+    }
+
+    // Markup and repeated table labels change the number of display cells.
+    // Use the source column's relative position within a multi-row line.
+    fn position(&self, buffer: &Buffer, line: usize, col: usize) -> usize {
+        let start = Self::row_at(&self.rows, line);
+        if col == 0 || self.rows[start].source != line {
+            return start;
+        }
+        let count = self.rows[start..]
+            .iter()
+            .take_while(|r| r.source == line)
+            .count();
+        let offset = col.saturating_mul(count) / buffer.line_char_len(line).max(1);
+        start + offset.min(count - 1)
     }
 
     fn row_at(rows: &[Row], source: usize) -> usize {
@@ -204,8 +241,12 @@ impl Page {
     }
 
     pub(crate) fn scroll(&mut self, delta: isize) {
+        let next = self.top.saturating_add_signed(delta).min(self.last_top());
+        if next == self.top && !matches!(delta, isize::MIN | isize::MAX) {
+            return;
+        }
         self.original_line = None;
-        self.top = self.top.saturating_add_signed(delta).min(self.last_top());
+        self.top = next;
         self.at_end = delta > 0 && self.top == self.last_top();
         self.anchor = self.top;
     }
@@ -305,3 +346,6 @@ impl Page {
         }
     }
 }
+
+#[cfg(test)]
+mod page_tests;

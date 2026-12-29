@@ -141,7 +141,8 @@ pub fn render_buffer(
             title,
             buffer.is_dirty(),
             area.width,
-            buffer.is_markdown().then_some(false),
+            (buffer.is_markdown() && buffer.bytes_len() <= super::markdown_reader::MAX_BYTES)
+                .then_some(false),
         )
     } else {
         let color = if focused {
