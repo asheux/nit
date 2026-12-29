@@ -390,7 +390,9 @@ pub(crate) fn submit_active_followup(
                 mission_id: Some(mission.clone()),
                 text: body.to_owned(),
                 turn: None,
-                kind: None,
+                // The displayed text no longer has its routing prefix. Keep
+                // its scope even if the separate receipt scrolls out of chat.
+                kind: Some(crate::swarm::TASK_FOLLOWUP_KIND.into()),
                 prompt_msg_idx: None,
             });
             swarm.link_followup_notice(state, &mission, prompt_idx, reason);

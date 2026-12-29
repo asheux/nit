@@ -33,6 +33,7 @@ mod plan_parser;
 mod prompts;
 mod proof;
 pub(crate) use operator_followups::report_provider_followup_input;
+pub(crate) const TASK_FOLLOWUP_KIND: &str = "task-followup";
 mod repair;
 mod runtime;
 mod runtime_events;

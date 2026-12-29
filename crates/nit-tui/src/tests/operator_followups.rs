@@ -456,6 +456,50 @@ fn explicit_queue_and_task_survive_the_shared_chat_submit_path() {
 }
 
 #[test]
+fn resuming_a_mission_keeps_task_instructions_and_local_history_out_of_the_plan() {
+    use crate::swarm::test_fixtures::{push_mission_message, seed_n_mission_messages};
+
+    let (mut rt, mut state, dir) = fixture();
+    state.agents.selected_mission = Some(MID.into());
+    seed_n_mission_messages(&mut state, MID, "shared", 20);
+    let note = "Only the northbound notice needs a blue ticket.";
+    state.agents.chat_input = format!("@queue @task task-00 {note}");
+    assert!(crate::app::submit_chat_input_and_dispatch(
+        &mut state,
+        &mut crate::vitals::VitalsState::default(),
+        None,
+        None,
+        &mut rt,
+        &mut crate::shadow::ShadowRuntime::default()
+    ));
+    let dispatch = rt.handle_event(&mut state, &completed("a")).pop().unwrap();
+    assert!(dispatch.prompt.contains(note));
+    let (tx, rx) = std::sync::mpsc::channel();
+    report_provider_followup_input(&tx, "a", Some(MID), &dispatch.prompt);
+    rt.handle_event(&mut state, &rx.try_recv().unwrap());
+    rt.handle_event(&mut state, &completed("a"));
+    rt.handle_event(&mut state, &completed("b"));
+    rt.handle_event(&mut state, &completed("a"));
+    assert!(rt.mission_is_complete(MID));
+    assert_eq!(receipt(&dir).status, Status::Delivered);
+
+    // /drafts and /followups can also show other missions' messages.
+    for agent in [None, Some("b")] {
+        push_mission_message(&mut state, MID, agent, "Unsent private draft");
+        state.agents.messages.last_mut().unwrap().kind = Some("followup-history".into());
+    }
+    rt.reactivate_for_followup(&mut state, MID, Some("continue"));
+    let plan = rt
+        .build_followup_planner_prompt(&state, MID, "continue")
+        .unwrap();
+    assert!(!plan.contains(note));
+    assert!(!plan.contains("Unsent private draft"));
+    assert!(plan.contains("shared-001") && plan.contains("shared-020"));
+    assert!(state.agents.messages.iter().any(|m| m.text == note));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn revised_draft_reaches_its_checker_and_final_reply_without_forwarding_the_receipt() {
     let (mut runtime, mut state, dir) = fixture();
     let run = runtime.runs.get_mut(MID).unwrap();

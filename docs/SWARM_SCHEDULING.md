@@ -66,11 +66,19 @@ the list. If a message could go to several workers, or the matching task
 has finished, nit keeps your draft so you can pick the recipient. Use
 `@task t2 Shorten the French label` to name the exact task.
 
-When the worker finishes that turn, nit marks the updated result for
-the next workers and the planner writing the final answer. Only the
-targeted worker gets your original message and attachments. The worker
-can include the requested changes in its reply. A delivery receipt
-confirms the turn finished. Check the final wording to see what changed.
+For a live task, nit sends your message and attachments to the assigned
+worker. It marks the worker’s updated result for the next workers and
+the planner writing the final answer. A delivery receipt confirms the
+turn finished. Check the final wording to see what changed.
+
+If you follow up on a finished writer while other tasks are still running,
+nit can create a new task for that writer. A separate reviewer also gets
+your request text to check the result. The confirmation names the reviewer.
+
+When you resume a mission, the planner can use the earlier results. nit
+keeps task instructions and the contents of `/drafts` and `/followups`
+out of the conversation it sends to the planner. Include any new instructions
+for the whole team in your next message.
 
 A reply-only draft in a code project can skip tests inferred from the
 folder when the work consists of analysis, drafting and checking. Explicit

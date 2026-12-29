@@ -1047,18 +1047,15 @@ fn collect_recent_mission_messages(
     picked
 }
 
-// SYSTEM_ALERT_KIND broadcasts (clamp warnings, planner-validator notes)
-// and `swarm`-authored boilerplate (template restart lines, repair-round
-// banners) aren't conversational signal — keep the splice focused on
-// operator prompts and agent replies.
+// Task instructions belong to the original recipient. History views can
+// include unsent drafts or receipts from other missions. Exclude them before
+// counting the messages to carry into the next plan.
 fn is_substantive_followup_message(m: &AgentMessage) -> bool {
-    if m.kind.as_deref() == Some(SYSTEM_ALERT_KIND) {
-        return false;
-    }
-    if m.agent_id.as_deref() == Some("swarm") {
-        return false;
-    }
-    true
+    m.agent_id.as_deref() != Some("swarm")
+        && !matches!(
+            m.kind.as_deref(),
+            Some(SYSTEM_ALERT_KIND | super::TASK_FOLLOWUP_KIND | "followup-history")
+        )
 }
 
 fn resolve_gates(spawn_cwd: &std::path::Path) -> Result<GateSetup, String> {
