@@ -71,10 +71,8 @@ jobs:
           log-level: warn
 
   test:
-    # Only a confirmed unassigned job can trigger the automatic fallback.
-    # macos-15 and macos-26 both use the capacity-constrained ARM pool.
-    name: Test (${{ github.run_attempt == '2' && github.triggering_actor == 'github-actions[bot]' && matrix.fallback || matrix.check_name || matrix.os }})
-    runs-on: ${{ github.run_attempt == '2' && github.triggering_actor == 'github-actions[bot]' && matrix.fallback || matrix.os }}
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -82,9 +80,9 @@ jobs:
         include:
           - os: ubuntu-24.04
             install_deps: true
-          - os: macos-15
-            check_name: macOS arm64
-            fallback: macos-26-intel
+          # Run on Intel and compile for both Macs. Native Apple silicon
+          # tests are available locally via scripts/test_macos_arm64.sh.
+          - os: macos-26-intel
             install_deps: false
           - os: windows-2022
             install_deps: false
@@ -107,10 +105,8 @@ jobs:
           toolchain: "1.88.0"
 
       - name: Verify the Mac architecture and expose the toolchain
-        if: matrix.os == 'macos-15'
+        if: runner.os == 'macOS'
         id: apple
-        env:
-          EXPECTED_ARCH: ${{ github.run_attempt == '2' && github.triggering_actor == 'github-actions[bot]' && 'x86_64' || 'arm64' }}
         shell: bash
         # The macOS runner image periodically rotates with a broken
         # cargo proxy at $HOME/.cargo/bin/cargo (resolves to rustup-init
@@ -121,8 +117,8 @@ jobs:
         # the real cargo and prepend its containing dir.
         run: |
           set -euo pipefail
-          [[ "$(uname -s)" == Darwin && "$(uname -m)" == "$EXPECTED_ARCH" ]]
-          echo "image=macos-$(sw_vers -productVersion | cut -d. -f1)-$EXPECTED_ARCH" >> "$GITHUB_OUTPUT"
+          [[ "$(uname -s)" == Darwin && "$(uname -m)" == x86_64 ]]
+          echo "image=macos-$(sw_vers -productVersion | cut -d. -f1)-x86_64" >> "$GITHUB_OUTPUT"
           REAL_CARGO="$(rustup which cargo)"
           REAL_CARGO_DIR="$(dirname "$REAL_CARGO")"
           echo "Real cargo: $REAL_CARGO"
@@ -134,8 +130,8 @@ jobs:
           shared-key: test-${{ steps.apple.outputs.image || matrix.os }}
           save-if: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
 
-      - name: Cross-build the Apple silicon test suite on the Intel fallback
-        if: runner.os == 'macOS' && runner.arch == 'X64'
+      - name: Build the Apple silicon test suite
+        if: runner.os == 'macOS'
         shell: bash
         env:
           CARGO_PROFILE_TEST_DEBUG: "0"

@@ -41,6 +41,20 @@ In the `nit` folder, run the checks that apply to your change.
 
 If you have `just` and `cargo-deny` installed, `just ci` runs all four types of checks.
 
+## Test a pull request on Apple silicon
+
+GitHub runs the macOS tests on Intel and builds the test programs for Apple silicon. To run them on your own Apple silicon Mac, review the changes first. Build scripts and tests run with your account’s permissions.
+
+From your trusted copy of nit, replace `123` with the number of an open pull request on `origin`.
+
+```sh
+./scripts/test_macos_arm64.sh 123
+```
+
+Check that the **Head** commit matches the one you reviewed. Type its first eight characters to start. The script tests the proposed merge in a temporary folder and removes it afterward. Your branch and edits stay in place.
+
+To test your current commit without including unsaved or uncommitted changes, run `./scripts/test_macos_arm64.sh HEAD`.
+
 ## Report a problem
 
 [Open an issue](https://github.com/asheux/nit/issues) with the version of the code you tested (`git rev-parse HEAD`), your operating system, and the shortest steps that reproduce the problem.
