@@ -563,15 +563,21 @@ pub(super) fn refresh_task_readiness(run: &mut SwarmRun) {
             super::delivery::skip_dependents(run, &id);
         }
     }
-    // Collect indices first so the set can borrow the IDs.
-    let unfinished = run.unfinished_ids();
+    // Resolve only the pending inputs. Most completions in a long queue
+    // leave just a few joins waiting for the rest of their inputs.
+    run.mail.index_tasks(&run.tasks);
     let ready: Vec<_> = run
         .tasks
         .iter()
         .enumerate()
         .filter(|(_, t)| {
             t.state == SwarmTaskState::Pending
-                && !t.deps.iter().any(|dep| unfinished.contains(dep.as_str()))
+                && !t.deps.iter().any(|dep| {
+                    run.mail
+                        .task_ids
+                        .get(dep)
+                        .is_some_and(|&i| !run.tasks[i].state.is_terminal())
+                })
         })
         .map(|(i, _)| i)
         .collect();

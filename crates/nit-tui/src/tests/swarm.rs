@@ -4540,8 +4540,8 @@ fn collect_unresolved_deps_walks_all_tasks() {
         make_task("b", "ag", Some("integrate"), vec!["missing-1", "a"]),
         make_task("c", "ag", Some("integrate"), vec!["missing-2"]),
     ];
-    let run = make_run_with_tasks(SwarmTemplate::Parallel, tasks);
-    let unresolved = collect_unresolved_deps(&run);
+    let mut run = make_run_with_tasks(SwarmTemplate::Parallel, tasks);
+    let unresolved = collect_unresolved_deps(&mut run);
     assert_eq!(unresolved.len(), 2);
     let pairs: Vec<(&str, &str)> = unresolved
         .iter()
@@ -4558,8 +4558,8 @@ fn collect_unresolved_deps_empty_when_all_resolve() {
         make_task("b", "ag", Some("integrate"), vec!["a"]),
         make_task("c", "ag", Some("integrate"), vec!["a", "b"]),
     ];
-    let run = make_run_with_tasks(SwarmTemplate::Parallel, tasks);
-    assert!(collect_unresolved_deps(&run).is_empty());
+    let mut run = make_run_with_tasks(SwarmTemplate::Parallel, tasks);
+    assert!(collect_unresolved_deps(&mut run).is_empty());
 }
 
 #[test]

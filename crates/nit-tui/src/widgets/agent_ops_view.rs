@@ -5171,6 +5171,14 @@ pub fn artifact_cards_for_context(
             // label only the very first non-task reply as PLAN (the actual
             // swarm plan), all others stay REPLY.
             {
+                // Repeated replies from the same worker use the last matching
+                // task in plan order, just as a reverse scan would.
+                let mut outputs = std::collections::HashMap::new();
+                for task in &view.tasks {
+                    if let Some(output) = task.output.as_deref() {
+                        outputs.insert((task.agent_id.as_str(), output), task);
+                    }
+                }
                 let mut plan_found = false;
                 for card in cards.iter_mut() {
                     if card.kind != "REPLY" {
@@ -5179,10 +5187,7 @@ pub fn artifact_cards_for_context(
                     if let ArtifactRef::Message { idx } = &card.reference {
                         if let Some(msg) = state.agents.messages.get(*idx) {
                             if let Some(agent_id) = msg.agent_id.as_deref() {
-                                if let Some(task) = view.tasks.iter().rev().find(|t| {
-                                    t.agent_id == agent_id
-                                        && t.output.as_deref() == Some(msg.text.as_str())
-                                }) {
+                                if let Some(task) = outputs.get(&(agent_id, msg.text.as_str())) {
                                     card.kind = "TASK";
                                     card.at =
                                         task.role.as_deref().unwrap_or(&task.state).to_string();
