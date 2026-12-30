@@ -28,7 +28,7 @@ streaming-iterator = "0.1"
 # entry in `LANGUAGES`, one dep here, and one arm in `grammars.rs`.
 # Versions track tree-sitter 0.25; most crates expose `LANGUAGE: LanguageFn`
 # and we convert via `.into()`.
-tree-sitter-bash = "0.23"
+tree-sitter-bash = "0.25"
 tree-sitter-css = "0.23"
 tree-sitter-html = "0.23"
 tree-sitter-javascript = "0.23"

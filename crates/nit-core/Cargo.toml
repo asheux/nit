@@ -26,7 +26,7 @@ nit-utils = { path = "../nit-utils" }
 # the same tree-sitter 0.25 ABI as nit-syntax. Editor-only grammars such
 # as Dockerfile and Wolfram do not participate in genome analysis.
 tree-sitter = "0.25"
-tree-sitter-bash = "0.23"
+tree-sitter-bash = "0.25"
 tree-sitter-css = "0.23"
 tree-sitter-html = "0.23"
 tree-sitter-javascript = "0.23"
