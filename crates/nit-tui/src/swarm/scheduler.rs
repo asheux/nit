@@ -152,11 +152,11 @@ struct Independence {
 }
 
 fn check_inputs(
-    state: Option<&AppState>,
     run: &SwarmRun,
     ids: &HashMap<String, usize>,
-    roster: &HashSet<&str>,
+    roster: &Roster<'_>,
     slots: &HashMap<&str, usize>,
+    reserve_flexible: bool,
 ) -> Independence {
     let mut by_deps = HashMap::new();
     let tasks = &run.tasks;
@@ -177,7 +177,8 @@ fn check_inputs(
             continue;
         }
         if task.state == State::Pending {
-            if ownership(state, run, task, roster) != Ownership::RoleConflict {
+            let owner = ownership(run, task, roster);
+            if owner == Ownership::Pinned || (reserve_flexible && owner == Ownership::Flexible) {
                 if let Some(&slot) = slots.get(task.agent_id.as_str()) {
                     future
                         .entry(slot)
@@ -267,35 +268,49 @@ enum Ownership {
     RoleConflict,
 }
 
-fn ownership(
-    state: Option<&AppState>,
-    run: &SwarmRun,
-    task: &SwarmTask,
-    roster: &HashSet<&str>,
-) -> Ownership {
+type Roster<'a> = HashMap<&'a str, Option<String>>;
+
+// Resolve role constraints once per wave, for both planned owners and
+// substitutes. A suggested writer is flexible on a reply-only plan.
+fn roster<'a>(state: Option<&AppState>, run: &'a SwarmRun) -> Roster<'a> {
+    let writer = run
+        .integrator_agent_id
+        .as_deref()
+        .filter(|_| run.tasks.iter().any(|t| t.writes));
+    run.agent_ids
+        .iter()
+        .map(|id| {
+            let role = state
+                .and_then(|s| direct_role_hint_for_agent(&s.agents.swarm_role_by_agent_id, id))
+                .filter(|hint| run.mission_kind.allows_role(hint))
+                .filter(|hint| hint != "integrate" || writer == Some(id.as_str()));
+            (id.as_str(), role)
+        })
+        .collect()
+}
+
+fn ownership(run: &SwarmRun, task: &SwarmTask, roster: &Roster<'_>) -> Ownership {
     if !transferable(task)
         || task.retries > 0
         || task.output.is_some()
         || run.schedule.pinned(&task.id)
         || run.schedule.decisions.contains_key(&task.id)
-        || !roster.contains(task.agent_id.as_str())
+        || !roster.contains_key(task.agent_id.as_str())
         || task.failed
         || run.handoffs.contains_key(&task.id)
     {
         return Ownership::Pinned;
     }
-    let Some(hint) = state
-        .and_then(|s| direct_role_hint_for_agent(&s.agents.swarm_role_by_agent_id, &task.agent_id))
-        .filter(|hint| run.mission_kind.allows_role(hint))
-        .filter(|hint| {
-            hint != "integrate"
-                || run.integrator_agent_id.as_deref() == Some(&task.agent_id)
-                    && run.tasks.iter().any(|t| t.writes)
-        })
-    else {
+    let Some(hint) = roster[task.agent_id.as_str()].as_deref() else {
         return Ownership::Flexible;
     };
-    if task.role.as_deref().and_then(normalize_role_label) == Some(hint) {
+    if task
+        .role
+        .as_deref()
+        .and_then(normalize_role_label)
+        .as_deref()
+        == Some(hint)
+    {
         Ownership::Pinned
     } else {
         Ownership::RoleConflict
@@ -307,7 +322,7 @@ fn workers(
     run: &SwarmRun,
     ready: &[usize],
     occupied: &HashSet<&str>,
-    roster: &HashSet<&str>,
+    roster: &Roster<'_>,
 ) -> Vec<Worker> {
     let lanes: HashMap<_, _> = state
         .into_iter()
@@ -368,14 +383,12 @@ fn workers(
                 }) && !loads.as_ref().is_some_and(|load| load(id).0)
                     && crate::app::resolve_dispatch_cwd(s, id) == run.spawn_cwd
             });
-            let role = state
-                .and_then(|s| direct_role_hint_for_agent(&s.agents.swarm_role_by_agent_id, id));
             Worker {
                 id: id.to_owned(),
-                role,
+                role: roster.get(id).cloned().flatten(),
                 idle,
                 spare: !planned.contains(id),
-                reserved: reserved.contains(id) || !roster.contains(id),
+                reserved: reserved.contains(id) || !roster.contains_key(id),
             }
         })
         .collect()
@@ -565,16 +578,15 @@ impl<'a> Candidates<'a> {
 }
 
 fn job(
-    state: Option<&AppState>,
     run: &SwarmRun,
     index: usize,
     pool: &mut Candidates<'_>,
     ids: &HashMap<String, usize>,
-    roster: &HashSet<&str>,
+    roster: &Roster<'_>,
     inputs: &mut Independence,
 ) -> Job {
     let task = &run.tasks[index];
-    let owner = ownership(state, run, task, roster);
+    let owner = ownership(run, task, roster);
     let pinned = owner == Ownership::Pinned;
     let role_conflict = owner == Ownership::RoleConflict;
     let slot = pool
@@ -680,6 +692,50 @@ fn reason(
     }
 }
 
+// A busy owner's queue is a fallback. The first match can use it before
+// discovering that moving another job would free an idle worker. Keep the
+// selected jobs and try to place the queued ones without using any queue.
+fn assign_wave(mut choices: Vec<Choices>, workers: &[Worker]) -> Vec<Option<usize>> {
+    let mut assigned = matching::assign(&choices, workers.len());
+    let queued: Vec<_> = assigned
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &slot)| {
+            let worker = slot?;
+            (slot == choices[i].last && choices[i].len > 1).then_some((i, worker))
+        })
+        .collect();
+    if queued.is_empty() {
+        return assigned;
+    }
+    let available = |w: &Worker| w.idle && !w.reserved;
+    if assigned
+        .iter()
+        .flatten()
+        .filter(|&&w| available(&workers[w]))
+        .count()
+        == workers.iter().filter(|w| available(w)).count()
+    {
+        return assigned;
+    }
+    for row in &mut choices {
+        row.last = None;
+    }
+    for &(i, _) in &queued {
+        assigned[i] = None;
+    }
+    matching::fill(
+        &choices,
+        workers.len(),
+        &mut assigned,
+        queued.iter().map(|&(i, _)| i),
+    );
+    for (i, owner) in queued {
+        assigned[i].get_or_insert(owner);
+    }
+    assigned
+}
+
 pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize> {
     // A burst of completions can leave just one join waiting for the
     // last result. Don't rebuild the set of busy agents for each reply.
@@ -721,15 +777,24 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
     }
     run.mail.index_tasks(&run.tasks);
     let ids = &run.mail.task_ids;
-    let roster = run.agent_ids.iter().map(String::as_str).collect();
+    let roster = roster(state, run);
     let workers = workers(state, run, &ready, &occupied, &roster);
     let mut pool = Candidates::new(&workers);
-    let mut inputs = check_inputs(state, run, ids, &roster, &pool.slots);
     let depth = depths(&run.tasks, ids);
-    let mut jobs: Vec<_> = ready
-        .into_iter()
-        .map(|i| job(state, run, i, &mut pool, ids, &roster, &mut inputs))
-        .collect();
+    let mut candidates = |reserve_flexible| {
+        let mut inputs = check_inputs(run, ids, &roster, &pool.slots, reserve_flexible);
+        ready
+            .iter()
+            .map(|&i| job(run, i, &mut pool, ids, &roster, &mut inputs))
+            .collect::<Vec<_>>()
+    };
+    let mut jobs = candidates(true);
+    // A checker can be the only worker eligible to draft. Before declaring
+    // a role conflict, let its unopened check move to a peer next wave.
+    // Keep pinned checks and all actual authors excluded.
+    if occupied.is_empty() && jobs.iter().all(|j| j.choices.len == 0) {
+        jobs = candidates(false);
+    }
     // A legacy or exhausted plan can disagree with an explicit roster
     // role. Wait for another wave while peers are working. If nothing can
     // advance, surface the conflict instead of sending it to the wrong lane.
@@ -781,7 +846,7 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
         .iter_mut()
         .map(|j| std::mem::take(&mut j.choices))
         .collect();
-    let assignments = matching::assign(&choices, workers.len());
+    let assignments = assign_wave(choices, &workers);
     let mut wave = Vec::new();
     for (job, slot) in jobs.iter().zip(assignments) {
         let Some(slot) = slot else { continue };
@@ -813,6 +878,69 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
 mod tests {
     use super::*;
     use matching::Row;
+
+    #[test]
+    fn queue_fallback_keeps_selected_jobs_and_fills_all_possible_idle_slots() {
+        let workers: Vec<_> = (0..4)
+            .map(|i| Worker {
+                id: format!("w{i}"),
+                role: None,
+                idle: i < 2,
+                spare: false,
+                reserved: false,
+            })
+            .collect();
+        // Three jobs. Each has one of four owners and any subset of two
+        // idle substitutes. Compare against a separate idle-only matching.
+        for mask in 0..4096 {
+            let mut pool = Candidates::new(&workers);
+            let mut choices = vec![];
+            for job in 0..3 {
+                let bits: usize = mask >> (4 * job);
+                let excluded = Exclusions {
+                    slots: (0..2).filter(|&w| bits & (4 << w) != 0).collect(),
+                    ..Default::default()
+                };
+                choices.push(pool.choices(
+                    "draft".into(),
+                    Some(bits & 3),
+                    Rc::new(excluded),
+                    &HashSet::new(),
+                    &Schedule::default(),
+                ));
+            }
+            let rows: Vec<Vec<_>> = choices.iter().map(|r| r.candidates().collect()).collect();
+            let original = matching::assign(&rows, workers.len());
+            let actual = assign_wave(choices, &workers);
+            let mut idle_rows = vec![];
+            let mut seen = HashSet::new();
+            for (i, &slot) in actual.iter().enumerate() {
+                assert_eq!(slot.is_some(), original[i].is_some(), "{mask:#x}");
+                if let Some(w) = slot {
+                    assert!(rows[i].contains(&w) && seen.insert(w), "{mask:#x}");
+                    idle_rows.push(
+                        rows[i]
+                            .iter()
+                            .copied()
+                            .filter(|&w| workers[w].idle)
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            assert_eq!(
+                actual
+                    .iter()
+                    .flatten()
+                    .filter(|&&w| workers[w].idle)
+                    .count(),
+                matching::assign(&idle_rows, workers.len())
+                    .iter()
+                    .flatten()
+                    .count(),
+                "{mask:#x}"
+            );
+        }
+    }
 
     #[test]
     fn sparse_offers_match_eager_ranking_and_reassignment() {

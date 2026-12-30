@@ -458,6 +458,112 @@ fn role_mismatch_after_planning_never_assigns_a_draft_to_its_designated_checker(
 }
 
 #[test]
+fn reroute_a_flexible_owner_before_queueing_another_job_on_a_busy_lane() {
+    for reverse in [false, true] {
+        let (mut state, mut run) = team(&["general", "drafter", "busy"]);
+        state
+            .agents
+            .swarm_role_by_agent_id
+            .insert("drafter".into(), "draft".into());
+        state.agents.agents_get_mut("busy").unwrap().queue_len = 1;
+        let mut draft = ready("label", "general");
+        draft.role = Some("draft".into());
+        run.tasks = vec![draft, ready("options", "busy")];
+        if reverse {
+            run.tasks.reverse();
+        }
+        let wave = dispatch_ready_tasks_in(&state, &mut run);
+        assert_eq!(wave.len(), 2);
+        assert_eq!(run.schedule.history("label")[0].to_agent, "drafter");
+        assert_eq!(run.schedule.history("options")[0].to_agent, "general");
+    }
+}
+
+#[test]
+fn role_correction_can_move_a_future_check_as_a_last_resort() {
+    for (ids, pin, author) in [
+        (&["a", "b"][..], false, Some("b")),
+        (&["a", "b", "c"][..], false, Some("c")),
+        (&["a", "b"][..], true, None),
+    ] {
+        let (mut state, mut run) = team(ids);
+        state
+            .agents
+            .swarm_role_by_agent_id
+            .insert("a".into(), "check".into());
+        let mut draft = ready("story", "a");
+        draft.role = Some("draft".into());
+        let check = make_task("facts", "b", Some("check"), vec!["story"]);
+        run.tasks = vec![draft, check];
+        if pin {
+            run.schedule.pin("facts");
+        }
+        let wave = dispatch_ready_tasks_in(&state, &mut run);
+        let Some(author) = author else {
+            assert!(wave.is_empty());
+            assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+            assert_eq!(run.tasks[1].state, SwarmTaskState::Skipped);
+            continue;
+        };
+        assert_eq!(wave.len(), 1, "{ids:?}");
+        assert_eq!(wave[0].agent_id, author);
+        run.tasks[0].state = SwarmTaskState::Done;
+        refresh_task_readiness(&mut run);
+        let check = dispatch_ready_tasks_in(&state, &mut run);
+        assert_eq!(check.len(), 1);
+        assert_eq!(check[0].agent_id, if author == "b" { "a" } else { "b" });
+        assert_ne!(run.tasks[0].agent_id, run.tasks[1].agent_id);
+    }
+}
+
+#[test]
+fn idle_substitutes_use_the_same_mission_role_rules_as_planned_owners() {
+    for (hint, mission, locked, usable) in [
+        ("integrate", SwarmMissionKind::General, false, true),
+        ("integrate", SwarmMissionKind::General, true, false),
+        (
+            "computational-research",
+            SwarmMissionKind::General,
+            false,
+            true,
+        ),
+        (
+            "computational-research",
+            SwarmMissionKind::ComputationalResearch,
+            false,
+            false,
+        ),
+    ] {
+        let (mut state, mut run) = team(&["a", "b"]);
+        run.root_prompt = "No edits. Draft a label in chat.".into();
+        run.mission_kind = mission;
+        run.integrator_agent_id = Some("b".into());
+        run.integrator_locked = locked;
+        for (id, role) in [("a", "check"), ("b", hint)] {
+            state
+                .agents
+                .swarm_role_by_agent_id
+                .insert(id.into(), role.into());
+        }
+        let mut draft = ready("story", "a");
+        draft.role = Some("draft".into());
+        run.tasks.push(draft);
+        let wave = dispatch_ready_tasks_in(&state, &mut run);
+        assert_eq!(
+            wave.len(),
+            usize::from(usable),
+            "{hint} {mission:?} {locked}"
+        );
+        if usable {
+            assert_eq!(wave[0].agent_id, "b");
+            assert!(wave[0].read_only);
+        } else {
+            assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+        }
+    }
+}
+
+#[test]
 fn swapped_draft_and_check_roles_recover_without_using_a_pinned_checker_as_author() {
     for (ids, pin_check, author, checker) in [
         (&["a", "b"][..], false, "a", "b"),

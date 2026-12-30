@@ -19,23 +19,63 @@ impl Row for Vec<usize> {
 /// to make room for a later one, but it never loses its slot.
 pub(super) fn assign(choices: &[impl Row], workers: usize) -> Vec<Option<usize>> {
     let mut assigned = vec![None; choices.len()];
+    fill(choices, workers, &mut assigned, 0..choices.len());
+    assigned
+}
+
+/// Extend a tentative matching. Each root is an unassigned job. The other
+/// jobs keep their slots unless an alternating path finds a replacement.
+pub(super) fn fill(
+    choices: &[impl Row],
+    workers: usize,
+    assigned: &mut [Option<usize>],
+    roots: impl IntoIterator<Item = usize>,
+) {
     let mut owner = vec![None; workers];
     let mut free = workers;
+    let mut endpoints = Vec::with_capacity(workers.min(choices.len()));
+    let mut vacancy: Option<usize> = None;
+    for (job, &slot) in assigned.iter().enumerate() {
+        if let Some(worker) = slot {
+            owner[worker] = Some(job);
+            endpoints.push(job);
+            free -= 1;
+        }
+    }
     // The root doubles as a search stamp. No full clear between collisions.
     let mut via = vec![(usize::MAX, 0); workers];
     let mut queue = Vec::new();
     // A failed search found a set of occupied slots whose owners cannot
     // reach any free worker. Later jobs add no options for these owners.
     let mut closed = vec![false; workers];
-    for (root, row) in choices.iter().enumerate() {
+    for root in roots {
         if free == 0 {
             break;
         }
-        if let Some(worker) = row.first_free(&owner) {
+        if let Some(worker) = choices[root].first_free(&owner) {
             assigned[root] = Some(worker);
             owner[worker] = Some(root);
+            endpoints.push(root);
             free -= 1;
             continue;
+        }
+
+        // A reserved worker can leave free > 0 after all usable slots fill.
+        // An alternating path must end at an incumbent with a free choice.
+        // Occupied slots never become vacant during fill, so discard each
+        // exhausted endpoint once and reuse a witness until its slot fills.
+        if vacancy.is_none_or(|w| owner[w].is_some()) {
+            vacancy = None;
+            while let Some(&job) = endpoints.last() {
+                vacancy = choices[job].first_free(&owner);
+                if vacancy.is_some() {
+                    break;
+                }
+                endpoints.pop();
+            }
+            if vacancy.is_none() {
+                continue;
+            }
         }
 
         // Breadth first moves the fewest incumbents. Visiting each worker
@@ -63,6 +103,7 @@ pub(super) fn assign(choices: &[impl Row], workers: usize) -> Vec<Option<usize>>
                     owner[w] = Some(previous);
                     slot = assigned[previous].replace(w);
                 }
+                endpoints.push(root);
                 free -= 1;
                 break 'search;
             }
@@ -75,12 +116,59 @@ pub(super) fn assign(choices: &[impl Row], workers: usize) -> Vec<Option<usize>>
             }
         }
     }
-    assigned
 }
 
 #[cfg(test)]
 mod tests {
-    use super::assign;
+    use super::{assign, Row};
+    use std::cell::Cell;
+
+    #[test]
+    fn a_long_queue_does_not_rescan_a_full_pool_for_a_reserved_worker() {
+        // All drafts share the same ranking and first-free cursor. The
+        // planner is in the roster but cannot take any of these drafts.
+        const PEERS: usize = 256;
+        #[derive(Clone, Copy)]
+        struct Draft<'a> {
+            cursor: &'a Cell<usize>,
+            visits: &'a Cell<usize>,
+        }
+        impl Row for Draft<'_> {
+            fn candidates(&self) -> impl Iterator<Item = usize> {
+                (0..PEERS).inspect(|_| self.visits.set(self.visits.get() + 1))
+            }
+            fn first_free(&self, owner: &[Option<usize>]) -> Option<usize> {
+                let slot = (self.cursor.get()..PEERS).find(|&w| owner[w].is_none());
+                self.cursor.set(slot.unwrap_or(PEERS));
+                slot
+            }
+        }
+        let cursor = Cell::new(0);
+        let visits = Cell::new(0);
+        let rows = vec![
+            Draft {
+                cursor: &cursor,
+                visits: &visits
+            };
+            4 * PEERS
+        ];
+        let assigned = assign(&rows, PEERS + 1);
+        assert!(assigned
+            .iter()
+            .enumerate()
+            .all(|(i, &w)| w == (i < PEERS).then_some(i)));
+        assert!(
+            visits.get() <= rows.len(),
+            "{} candidate visits",
+            visits.get()
+        );
+    }
+
+    #[test]
+    fn a_later_assignment_can_reopen_a_path_after_saturation() {
+        let choices = [vec![0], vec![0], vec![1, 2], vec![1]];
+        assert_eq!(assign(&choices, 3), [Some(0), None, Some(2), Some(1)]);
+    }
 
     #[test]
     fn reroute_a_flexible_task_to_avoid_stranding_a_peer() {
