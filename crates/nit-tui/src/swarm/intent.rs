@@ -174,7 +174,8 @@ fn declines_tests(clause: &str) -> bool {
 /// Keep project references and positive requests in other clauses intact.
 pub(super) fn can_skip_project_checks(prompt: &str, require_opt_out: bool) -> bool {
     const CHECKS: &[&str] = &[
-        "run", "verify", "build", "test", "tests", "ci", "gates", "lint", "clippy", "pytest", "npm",
+        "run", "verify", "build", "test", "tests", "ci", "gates", "lint", "clippy", "pytest",
+        "npm", "cargo",
     ];
     const PROJECT_TERMS: &[&str] = &[
         "code",
@@ -193,16 +194,41 @@ pub(super) fn can_skip_project_checks(prompt: &str, require_opt_out: bool) -> bo
     let lower = prompt.to_ascii_lowercase().replace('’', "'");
     let mut declined = false;
     for clause in lower.split(['.', '!', '?', ';', ',', '\n']) {
-        if !clause
+        let mut words = clause
             .split(|c: char| !c.is_alphanumeric())
-            .any(|word| CHECKS.contains(&word) || PROJECT_TERMS.contains(&word))
-        {
+            .filter(|word| !word.is_empty());
+        if clause.contains("tests") && declines_tests(clause) {
+            declined = true;
             continue;
         }
-        if !declines_tests(clause) {
-            return false;
+        while let Some(word) = words.next() {
+            // "Build a timetable" and "verify the calculation" describe the
+            // answer. Continue scanning for actual commands in the same clause.
+            if matches!(word, "build" | "verify" | "run") {
+                let object = words
+                    .clone()
+                    .find(|w| !matches!(*w, "a" | "an" | "the" | "full"));
+                if matches!(
+                    object,
+                    Some(
+                        "table"
+                            | "timetable"
+                            | "schedule"
+                            | "timeline"
+                            | "calculation"
+                            | "calculations"
+                            | "arithmetic"
+                            | "numbers"
+                            | "answer"
+                    )
+                ) {
+                    continue;
+                }
+            }
+            if CHECKS.contains(&word) || PROJECT_TERMS.contains(&word) {
+                return false;
+            }
         }
-        declined = true;
     }
     (!require_opt_out || declined)
         && !lower.split_whitespace().any(|token| {

@@ -761,6 +761,8 @@ fn no_tests_in_a_chat_request_does_not_schedule_a_project_check() {
         "Do not change any files or run the tests.",
         "Do not modify files or run any tests.",
         "No tests.",
+        "Build the full timetable and verify the calculation. Do not edit files or run tests.",
+        "Run the numbers and build a table. No tests.",
     ] {
         run.root_prompt = format!("No edits. Compare the options. {request}");
         assert!(run_gates_label(run).is_none(), "{request}");
@@ -804,6 +806,8 @@ fn read_only_replies_preserve_requested_checks_and_project_work() {
         "Do not edit files or run tests. Run cargo clippy.",
         "No edits. Review src/lib.rs. Do not run tests.",
         "No edits. Review the code. No tests.",
+        "No edits. Build a schedule and run cargo test. No tests.",
+        "No edits. Build the project. Do not run tests.",
     ] {
         run.root_prompt = prompt.into();
         assert!(run_gates_label(run).is_some(), "{prompt}");

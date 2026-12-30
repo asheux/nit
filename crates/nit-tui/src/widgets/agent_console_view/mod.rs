@@ -632,17 +632,27 @@ pub fn render(
 
     let pulse_on = pulse_on(state);
     let thread_width = layout.thread_area.width.max(1) as usize;
-    // Continue following the tail across reflow, live follow-ups and status
-    // changes. A stale cache alone says nothing about scroll intent.
-    let following = state.station_chat_center()
-        && !state.agents.console_rows_cache.hold_scroll_on_refresh
-        && state.agents.console_scroll == state.agents.console_max_scroll;
+    let hold_scroll = state.agents.console_rows_cache.hold_scroll_on_refresh;
     refresh_thread_rows_cache(state, Some(swarm), thread_width);
     let thread_height = layout.thread_area.height.max(1) as usize;
     state.agents.console_page_height = thread_height;
 
     let history = &state.agents.console_rows_cache;
     let inserts = live_rows(state, Some(swarm), thread_width, pulse_on, history);
+    // Opening a completed group anchors the reader. At the live tail, keep
+    // the newest worker visible even when the group above it grows.
+    let following = state.station_chat_center()
+        && state.agents.console_scroll == state.agents.console_max_scroll
+        && (!hold_scroll
+            || inserts.iter().any(|(pos, rows)| {
+                *pos == history.rows.len()
+                    && rows.iter().any(|row| {
+                        matches!(
+                            row.kind,
+                            ThreadRowKind::LiveTurn { .. } | ThreadRowKind::StatusRow
+                        )
+                    })
+            }));
     let total_rows = history.rows.len() + inserts.iter().map(|(_, rows)| rows.len()).sum::<usize>();
     let max_scroll = total_rows.saturating_sub(thread_height);
     state.agents.console_max_scroll = max_scroll;

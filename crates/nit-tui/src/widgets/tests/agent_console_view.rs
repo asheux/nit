@@ -3003,6 +3003,77 @@ fn active_chat_swarm() -> AppState {
 }
 
 #[test]
+fn expanding_team_updates_keeps_live_progress_pinned_unless_scrolled_back() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut state = active_chat_swarm();
+    let mission = Some("mis-001".to_owned());
+    state.agents.agents = vec![make_lane(
+        "codex",
+        "",
+        "A",
+        AgentLaneKind::Codex,
+        AgentStatus::Idle,
+    )];
+    state.agents.messages.push(AgentMessage {
+        agent_id: None,
+        mission_id: mission.clone(),
+        turn: None,
+        ..chat_reply(&"Earlier instructions. ".repeat(60))
+    });
+    state.agents.messages.push(AgentMessage {
+        kind: Some("plan".into()),
+        mission_id: mission.clone(),
+        ..chat_reply("Plan")
+    });
+    AgentBusEvent::TurnStarted {
+        agent_id: "codex".into(),
+        mission_id: mission.clone(),
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
+    AgentBusEvent::TurnProgress {
+        agent_id: "codex".into(),
+        mission_id: mission,
+        message: "Checking arrivals".into(),
+    }
+    .apply(&mut state);
+    let mut terminal = Terminal::new(TestBackend::new(48, 18)).unwrap();
+    let mut draw = |state: &mut AppState| {
+        terminal
+            .draw(|frame| {
+                super::render(
+                    frame,
+                    frame.size(),
+                    state,
+                    &SwarmRuntime::default(),
+                    &Theme::default(),
+                );
+            })
+            .unwrap();
+        state
+            .agents
+            .console_rows_cache
+            .last_visible_updates()
+            .unwrap()
+    };
+    state.agents.console_scroll = nit_core::CONSOLE_SCROLL_BOTTOM;
+    let group = draw(&mut state);
+    let initial = state.agents.console_max_scroll;
+    assert!(initial > 2);
+    super::toggle_updates(&mut state, group);
+    draw(&mut state);
+    assert_eq!(state.agents.console_max_scroll, initial + 1);
+    assert_eq!(state.agents.console_scroll, initial + 1);
+    super::toggle_updates(&mut state, group);
+    draw(&mut state);
+    assert_eq!(state.agents.console_scroll, initial);
+    state.agents.console_scroll = initial - 2;
+    super::toggle_updates(&mut state, group);
+    draw(&mut state);
+    assert_eq!(state.agents.console_scroll, initial - 2);
+}
+
+#[test]
 fn direct_chat_and_skills_in_a_swarm_are_not_worker_output() {
     let mut state = active_chat_swarm();
     for (id, kind, text) in [
