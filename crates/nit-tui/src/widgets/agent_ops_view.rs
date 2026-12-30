@@ -4426,7 +4426,7 @@ fn append_swarm_task_detail_lines(
             &format!(
                 ".nit/swarm/{}/tasks/{}/output.md",
                 view.mission_id,
-                sanitize_artifact_path_segment(task.id.as_str())
+                crate::swarm::task_directory(&task.id)
             ),
             width,
         );
@@ -4545,7 +4545,7 @@ fn append_swarm_task_artifacts_detail_lines(
         &format!(
             ".nit/swarm/{}/tasks/{}/artifacts.json",
             view.mission_id,
-            sanitize_artifact_path_segment(task.id.as_str())
+            crate::swarm::task_directory(&task.id)
         ),
         width,
     );

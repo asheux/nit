@@ -241,6 +241,8 @@ Open `.nit/swarm/<mission-id>/` in the project. Replace `<mission-id>` with the 
 | `gates/output.txt` and `gates/verify.md` | Command report and readable summary |
 | `gates/proof.json` | Local proof result, checked rules and input identifiers, if a proof ran |
 
+For some task names, nit uses a separate folder name so that two tasks cannot overwrite each other’s results. If a task in `run.json` has an `evidence_dir` field, use it in place of `<task-id>` in the paths above.
+
 If the file list is missing, read `output.md`. nit looks for a JSON code block with `type` set to `swarm_artifacts`, `version` set to `1`, plus `task_id`, `summary` and `artifacts`. Run `nit skills swarm-handoff` for an example.
 
 Agents can read built-in guides for their role, including `swarm-plan`, `swarm-judge` and `research-experiment`.

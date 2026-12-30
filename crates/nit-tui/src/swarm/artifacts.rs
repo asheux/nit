@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::{
-    sanitize_for_filename, SwarmArtifactCommand, SwarmArtifactDiff, SwarmArtifactFile,
+    task_directory, SwarmArtifactCommand, SwarmArtifactDiff, SwarmArtifactFile,
     SwarmArtifactFinding, SwarmArtifactRisk, SwarmRun, SwarmTask, SwarmTaskArtifacts,
 };
 
@@ -109,7 +109,7 @@ pub(super) fn task_artifacts_summary_for_prompt(
     }
     lines.push(format!(
         "artifact_path: .nit/swarm/{mission_id}/tasks/{}/artifacts.json",
-        sanitize_for_filename(&task.id)
+        task_directory(&task.id)
     ));
     Some(lines.join("\n"))
 }

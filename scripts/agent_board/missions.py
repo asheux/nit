@@ -92,11 +92,17 @@ def read_file(run, limit, *parts, agent_log=False):
             return stream.read(limit)
 
 
-def field(value, nullable=False):
+def valid_field(value, identifier=False):
+    # Generated IDs can grow with the roster. Keep other display fields short.
+    return (isinstance(value, str) and bool(value) and value.isprintable()
+            and (len(value) <= 128 or (identifier and re.fullmatch(r"[\w@#.:+-]+", value)))
+            and not PRIVATE.search(value))
+
+
+def field(value, nullable=False, *, identifier=False):
     if nullable and value is None:
         return None
-    if (not isinstance(value, str) or not value or len(value) > 128
-            or not value.isprintable() or PRIVATE.search(value)):
+    if not valid_field(value, identifier):
         raise ValueError
     return value
 
@@ -106,7 +112,7 @@ HANDOFF_MODES = {"full", "truncated", "summary", "summarized-via-judge",
 
 
 MAIL_KINDS = ("note", "risk", "evidence", "question", "offer")
-MAIL_LINE = re.compile(r"^@\S+ (?:" + "|".join(MAIL_KINDS) + r"): ")
+MAIL_LINE = re.compile(r"^@\S+ \s*(?:" + "|".join(MAIL_KINDS) + r")\s*:")
 HANDOFF_END = re.compile(r"[ \t]*(?:\r?\n|$)")
 
 
@@ -132,17 +138,23 @@ def task_mail(records, receiver, output, previews=None):
                     raise ValueError
                 note["aggregated"] = True
         notes.append(note)
-        if not size or offset >= len(output) or (offset and output[offset - 1] != 10):
+        if not size or offset >= len(output):
             continue
-        # The output prefix is already bounded. Inspect each line only once
-        # even when many dispatches reference the same long message.
-        prefix = f"@{receiver} {kind}: ".encode()
+        # The offset points to @, after at most three spaces. Four spaces
+        # would begin a Markdown code example. Reject stale offsets.
+        before = output[max(0, offset - 4):offset]
+        indent = before.rsplit(b"\n", 1)[-1]
+        if len(indent) > 3 or indent.strip(b" "):
+            continue
+        prefix = f"@{receiver} ".encode()
         if not output.startswith(prefix, offset):
             continue
+        # Check the kind on every receipt, even when reusing a preview.
         if offset not in previews:
             end = output.find(b"\n", offset)
-            raw = output[offset + len(prefix):end].removesuffix(b"\r") if end >= 0 else b""
-            if kind == "offer" and raw != b"context":
+            line = output[offset + len(prefix):end].removesuffix(b"\r") if end >= 0 else b""
+            label, _, raw = line.partition(b":")
+            if label.strip() == b"offer" and (indent or line != b"offer: context"):
                 raw = b""
             # nit trims Unicode whitespace before recording the UTF-8 byte
             # count. Python also strips four separators nit rejects as controls.
@@ -150,9 +162,9 @@ def task_mail(records, receiver, output, previews=None):
                 body = "" if re.search(rb"[\x1c-\x1f]", raw) else raw.decode("utf-8").strip()
             except UnicodeDecodeError:
                 body = ""
-            previews[offset] = (len(body.encode("utf-8")), excerpt(body))
-        length, text = previews[offset]
-        if length == size and text:
+            previews[offset] = (label.strip(), len(body.encode("utf-8")), excerpt(body))
+        label, length, text = previews[offset]
+        if label == kind.encode() and length == size and text:
             note["text"] = text
     return notes
 
@@ -162,7 +174,7 @@ def handoffs(records, receiver, deps, ids, outputs):
         raise ValueError
     result, previews = [], {}
     for row in records:
-        sender, mode = field(row["from_task"]), field(row["mode"])
+        sender, mode = field(row["from_task"], identifier=True), field(row["mode"])
         dispatch, size = row["dispatch"], row["bytes"]
         if (sender == receiver or sender not in ids or mode not in HANDOFF_MODES
                 or (sender not in deps and mode not in {"findings", "duplicate"})
@@ -189,7 +201,9 @@ def evidence_summaries(records, ids, include_outputs):
     for record in records:
         claim, path = record["claim"], record["file"]
         sources, methods = record["sources"], record["methods"]
-        if (not key.fullmatch(claim) or not re.fullmatch(r"[A-Za-z0-9_./-]{1,200}", path)
+        if (not key.fullmatch(claim) or not isinstance(path, str)
+                or not path.isprintable() or any(c.isspace() for c in path)
+                or "\\" in path or re.match(r"^[A-Za-z]:", path)
                 or any(p in ("", ".", "..") for p in path.split("/")) or (path, claim) in seen
                 or not isinstance(sources, list) or not 1 <= len(sources) <= len(ids)
                 or not set(sources) <= ids or len(set(sources)) != len(sources)
@@ -218,7 +232,7 @@ def evidence_summaries(records, ids, include_outputs):
             base = path.split("/")[-1]
             if excerpt(claim) == claim:
                 row["claim"] = claim
-            if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", base) and excerpt(base) == base:
+            if re.fullmatch(r"[\w.-]{1,128}", base) and excerpt(base) == base:
                 row["file"] = base
             row["methods"] = [m for m in methods if excerpt(m) == m]
             example = record.get("example_failure")
@@ -263,7 +277,7 @@ def schedule_view(records, owner, task_count):
         raise ValueError
     history = []
     for row in records:
-        before, after = field(row["from_agent"]), field(row["to_agent"])
+        before, after = field(row["from_agent"], identifier=True), field(row["to_agent"], identifier=True)
         reason, depth = row.get("reason", "Assignment"), row["depth"]
         if (not isinstance(reason, str) or type(depth) is not int or not 1 <= depth <= task_count
                 or not all(re.fullmatch(r"[\w@#.:+-]+", agent) for agent in (before, after))):
@@ -283,9 +297,9 @@ def task_view(task, task_count):
         raise ValueError
     if len(title) > 200 or not title.isprintable() or PRIVATE.search(title):
         title = "[redacted]"
-    row = dict(id=field(task["id"]), agent_id=field(task["agent_id"]),
+    row = dict(id=field(task["id"], identifier=True), agent_id=field(task["agent_id"], identifier=True),
                role=field(task["role"], nullable=True), title=title, state=field(task["state"]),
-               deps=[field(dep) for dep in deps], output_present=task["output_present"],
+               deps=[field(dep, identifier=True) for dep in deps], output_present=task["output_present"],
                writes=task["writes"])
     if "schedule" in task:
         try:
@@ -297,11 +311,18 @@ def task_view(task, task_count):
 
 
 def output_prefix(path, task, limit=8192):
-    if (task["state"] != "Done" or not task["output_present"]
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", task["id"])):
+    if task["state"] != "Done" or not task["output_present"]:
+        return b""
+    directory = task.get("evidence_dir", task["id"])
+    if not isinstance(directory, str):
+        return b""
+    if "evidence_dir" in task:
+        if not re.fullmatch(r"task~[0-9a-f]{32}", directory):
+            return b""
+    elif not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", directory) or directory.endswith("."):
         return b""
     try:
-        return read_file(path, limit, "tasks", task["id"], "output.md")
+        return read_file(path, limit, "tasks", directory, "output.md")
     except (OSError, ValueError):
         return b""
 
@@ -402,6 +423,7 @@ def saved_thread(path, tasks, mail_outputs, report_agent=None):
     outputs = {}
     for task in tasks:
         data = mail_outputs[task["id"]][:8192] if task["id"] in mail_outputs else output_prefix(path, task)
+        task.pop("evidence_dir", None)
         task["excerpt"] = excerpt(data.decode("utf-8", errors="ignore"))
         if data:
             outputs.setdefault((task["agent_id"], data), []).append(task)
@@ -432,7 +454,7 @@ def saved_thread(path, tasks, mail_outputs, report_agent=None):
             text = announcement(raw)
         elif (channel == "Agent" and agent in agents and msg.get("kind") in (None, "plan", "synth")
               and isinstance(msg.get("turn"), dict) and msg["turn"].get("outcome") == "completed"
-              and not PRIVATE.search(agent) and agent.isprintable() and len(agent) <= 128):
+              and valid_field(agent, identifier=True)):
             if msg.get("kind") in ("plan", "synth"):
                 planners.add(agent)
             if msg.get("kind") == "plan":
@@ -503,7 +525,9 @@ def snapshot(label, path, include_outputs, max_run_mib=DEFAULT_RUN_MIB):
         senders = {h.get("from_task") for task in tasks for h in task.get("handoffs", [])
                    if isinstance(h, dict) and h.get("mail")}
         remaining = MAX_LOG_BYTES
-        for row in rows:
+        for row, task in zip(rows, tasks):
+            if "evidence_dir" in task:
+                row["evidence_dir"] = task["evidence_dir"]
             if row["id"] in senders and remaining:
                 data = output_prefix(path, row, min(remaining, 256 * 1024))
                 outputs[row["id"]] = data

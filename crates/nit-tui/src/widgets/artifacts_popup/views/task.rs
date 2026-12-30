@@ -76,12 +76,13 @@ pub(crate) fn build_swarm_task_lines(
             theme,
         ));
     }
+    let directory = crate::swarm::task_directory(&task.id);
     push_wrapped_detail_lines(
         &mut out,
         "artifact",
         &format!(
             ".nit/swarm/{}/tasks/{}/artifacts.json",
-            view.mission_id, task.id
+            view.mission_id, directory
         ),
         theme,
         width,
@@ -95,7 +96,10 @@ pub(crate) fn build_swarm_task_lines(
     push_wrapped_detail_lines(
         &mut out,
         "output",
-        &format!(".nit/swarm/{}/tasks/{}/output.md", view.mission_id, task.id),
+        &format!(
+            ".nit/swarm/{}/tasks/{}/output.md",
+            view.mission_id, directory
+        ),
         theme,
         width,
     );

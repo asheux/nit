@@ -47,6 +47,33 @@ class MissionTests(unittest.TestCase):
         self.assertEqual(view["tasks"][-1]["deps"], ids)
         self.assertEqual(view["evidence"][0]["sources"], ids)
 
+    def test_long_agent_ids_survive_reassignment_and_mail(self):
+        owner = "vendor-model." * 10 + "v1#swarm-mis-001-clone-1099"
+        self.task.update(agent_id=owner, schedule=[dict(
+            from_agent="draft", to_agent=owner, depth=1, reason="Idle worker")])
+        self.run["tasks"].append(dict(self.task, id="review.engine", deps=["t1"],
+                                     handoffs=[dict(from_task="t1", mode="full", bytes=52,
+                                                    dispatch=1)]))
+        self.path.write_text(json.dumps(self.run))
+        view, = missions.collect(self.sources)["missions"]
+        self.assertEqual(view["tasks"][0]["agent_id"], owner)
+        self.assertEqual(view["tasks"][0]["schedule"], self.task["schedule"])
+        self.assertEqual(view["tasks"][1]["handoffs"][0]["from_task"], "t1")
+
+    def test_evidence_on_unicode_files_keeps_the_conflict_and_hides_the_directory(self):
+        row = dict(claim="timer", file="private/" + "港/" * 100 + "時計.rs",
+                   state="contested", support=1, against=1, stale=0, forwards=0,
+                   sources=["t1"], methods=["example"])
+        self.run["evidence"] = [row, dict(row, file="src/clock.rs")]
+        self.path.write_text(json.dumps(self.run))
+        for outputs in (False, True):
+            view, = missions.collect(self.sources, include_outputs=outputs)["missions"]
+            self.assertIsNotNone(view["evidence"])
+            self.assertEqual(len(view["evidence"]), 2)
+            self.assertEqual(view["evidence"][0]["state"], "contested")
+            self.assertEqual(view["evidence"][0].get("file"), "時計.rs" if outputs else None)
+            self.assertNotIn("private", json.dumps(view))
+
     def test_board_labels_identify_one_mission_and_one_terminal(self):
         args = ["--mission", f"North={self.path}", "--terminal", "North=screen"]
         _, terminals = serve.parse_args(args)
@@ -142,6 +169,32 @@ class MissionTests(unittest.TestCase):
         note["bytes"] = 2**53
         self.path.write_text(json.dumps(self.run))
         self.assertEqual(missions.collect(self.sources, True), {"missions": []})
+
+    def test_aligned_mail_is_shown_only_to_the_recorded_recipient(self):
+        text = "Summary.\n  @review.1   risk :Try frame 7.\n"
+        raw = text.encode()
+        meta = dict(kind="risk", bytes=len("Try frame 7."))
+        note = dict(meta, offset=raw.index(b"@"))
+        self.assertEqual(missions.excerpt(text), "Summary.")
+        self.assertEqual(missions.task_mail([note], "review.1", raw),
+                         [dict(meta, text="Try frame 7.")])
+        for invalid in (raw.replace(b"  @", b"x @"), raw.replace(b"review.1", b"review.2"),
+                        raw.replace(b"risk", b"note"), raw.rstrip()):
+            self.assertEqual(missions.task_mail([note], "review.1", invalid), [meta])
+
+    def test_saved_task_names_keep_distinct_previews(self):
+        self.task.update(id="review.1", state="Done", output_present=True)
+        directory = "task~" + "a" * 32
+        other = dict(self.task, id="Review.1", evidence_dir=directory)
+        self.run["tasks"].append(other)
+        for folder, body in [("review.1", "First."), (directory, "Second.")]:
+            path = self.path.parent / "tasks" / folder / "output.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(body)
+        self.path.write_text(json.dumps(self.run))
+        view, = missions.collect(self.sources, True)["missions"]
+        self.assertEqual([task["excerpt"] for task in view["tasks"]], ["First.", "Second."])
+        self.assertNotIn(directory, json.dumps(view))
 
     def test_mail_lengths_match_unicode_trimmed_utf8(self):
         body = "Route Δ."

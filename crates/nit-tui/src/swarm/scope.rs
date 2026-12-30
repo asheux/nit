@@ -44,17 +44,27 @@ fn is_source_filename(name: &str) -> bool {
     )
 }
 
-pub(super) fn sanitize_for_filename(input: &str) -> String {
-    input
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
+/// All writers, prompts and views must agree on the directory. Replacing
+/// punctuation with '_' aliases unrelated tasks. Case and Unicode folding
+/// on some filesystems can do the same. Reserve '~' for encoded names.
+pub(crate) fn task_directory(id: &str) -> std::borrow::Cow<'_, str> {
+    let stem = id.split('.').next().unwrap_or_default();
+    let device = matches!(stem, "con" | "prn" | "aux" | "nul")
+        || matches!(
+            stem.as_bytes(),
+            [b'c', b'o', b'm', b'0'..=b'9'] | [b'l', b'p', b't', b'0'..=b'9']
+        );
+    if !stem.is_empty()
+        && !device
+        && !id.ends_with('.')
+        && id.len() <= 255
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
         })
-        .collect()
+    {
+        return id.into();
+    }
+    format!("task~{}", &blake3::hash(id.as_bytes()).to_hex()[..32]).into()
 }
 
 /// Extract directory tokens from the operator prompt and enumerate their

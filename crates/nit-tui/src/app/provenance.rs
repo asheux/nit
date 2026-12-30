@@ -338,12 +338,10 @@ pub(crate) fn write_swarm_run_provenance(
         }
     }
 
-    // A follow-up can reuse task IDs. Clear absent evidence before publishing
-    // any current payload so a pending task cannot erase a sibling's write
-    // if their IDs happen to map to the same filename.
+    // A follow-up can reuse task IDs. Clear obsolete evidence before publishing.
     let mut dirs = Vec::with_capacity(view.tasks.len());
     for task in &view.tasks {
-        let dir = ensure_directory(&tasks_dir, &[&sanitize_for_filename(&task.id)])?;
+        let dir = ensure_directory(&tasks_dir, &[&crate::swarm::task_directory(&task.id)])?;
         if task.artifacts.is_none() {
             remove_if_present(&dir.join("artifacts.json"))?;
         }
@@ -451,7 +449,12 @@ struct TaskMetadata<'a>(&'a SwarmTaskPersistenceView);
 impl Serialize for TaskMetadata<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let task = self.0;
-        let mut row = serializer.serialize_struct("TaskMetadata", 13)?;
+        let directory = crate::swarm::task_directory(&task.id);
+        let encoded = directory != task.id;
+        let mut row = serializer.serialize_struct("TaskMetadata", 13 + usize::from(encoded))?;
+        if encoded {
+            row.serialize_field("evidence_dir", directory.as_ref())?;
+        }
         row.serialize_field("id", &task.id)?;
         row.serialize_field("agent_id", &task.agent_id)?;
         row.serialize_field("role", &task.role)?;
@@ -768,6 +771,33 @@ pub(super) fn sanitize_for_filename(input: &str) -> String {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn task_directories_keep_independent_evidence_on_case_insensitive_volumes() {
+        let runtime = crate::swarm::test_runtime_with_running_tasks("m", &[("agent", "review")]);
+        let mut view = runtime.swarm_persistence("m").unwrap();
+        let mut names = BTreeSet::new();
+        let task = &mut view.tasks[0];
+        let long = "a".repeat(300);
+        for id in [
+            "review.1",
+            "review_1",
+            "Review.1",
+            "港",
+            "..",
+            "aux",
+            "path/name",
+            &long,
+        ] {
+            task.id = id.to_owned();
+            let metadata = serde_json::to_value(TaskMetadata(task)).unwrap();
+            let path = crate::swarm::task_directory(id);
+            assert_eq!(metadata["evidence_dir"].as_str().unwrap_or(id), path);
+            assert!(names.insert(path.to_ascii_lowercase()));
+            assert!(path.len() <= 255 && !path.contains('/') && !path.starts_with('.'));
+        }
+        assert!(names.contains("review.1") && names.contains("review_1"));
+    }
 
     #[test]
     fn compact_snapshot_keeps_metadata_and_excludes_task_bodies() {
