@@ -1067,6 +1067,37 @@ fn claude_only_shares_public_text_when_followed_by_a_tool() {
 }
 
 #[test]
+fn nested_write_results_cannot_confirm_or_replace_another_tool_scope() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut stream = TurnStream::new();
+    let mut feed = |parent: Option<&str>, role: &str, block: serde_json::Value| {
+        let item = json!({"type":role, "parent_tool_use_id":parent,"message":{"content":[block]}});
+        stream.observe(&item.to_string(), &tx, "sonnet", &None, dir.path());
+        rx.try_iter()
+            .filter_map(|ev| match ev {
+                AgentBusEvent::FileWrite { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let edit = |path: &str| json!({"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":path}});
+    let result = |failed| json!({"type":"tool_result","tool_use_id":"edit","is_error":failed});
+    feed(None, "assistant", edit("parent.rs"));
+    assert!(feed(Some("unrelated"), "user", result(false)).is_empty());
+    feed(Some("child"), "assistant", edit("child.rs"));
+    assert!(feed(None, "user", result(true)).is_empty());
+    assert_eq!(
+        feed(Some("child"), "user", result(false)),
+        [dir.path().canonicalize().unwrap().join("child.rs")]
+    );
+    // Replayed request and response records must not reopen a completed edit.
+    feed(Some("child"), "assistant", edit("child.rs"));
+    assert!(feed(Some("child"), "user", result(false)).is_empty());
+}
+
+#[test]
 fn write_reporting_waits_for_successful_correlated_results() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();

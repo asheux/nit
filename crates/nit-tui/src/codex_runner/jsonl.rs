@@ -7,6 +7,8 @@ pub(super) struct ExecReply {
     thread: Option<String>,
     text: Option<String>,
     unusable: bool,
+    // A definitive failure also forbids accepting the last-message file.
+    pub(super) failure: Option<&'static str>,
     tokens: Option<AgentTokenCount>,
 }
 
@@ -31,6 +33,40 @@ impl ExecReply {
         value: &serde_json::Value,
         resume: Option<&str>,
     ) -> Option<(String, String, Option<AgentTokenCount>)> {
+        let payload = value.get("payload").unwrap_or(value);
+        let kind = payload["type"].as_str()?;
+        match kind {
+            "thread.started" => {
+                let id = payload["thread_id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())?;
+                if self
+                    .thread
+                    .as_deref()
+                    .or(resume)
+                    .is_some_and(|prior| prior != id)
+                {
+                    self.failure = Some("Codex returned a different thread");
+                } else {
+                    self.thread = Some(id.to_owned());
+                }
+            }
+            "turn.failed" | "turn.aborted" | "turn.cancelled" | "turn.canceled"
+            | "turn.interrupted" => self.failure = Some("Codex reported an unsuccessful turn"),
+            "turn.completed"
+                if !payload["error"].is_null()
+                    || matches!(
+                        payload["status"].as_str(),
+                        Some("failed" | "interrupted" | "cancelled" | "canceled" | "aborted")
+                    ) =>
+            {
+                self.failure = Some("Codex reported an unsuccessful turn")
+            }
+            _ => {}
+        }
+        if self.failure.is_some() {
+            self.unusable = true;
+        }
         if self.unusable {
             return None;
         }
@@ -38,17 +74,6 @@ impl ExecReply {
             self.tokens = Some(tokens);
         }
         match value.get("type")?.as_str()? {
-            "thread.started" => {
-                let id = value
-                    .get("thread_id")
-                    .and_then(|id| id.as_str())
-                    .filter(|s| !s.trim().is_empty())?;
-                if self.thread.is_some() || resume.is_some_and(|prior| prior != id) {
-                    self.unusable = true;
-                } else {
-                    self.thread = Some(id.to_owned());
-                }
-            }
             "turn.started" | "item.started" => self.text = None,
             "item.completed" => {
                 self.text = None;
@@ -67,12 +92,9 @@ impl ExecReply {
                         .map(str::to_owned);
                 }
             }
-            "error" | "turn.failed" | "turn.aborted" | "turn.cancelled" => self.unusable = true,
+            "error" => self.unusable = true,
             "turn.completed" => {
                 self.unusable = true;
-                if value.get("error").is_some_and(|v| !v.is_null()) {
-                    return None;
-                }
                 return Some((self.thread.take()?, self.text.take()?, self.tokens.take()));
             }
             _ => {}

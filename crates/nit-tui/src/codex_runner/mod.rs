@@ -1637,12 +1637,13 @@ fn runner_loop_mcp(
                             continue;
                         }
 
-                        // Notifications (codex/event) update stage/token counts.
-                        let request_id = value
-                            .get("params")
-                            .and_then(|p| p.get("_meta"))
-                            .and_then(|m| m.get("requestId"))
-                            .and_then(|v| v.as_u64());
+                        // Our requests use numeric IDs. Only a missing ID can
+                        // fall back to the single remaining turn.
+                        let request_id = match value.pointer("/params/_meta/requestId") {
+                            Some(id) => id.as_u64(),
+                            None if in_flight.len() == 1 => in_flight.keys().next().copied(),
+                            None => None,
+                        };
                         if let Some(request_id) = request_id {
                             if let Some(turn) = in_flight.get_mut(&request_id) {
                                 turn.last_activity_at = Instant::now();
@@ -1651,21 +1652,6 @@ fn runner_loop_mcp(
                                     &turn.agent_id,
                                     turn.mission_id.as_deref(),
                                     request_id,
-                                    &turn.cwd,
-                                    &value,
-                                    &mut turn.last_stage,
-                                    &mut turn.last_stage_sent_at,
-                                    &mut turn.last_token_count,
-                                );
-                            }
-                        } else if in_flight.len() == 1 {
-                            if let Some((&only_id, turn)) = in_flight.iter_mut().next() {
-                                turn.last_activity_at = Instant::now();
-                                let _ = handle_codex_mcp_notification(
-                                    event_tx.unobserved(),
-                                    &turn.agent_id,
-                                    turn.mission_id.as_deref(),
-                                    only_id,
                                     &turn.cwd,
                                     &value,
                                     &mut turn.last_stage,
@@ -1931,12 +1917,8 @@ fn handle_codex_mcp_notification(
     let Some(params) = value.get("params") else {
         return true;
     };
-    if let Some(meta_id) = params
-        .get("_meta")
-        .and_then(|meta| meta.get("requestId"))
-        .and_then(|v| v.as_u64())
-    {
-        if meta_id != request_id {
+    if let Some(id) = params.pointer("/_meta/requestId") {
+        if id.as_u64() != Some(request_id) {
             return true;
         }
     }
@@ -2034,6 +2016,7 @@ fn confirmed_patch_paths<'a>(
 fn unsuccessful_edit(item: &serde_json::Value) -> bool {
     item.get("status").is_some_and(|s| s != "completed")
         || item["is_error"] == true
+        || item["isError"] == true
         || item["success"] == false
         || !item["error"].is_null()
 }
@@ -2041,7 +2024,7 @@ fn unsuccessful_edit(item: &serde_json::Value) -> bool {
 // A path in a tool's result, a shell command, or a Read request is not
 // evidence of a write. Only use the targets of a completed edit.
 fn extract_file_write_paths(item: &serde_json::Value, cwd: &std::path::Path) -> Vec<PathBuf> {
-    if unsuccessful_edit(item) {
+    if unsuccessful_edit(item) || unsuccessful_edit(&item["result"]) {
         return Vec::new();
     }
     let mut paths = std::collections::BTreeSet::new();
@@ -2719,6 +2702,23 @@ fn run_exec_command(
                                 terminal = true;
                                 continue;
                             }
+                            let payload = value.get("payload").unwrap_or(&value);
+                            if reply.failure.is_some() || payload["type"] == "error" {
+                                if let Some(msg) = exec_error_message(payload).or(reply.failure) {
+                                    push_json_error_capped(&mut json_errors, msg.to_string());
+                                    let _ = event_tx.send(AgentBusEvent::TurnLog {
+                                        agent_id: model.clone(),
+                                        message: msg.to_string(),
+                                    });
+                                }
+                            }
+                            if reply.failure.is_some() {
+                                // Keep earlier confirmed changes, but never attribute
+                                // trailing cleanup, another turn or its output file.
+                                failed = true;
+                                break;
+                            }
+                            terminal = payload["type"] == "turn.completed";
                             if let Some((kind, item)) = reply.live_item(&value) {
                                 if let Some(stage) = stages.observe(kind, item) {
                                     let _ = event_tx.send(AgentBusEvent::TurnStage {
@@ -2746,24 +2746,6 @@ fn run_exec_command(
                                     mission_id: mission_id.clone(),
                                     token_count,
                                 });
-                            }
-
-                            let payload = value.get("payload").unwrap_or(&value);
-                            let kind = payload.get("type").and_then(|v| v.as_str());
-                            let terminal_error = matches!(
-                                kind,
-                                Some("turn.failed" | "turn.cancelled" | "turn.aborted")
-                            ) || (kind == Some("turn.completed")
-                                && !payload["error"].is_null());
-                            failed |= terminal_error;
-                            if terminal_error || kind == Some("error") {
-                                if let Some(msg) = exec_error_message(payload) {
-                                    push_json_error_capped(&mut json_errors, msg.to_string());
-                                    let _ = event_tx.send(AgentBusEvent::TurnLog {
-                                        agent_id: model.clone(),
-                                        message: msg.to_string(),
-                                    });
-                                }
                             }
                         }
                         Err(_) => break,
@@ -2990,7 +2972,7 @@ fn run_exec_command(
                 last_error: Some(message.clone()),
             },
         });
-        let thread_id = extract_thread_id_from_jsonl(&stdout);
+        let thread_id = resume_thread_id.or_else(|| extract_thread_id_from_jsonl(&stdout));
         let token_count = extract_token_count_from_jsonl(&stdout);
         let _ = event_tx.send(AgentBusEvent::TurnFailed {
             agent_id: model,

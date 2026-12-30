@@ -400,6 +400,7 @@ fn mcp_read_and_output_paths_never_trigger_agent_verification() {
     for item in [
         json!({"type":"tool_use","name":"Read","input":{"file_path":"target.rs"}}),
         json!({"type":"tool_use","name":"Edit","status":"failed","input":{"path":"target.rs"}}),
+        json!({"type":"tool_call","name":"Edit","input":{"path":"target.rs"},"result":{"isError":true}}),
         json!({"type":"tool_use","name":"str_replace_editor","input":{"command":"view", "path":"target.rs"}}),
         json!({"type":"command_execution","output":{"path":"target.rs"}}),
         json!({"type":"file_change","status":"failed","changes":[{"path":"target.rs"}]}),
@@ -411,6 +412,32 @@ fn mcp_read_and_output_paths_never_trigger_agent_verification() {
         json!({"type":"file_change","status":"completed","changes":[{"path":"target.rs"}]}),
     ] {
         assert_eq!(notify(item), [root.join("target.rs")]);
+    }
+}
+
+#[test]
+fn mcp_explicit_foreign_request_ids_never_reach_the_only_active_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    for foreign in [json!(12), json!("12"), json!("previous-turn")] {
+        let message = json!({"method":"codex/event", "params":{
+            "_meta":{"requestId":foreign},
+            "msg":{"type":"item_completed","item":{
+                "type":"file_change","status":"completed","changes":[{"path":"previous.rs"}]
+            }}
+        }});
+        assert!(handle_codex_mcp_notification(
+            &tx,
+            "writer",
+            Some("mission"),
+            13,
+            dir.path(),
+            &message,
+            &mut None,
+            &mut Instant::now(),
+            &mut None
+        ));
+        assert!(rx.is_empty(), "received another turn's event for {foreign}");
     }
 }
 
@@ -958,6 +985,58 @@ exit "$1"
 
 #[cfg(unix)]
 #[test]
+fn exec_rejects_unrelated_and_late_replies_including_the_last_message_file() {
+    use std::{process::Command, sync::Arc};
+    for prefix in [
+        r#"{"type":"thread.started","thread_id":"wrong"}"#,
+        r#"{"type":"thread.started","thread_id":"original"}
+{"type":"event_msg","payload":{"type":"turn.failed","message":"provider failed"}}"#,
+        r#"{"type":"thread.started","thread_id":"original"}
+{"type":"turn.cancelled"}"#,
+        r#"{"type":"thread.started","thread_id":"original"}
+{"type":"turn.completed","status":"interrupted"}"#,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(root.path()).args(["-c", r#"
+printf '%s\n' "$1"
+echo '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"late.rs"}]}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Unrelated answer"}}'
+echo '{"type":"turn.completed"}'
+echo 'Stale answer' > last-message
+"#, "fixture", prefix]);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        super::run_exec_command(
+            cmd,
+            &crate::verification::TurnProof::default().events(tx),
+            1,
+            "codex".into(),
+            Some("mission".into()),
+            Some("original".into()),
+            "resume".into(),
+            root.path().join("last-message"),
+            Arc::new(super::ExecStop::default()),
+            Instant::now(),
+        );
+        let mut failures = 0;
+        for event in rx.try_iter() {
+            match event {
+                AgentBusEvent::FileWrite { .. } | AgentBusEvent::TurnCompleted { .. } => {
+                    panic!("late event accepted after {prefix}")
+                }
+                AgentBusEvent::TurnFailed { thread_id, .. } => {
+                    failures += 1;
+                    assert_eq!(thread_id.as_deref(), Some("original"));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(failures, 1, "{prefix}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn exec_falls_back_to_last_message_and_honors_failures_and_cancellation() {
     use std::{process::Command, sync::Arc};
     for (case, script, expected_success) in [
@@ -1467,15 +1546,15 @@ exec sleep 30
         }));
     };
     let deadline = Instant::now() + Duration::from_secs(10);
-    let next = || {
+    let next = |phase: &str| {
         runner
             .events
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("MCP stranded a turn")
+            .unwrap_or_else(|err| panic!("MCP stalled waiting for {phase}: {err}"))
     };
     send("writer", "seed");
     loop {
-        match next() {
+        match next("the seed reply") {
             AgentBusEvent::TurnCompleted { message, .. } => {
                 assert_eq!(message, "seeded");
                 break;
@@ -1493,7 +1572,7 @@ exec sleep 30
     send("writer", "resumed");
     send(reviewer, "sibling");
     loop {
-        match next() {
+        match next("the closed-pipe notification") {
             AgentBusEvent::TokenCount { agent_id, .. } if agent_id == "writer" => break,
             AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
             _ => {}
@@ -1522,7 +1601,7 @@ exec sleep 30
     let mut warnings = Vec::new();
     let mut errors = 0;
     loop {
-        match next() {
+        match next("the replacement server reply") {
             AgentBusEvent::TurnFailed {
                 agent_id,
                 mission_id,
@@ -1852,9 +1931,7 @@ fn exec_tool_completions_do_not_clear_newer_work_or_update_a_closed_turn() {
 #[cfg(unix)]
 #[test]
 fn a_failed_help_probe_is_never_mcp_support() {
-    use std::{
-        fs, os::unix::fs::PermissionsExt, process::Stdio, sync::atomic::AtomicBool, time::Duration,
-    };
+    use std::{fs, process::Stdio, sync::atomic::AtomicBool, time::Duration};
 
     let dir = tempfile::tempdir().unwrap();
     let executable = dir.path().join("codex");
@@ -1866,13 +1943,18 @@ fn a_failed_help_probe_is_never_mcp_support() {
     assert!(super::mcp_unavailable_reason(&config, &stopping)
         .unwrap()
         .contains("could not start"));
+    // Keep the executable stable while changing the fixture between probes.
+    let config = CodexRunnerConfig {
+        executable: Some("/bin/sh".into()),
+        fixture_script: Some(executable.clone()),
+        ..config
+    };
     for (script, reason) in [
         ("exit 2", Some("no mcp-server")),
         ("echo private >&2; exit 1", Some("failed")),
         ("exit 0", None),
     ] {
-        fs::write(&executable, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&executable, script).unwrap();
         let actual = super::mcp_unavailable_reason(&config, &stopping);
         if let Some(reason) = reason {
             let message = actual.unwrap();
@@ -1884,7 +1966,7 @@ fn a_failed_help_probe_is_never_mcp_support() {
             assert!(actual.is_none());
         }
     }
-    fs::write(&executable, "#!/bin/sh\nexec /bin/sleep 10\n").unwrap();
+    fs::write(&executable, "exec /bin/sleep 10").unwrap();
     let result = super::probe_help(
         &config,
         "mcp-server",

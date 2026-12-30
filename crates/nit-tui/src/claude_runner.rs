@@ -5,7 +5,7 @@ mod live;
 mod partial;
 use crossbeam_channel::{Receiver, Sender};
 pub use live::ClaudeLiveTurn;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -2061,7 +2061,10 @@ struct TurnStream {
     protocol_failed: bool,
     result_seen: bool,
     turn_did_writes: bool,
-    pending_writes: HashMap<String, Option<String>>,
+    // The parent tool identifies the subagent that issued a tool call.
+    // A matching result in another scope cannot confirm this write.
+    pending_writes: HashMap<(Option<String>, String), Option<String>>,
+    settled_writes: HashSet<(Option<String>, String)>,
     stdout_buf: Vec<u8>,
     json_errors: Vec<String>,
     active_tools: VecDeque<(String, &'static str)>,
@@ -2079,6 +2082,7 @@ impl TurnStream {
             result_seen: false,
             turn_did_writes: false,
             pending_writes: HashMap::new(),
+            settled_writes: HashSet::new(),
             stdout_buf: Vec::new(),
             json_errors: Vec::new(),
             active_tools: VecDeque::new(),
@@ -2230,6 +2234,12 @@ impl TurnStream {
                 }
             }
         }
+        let parent = match &value["parent_tool_use_id"] {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(id) if !id.is_empty() => Some(id.as_str()),
+            _ => return,
+        };
+        let write_key = |id: &str| (parent.map(str::to_owned), id.to_owned());
         for block in blocks {
             match (kind, block["type"].as_str()) {
                 (Some("assistant"), Some("tool_use")) => {
@@ -2248,16 +2258,21 @@ impl TurnStream {
                         Some("NotebookEdit") => input["notebook_path"].as_str(),
                         _ => None,
                     };
-                    self.pending_writes
-                        .insert(id.into(), target.map(str::to_owned));
+                    let key = write_key(id);
+                    if !self.settled_writes.contains(&key) {
+                        self.pending_writes
+                            .entry(key)
+                            .or_insert_with(|| target.map(str::to_owned));
+                    }
                 }
-                (Some("user"), Some("tool_result")) => {
-                    let Some(target) = block["tool_use_id"]
+                (Some("user"), Some("tool_result")) if !self.pending_writes.is_empty() => {
+                    let Some((key, target)) = block["tool_use_id"]
                         .as_str()
-                        .and_then(|id| self.pending_writes.remove(id))
+                        .and_then(|id| self.pending_writes.remove_entry(&write_key(id)))
                     else {
                         continue;
                     };
+                    self.settled_writes.insert(key);
                     if block.get("is_error").is_some_and(|e| e != false) {
                         continue;
                     }
