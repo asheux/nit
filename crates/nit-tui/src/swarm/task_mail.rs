@@ -225,7 +225,7 @@ fn receives_mail(run: &SwarmRun, task: &SwarmTask) -> bool {
     matches!(task.state, SwarmTaskState::Pending | SwarmTaskState::Ready)
         && address(&task.id)
         // Repairs have their own input format and accept only signed findings.
-        && run.review_mail.as_ref().is_none_or(|m| m.repair_id != task.id)
+        && run.review_mail.as_ref().is_none_or(|m| !m.is_repair(&task.id))
 }
 
 fn accepts_offer(run: &SwarmRun, target: &SwarmTask) -> bool {

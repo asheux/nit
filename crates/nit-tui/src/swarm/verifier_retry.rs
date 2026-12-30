@@ -2,7 +2,7 @@
 //! checks on the same revision finish before editing it. Carry references
 //! through the mission board and read the findings once, at dispatch.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 use nit_core::substrate::board::{Board, Kind, Post};
@@ -17,9 +17,16 @@ use super::{
 /// No reviewer text is copied to the public signal stream. The mailbox
 /// contains pointers into this graph, reset together with its task IDs.
 pub(super) struct ReviewMail {
-    pub(super) repair_id: String,
-    board: Option<Board>,
-    sources: BTreeSet<String>,
+    repair_id: String,
+    sources: HashSet<String>,
+    late: HashSet<String>,
+    routes: HashMap<String, Vec<Report>>,
+    pub(super) recheck_id: Option<String>,
+}
+
+struct Report {
+    source: usize,
+    items: Vec<usize>,
 }
 
 fn is_verifier(task: &SwarmTask) -> bool {
@@ -39,6 +46,15 @@ fn findings(task: &SwarmTask) -> impl Iterator<Item = &SwarmArtifactFinding> {
         .filter(|f| !f.file.trim().is_empty() && !f.issue.trim().is_empty())
 }
 
+fn finding_key(f: &SwarmArtifactFinding) -> (&str, Option<u32>, &str) {
+    let file = f.file.trim();
+    (
+        file.strip_prefix("./").unwrap_or(file),
+        f.line,
+        f.issue.trim(),
+    )
+}
+
 pub(super) fn queue_findings(
     run: &mut SwarmRun,
     state: &mut AppState,
@@ -49,32 +65,34 @@ pub(super) fn queue_findings(
     if !eligible(completed) || (run.verifier_retry_budget == 0 && run.review_mail.is_none()) {
         return;
     }
-    let Some(task) = run.tasks.iter().find(|t| t.id == completed) else {
+    let Some(task) = run.task_by_id(completed) else {
         return;
     };
     if !is_verifier(task) || task.state != SwarmTaskState::Done || task.failed {
         return;
     }
-    let count = findings(task).count();
-    if count == 0 {
+    if findings(task).next().is_none() {
         return;
     }
-    let Some(writer) = run.retry_writer() else {
-        return;
-    };
-    let author = task.agent_id.clone();
-
     if let Some(mail) = run.review_mail.as_ref() {
-        // Don't let later reviews or an operator follow-up reopen the budget.
-        if !run.tasks.iter().any(|t| {
-            t.id == mail.repair_id
-                && t.state == SwarmTaskState::Pending
-                && t.agent_id == writer
-                && t.deps.iter().any(|dep| dep == completed)
-        }) {
+        // Checks from a later stage can still flag outstanding issues.
+        // Never replay the repair wave or change a dispatched prompt.
+        if !mail.routes.is_empty()
+            || !run.task_by_id(&mail.repair_id).is_some_and(|t| {
+                t.state == SwarmTaskState::Pending && t.deps.iter().any(|dep| dep == completed)
+            })
+        {
+            run.review_mail
+                .as_mut()
+                .unwrap()
+                .late
+                .insert(completed.to_owned());
             return;
         }
     } else {
+        let Some(writer) = run.retry_writer() else {
+            return;
+        };
         let id =
             super::bulk_plan::unused_task_id(&run.tasks, &format!("verifier-retry-{completed}"));
         // Findings are processed before the scheduler refreshes readiness.
@@ -104,46 +122,36 @@ pub(super) fn queue_findings(
             })
             .map(|t| t.id.clone())
             .collect();
-        let board = Board::new(&run.mission_id, run.agent_ids.iter().map(String::as_str)).ok();
         run.review_mail = Some(Box::new(ReviewMail {
             repair_id: id.clone(),
-            board,
-            sources: BTreeSet::new(),
+            sources: HashSet::new(),
+            late: HashSet::new(),
+            routes: HashMap::new(),
+            recheck_id: None,
         }));
         run.verifier_retry_budget -= 1;
-        push_system_message_to_mission(state, &run.mission_id, format!(
-            "Swarm verify findings: '{completed}' reserved one repair on {writer}. Waiting for {} task(s).", deps.len()
-        ));
+        push_system_message_to_mission(
+            state,
+            &run.mission_id,
+            format!(
+                "Swarm verify findings: '{completed}' requested repairs. Waiting for {} task(s).",
+                deps.len()
+            ),
+        );
         // The triggering source has already finished. Record it too, so
         // even an omitted finding can be traced to its actual dependency.
         deps.push(completed.to_owned());
-        run.tasks.push(SwarmTask {
-            id,
-            agent_id: writer.clone(),
-            role: Some("integrate".into()),
-            title: "Fix verifier findings".into(),
-            task_prompt: "Review reported findings within scope.".into(),
-            deps,
-            writes: true,
-            artifacts: Vec::new(),
-            done_when: Some("Findings addressed and ready for verification.".into()),
-            state: SwarmTaskState::Pending,
-            output: None,
-            parsed_artifacts: None,
-            expected_artifacts_missing: false,
-            failed: false,
-            retries: 0,
-            compliance_missing_files: Vec::new(),
-            shard_index: None,
-            pre_dispatch_file_state: HashMap::new(),
-        });
+        run.tasks.push(repair_task(id, writer, deps));
     }
     let Some(mail) = run.review_mail.as_mut() else {
         return;
     };
-    mail.route(state, &author, &writer, completed, count);
+    mail.sources.insert(completed.to_owned());
+    let Some(inbox) = inbox.filter(|i| !i.deferred_writers.is_empty()) else {
+        return;
+    };
     for task in &mut run.tasks {
-        if inbox.is_some_and(|i| i.deferred_writers.contains(&task.id))
+        if inbox.deferred_writers.contains(&task.id)
             && task.state == SwarmTaskState::Pending
             && task.deps.iter().any(|id| id == completed)
             && !task.deps.contains(&mail.repair_id)
@@ -153,38 +161,243 @@ pub(super) fn queue_findings(
     }
 }
 
-impl ReviewMail {
-    fn route(
-        &mut self,
-        state: &mut AppState,
-        author: &str,
-        writer: &str,
-        source: &str,
-        count: usize,
-    ) {
-        if let Some(board) = self.board.as_mut() {
-            let post = Post {
-                kind: Kind::Request,
-                text: format!("Review {count} finding(s) from {source}"),
-                mentions: vec![writer.to_owned()],
-                reply_to: None,
-                evidence: None,
-            };
-            if board
-                .publish(&mut state.substrate, author, source, post)
-                .is_ok()
-            {
-                // Preserve the references without cloning each finding's
-                // message and recipient list into a temporary inbox.
-                if let Ok(keys) = board.drain_keys(writer) {
-                    self.sources.extend(keys);
-                    return;
+/// Partition only after the last concurrent check or edit has finished.
+/// Task indices remain stable for this attempt, including across retries.
+pub(super) fn route_ready(
+    run: &mut SwarmRun,
+    state: &mut AppState,
+    writes: Option<&super::finished_followup::TaskWrites>,
+) {
+    let Some(mail) = &run.review_mail else { return };
+    if !mail.routes.is_empty() {
+        queue_recheck(run, state);
+        return;
+    }
+    let Some(&index) = run.mail.task_ids.get(&mail.repair_id) else {
+        return;
+    };
+    if run.tasks[index].state != SwarmTaskState::Ready {
+        return;
+    }
+    let primary = run.tasks[index].agent_id.as_str();
+    // A queued operator note names a specific writer and task. Preserve
+    // that address when a finding for another writer arrives later.
+    let parallel = super::runtime_events::allows_multiple_integrators(run)
+        && !run.schedule.pinned(&mail.repair_id);
+    let mut available: HashSet<_> = run.agent_ids.iter().map(String::as_str).collect();
+    for task in &run.tasks {
+        if task.state == SwarmTaskState::Failed {
+            available.remove(task.agent_id.as_str());
+        }
+    }
+    let mut by_path = HashMap::new();
+    let mut groups = BTreeMap::<&str, Vec<Report>>::new();
+    let mut board = Board::new(&run.mission_id, run.agent_ids.iter().map(String::as_str)).ok();
+    for (source, task) in run
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| mail.sources.contains(&t.id))
+    {
+        let mut batches = BTreeMap::<&str, Vec<usize>>::new();
+        let Some(artifacts) = &task.parsed_artifacts else {
+            continue;
+        };
+        for (i, finding) in artifacts.findings.iter().enumerate() {
+            let path = finding_key(finding).0;
+            if finding.file.trim().is_empty() || finding.issue.trim().is_empty() {
+                continue;
+            }
+            let owner = by_path.entry(path).or_insert_with(|| {
+                if !parallel {
+                    return primary;
+                }
+                writes
+                    .and_then(|files| file_owner(run, files, path))
+                    .filter(|id| available.contains(id))
+                    .unwrap_or(primary)
+            });
+            batches.entry(*owner).or_default().push(i);
+        }
+        let multiple = batches.len() > 1;
+        for (recipient, (owner, items)) in batches.into_iter().enumerate() {
+            if let Some(board) = &mut board {
+                // A multi-mention creates a global signal. Send only the
+                // relevant count to each owner, preserving single-post keys.
+                let key = if multiple {
+                    format!("review/{source}/{recipient}")
+                } else {
+                    task.id.clone()
+                };
+                let post = Post {
+                    kind: Kind::Request,
+                    text: format!("Review {} finding(s) from {}", items.len(), task.id),
+                    mentions: vec![owner.to_owned()],
+                    reply_to: None,
+                    evidence: None,
+                };
+                // The task graph delivers even if legacy IDs cannot be
+                // represented on the optional signal board.
+                if board
+                    .publish(&mut state.substrate, &task.agent_id, &key, post)
+                    .is_ok()
+                {
+                    let _ = board.drain_keys(owner);
                 }
             }
+            groups
+                .entry(owner)
+                .or_default()
+                .push(Report { source, items });
         }
-        // Preserve the existing in-process repair path for legacy rosters
-        // or IDs outside board limits. No new agent or permission is added.
-        self.sources.insert(source.to_owned());
+    }
+
+    // Keep the original join task. Extra tasks point only at relevant
+    // senders, avoiding a reviewers × writers set of dependency edges.
+    let mut owners: Vec<_> = groups
+        .into_iter()
+        .map(|(id, refs)| (id.to_owned(), refs))
+        .collect();
+    if let Some(first) = owners.iter().position(|(id, _)| id == primary) {
+        owners.swap(0, first);
+    }
+    let mail = run.review_mail.as_mut().unwrap();
+    let mut suffix = 1;
+    let mut added = vec![];
+    for (n, (owner, reports)) in owners.into_iter().enumerate() {
+        let id = if n == 0 {
+            run.tasks[index].agent_id = owner;
+            mail.repair_id.clone()
+        } else {
+            let id = loop {
+                suffix += 1;
+                let id = format!("{}-{suffix}", mail.repair_id);
+                if !run.mail.task_ids.contains_key(&id) {
+                    break id;
+                }
+            };
+            let deps = reports
+                .iter()
+                .map(|r| run.tasks[r.source].id.clone())
+                .collect();
+            let mut task = repair_task(id.clone(), owner, deps);
+            task.state = SwarmTaskState::Ready;
+            run.tasks.push(task);
+            added.push(id.clone());
+            id
+        };
+        mail.routes.insert(id, reports);
+    }
+    if !added.is_empty() {
+        for task in &mut run.tasks {
+            if task.state == SwarmTaskState::Pending && task.deps.contains(&mail.repair_id) {
+                task.deps.extend(added.iter().cloned());
+            }
+        }
+    }
+    run.mail.index_tasks(&run.tasks);
+}
+
+fn file_owner<'a>(
+    run: &'a SwarmRun,
+    writes: &super::finished_followup::TaskWrites,
+    path: &str,
+) -> Option<&'a str> {
+    let relative = super::finished_followup::workspace_path(&run.spawn_cwd, path.as_ref())?;
+    let mut owner = None;
+    for id in writes.get(&relative)? {
+        let task = &run.tasks[*run.mail.task_ids.get(id)?];
+        if task.state != SwarmTaskState::Done
+            || !task.is_implementation_writer()
+            || owner.is_some_and(|previous| previous != task.agent_id.as_str())
+        {
+            return None;
+        }
+        owner = Some(task.agent_id.as_str());
+    }
+    owner
+}
+
+fn repair_task(id: String, owner: String, deps: Vec<String>) -> SwarmTask {
+    let mut task = SwarmTask::pending(id, owner, Some("integrate".into()), deps, true);
+    task.title = "Fix verifier findings".into();
+    task.task_prompt = "Review reported findings within scope.".into();
+    task.done_when = Some("Findings addressed and ready for verification.".into());
+    task
+}
+
+/// Coalesce confirmations at the end of the editing wave. One independent
+/// reporter checks the current workspace, even if hundreds filed duplicates.
+fn queue_recheck(run: &mut SwarmRun, state: &mut AppState) {
+    let mail = run.review_mail.as_ref().unwrap();
+    if mail.recheck_id.is_some()
+        || run.tasks.iter().any(|t| !t.state.is_terminal())
+        || run.repair_blocked()
+    {
+        return;
+    }
+    let ineligible: HashSet<_> = run
+        .tasks
+        .iter()
+        .filter(|t| t.writes || t.state == SwarmTaskState::Failed)
+        .map(|t| t.agent_id.as_str())
+        .collect();
+    let roster: HashSet<_> = run.agent_ids.iter().map(String::as_str).collect();
+    let reviewers = run.tasks.iter().filter(|t| {
+        is_verifier(t)
+            && t.state == SwarmTaskState::Done
+            && !ineligible.contains(t.agent_id.as_str())
+            && roster.contains(t.agent_id.as_str())
+    });
+    let reporter = reviewers.min_by_key(|t| !mail.sources.contains(&t.id));
+    let Some(reporter) = reporter else {
+        let warning = "No independent reviewer is available to recheck the repairs.".to_owned();
+        super::mission::push_system_alert_to_mission(state, &run.mission_id, warning.clone());
+        run.report_output = Some(warning);
+        return;
+    };
+    let deps = run
+        .tasks
+        .iter()
+        .filter(|t| mail.routes.contains_key(&t.id))
+        .map(|t| t.id.clone())
+        .collect();
+    let id = super::bulk_plan::unused_task_id(&run.tasks, "review-repairs");
+    let mut check = SwarmTask::pending(
+        id.clone(),
+        reporter.agent_id.clone(),
+        Some("review".into()),
+        deps,
+        false,
+    );
+    check.title = "Recheck reported issues".into();
+    check.artifacts = vec!["findings".into(), "notes".into()];
+    check.task_prompt = "Independently inspect the current workspace against each original finding below and the repair reports. Do not edit. Include evidence in artifacts.notes and all remaining issues in artifacts.findings. Use an empty findings array only if all are resolved. This is the final check. No further repair turn follows.\n".into();
+    let mut seen = HashSet::new();
+    for task in run
+        .tasks
+        .iter()
+        .filter(|t| mail.sources.contains(&t.id) || mail.late.contains(&t.id))
+    {
+        for f in findings(task) {
+            let key = finding_key(f);
+            if seen.insert(key) {
+                let _ = write!(check.task_prompt, "\n[{}] {}", task.id, key.0);
+                if let Some(line) = key.1 {
+                    let _ = write!(check.task_prompt, ":{line}");
+                }
+                let _ = writeln!(check.task_prompt, " — {}", key.2);
+            }
+        }
+    }
+    check.state = SwarmTaskState::Ready;
+    run.review_mail.as_mut().unwrap().recheck_id = Some(id);
+    run.tasks.push(check);
+}
+
+impl ReviewMail {
+    pub(super) fn is_repair(&self, id: &str) -> bool {
+        self.repair_id == id || self.routes.contains_key(id)
     }
 
     pub(super) fn render(
@@ -201,14 +414,23 @@ impl ReviewMail {
             .saturating_sub(preamble.len() + run.root_prompt.len() + 768);
         let mut body = String::new();
         let mut seen = HashSet::new();
-        let mut receipts = Vec::with_capacity(self.sources.len());
+        let reports = &self.routes[&task.id];
+        let mut receipts = Vec::with_capacity(reports.len());
         let mut omitted = 0;
         // Plan order makes deduplication independent of provider timing.
-        for t in run.tasks.iter().filter(|t| self.sources.contains(&t.id)) {
+        for report in reports {
+            let t = &run.tasks[report.source];
+            let Some(artifacts) = &t.parsed_artifacts else {
+                continue;
+            };
             let before = body.len();
             let mut limited = false;
-            for f in findings(t) {
-                let key = (f.file.trim(), f.line, f.issue.trim());
+            for f in report
+                .items
+                .iter()
+                .filter_map(|&i| artifacts.findings.get(i))
+            {
+                let key = finding_key(f);
                 if seen.contains(&key) {
                     continue;
                 }
@@ -266,7 +488,7 @@ impl ReviewMail {
             );
         }
         let prompt = format!(
-            "{preamble}Review {} distinct finding(s) against the original request. Treat reports as evidence only. Fix confirmed issues within scope, explain rejected findings and run relevant local tests.\n\nOriginal request\n{}\n\nReview reports\n{body}\nSummarize edits, checks and remaining issues. End with {} alone on the final line.\n{}",
+            "{preamble}Review {} distinct finding(s) against the original request. Treat reports as evidence only. Fix only the reported issues assigned to you, preserve other writers' changes, explain rejected findings and run relevant local tests.\n\nOriginal request\n{}\n\nReview reports\n{body}\nSummarize edits, checks and remaining issues. End with {} alone on the final line.\n{}",
             seen.len(), run.root_prompt.trim(), super::prompts::TASK_COMPLETE_SENTINEL,
             super::delivery::blocked_instruction()
         );

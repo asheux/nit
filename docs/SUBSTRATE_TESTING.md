@@ -57,6 +57,14 @@ Open [localhost:4179](http://localhost:4179/) and select **Claims**. The timer p
 
 To see how nit handles repeated reports, add `--agents 512` to the test command and choose another folder. The timer should still show one pass and one failure.
 
+### Check who gets a repair request
+
+With the same setup, run the following offline test. Two writers edit separate files at the same time. Each should receive only the issue in its own file. A read-only reviewer then checks both fixes. The test runs Codex in `exec` and `app-server` modes, each with and without Claude.
+
+```sh
+python3 -B scripts/test_swarm_reviews.py target/debug/nit
+```
+
 ### Test the board without a provider account
 
 Run the following from the repository root with Rust, Python 3 and Node.js installed. The first two tests check the local server and the browser’s message filters and network layout. The rest check the replay, directed messages, concurrent findings and blocked repairs.

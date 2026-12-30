@@ -6,9 +6,9 @@ use super::budgets::{Dependency, DependencyContext};
 use super::types::{HandoffMode, SwarmHandoff};
 use super::{
     dependency_payload_text, find_swarm_cycle_path, merge_task_artifacts, normalize_role_label,
-    parse_task_artifacts, partition_files_for_shard, wrap_task_prompt, FilePreState, SwarmDispatch,
-    SwarmRun, SwarmStage, SwarmTask, SwarmTaskState, SWARM_DEP_OUTPUT_MAX_CHARS,
-    SWARM_DEP_OUTPUT_MAX_CHARS_FULL, SWARM_DEP_OUTPUT_TOTAL_MAX_CHARS_FULL,
+    partition_files_for_shard, wrap_task_prompt, FilePreState, SwarmDispatch, SwarmRun, SwarmStage,
+    SwarmTask, SwarmTaskState, SWARM_DEP_OUTPUT_MAX_CHARS, SWARM_DEP_OUTPUT_MAX_CHARS_FULL,
+    SWARM_DEP_OUTPUT_TOTAL_MAX_CHARS_FULL,
 };
 use std::collections::HashMap;
 
@@ -331,7 +331,7 @@ fn compute_integrator_scope(
 }
 
 impl SwarmRun {
-    fn task_by_id(&self, id: &str) -> Option<&SwarmTask> {
+    pub(super) fn task_by_id(&self, id: &str) -> Option<&SwarmTask> {
         // Preflight and prompt previews can precede the first dispatch.
         self.mail
             .task_ids
@@ -444,13 +444,20 @@ pub(super) fn mark_task_finished(
     };
     // Only a signed response can claim files. The explicit write-blocked
     // marker is still checked below, independently of the artifacts.
-    let parsed_artifacts = if !failed && incomplete_signoff.is_none() {
-        parse_task_artifacts(&task.id, &message)
+    let recheck = run
+        .review_mail
+        .as_ref()
+        .and_then(|m| m.recheck_id.as_deref())
+        == Some(&task.id);
+    let (parsed_artifacts, confirmed) = if !failed && incomplete_signoff.is_none() {
+        super::artifacts::parse_report(&task.id, &message)
     } else {
-        None
+        (None, false)
     };
     let delivery_failure = if failed || already_finished {
         None
+    } else if recheck && incomplete_signoff.is_none() && !confirmed {
+        Some("The independent recheck reported unresolved issues or lacked a clean findings list with evidence. Inspect the review before proceeding.".to_owned())
     } else {
         super::delivery::failure(
             &run.spawn_cwd,
@@ -553,14 +560,17 @@ pub(super) fn refresh_task_readiness(run: &mut SwarmRun) {
     // A writer that started after the repair was reserved is absent from
     // its dependencies. Recheck delivery before releasing or retrying it.
     if let Some(mail) = run.review_mail.as_ref().filter(|_| run.repair_blocked()) {
-        if let Some(repair) = run.tasks.iter_mut().find(|t| {
-            t.id == mail.repair_id
+        let mut cancelled = vec![];
+        for repair in run.tasks.iter_mut().filter(|t| {
+            mail.is_repair(&t.id)
                 && matches!(t.state, SwarmTaskState::Pending | SwarmTaskState::Ready)
         }) {
             repair.state = SwarmTaskState::Skipped;
             repair.failed = true;
-            let id = repair.id.clone();
-            super::delivery::skip_dependents(run, &id);
+            cancelled.push(repair.id.clone());
+        }
+        if !cancelled.is_empty() {
+            super::delivery::skip_dependents_of(run, cancelled.iter().map(String::as_str));
         }
     }
     // Resolve only the pending inputs. Most completions in a long queue
@@ -795,7 +805,7 @@ fn render_task_prompt(
     if let Some(mail) = run
         .review_mail
         .as_ref()
-        .filter(|mail| mail.repair_id == task.id)
+        .filter(|mail| mail.is_repair(&task.id))
     {
         return mail.render(run, task, dispatch);
     }

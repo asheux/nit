@@ -147,6 +147,7 @@ impl SwarmRuntime {
                 agent_id,
                 message,
                 self.followups.get(mid),
+                self.task_writes.get(mid),
             ),
             SwarmStage::Verifying => {
                 handle_completed_verifying(state, outcome, &mut run, agent_id, message)
@@ -181,6 +182,7 @@ impl SwarmRuntime {
                 agent_id,
                 message,
                 self.followups.get(mid),
+                self.task_writes.get(mid),
             ),
             SwarmStage::Verifying => {
                 handle_failed_verifying(state, outcome, &mut run, agent_id, message)
@@ -222,7 +224,7 @@ fn event_agent_id(event: &AgentBusEvent) -> Option<&str> {
 
 // Only explicitly requested Parallel runs can grant multiple agents
 // write access. A large file count does not change the role policy.
-fn allows_multiple_integrators(run: &SwarmRun) -> bool {
+pub(super) fn allows_multiple_integrators(run: &SwarmRun) -> bool {
     matches!(run.launch, super::SwarmLaunch::Requested)
         && matches!(run.template, super::SwarmTemplate::Parallel)
 }
@@ -820,6 +822,7 @@ fn handle_completed_executing(
     agent_id: &str,
     message: &str,
     inbox: Option<&super::operator_followups::Inbox>,
+    writes: Option<&super::finished_followup::TaskWrites>,
 ) -> RunFate {
     let agent_has_writes = state
         .genome_turn_modified
@@ -838,7 +841,7 @@ fn handle_completed_executing(
             super::mission::push_system_alert_to_mission(state, &run.mission_id, report.clone());
             run.report_output = Some(report);
             super::delivery::skip_dependents(run, &completed.task_id);
-            return advance_execution(state, outcome, run);
+            return advance_execution(state, outcome, run, writes);
         }
         if completed.expected_artifacts_missing {
             push_system_message_to_mission(
@@ -864,21 +867,23 @@ fn handle_completed_executing(
         report_structural_compliance(state, run, &completed.task_id);
         if let Some(reason) = completed.incomplete_signoff {
             handle_incomplete_signoff(state, run, &completed.task_id, reason);
-            return advance_execution(state, outcome, run);
+            return advance_execution(state, outcome, run, writes);
         }
         handle_structural_compliance_gap(state, run, &completed.task_id);
         super::task_mail::capture(run, &mut state.substrate, &completed.task_id);
         super::verifier_retry::queue_findings(run, state, &completed.task_id, inbox);
     }
-    advance_execution(state, outcome, run)
+    advance_execution(state, outcome, run, writes)
 }
 
 fn advance_execution(
     state: &mut AppState,
     outcome: &mut SwarmEventOutcome,
     run: &mut SwarmRun,
+    writes: Option<&super::finished_followup::TaskWrites>,
 ) -> RunFate {
     refresh_task_readiness(run);
+    super::verifier_retry::route_ready(run, state, writes);
     emit_unresolved_dep_signals(state, run);
     outcome
         .dispatches
@@ -1193,6 +1198,7 @@ fn handle_failed_executing(
     agent_id: &str,
     message: &str,
     inbox: Option<&super::operator_followups::Inbox>,
+    writes: Option<&super::finished_followup::TaskWrites>,
 ) -> RunFate {
     let agent_has_writes = state
         .genome_turn_modified
@@ -1260,7 +1266,7 @@ fn handle_failed_executing(
     } else if retry_keeps_notes && try_retry_failed_task(state, run, agent_id, message) {
         // Another writer may have blocked the handoff while this task was
         // running. Readiness can then skip the retry and finish the graph.
-        return advance_execution(state, outcome, run);
+        return advance_execution(state, outcome, run, writes);
     }
 
     if let Some(completed) =
@@ -1319,17 +1325,7 @@ fn handle_failed_executing(
     // A lane can have unrelated prompts or work for another mission.
     // Only this run's queued turns can have become stale.
     super::drain_matching_turns(state, agent_id, |id| id == Some(run.mission_id.as_str()));
-    refresh_task_readiness(run);
-    emit_unresolved_dep_signals(state, run);
-    outcome
-        .dispatches
-        .extend(dispatch_ready_tasks_in(state, run));
-    if let Some(deadlock) = maybe_resolve_deadlock(run) {
-        push_system_message_to_mission(state, &run.mission_id, deadlock.message);
-    }
-    let done = tasks_terminal_count(&run.tasks);
-    update_mission_status(state, run, Some(done));
-    transition_after_tasks(state, outcome, run, done)
+    advance_execution(state, outcome, run, writes)
 }
 
 // A read-only reviewer can inspect partial edits. The findings repair
@@ -1343,7 +1339,7 @@ fn block_missing_inputs(state: &mut AppState, run: &mut SwarmRun, id: &str, writ
             || run
                 .review_mail
                 .as_ref()
-                .is_some_and(|mail| mail.repair_id == task.id && !writer)
+                .is_some_and(|mail| mail.is_repair(&task.id) && !writer)
         {
             continue;
         }

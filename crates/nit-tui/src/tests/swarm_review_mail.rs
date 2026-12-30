@@ -5,6 +5,7 @@ use serde_json::json;
 
 const MID: &str = "mis-mail";
 const WRITER: &str = "claude-sonnet-5-6";
+const PEER: &str = "gpt-6.3-astra";
 
 fn reviewer(n: usize) -> String {
     let model = if n.is_multiple_of(2) {
@@ -342,6 +343,260 @@ fn writer_reply(agent: &str, message: &str) -> AgentBusEvent {
     }
 }
 
+fn record_write(state: &mut AppState, runtime: &mut SwarmRuntime, agent: &str, file: &str) {
+    let event = AgentBusEvent::FileWrite {
+        agent_id: agent.into(),
+        mission_id: Some(MID.into()),
+        path: file.into(),
+    };
+    assert!(runtime.handle_event(state, &event).is_empty());
+}
+
+fn parallel_review(writers: [&str; 2]) -> (AppState, SwarmRuntime) {
+    let (mut state, mut runtime) = reviewing(2);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.template = SwarmTemplate::Parallel;
+    run.agent_ids.push(PEER.into());
+    state
+        .agents
+        .agents
+        .push(make_lane_for_intended_size(PEER, AgentLaneKind::Codex));
+    run.tasks[0].state = SwarmTaskState::Running;
+    for task in &mut run.tasks[1..] {
+        task.deps.push("menu".into());
+        task.state = SwarmTaskState::Pending;
+    }
+    let mut menu = make_writer_task("menu", PEER, Some("integrate"), true);
+    menu.state = SwarmTaskState::Running;
+    run.tasks.push(menu);
+    for writer in writers {
+        let file = if writer == WRITER {
+            "engine.c"
+        } else {
+            "menu.c"
+        };
+        record_write(&mut state, &mut runtime, writer, file);
+        record_write(&mut state, &mut runtime, writer, "shared.c");
+    }
+    for (n, writer) in writers.into_iter().enumerate() {
+        let event = writer_reply(writer, "Implemented.\n<SWARM_TASK_COMPLETE>");
+        let reviews = runtime.handle_event(&mut state, &event);
+        assert_eq!(reviews.len(), 2 * n);
+        assert!(reviews.iter().all(|d| d.read_only));
+    }
+    (state, runtime)
+}
+
+#[test]
+fn parallel_reviews_send_each_finding_only_to_its_writer_and_recheck_once() {
+    for writers in [[WRITER, PEER], [PEER, WRITER]] {
+        for reviewers in [[0, 1], [1, 0]] {
+            let (mut state, mut runtime) = parallel_review(writers);
+            let reports = [
+                json!([
+                    {"file":"menu.c","line":22,"issue":"missing menu label"},
+                    {"file":"engine.c","line":7,"issue":"wrong frame count"},
+                ]),
+                json!([
+                    {"file":"menu.c","line":22,"issue":"missing menu label"},
+                    {"file":"shared.c","line":12,"issue":"broken shared timer"},
+                    {"file":"unknown.c","line":4,"issue":"unknown input"},
+                ]),
+            ];
+            let [first, last] = reviewers.map(|n| review(n, reports[n].clone(), false));
+            assert!(runtime.handle_event(&mut state, &first).is_empty());
+            let repairs = runtime.handle_event(&mut state, &last);
+            assert_eq!(
+                repairs.len(),
+                2,
+                "writers={writers:?} reviewers={reviewers:?}"
+            );
+            let issues = [
+                (PEER, "missing menu label"),
+                (WRITER, "wrong frame count"),
+                (WRITER, "broken shared timer"),
+                (WRITER, "unknown input"),
+            ];
+            for writer in writers {
+                let repair = repairs.iter().find(|d| d.agent_id == writer).unwrap();
+                assert!(!repair.read_only);
+                let target = SignalTarget::Agent {
+                    agent_id: writer.into(),
+                };
+                assert_eq!(
+                    state
+                        .substrate
+                        .signals_by_target(&target)
+                        .filter(|(s, _)| s.kind == SignalKind::HelpNeeded)
+                        .count(),
+                    2
+                );
+                for (owner, issue) in issues {
+                    assert_eq!(
+                        repair.prompt.matches(issue).count(),
+                        usize::from(owner == writer)
+                    );
+                }
+            }
+            let [first, last] = writers.map(|writer| {
+                let changed = if writer == PEER {
+                    "Updated menu labels."
+                } else {
+                    "Fixed timer and frames."
+                };
+                writer_reply(writer, &format!("{changed}\n<SWARM_TASK_COMPLETE>"))
+            });
+            assert!(runtime.handle_event(&mut state, &first).is_empty());
+            let wave = runtime.handle_event(&mut state, &last);
+            assert_eq!(wave.len(), 1);
+            let check = &wave[0];
+            assert!(check.read_only);
+            assert_eq!(check.agent_id, reviewer(0));
+            for (_, issue) in issues {
+                assert!(check.prompt.contains(issue), "missing {issue}");
+            }
+            assert!(check.prompt.contains("Updated menu labels."));
+            assert!(check.prompt.contains("Fixed timer and frames."));
+        }
+    }
+}
+
+#[test]
+fn duplicate_menu_findings_reserve_only_the_peer_and_one_recheck() {
+    let (mut state, mut runtime) = parallel_review([WRITER, PEER]);
+    let finding = json!([{"file":"./menu.c","line":22,"issue":"missing menu label"}]);
+    let first = review(1, finding.clone(), false);
+    assert!(runtime.handle_event(&mut state, &first).is_empty());
+    let wave = runtime.handle_event(&mut state, &review(0, finding, false));
+    assert_eq!(wave.len(), 1);
+    assert_eq!(wave[0].agent_id, PEER);
+    assert!(!wave[0].read_only);
+    assert_eq!(wave[0].prompt.matches("missing menu label").count(), 1);
+    let repair = writer_reply(PEER, "Restored label.\n<SWARM_TASK_COMPLETE>");
+    let wave = runtime.handle_event(&mut state, &repair);
+    assert_eq!(wave.len(), 1);
+    assert_eq!(wave[0].agent_id, reviewer(0));
+    assert!(wave[0].read_only);
+    assert_eq!(wave[0].prompt.matches("missing menu label").count(), 1);
+}
+
+fn recheck_result(artifacts: serde_json::Value) -> SwarmTaskState {
+    let (mut state, mut runtime) = reviewing(1);
+    let report = review(
+        0,
+        json!([{"file":"engine.c","line":7,"issue":"broken timer"}]),
+        false,
+    );
+    let repairs = runtime.handle_event(&mut state, &report);
+    assert_eq!(repairs.len(), 1);
+    assert_eq!(repairs[0].agent_id, WRITER);
+    let repair = writer_reply(WRITER, "Fixed the timer.\n<SWARM_TASK_COMPLETE>");
+    let wave = runtime.handle_event(&mut state, &repair);
+    assert_eq!(wave.len(), 1);
+    assert!(wave[0].read_only);
+    assert_eq!(wave[0].agent_id, reviewer(0));
+    let task_id = runtime.runs[MID].tasks.last().unwrap().id.clone();
+    let block = json!({
+        "type": "swarm_artifacts", "version": 1, "task_id": task_id,
+        "artifacts": artifacts
+    });
+    let result = writer_reply(&reviewer(0), &format!("{block}\n<SWARM_TASK_COMPLETE>"));
+    let dispatches = runtime.handle_event(&mut state, &result);
+    assert!(dispatches
+        .iter()
+        .all(|d| d.read_only && d.agent_id == "planner"));
+    let run = runtime
+        .runs
+        .get(MID)
+        .or_else(|| runtime.completed_runs.get(MID))
+        .unwrap();
+    assert_eq!(run.tasks.len(), 4, "only one repair and one recheck");
+    assert_eq!(run.verifier_retry_budget, 0);
+    run.tasks.iter().find(|t| t.id == task_id).unwrap().state
+}
+
+#[test]
+fn outstanding_finding_fails_the_recheck_without_restarting_a_writer() {
+    let unresolved = json!({
+        "findings":[{"file":"engine.c","line":7,"issue":"broken timer"}],
+        "notes":["Replayed frame 7. The timer still diverges from the recording."]
+    });
+    assert_eq!(recheck_result(unresolved), SwarmTaskState::Failed);
+}
+
+#[test]
+fn recheck_requires_both_evidence_and_an_explicit_clean_findings_list() {
+    for partial in [
+        json!({"findings":[]}),
+        json!({"notes":["Frame 7 matches."]}),
+    ] {
+        assert_eq!(recheck_result(partial), SwarmTaskState::Failed);
+    }
+}
+
+#[test]
+fn signed_clean_recheck_with_evidence_accepts_the_repair() {
+    let clean = json!({
+        "findings":[],
+        "notes":["Replayed frame 7. The timer matches the recording."]
+    });
+    assert_eq!(recheck_result(clean), SwarmTaskState::Done);
+}
+
+#[test]
+fn one_report_routes_to_many_writers_then_joins_one_recheck() {
+    const N: usize = 160;
+    let (mut state, mut runtime) = reviewing(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.template = SwarmTemplate::Parallel;
+    run.tasks[0].state = SwarmTaskState::Running;
+    run.tasks[1].state = SwarmTaskState::Pending;
+    let mut writers = vec![WRITER.to_owned()];
+    for n in 1..N {
+        let agent = format!("{PEER}#swarm-{MID}-clone-{:03}", n + 1);
+        let mut task = make_writer_task(&format!("part{n}"), &agent, Some("integrate"), true);
+        task.state = SwarmTaskState::Running;
+        run.tasks[1].deps.push(task.id.clone());
+        run.tasks.push(task);
+        state
+            .agents
+            .agents
+            .push(make_lane_for_intended_size(&agent, AgentLaneKind::Codex));
+        run.agent_ids.push(agent.clone());
+        writers.push(agent);
+    }
+    let mut findings = Vec::new();
+    for (n, writer) in writers.iter().enumerate() {
+        let file = format!("part{n}.c");
+        record_write(&mut state, &mut runtime, writer, &file);
+        findings.push(json!({"file":file,"issue":format!("port-defect-{n:03}")}));
+        let event = writer_reply(writer, "Built.\n<SWARM_TASK_COMPLETE>");
+        let wave = runtime.handle_event(&mut state, &event);
+        assert_eq!(wave.len(), usize::from(n + 1 == N));
+    }
+    let report = review(0, json!(findings), false);
+    let repairs = runtime.handle_event(&mut state, &report);
+    assert_eq!(repairs.len(), N);
+    let by_owner: std::collections::HashMap<_, _> =
+        repairs.iter().map(|d| (&d.agent_id, d)).collect();
+    for (n, writer) in writers.iter().enumerate().rev() {
+        let repair = by_owner[writer];
+        assert!(!repair.read_only);
+        assert_eq!(repair.prompt.matches("port-defect-").count(), 1);
+        assert!(repair.prompt.contains(&format!("port-defect-{n:03}")));
+        let event = writer_reply(writer, "Fixed.\n<SWARM_TASK_COMPLETE>");
+        let wave = runtime.handle_event(&mut state, &event);
+        if n == 0 {
+            assert_eq!(wave.len(), 1);
+            assert!(wave[0].read_only);
+            assert_eq!(wave[0].agent_id, reviewer(0));
+            assert_eq!(wave[0].prompt.matches("port-defect-").count(), N);
+        } else {
+            assert!(wave.is_empty());
+        }
+    }
+}
+
 #[test]
 fn late_failure_cannot_replace_a_signed_finding_waiting_for_a_peer() {
     let (mut state, mut runtime) = reviewing(2);
@@ -522,4 +777,175 @@ fn later_writer_failure_cancels_reserved_repair_outside_its_dependencies() {
     assert_eq!(wave.len(), 1);
     assert!(wave[0].read_only);
     assert_eq!(wave[0].agent_id, runtime.runs[MID].planner_agent_id);
+}
+
+#[test]
+fn stopped_peer_does_not_reopen_for_a_file_it_previously_wrote() {
+    let (mut state, mut runtime) = parallel_review([WRITER, PEER]);
+    let mut independent = make_task("inspect", PEER, Some("analyze"), vec!["menu"]);
+    independent.state = SwarmTaskState::Running;
+    runtime.runs.get_mut(MID).unwrap().tasks.push(independent);
+    let stopped = AgentBusEvent::TurnFailed {
+        agent_id: PEER.into(),
+        mission_id: Some(MID.into()),
+        message: nit_core::OPERATOR_CANCEL_TURN_MESSAGE.into(),
+        thread_id: None,
+        token_count: None,
+    };
+    assert!(runtime.handle_event(&mut state, &stopped).is_empty());
+    assert_eq!(
+        runtime.runs[MID].tasks.last().unwrap().state,
+        SwarmTaskState::Failed
+    );
+    let report = review(
+        0,
+        json!([{"file":"menu.c", "issue":"hidden menu label"}]),
+        false,
+    );
+    assert!(runtime.handle_event(&mut state, &report).is_empty());
+    let repairs = runtime.handle_event(&mut state, &review(1, json!([]), false));
+    assert_eq!(repairs.len(), 1);
+    assert_eq!(repairs[0].agent_id, WRITER);
+    assert!(!repairs[0].read_only);
+    assert!(repairs[0].prompt.contains("hidden menu label"));
+}
+
+#[test]
+fn later_review_reaches_the_final_recheck_without_another_repair() {
+    let (mut state, mut runtime) = reviewing(2);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.template = SwarmTemplate::Parallel;
+    run.agent_ids.push(PEER.into());
+    state
+        .agents
+        .agents
+        .push(make_lane_for_intended_size(PEER, AgentLaneKind::Codex));
+    let mut docs = make_writer_task("docs", PEER, Some("integrate"), true);
+    docs.deps.push("r0".into());
+    run.tasks.push(docs);
+    run.tasks[2].state = SwarmTaskState::Pending;
+    run.tasks[2].deps.push("docs".into());
+
+    let first = review(
+        0,
+        json!([{"file":"engine.c","issue":"broken timer"}]),
+        false,
+    );
+    let writers = runtime.handle_event(&mut state, &first);
+    assert_eq!(writers.len(), 2);
+    assert!(writers.iter().all(|d| !d.read_only));
+    let repair = writer_reply(WRITER, "Fixed the timer.\n<SWARM_TASK_COMPLETE>");
+    assert!(runtime.handle_event(&mut state, &repair).is_empty());
+    let docs = writer_reply(PEER, "Updated manual.\n<SWARM_TASK_COMPLETE>");
+    let reviewers = runtime.handle_event(&mut state, &docs);
+    assert_eq!(reviewers.len(), 1);
+    assert!(reviewers[0].read_only);
+    assert_eq!(reviewers[0].agent_id, reviewer(1));
+    let late = review(
+        1,
+        json!([{"file":"manual.md","issue":"wrong game speed"}]),
+        false,
+    );
+    let checks = runtime.handle_event(&mut state, &late);
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].read_only);
+    assert!(checks[0].prompt.contains("broken timer"));
+    assert!(checks[0].prompt.contains("wrong game speed"));
+    assert_eq!(runtime.runs[MID].verifier_retry_budget, 0);
+}
+
+#[test]
+fn repair_without_an_independent_reviewer_fails_before_synthesis() {
+    let (mut state, mut runtime) = reviewing(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks[1].agent_id = WRITER.into();
+    run.agent_ids.retain(|id| id != &reviewer(0));
+    let mut self_review = review(
+        0,
+        json!([{"file":"engine.c","issue":"broken timer"}]),
+        false,
+    );
+    let AgentBusEvent::TurnCompleted { agent_id, .. } = &mut self_review else {
+        unreachable!()
+    };
+    *agent_id = WRITER.into();
+    let repairs = runtime.handle_event(&mut state, &self_review);
+    assert_eq!(repairs.len(), 1);
+    assert_eq!(repairs[0].agent_id, WRITER);
+    assert!(!repairs[0].read_only);
+    let repair = writer_reply(WRITER, "Fixed the timer.\n<SWARM_TASK_COMPLETE>");
+    assert!(runtime.handle_event(&mut state, &repair).is_empty());
+    assert_eq!(
+        runtime.completed_runs[MID].report_status.as_deref(),
+        Some("FAILED")
+    );
+}
+
+#[test]
+fn clean_recheck_cannot_hide_a_malformed_finding_in_a_second_report() {
+    let (mut state, mut runtime) = reviewing(1);
+    let report = review(
+        0,
+        json!([{"file":"engine.c","issue":"broken timer"}]),
+        false,
+    );
+    let repairs = runtime.handle_event(&mut state, &report);
+    assert_eq!(repairs.len(), 1);
+    let repair = writer_reply(WRITER, "Fixed the timer.\n<SWARM_TASK_COMPLETE>");
+    let wave = runtime.handle_event(&mut state, &repair);
+    assert_eq!(wave.len(), 1);
+    assert!(wave[0].read_only);
+    let id = &runtime.runs[MID].tasks.last().unwrap().id;
+    let clean = json!({
+        "type":"swarm_artifacts","version":1,"task_id":id,
+        "artifacts":{"findings":[],"notes":["Frame 7 matches."]}
+    });
+    let malformed = json!({
+        "type":"swarm_artifacts","version":1,"task_id":id,
+        "artifacts":{"findings":["Timer still wrong at frame 8."]}
+    });
+    let signoff = writer_reply(
+        &wave[0].agent_id,
+        &format!("{clean}\n{malformed}\n<SWARM_TASK_COMPLETE>"),
+    );
+    assert!(runtime.handle_event(&mut state, &signoff).is_empty());
+    let run = &runtime.completed_runs[MID];
+    assert_eq!(run.tasks.last().unwrap().state, SwarmTaskState::Failed);
+    assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+}
+
+#[test]
+fn pending_operator_receipt_keeps_the_repair_on_its_original_lane() {
+    let (mut state, mut runtime) = parallel_review([WRITER, PEER]);
+    let report = review(0, json!([{"file":"menu.c","issue":"hidden label"}]), false);
+    assert!(runtime.handle_event(&mut state, &report).is_empty());
+    let run = runtime.runs.get_mut(MID).unwrap();
+    let repair = run.tasks.last().unwrap();
+    assert_eq!(repair.state, SwarmTaskState::Pending);
+    run.schedule.pin(&repair.id);
+    let repairs = runtime.handle_event(&mut state, &review(1, json!([]), false));
+    assert_eq!(repairs.len(), 1);
+    assert_eq!(repairs[0].agent_id, WRITER);
+    assert!(repairs[0].prompt.contains("hidden label"));
+}
+
+#[test]
+fn repeated_reports_cost_one_writer_turn_and_one_recheck() {
+    const N: usize = 160;
+    let (mut state, mut runtime) = reviewing(N);
+    let mut repairs = Vec::new();
+    for n in (0..N).rev() {
+        let path = if n % 2 == 0 { "./engine.c" } else { "engine.c" };
+        let issue = json!([{"file":path, "line":7, "issue":"timer goes negative"}]);
+        repairs.extend(runtime.handle_event(&mut state, &review(n, issue, false)));
+    }
+    assert_eq!(repairs.len(), 1);
+    assert_eq!(repairs[0].agent_id, WRITER);
+    assert_eq!(repairs[0].prompt.matches("timer goes negative").count(), 1);
+    let fixed = writer_reply(WRITER, "Clamped at zero.\n<SWARM_TASK_COMPLETE>");
+    let checks = runtime.handle_event(&mut state, &fixed);
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].read_only);
+    assert_eq!(checks[0].agent_id, reviewer(0));
+    assert_eq!(checks[0].prompt.matches("timer goes negative").count(), 1);
 }

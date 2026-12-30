@@ -63,9 +63,17 @@ Send one JSON object per line, up to 1 MiB. Use `ping` to check the connection. 
 
 ## How reviews reach the writer
 
-When a review or test task signs off with structured findings, nit addresses a request to the mission’s existing writer. The message carries a task reference and a count. The actual finding text stays with the task until nit builds the repair prompt. A report cannot grant permission to edit.
+A reviewer can report an issue even after the writer has finished. For example, two agents change the menu and the game clock. A reviewer finds a missing label in `menu.c`. Who gets the report?
 
-The first eligible finding reserves one repair turn. Other checks ready or running on that revision can contribute before the writer starts. nit groups duplicate findings by location and issue, waits for active writers, and limits the findings to 32 KiB or the remaining prompt budget, whichever is smaller. Inspect the source task for omitted or shortened details. A blocked write handoff prevents the repair.
+- In a parallel run, nit checks which task actually wrote `menu.c` during this mission. If one eligible writer changed it, that writer gets a new task. The original result stays in the history.
+- If several writers touched the file, or the provider did not report a write, nit sends the finding to the designated integrator. The integrator also handles single-writer runs.
+- In a read-only mission, the report stays available for the operator. A finding cannot grant permission to edit.
+
+A review or test task must include the file and issue in `artifacts.findings` and sign off. Ordinary comments and mentions do not reopen finished tasks. The board carries a reference and a count. The issue text goes into the repair request.
+
+nit waits for the checks already running or ready on that version, groups duplicate reports by file, line and issue, and sends one request per responsible writer. A blocked write stops pending repairs. If you set a prompt limit, check the handoff records for omitted details.
+
+Once the work finishes, one independent reviewer checks the repairs together. The reviewer must report an empty findings list and describe what they checked. Unresolved findings or a missing confirmation prevent a successful recheck. This check cannot start another round of edits. Reviewers report what they observed. Project tests and formal proofs have separate results.
 
 Agents can also [send short notes to dependent tasks](SWARM.md#send-a-note-to-the-next-task). The [local agent board](SUBSTRATE_TESTING.md#watch-a-swarm-on-the-local-board) shows the sender, recipient and which messages fit in the request. The replay separately demonstrates simulated teams replying and acknowledging messages.
 

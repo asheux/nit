@@ -204,7 +204,7 @@ When another task needs a result, nit lists its ID in the worker’s instruction
 
 nit includes each message in the named task’s next request. It does not start an extra turn. Two tasks can share an agent and still receive different notes. Notes stay in the sender’s saved output, so keep sensitive information out of them. A note cannot grant permission to edit or make a verification check pass.
 
-Use `note`, `risk`, `question` or `evidence`. A worker can also [offer to take a follow-up](SWARM_SCHEDULING.md#offer-to-take-the-next-task) with `@ID offer: context`. Put each message on one line, next to the final list of results or immediately before sign-off. Only tasks that directly depend on the sender can receive mail. The separate repair task accepts [review findings](SUBSTRATE.md#how-reviews-reach-the-writer).
+Use `note`, `risk`, `question` or `evidence`. A worker can also [offer to take a follow-up](SWARM_SCHEDULING.md#offer-to-take-the-next-task) with `@ID offer: context`. Put each message on one line, next to the final list of results or immediately before sign-off. Only tasks that directly depend on the sender can receive mail. To report a bug to a writer who has already finished, use [structured review findings](SUBSTRATE.md#how-reviews-reach-the-writer).
 
 nit removes duplicate messages and takes one note from each sender in plan order before taking a second. By default, nit sets no size or count limit on task mail. If you set a limit and a note cannot fit, the board marks it as omitted. Open the sender’s `output.md` to read the original.
 

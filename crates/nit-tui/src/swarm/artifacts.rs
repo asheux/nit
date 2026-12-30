@@ -115,6 +115,13 @@ pub(super) fn task_artifacts_summary_for_prompt(
 }
 
 pub(super) fn parse_task_artifacts(task_id: &str, message: &str) -> Option<SwarmTaskArtifacts> {
+    parse_report(task_id, message).0
+}
+
+/// A recheck needs an explicit empty findings list. Ordinary parsing
+/// intentionally ignores malformed records and cannot certify that.
+pub(super) fn parse_report(task_id: &str, message: &str) -> (Option<SwarmTaskArtifacts>, bool) {
+    let mut clean = None;
     let mut merged = SwarmTaskArtifacts::default();
     let ordinary = super::task_mail::ordinary(message);
     let mut rest = ordinary.as_ref();
@@ -131,10 +138,17 @@ pub(super) fn parse_task_artifacts(task_id: &str, message: &str) -> Option<Swarm
         let prefix = &rest[..start];
         rest = &candidate[values.byte_offset()..];
         if let Some(parsed) = parse_task_artifacts_value(task_id, &value, prefix) {
+            if let Some(items) = value.get("artifacts").unwrap_or(&value).get("findings") {
+                let empty = items.as_array().is_some_and(Vec::is_empty);
+                clean = Some(clean.unwrap_or(true) && empty);
+            }
             merge_task_artifacts(&mut merged, parsed);
         }
     }
-    (!merged.is_empty()).then_some(merged)
+    let confirmed = clean == Some(true)
+        && merged.findings.is_empty()
+        && (merged.summary.is_some() || !merged.notes.is_empty() || !merged.commands.is_empty());
+    ((!merged.is_empty()).then_some(merged), confirmed)
 }
 
 fn typed_artifacts(value: &serde_json::Value) -> bool {
@@ -201,11 +215,9 @@ fn parse_task_artifacts_value(
     parsed.notes = parse_artifact_notes(source_obj.get("notes"));
     parsed.findings = parse_artifact_findings(source_obj.get("findings"));
 
-    if parsed.is_empty() {
-        None
-    } else {
-        Some(parsed)
-    }
+    // Even a malformed findings list counts against a clean recheck.
+    // The merged report still discards empty artifacts for ordinary tasks.
+    Some(parsed)
 }
 
 fn parse_artifact_files(value: Option<&serde_json::Value>) -> Vec<SwarmArtifactFile> {

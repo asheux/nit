@@ -6,15 +6,8 @@ pub(crate) const DEFAULT_SWARM_SIZE: usize = 4;
 // abort, rather than burn unbounded planner tokens on a stuck plan.
 pub(super) const REPAIR_RETRY_LIMIT: u8 = 2;
 
-// Initial budget for the verifier-findings auto-retry loop. When a
-// test or review task finishes with `parsed_artifacts.findings`
-// non-empty, the runtime synthesises one integrator turn scoped to
-// those findings and decrements the budget. At 0, findings stop
-// triggering retries and flow into synthesis as advisory only — the
-// operator dispatches any further fix themselves. Set to 1 deliberately
-// for cost safety: a runaway retry loop on flaky tests or pedantic
-// review remarks would burn agent tokens with no human in the loop.
-// Bump cautiously.
+// One repair wave per mission. Parallel writers receive only their own
+// findings. The independent recheck cannot start another repair wave.
 pub(super) const VERIFIER_RETRY_BUDGET_DEFAULT: u8 = 1;
 
 // Operator-facing rollback for the deterministic plan validator + repair
@@ -68,7 +61,7 @@ pub(super) const COMPUTATIONAL_RESEARCH_ROLE_LEGACY: &str = "computational resea
 // (= 1) so a single retry pass happens automatically; further fixes are
 // the operator's call.
 pub(crate) const FINDINGS_RETRY_CLAUSE: &str =
-    "FINDINGS = AUTO-RETRY TRIGGER: put fixable issues in artifacts.findings as objects with file (repo-relative), issue, line, severity (error|warning), category (fmt|clippy|test|other) and suggestion. Put opinions in notes.";
+    "Report fixable issues in artifacts.findings as objects with file (repo-relative), issue, line, severity (error|warning), category (fmt|clippy|test|other) and suggestion. Put opinions in notes.";
 
 pub(crate) const TEST_DISCIPLINE_CLAUSE: &str =
     "TEST DISCIPLINE: workspace-wide checks (cargo test --all, --workspace, format, lint, build) are ONLY allowed when the OPERATOR explicitly asked. Combine multiple targeted flags for changed modules. Report failures. Leave configured gates to nit.";
