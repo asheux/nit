@@ -1056,37 +1056,44 @@ impl SwarmRun {
     }
 
     // A repository marker alone is not a reason to run project commands for
-    // a writing assignment. Keep configured checks and explicit testing work.
-    // Recompute for each plan so a follow-up edit gets the normal checks.
+    // an answer in chat. Recompute for each plan so a follow-up edit gets
+    // the original project checks. The scope may contain unrelated git
+    // changes even when the operator never mentioned a file.
     pub(super) fn skip_detected_gates(&self, tasks: &[SwarmTask]) -> bool {
-        self.gate_custom.is_none()
-            && self.gate_bundle.is_some()
-            && self.gate_selection.starts_with("auto:")
-            && tasks.iter().any(|t| t.role.as_deref() == Some("draft"))
-            && tasks.iter().all(|t| {
-                !t.writes
-                    && matches!(
-                        t.role.as_deref(),
-                        Some(
-                            "analyze"
-                                | "draft"
-                                | "check"
-                                | "review"
-                                | "judge"
-                                | "integrate"
-                                | "propose"
-                        )
-                    )
-            })
-            && !self
-                .root_prompt
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|word| {
-                    matches!(
-                        word.to_ascii_lowercase().as_str(),
-                        "run" | "verify" | "build" | "test" | "tests" | "ci" | "gates"
-                    )
-                })
+        if self.gate_custom.is_some()
+            || self.gate_bundle.is_none()
+            || !self.gate_selection.starts_with("auto:")
+        {
+            return false;
+        }
+        let mut draft = false;
+        let mut analysis = false;
+        let mut review_or_proposal = false;
+        for task in tasks {
+            if task.writes {
+                return false;
+            }
+            match task.role.as_deref() {
+                Some("draft") => draft = true,
+                Some("analyze" | "check") => analysis = true,
+                Some("review" | "propose") => review_or_proposal = true,
+                Some("judge" | "integrate") => {}
+                _ => return false,
+            }
+        }
+        (draft
+            || (analysis
+                && !review_or_proposal
+                && super::intent::read_only_request(&self.root_prompt)))
+            && !super::intent::mentions_project_checks(&self.root_prompt)
+    }
+
+    pub(super) fn effective_gate_selection(&self) -> &str {
+        if self.skip_detected_gates(&self.tasks) {
+            "auto:skipped(read-only reply)"
+        } else {
+            &self.gate_selection
+        }
     }
 
     pub(super) fn handoff_failed(&self) -> bool {

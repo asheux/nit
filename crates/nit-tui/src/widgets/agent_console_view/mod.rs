@@ -1351,6 +1351,8 @@ fn pending_by_message(
 ) -> std::collections::HashMap<usize, Vec<String>> {
     let mut pending: std::collections::HashMap<usize, Vec<String>> =
         std::collections::HashMap::new();
+    // Build the index once, and only when a prompt lacks a running turn.
+    let mut queued = None;
     for (agent_id, &prompt_idx) in state
         .agents
         .codex_turn_prompt_idx
@@ -1358,16 +1360,13 @@ fn pending_by_message(
         .chain(state.agents.claude_turn_prompt_idx.iter())
     {
         let is_active = state.agents.active_turns.contains_key(agent_id)
-            || state
-                .agents
-                .queued_codex_turns
-                .iter()
-                .any(|t| t.agent_id == *agent_id)
-            || state
-                .agents
-                .queued_claude_turns
-                .iter()
-                .any(|t| t.agent_id == *agent_id);
+            || queued
+                .get_or_insert_with(|| {
+                    breather::queued_turns(state)
+                        .map(|(id, _)| id)
+                        .collect::<std::collections::HashSet<_>>()
+                })
+                .contains(agent_id.as_str());
         if is_active {
             let anchor = anchors
                 .get(&prompt_idx)
@@ -1411,20 +1410,13 @@ fn live_rows(
         }
     }
     // Global breather for agents not shown inline (swarm, legacy, etc.).
-    let any_remaining = state.agents.agents.iter().any(|a| {
-        !inline_shown.contains(a.id.as_str())
-            && (state.agents.active_turns.contains_key(&a.id)
-                || state
-                    .agents
-                    .queued_codex_turns
-                    .iter()
-                    .any(|t| t.agent_id == a.id)
-                || state
-                    .agents
-                    .queued_claude_turns
-                    .iter()
-                    .any(|t| t.agent_id == a.id))
-    });
+    let any_remaining = state
+        .agents
+        .active_turns
+        .keys()
+        .chain(state.agents.queued_codex_turns.iter().map(|t| &t.agent_id))
+        .chain(state.agents.queued_claude_turns.iter().map(|t| &t.agent_id))
+        .any(|id| !inline_shown.contains(id.as_str()));
     let mission_ctx = state.agents.selected_context_mission();
     let has_swarm_context =
         mission_ctx.is_some_and(|mid| state.agents.missions.iter().any(|m| m.id == mid && m.swarm));
@@ -1925,6 +1917,31 @@ pub(super) fn thread_lines<'a>(
             }
             ThreadRowKind::ArtifactLink => artifact_link_line(&row.text, theme),
             ThreadRowKind::Breather => breather_line(&row.text, theme),
+            ThreadRowKind::LiveTurn {
+                marker_end,
+                title_end,
+                warning,
+            } => {
+                let color = if warning { theme.warning } else { theme.accent };
+                Line::from(vec![
+                    Span::styled(
+                        row.text[..marker_end].to_owned(),
+                        Style::default().fg(color),
+                    ),
+                    Span::styled(
+                        row.text[marker_end..title_end].to_owned(),
+                        Style::default().fg(theme.foreground),
+                    ),
+                    Span::styled(
+                        row.text[title_end..].to_owned(),
+                        if warning {
+                            theme.status_warn_style()
+                        } else {
+                            theme.status_idle_style()
+                        },
+                    ),
+                ])
+            }
             ThreadRowKind::StatusHeader | ThreadRowKind::StatusSubRow => {
                 muted_status_line(&row.text, theme)
             }
@@ -1934,24 +1951,25 @@ pub(super) fn thread_lines<'a>(
 }
 
 fn breather_line(text: &str, theme: &Theme) -> Line<'static> {
-    let mut parts = text.splitn(2, ' ');
-    let ecg = parts.next().unwrap_or_default();
-    let rest = parts.next().unwrap_or_default();
+    let indent = text.len() - text.trim_start().len();
+    let end = text[indent..].find(' ').map_or(text.len(), |i| indent + i);
+    let (pulse, rest) = text.split_at(end);
+    let bar = rest.find(['━', '─']).unwrap_or(rest.len());
+    let (title, track) = rest.split_at(bar);
+    let filled = track.len() - track.trim_start_matches('━').len();
     Line::from(vec![
+        Span::styled(pulse.to_owned(), Style::default().fg(theme.accent)),
         Span::styled(
-            ecg.to_string(),
+            title.to_owned(),
             Style::default()
-                .fg(theme.accent)
+                .fg(theme.foreground)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            if rest.is_empty() {
-                String::new()
-            } else {
-                format!(" {rest}")
-            },
-            Style::default().fg(theme.foreground),
+            track[..filled].to_owned(),
+            Style::default().fg(theme.accent),
         ),
+        Span::styled(track[filled..].to_owned(), theme.status_idle_style()),
     ])
 }
 
@@ -2985,70 +3003,49 @@ pub(super) fn append_swarm_meta_footer_rows(
     rows: &mut Vec<ThreadRow>,
     state: &AppState,
     mission_id: &str,
-    indent_str: &str,
     width: usize,
-    inner: usize,
-    _working: bool,
+    swarm: Option<&SwarmRuntime>,
 ) {
-    let Some(meta) = collect_swarm_footer_meta(state, mission_id) else {
+    // Launch metadata is provisional. Only consult the transcript for saved runs.
+    let meta = if let Some(runtime) = swarm {
+        let Some((template, mission)) = runtime.conversation_labels(mission_id) else {
+            return;
+        };
+        SwarmFooterMeta {
+            template: Some(template.into()),
+            mission: Some(mission.into()),
+            gates: runtime.active_checks(mission_id),
+        }
+    } else if let Some(meta) = collect_swarm_footer_meta(state, mission_id) {
+        meta
+    } else {
         return;
     };
-
-    // Compact header: "Swarm · <template> · <mission>". Template and mission
-    // both sit on one line because the full launch-message with all fields is
-    // already visible higher up in the thread, and the integrator/verifier
-    // clones are already listed in the agent breather rows at the top.
-    let mut header_parts: Vec<String> = vec!["Swarm".to_string()];
-    if let Some(template) = meta.template.as_deref() {
-        header_parts.push(template.to_string());
-    }
-    if let Some(mission) = meta.mission.as_deref() {
-        header_parts.push(mission.to_string());
-    }
-    let header_line = header_parts.join(" · ");
-
-    // Gates is the only piece of info worth keeping here — it's the
-    // at-a-glance pass/fail summary the operator can't get without scrolling
-    // to the gate monitor pane. Overall status is redundant with the "Done"
-    // badge at the top of the pane and is derivable from the gate entries.
-    if header_parts.len() == 1 && meta.gates.is_none() {
-        // Nothing useful to show beyond "Swarm".
+    if swarm.is_some() && !state.debug {
+        if let Some(checks) = meta.gates {
+            rows.push(ThreadRow {
+                text: pad_to_width(&format!("     Checks · {checks}"), width),
+                kind: ThreadRowKind::StatusSubRow,
+            });
+        }
         return;
     }
-
-    let max_inner = inner.max(1);
-    let border = "─".repeat(max_inner);
-
-    // Footer layout:
-    //   [blank]           ← breathing room from the last thread message
-    //   ────────          ← top border rule
-    //   Swarm · X · Y     ← compact header
-    //   Gates: …          ← gate summary (if any)
-    //   ────────          ← bottom border rule
-    //
-    // The borders frame the footer as a distinct block so it's visually
-    // separated from both the thread above and the chat input below.
-    rows.push(ThreadRow {
-        text: pad_to_width(indent_str, width),
-        kind: ThreadRowKind::StatusRow,
-    });
-    rows.push(ThreadRow {
-        text: pad_to_width(&format!("{indent_str}{border}"), width),
-        kind: ThreadRowKind::StatusHeader,
-    });
-    append_swarm_footer_line(rows, indent_str, width, max_inner, &header_line, true);
-    if let Some(gates) = meta.gates.as_deref() {
-        append_swarm_footer_line(
-            rows,
-            indent_str,
-            width,
-            max_inner,
-            &format!("Gates: {gates}"),
-            false,
-        );
+    let mut line = "Swarm".to_owned();
+    for label in [meta.template, meta.mission].into_iter().flatten() {
+        line.push_str(" · ");
+        line.push_str(&label);
+    }
+    if let Some(gates) = meta.gates {
+        let summary = format!("Gates: {gates}");
+        if line.width() + 3 + summary.width() <= width {
+            line.push_str(" · ");
+            line.push_str(&summary);
+        } else {
+            line = summary;
+        }
     }
     rows.push(ThreadRow {
-        text: pad_to_width(&format!("{indent_str}{border}"), width),
+        text: pad_to_width(&line, width),
         kind: ThreadRowKind::StatusHeader,
     });
 }
@@ -3063,38 +3060,6 @@ struct SwarmFooterMeta {
 impl SwarmFooterMeta {
     fn is_empty(&self) -> bool {
         self.template.is_none() && self.mission.is_none() && self.gates.is_none()
-    }
-}
-
-// Header rows are `StatusHeader` (footer-title color); continuations use `StatusSubRow`.
-fn append_swarm_footer_line(
-    rows: &mut Vec<ThreadRow>,
-    indent_str: &str,
-    width: usize,
-    max_inner: usize,
-    text: &str,
-    header: bool,
-) {
-    let available = max_inner.max(1);
-    let segments = wrap_visual_line(text, available);
-    let kind = if header {
-        ThreadRowKind::StatusHeader
-    } else {
-        ThreadRowKind::StatusSubRow
-    };
-    if segments.is_empty() {
-        rows.push(ThreadRow {
-            text: pad_to_width(indent_str, width),
-            kind,
-        });
-        return;
-    }
-    for seg in segments.iter() {
-        let line = format!("{indent_str}{seg}");
-        rows.push(ThreadRow {
-            text: pad_to_width(&line, width),
-            kind: kind.clone(),
-        });
     }
 }
 
@@ -3455,10 +3420,6 @@ fn truncate_label(input: &str, max_chars: usize) -> String {
     out
 }
 
-pub(super) fn fit_left(text: &str, width: usize) -> String {
-    fit_cell(text, width, false)
-}
-
 pub(super) fn fit_right(text: &str, width: usize) -> String {
     fit_cell(text, width, true)
 }
@@ -3627,39 +3588,32 @@ pub(super) fn swarm_exec_label(
     // include Queued / Pending / Done tasks — a proposer with a
     // downstream queued `test` task would otherwise inject "test" into
     // the role list and poison the uniformity check.
-    let mut dash_by_mission: std::collections::HashMap<
-        String,
-        Option<crate::swarm::SwarmDashboardView>,
-    > = std::collections::HashMap::new();
-    // Lane roles (`planner`, `coder`, `integrator`, …) are noun
-    // identifiers, not verb bases — gerunding them produces nonsense
-    // ("Plannering ..."). Only swarm-task DAG roles (`propose`,
-    // `integrate`, `research`, …) feed the uniformity check; agents
-    // with only a lane role fall through to the mission-kind fallback
-    // below.
-    let mut roles: Vec<String> = Vec::new();
-    for id in ordered_ids {
-        if !state.agents.active_turns.contains_key(id.as_str()) {
-            continue;
+    // Visit each task list once without cloning a full dashboard per lane.
+    let mut roles = Vec::new();
+    if let Some(swarm) = swarm {
+        let mut active = std::collections::HashSet::new();
+        let mut missions = std::collections::BTreeSet::new();
+        for id in ordered_ids {
+            if state.agents.active_turns.contains_key(id) {
+                if let Some(mid) = swarm_clone_mission_id(id)
+                    .or_else(|| state.agents.agents_get(id)?.current_mission.as_deref())
+                {
+                    active.insert((mid, id.as_str()));
+                    missions.insert(mid);
+                }
+            }
         }
-        let Some((swarm, mid)) = swarm.zip(swarm_clone_mission_id(id)) else {
-            continue;
-        };
-        let dash = dash_by_mission
-            .entry(mid.to_string())
-            .or_insert_with(|| swarm.swarm_dashboard(state, mid))
-            .clone();
-        let Some(dash) = dash else {
-            continue;
-        };
-        for task in dash
-            .tasks
-            .iter()
-            .filter(|t| t.agent_id == *id && t.state == "Running")
-        {
-            if let Some(role) = task.role.as_deref().map(str::trim) {
-                if !role.is_empty() {
-                    roles.push(role.to_string());
+        for mid in missions {
+            for task in swarm.running_tasks(mid) {
+                if active.contains(&(mid, task.agent_id.as_str())) {
+                    if let Some(role) = task
+                        .role
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                    {
+                        roles.push(role.to_owned());
+                    }
                 }
             }
         }
@@ -3784,6 +3738,7 @@ fn is_semantic_stage_label(stage: &str) -> bool {
     !matches!(
         lower.as_str(),
         "starting"
+            | "turn started"
             | "running"
             | "system"
             | "assistant"

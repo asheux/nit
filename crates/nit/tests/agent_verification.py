@@ -332,7 +332,7 @@ def exercise(terminal, workspace, home):
     hold.touch()
     try:
         terminal.send("ReadOnly\r")
-        terminal.wait("1 agent active", chat=("Fixture create complete", "ReadOnly", "Working", "ELAP", "HB", "OUT"), steady=0.4)
+        terminal.wait("1 agent active", chat=("Fixture create complete", "ReadOnly", "Working", "●", "Fixture Writer"), steady=0.4)
         header = next(row for row in terminal.screen.display if "1 agent active" in row)
         assert "Heartbeat " in header and "No heartbeat" not in header, header
     finally:
@@ -379,7 +379,7 @@ def exercise(terminal, workspace, home):
     hold.touch()
     try:
         terminal.send("ReadOnly\r")
-        terminal.wait("Recent error", chat=("Working", "Turn started"), steady=0.3)
+        terminal.wait("Recent error", chat=("Working", "●", "Fixture Writer"), steady=0.3)
         header = next(row for row in terminal.screen.display if "Recent error" in row)
         assert "1 agent active" in header and "Error · see diagnostics" not in "\n".join(terminal.screen.display[:3]), header
         terminal.send("/abort\r")
@@ -425,7 +425,7 @@ def exercise_swarm(terminal, home):
     hold.touch()
     try:
         terminal.send("@swarm 2 t=parallel Inspect the JavaScript guard.\r")
-        terminal.wait(chat=("Synthesizing", "AGENT", "ELAP", "HB", "OUT"))
+        terminal.wait(chat=("Synthesizing", "●", "Fixture Writer"))
     finally:
         hold.unlink()
     thread = terminal.wait(
@@ -566,7 +566,7 @@ def exercise_silent_proof(terminal, workspace, home):
     hold.touch()
     try:
         terminal.send("ReadOnly\r")
-        terminal.wait("1 agent active", chat=("Working", "Turn started"))
+        terminal.wait("1 agent active", chat=("Working", "●", "Fixture Writer"))
         header.write_text("#define WIDTH 5\n")
         terminal.wait("1 agent active", chat=("Working",), steady=0.6)
         assert not starts.exists()

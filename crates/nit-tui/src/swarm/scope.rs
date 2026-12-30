@@ -332,7 +332,7 @@ fn git_changed_scope_files(workspace_root: &Path) -> Vec<String> {
     files
 }
 
-fn has_source_basename(line: &str) -> bool {
+pub(super) fn has_source_basename(line: &str) -> bool {
     let path = Path::new(line);
     let ext_match = path
         .extension()

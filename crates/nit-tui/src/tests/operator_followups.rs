@@ -71,7 +71,7 @@ fn active_worker_continues_before_dependents_and_confirms_exact_provider_input()
     // follow-up before the correct worker input has reached the runner.
     assert!(runtime.handle_event(&mut state, &completed("a")).is_empty());
     assert_eq!(receipt(&dir).status, Status::Submitted);
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     report_provider_followup_input(&tx, "a", Some(MID), &dispatch.prompt);
     runtime.handle_event(&mut state, &rx.try_recv().unwrap());
     runtime.handle_event(&mut state, &completed("a"));
@@ -99,7 +99,7 @@ fn waiting_task_receives_its_note_on_first_dispatch_and_provider_failure_stays_r
     assert_eq!(dispatch.agent_id, "b");
     assert!(dispatch.prompt.contains("Test unicode empty input"));
     assert_eq!(state.agents.followup_workspaces[MID], dir);
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     report_provider_followup_input(&tx, "b", Some(MID), &dispatch.prompt);
     runtime.handle_event(&mut state, &rx.try_recv().unwrap());
     runtime.handle_event(&mut state, &provider_failure("b"));
@@ -247,7 +247,7 @@ fn finished_writer_followup(request: &str, role: &str, read_only: bool) {
     assert_eq!(dispatch[0].read_only, read_only);
     assert!(dispatch[0].prompt.contains(request));
     assert_eq!(rt.runs[MID].tasks[0].output, original_output);
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     report_provider_followup_input(&tx, "a", Some(MID), &dispatch[0].prompt);
     rt.handle_event(&mut state, &rx.recv().unwrap());
     let checked = rt.handle_event(&mut state, &completed("a"));
@@ -305,7 +305,7 @@ fn start_followup(note: &str, read_only: bool) -> (SwarmRuntime, AppState, PathB
     let answer = rt.handle_event(&mut state, &completed("b"));
     assert_eq!(answer.len(), 1);
     assert_eq!(answer[0].read_only, read_only);
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     report_provider_followup_input(&tx, "a", Some(MID), &answer[0].prompt);
     rt.handle_event(&mut state, &rx.try_recv().unwrap());
     (rt, state, dir)
@@ -420,7 +420,7 @@ fn queued_correction_preserves_earlier_guidance_without_resubmitting_it() {
     rt.queue_operator_followup(&state, MID, Some("task-00"), first, Some(&source))
         .unwrap();
     let turn = rt.handle_event(&mut state, &completed("a"));
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     report_provider_followup_input(&tx, "a", Some(MID), &turn[0].prompt);
     rt.handle_event(&mut state, &rx.try_recv().unwrap());
 
@@ -463,7 +463,7 @@ fn unsigned_followup_keeps_the_note_and_source_without_another_receipt() {
     rt.queue_operator_followup(&state, MID, Some("task-00"), note, Some(&source))
         .unwrap();
     let turn = rt.handle_event(&mut state, &completed("a"));
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     report_provider_followup_input(&tx, "a", Some(MID), &turn[0].prompt);
     rt.handle_event(&mut state, &rx.try_recv().unwrap());
     let mut partial = completed("a");
@@ -641,7 +641,7 @@ fn resuming_a_mission_keeps_task_instructions_and_local_history_out_of_the_plan(
     ));
     let dispatch = rt.handle_event(&mut state, &completed("a")).pop().unwrap();
     assert!(dispatch.prompt.contains(note));
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     report_provider_followup_input(&tx, "a", Some(MID), &dispatch.prompt);
     rt.handle_event(&mut state, &rx.try_recv().unwrap());
     rt.handle_event(&mut state, &completed("a"));
@@ -684,7 +684,7 @@ fn revised_draft_reaches_its_checker_and_final_reply_without_forwarding_the_rece
         .unwrap();
     assert!(first.prompt.contains(note));
     assert!(runtime.runs[MID].mail.updated_by_operator.is_empty());
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     report_provider_followup_input(&tx, "a", Some(MID), &first.prompt);
     runtime.handle_event(&mut state, &rx.try_recv().unwrap());
     let mut revised = completed("a");

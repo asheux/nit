@@ -205,7 +205,7 @@ pub(super) fn run_loop(
     let mut input_state = InputState::new();
     let mut reader = markdown::Reader::default();
     let mut stashed_event: Option<Event> = None;
-    let mut buffered_keys = 0;
+    let mut buffered_input = 0;
     let mut review_runtime = crate::change_review::ReviewRuntime::default();
     let mut system_stats = SystemStats::new();
     let mut clipboard = Clipboard::new().ok();
@@ -344,7 +344,13 @@ pub(super) fn run_loop(
         INITIAL_SIZE_SETTLE.as_millis()
     );
     tracing::info!("Nit editor started. Local proof monitoring uses configured checkers.");
+    let mut ui = super::ui_events::UiEvents::start(&codex_runner.events, &claude_runner.events)?;
     while !interrupted.load(Ordering::Acquire) {
+        // Shortcuts can continue the loop before the regular reconciliation.
+        // Change the input target before reading another key or paste.
+        if state.terminal_popup.toggle_requested {
+            needs_redraw |= reconcile_terminal_popup(state, &mut terminal_popup_session, terminal);
+        }
         fuzzy_runtime.tick_open(state);
         if let Some(deferred) = input_state.take_deferred() {
             if let Some(action) = map_key_to_action(deferred, state, &mut input_state) {
@@ -381,16 +387,16 @@ pub(super) fn run_loop(
             TICK_RATE
         };
         let mut handled_input = false;
-        let next_event = match stashed_event.take() {
-            Some(e) => Some(e),
-            None => {
-                if event::poll(timeout)? {
-                    Some(event::read()?)
-                } else {
-                    None
-                }
-            }
+        // Modal handlers can continue directly to the next key. Yield to
+        // both providers and the renderer even during sustained input.
+        let next_event = if buffered_input >= 16 {
+            None
+        } else if let Some(event) = stashed_event.take() {
+            Some(event)
+        } else {
+            ui.wait(timeout)?
         };
+        buffered_input += usize::from(next_event.is_some());
         if approvals.changed() {
             if let Some(r) = state.verification.session_request.as_mut() {
                 r.shown = None;
@@ -841,8 +847,8 @@ pub(super) fn run_loop(
                     // scroll throughput.
                     let mut to_handle = mouse;
                     if matches!(to_handle.kind, MouseEventKind::Drag(_)) {
-                        while event::poll(Duration::ZERO)? {
-                            match event::read()? {
+                        for next in ui.input.try_iter().take(31) {
+                            match next? {
                                 Event::Mouse(m) if matches!(m.kind, MouseEventKind::Drag(_)) => {
                                     to_handle = m;
                                 }
@@ -890,8 +896,8 @@ pub(super) fn run_loop(
                     // queued scroll event triggers a full render cycle, so
                     // reversing direction feels delayed.
                     if is_scroll {
-                        while event::poll(Duration::ZERO)? {
-                            match event::read()? {
+                        for next in ui.input.try_iter().take(31) {
+                            match next? {
                                 Event::Mouse(m)
                                     if matches!(
                                         m.kind,
@@ -951,13 +957,12 @@ pub(super) fn run_loop(
         if handled_input
             && state.focus == PaneId::Editor
             && state.mode == Mode::Insert
-            && buffered_keys < 16
-            && event::poll(Duration::ZERO)?
+            && buffered_input < 16
+            && !ui.input.is_empty()
         {
-            buffered_keys += 1;
             continue;
         }
-        buffered_keys = 0;
+        buffered_input = 0;
         if !handled_input && matches!(state.focus, PaneId::Editor) && state.mode == Mode::Insert {
             if let Some(action) = input_state.flush_insert_timeout() {
                 prepare_clipboard_paste(state, &mut clipboard, &action);
@@ -1049,7 +1054,7 @@ pub(super) fn run_loop(
             .poll(state, &mut vitals, &codex_runner, &claude_runner);
         needs_redraw |= swarm.poll_live_followups(state);
         let mut codex_batch = swarm.take_ready_live_terminals();
-        codex_batch.extend(codex_runner.events.try_iter());
+        codex_batch.extend(ui.codex.drain());
         if !codex_batch.is_empty() {
             super::event_coalesce::coalesce_heartbeats(&mut codex_batch);
             for event in codex_batch {
@@ -1071,7 +1076,7 @@ pub(super) fn run_loop(
         }
 
         // claude runner events
-        let mut claude_batch: Vec<AgentBusEvent> = claude_runner.events.try_iter().collect();
+        let mut claude_batch: Vec<AgentBusEvent> = ui.claude.drain().collect();
         if !claude_batch.is_empty() {
             super::event_coalesce::coalesce_heartbeats(&mut claude_batch);
             for event in claude_batch {

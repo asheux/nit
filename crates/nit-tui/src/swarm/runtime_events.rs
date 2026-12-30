@@ -783,24 +783,30 @@ fn apply_post_plan_integrator_and_verifier(
     } else if parsed.integrator_agent_id.is_some() {
         run.integrator_agent_id = parsed.integrator_agent_id.clone();
     }
+    let skip = run.skip_detected_gates(&parsed.tasks);
     run.verifier_agent_id = super::runtime::select_verifier(
         state,
         &run.planner_agent_id,
         run.integrator_agent_id.as_deref(),
         &run.agent_ids,
-        run_gates_label(run).is_some() && !run.skip_detected_gates(&parsed.tasks),
+        !skip && (run.gate_bundle.is_some() || run.gate_custom.is_some()),
         &parsed.tasks,
     );
-    if prev_integrator != run.integrator_agent_id || prev_verifier != run.verifier_agent_id {
+    if skip || prev_integrator != run.integrator_agent_id || prev_verifier != run.verifier_agent_id
+    {
+        let gates = if skip {
+            "none (read-only reply)".to_owned()
+        } else {
+            gate_bundle_label(run.gate_bundle.as_ref(), run.gate_selection.as_str())
+        };
         push_system_message_to_mission(
             state,
             &run.mission_id,
             format!(
-                "Swarm template: {} | integrator: {} | verifier: {} | gates: {}",
+                "Swarm template: {} | integrator: {} | verifier: {} | gates: {gates}",
                 run.template.label(),
                 run.integrator_agent_id.as_deref().unwrap_or("(none)"),
                 run.verifier_agent_id.as_deref().unwrap_or("(none)"),
-                gate_bundle_label(run.gate_bundle.as_ref(), run.gate_selection.as_str())
             ),
         );
     }

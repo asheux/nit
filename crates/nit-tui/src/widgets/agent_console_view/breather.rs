@@ -6,20 +6,17 @@
 //! no inline anchor). Both share the same agent table layout but
 //! diverge on label, scope filtering, and shadow-pipeline awareness.
 //!
-//! The 47dd493 `lane_in_pane_scope` filter — load-bearing for
-//! multipane breather isolation — stays here so the trigger
-//! (`any_remaining`) and the bottom-block content filter agree on
-//! which lanes belong to this pane.
+//! Queued turns are scoped by their own mission, even if the same
+//! agent is currently running for a different pane.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use nit_core::{
-    AgentConsoleRow as ThreadRow, AgentConsoleRowKind as ThreadRowKind, AgentStatus, AppState,
-};
+use nit_core::{AgentConsoleRow as ThreadRow, AgentConsoleRowKind as ThreadRowKind, AppState};
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    agent_roster_label, append_swarm_meta_footer_rows, ecg_indicator, fit_left, fit_right,
+    agent_roster_label, append_swarm_meta_footer_rows, ecg_indicator, fit_right,
     format_agent_stage_label, format_duration_compact, format_indexed_message_rows, pad_to_width,
     pulse_on, swarm_exec_label, visible_messages_grouped_for_pane,
 };
@@ -44,37 +41,19 @@ pub fn build_pane_thread_rows_with_breathers(
     )
 }
 
-/// True when `lane` belongs to the rendered pane's scope. Used by the
-/// `any_remaining` trigger to match the bottom-block content filter, so
-/// sibling-pane activity does not inflate this pane's breather. Single-
-/// pane callers (`pane_idx = None`) accept every lane.
-fn lane_in_pane_scope(
-    state: &AppState,
-    lane: &nit_core::AgentLane,
-    pane_idx: Option<usize>,
-    mission: Option<&str>,
-    agent: Option<&str>,
-) -> bool {
-    if pane_idx.is_none() {
-        return true;
-    }
-    if let Some(mid) = mission {
-        if lane.current_mission.as_deref() == Some(mid) {
-            return true;
-        }
-        let queued_codex = state
-            .agents
-            .queued_codex_turns
-            .iter()
-            .any(|t| t.agent_id == lane.id && t.mission_id.as_deref() == Some(mid));
-        let queued_claude = state
-            .agents
-            .queued_claude_turns
-            .iter()
-            .any(|t| t.agent_id == lane.id && t.mission_id.as_deref() == Some(mid));
-        return queued_codex || queued_claude;
-    }
-    agent.is_none_or(|ag| lane.id == ag)
+pub(super) fn queued_turns(state: &AppState) -> impl Iterator<Item = (&str, Option<&str>)> {
+    state
+        .agents
+        .queued_codex_turns
+        .iter()
+        .map(|t| (t.agent_id.as_str(), t.mission_id.as_deref()))
+        .chain(
+            state
+                .agents
+                .queued_claude_turns
+                .iter()
+                .map(|t| (t.agent_id.as_str(), t.mission_id.as_deref())),
+        )
 }
 
 /// Pane-aware variant of [`build_pane_thread_rows_with_breathers`].
@@ -126,25 +105,20 @@ pub fn build_pane_thread_rows_with_breathers_for_pane(
     // re-emits this pane's own lane that `inline_breather_rows` already
     // showed — the doubled breather the operator hit when pane 4
     // dispatched while pane 0 was active.
-    let any_remaining = state.agents.agents.iter().any(|a| {
-        if !lane_in_pane_scope(state, a, pane_idx, mission, agent) {
-            return false;
-        }
-        if inline_shown.contains(&a.id) {
-            return false;
-        }
-        state.agents.active_turns.contains_key(&a.id)
-            || state
-                .agents
-                .queued_codex_turns
-                .iter()
-                .any(|t| t.agent_id == a.id)
-            || state
-                .agents
-                .queued_claude_turns
-                .iter()
-                .any(|t| t.agent_id == a.id)
-    });
+    let in_scope = |id: &str, mid: Option<&str>| {
+        !inline_shown.contains(id)
+            && (pane_idx.is_none()
+                || match mission {
+                    Some(wanted) => mid == Some(wanted),
+                    None => agent.is_none_or(|wanted| id == wanted),
+                })
+    };
+    let any_remaining = state.agents.active_turns.keys().any(|id| {
+        state
+            .agents
+            .agents_get(id)
+            .is_some_and(|a| in_scope(id, a.current_mission.as_deref()))
+    }) || queued_turns(state).any(|(id, mid)| in_scope(id, mid));
     let has_swarm_context =
         mission.is_some_and(|mid| state.agents.missions.iter().any(|m| m.id == mid && m.swarm));
     if any_remaining || (has_swarm_context && inline_shown.is_empty()) {
@@ -240,6 +214,9 @@ fn activity_row(
         .last_source_change_seen
         .filter(|at| watched && *at >= start);
     let files = reported.map_or(0, |paths| paths.len());
+    if files == 0 && seen.is_none() && !state.debug {
+        return None;
+    }
     let noun = if files == 1 { "file" } else { "files" };
     let report = match files {
         0 if seen.is_none() => "No edits reported".to_owned(),
@@ -291,19 +268,170 @@ pub(super) fn inline_breather_rows(
     let ecg = ecg_indicator(state.metrics.frame_count, seed_id, pulse_on, true);
 
     let mut rows = Vec::new();
-    rows.push(ThreadRow {
-        text: format!("{ecg} Working ..."),
-        kind: ThreadRowKind::Breather,
-    });
+    rows.push(heading(ecg, "Working ...", width, None));
     rows.extend(activity_row(state, agent_ids, mission, width, now));
-    rows.push(panel_row(
-        width,
-        "AGENT",
-        "ELAP",
-        "HB",
-        "OUT",
-        ThreadRowKind::StatusHeader,
-    ));
+    append_turns(&mut rows, state, agent_ids, width, mission, &HashMap::new());
+    rows
+}
+
+/// One line when the task and its owner both fit. On smaller panes the
+/// task moves under the owner, keeping its distinguishing suffix visible.
+fn live_turn(
+    rows: &mut Vec<ThreadRow>,
+    width: usize,
+    badge: &str,
+    activity: &str,
+    turn: Option<&nit_core::state::AgentTurnState>,
+    now: Instant,
+) {
+    let queued = turn.is_none_or(|t| t.stage.as_deref() == Some("queued"));
+    let late = turn
+        .filter(|_| !queued)
+        .map(|t| now.saturating_duration_since(t.last_heartbeat_at))
+        .filter(|age| age.as_secs() >= 5);
+    let marker = match (late.is_some(), queued) {
+        (true, _) => "!",
+        (_, true) => "○",
+        _ => "●",
+    };
+    let mut text = if width >= 18 {
+        format!("  {marker}  ")
+    } else if width >= 3 {
+        format!("{marker} ")
+    } else {
+        String::new()
+    };
+    let marker_end = text.len();
+    let room = width.saturating_sub(text.width() + 1);
+    let age = match (turn, late) {
+        (_, Some(age)) if room < 26 => format!("Late {}", format_duration_compact(age)),
+        (_, Some(age)) => format!("No heartbeat · {}", format_duration_compact(age)),
+        (Some(t), _) if !queued => {
+            format_duration_compact(now.saturating_duration_since(t.started_at))
+        }
+        _ => "Queued".to_owned(),
+    };
+    let show_age = room >= age.width() + 6;
+    let available = room.saturating_sub(if show_age { age.width() + 2 } else { 0 });
+    let (name, suffix) = badge
+        .rsplit_once("#clone-")
+        .map_or((badge, String::new()), |(name, n)| (name, format!(" #{n}")));
+    let owner_width = name.width() + suffix.width();
+    let name = if owner_width > available {
+        let prefix = super::finished::fit(name, available.saturating_sub(suffix.width() + 1));
+        format!("{prefix}…")
+    } else {
+        name.to_owned()
+    };
+    text.push_str(&super::finished::fit(&format!("{name}{suffix}"), available));
+    let title_end = text.len();
+    let mut below = None;
+    if !activity.is_empty() && !queued {
+        let len = activity.width();
+        if owner_width + 3 + len <= available {
+            text.push_str(" · ");
+            text.push_str(activity);
+        } else if len > room && room > 1 {
+            let short = super::finished::fit(activity, room - 1);
+            let prefix = short
+                .rsplit_once(' ')
+                .map(|(whole, _)| whole)
+                .filter(|whole| whole.width() + 10 >= room)
+                .unwrap_or(&short);
+            below = Some(format!("{}…", prefix.trim_end()));
+        } else {
+            below = Some(super::finished::fit(activity, room));
+        }
+    }
+    if show_age {
+        text.push_str(&" ".repeat(width.saturating_sub(text.width() + age.width() + 1)));
+        text.push_str(&age);
+    }
+    rows.push(ThreadRow {
+        text,
+        kind: ThreadRowKind::LiveTurn {
+            marker_end,
+            title_end,
+            warning: late.is_some(),
+        },
+    });
+    let note = below
+        .map(|s| {
+            if late.is_some() && !show_age {
+                format!("{s} · {age}")
+            } else {
+                s
+            }
+        })
+        .or_else(|| (late.is_some() && !show_age).then_some(age));
+    if let Some(note) = note.filter(|s| !s.is_empty()) {
+        let indent = if width >= 18 { "     " } else { "  " };
+        rows.push(ThreadRow {
+            text: super::finished::fit(&format!("{indent}{note}"), width),
+            kind: ThreadRowKind::StatusSubRow,
+        });
+    }
+}
+
+fn heading(
+    ecg: &str,
+    label: &str,
+    width: usize,
+    progress: Option<(usize, usize, usize)>,
+) -> ThreadRow {
+    let mut text = format!("  {ecg}  {label}");
+    if let Some((done, total, failed)) = progress {
+        let mut count = format!("{done}/{total} done");
+        if failed > 0 {
+            count.push_str(&format!(" · {failed} failed"));
+        }
+        let title = label.trim_end_matches(" ...");
+        text = format!("  {ecg}  {title}");
+        if text.width() + count.width() + 3 > width {
+            text = title.to_owned();
+        }
+        let gap = width.saturating_sub(text.width() + count.width() + 1);
+        if gap >= 14 {
+            let filled = done.saturating_mul(10) / total;
+            text.push_str(&" ".repeat(gap - 12));
+            text.push_str(&"━".repeat(filled));
+            text.push_str(&"─".repeat(10 - filled));
+            text.push_str("  ");
+        } else if gap >= 2 {
+            text.push_str(&" ".repeat(gap));
+        } else {
+            text.clear();
+        }
+        text.push_str(&count);
+    }
+    ThreadRow {
+        text: super::finished::fit(&text, width),
+        kind: ThreadRowKind::Breather,
+    }
+}
+
+fn append_turns(
+    rows: &mut Vec<ThreadRow>,
+    state: &AppState,
+    agent_ids: &[String],
+    width: usize,
+    mission: Option<&str>,
+    running: &HashMap<&str, &crate::swarm::SwarmTask>,
+) {
+    if agent_ids.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    if state.debug {
+        rows.push(panel_row(
+            width,
+            "AGENT",
+            "ELAP",
+            "HB",
+            "OUT",
+            ThreadRowKind::StatusHeader,
+        ));
+    }
     for id in agent_ids {
         let agent = state.agents.agents_get(id.as_str());
         let badge = agent
@@ -318,6 +446,35 @@ pub(super) fn inline_breather_rows(
         let stage = agent
             .map(|a| format_agent_stage_label(state, a, stage_raw))
             .unwrap_or_else(|| stage_raw.to_string());
+        let stage = if let Some(task) = running.get(id.as_str()) {
+            let title = task.title.trim();
+            let title = if title.is_empty() { &task.id } else { title };
+            let title = title
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>();
+            if matches!(stage_raw, "Turn started" | "starting" | "Working") {
+                title
+            } else {
+                format!("{stage}  ·  {title}")
+            }
+        } else {
+            stage
+        };
+        if !state.debug {
+            let activity = if !running.contains_key(id.as_str())
+                && matches!(
+                    stage_raw,
+                    "Turn started" | "starting" | "Working" | "running"
+                ) {
+                ""
+            } else {
+                stage.as_str()
+            };
+            live_turn(rows, width, &badge, activity, turn, now);
+            super::progress::append(rows, state, id, mission, width);
+            continue;
+        }
         let suppress = stage_raw == "queued";
         let (elapsed_s, hb_s, out_s) = if suppress {
             ("--".into(), "--".into(), "--".into())
@@ -349,37 +506,7 @@ pub(super) fn inline_breather_rows(
             text: pad_to_width(&format!("↳ {stage}"), width),
             kind: ThreadRowKind::StatusSubRow,
         });
-        super::progress::append(&mut rows, state, id, mission, width);
-    }
-    rows
-}
-
-/// Sort key for the breather agent table: smaller = higher priority. Used
-/// to promote actively-running agents to the front so the truncated table
-/// always shows the live work. Mirrors `agent_ops_view::roster_running_priority`
-/// but operates on agent ids since the breather works in id-space.
-fn breather_running_priority(state: &AppState, agent_id: &str) -> u8 {
-    if state.agents.active_turns.contains_key(agent_id) {
-        return 0;
-    }
-    let queued = state
-        .agents
-        .queued_codex_turns
-        .iter()
-        .any(|turn| turn.agent_id == agent_id)
-        || state
-            .agents
-            .queued_claude_turns
-            .iter()
-            .any(|turn| turn.agent_id == agent_id);
-    if queued {
-        return 1;
-    }
-    let agent = state.agents.agents_get(agent_id);
-    match agent.map(|a| a.status) {
-        Some(AgentStatus::Running) | Some(AgentStatus::Waiting) => 2,
-        Some(AgentStatus::Idle) => 3,
-        Some(AgentStatus::Error) | None => 4,
+        super::progress::append(rows, state, id, mission, width);
     }
 }
 
@@ -392,146 +519,81 @@ pub(super) fn breather_rows_for_user_prompt(
 ) -> Vec<ThreadRow> {
     let mission_ctx = state.agents.selected_context_mission();
     let agent_ctx = state.agents.selected_context_agent();
-    let mut primary_ids = Vec::new();
-    let mut secondary_ids = Vec::new();
-    for agent in state.agents.agents.iter() {
-        let has_active = state.agents.active_turns.contains_key(&agent.id);
-        let has_queued = state
-            .agents
-            .queued_codex_turns
-            .iter()
-            .any(|turn| turn.agent_id == agent.id)
-            || state
-                .agents
-                .queued_claude_turns
-                .iter()
-                .any(|turn| turn.agent_id == agent.id);
-        if !has_active && !has_queued {
-            continue;
-        }
-        let queued_in_mission = mission_ctx.is_some_and(|mission_id| {
-            state.agents.queued_codex_turns.iter().any(|turn| {
-                turn.agent_id == agent.id && turn.mission_id.as_deref() == Some(mission_id)
-            }) || state.agents.queued_claude_turns.iter().any(|turn| {
-                turn.agent_id == agent.id && turn.mission_id.as_deref() == Some(mission_id)
-            })
-        });
-        let in_context = if let Some(mission_id) = mission_ctx {
-            agent.current_mission.as_deref() == Some(mission_id) || queued_in_mission
-        } else if let Some(selected_agent) = agent_ctx {
-            agent.id == selected_agent || chat_clone_base_id(&agent.id) == Some(selected_agent)
-        } else {
-            true
-        };
-        if in_context {
-            primary_ids.push(agent.id.clone());
-        } else {
-            secondary_ids.push(agent.id.clone());
-        }
-    }
-
     let width = width.max(1);
-    let indent_str = String::new();
-    let inner = width;
-
-    let now = Instant::now();
-    let mut swarm_assigned_ids: Vec<String> = Vec::new();
-    let mut swarm_mission_id: Option<&str> = None;
-    if let Some(mission_id) = mission_ctx {
-        if let Some(mission) = state.agents.missions.iter().find(|m| m.id == mission_id) {
-            if mission.swarm {
-                swarm_mission_id = Some(mission_id);
-                for id in mission.assigned_agents.iter() {
-                    if swarm_assigned_ids.iter().any(|existing| existing == id) {
-                        continue;
-                    }
-                    swarm_assigned_ids.push(id.clone());
-                }
-            }
+    let mission = mission_ctx.and_then(|mid| {
+        state
+            .agents
+            .missions
+            .iter()
+            .find(|m| m.id == mid && m.swarm)
+    });
+    let swarm_mission_id = mission.map(|m| m.id.as_str());
+    // assigned_agents is a reservation. It may include thousands of lanes
+    // that never receive a task. Show actual work, in stable roster order.
+    let mut queued = HashSet::new();
+    for (agent, mid) in queued_turns(state) {
+        if mission_ctx.is_none() || mid == mission_ctx || (!pane_isolate && mission.is_none()) {
+            queued.insert(agent);
         }
     }
-
     let mut ordered_ids = Vec::new();
-    ordered_ids.extend(swarm_assigned_ids.iter().cloned());
-    let secondary_iter: &mut dyn Iterator<Item = &String> = if pane_isolate {
-        &mut std::iter::empty()
-    } else {
-        &mut secondary_ids.iter()
-    };
-    for id in primary_ids.iter().chain(secondary_iter) {
-        if ordered_ids.iter().any(|existing: &String| existing == id) {
+    let mut waiting = Vec::new();
+    let mut shadow_active = false;
+    let mut shadow_queued = false;
+    for agent in &state.agents.agents {
+        let id = agent.id.as_str();
+        let active = state.agents.active_turns.contains_key(id);
+        let in_queue = queued.contains(id);
+        if !active && !in_queue {
             continue;
         }
-        ordered_ids.push(id.clone());
+        if agent.shadow {
+            if agent_ctx.is_none_or(|ctx| {
+                crate::shadow::parse_shadow_lane_id(id).is_some_and(|(base, _, _)| base == ctx)
+            }) && swarm_mission_id
+                .is_none_or(|mid| agent.current_mission.as_deref() == Some(mid) || in_queue)
+            {
+                shadow_active |= active;
+                shadow_queued |= in_queue;
+            }
+            continue;
+        }
+        let in_context = if mission_ctx.is_some() {
+            agent.current_mission.as_deref() == mission_ctx
+        } else {
+            agent_ctx.is_none_or(|ctx| id == ctx || chat_clone_base_id(id) == Some(ctx))
+        };
+        let include_others = !pane_isolate && mission.is_none();
+        if active && (in_context || include_others) {
+            if state.agents.active_turns[id].stage.as_deref() == Some("queued") {
+                waiting.push(agent.id.clone());
+            } else {
+                ordered_ids.push(agent.id.clone());
+            }
+        } else if in_queue && (mission_ctx.is_some() || in_context || include_others) && !active {
+            waiting.push(agent.id.clone());
+        }
     }
-    if ordered_ids.is_empty() {
+    let any_active = !ordered_ids.is_empty() || shadow_active;
+    let any_queued = !waiting.is_empty() || shadow_queued;
+    ordered_ids.append(&mut waiting);
+    if ordered_ids.is_empty() && mission.is_none() && !any_active && !any_queued {
         return Vec::new();
     }
-
-    // Shadow agents are hidden from the roster but still count for
-    // activity/queue detection — otherwise the breather would show "Waiting"
-    // while a shadow (propose/judge/review) is actively working. Scope to
-    // the selected agent context so a shadow on agent A doesn't trigger
-    // agent B's breather.
-    let shadow_ids: Vec<&str> = state
-        .agents
-        .agents
-        .iter()
-        .filter(|lane| lane.shadow)
-        .filter(|lane| match agent_ctx {
-            Some(ctx) => crate::shadow::parse_shadow_lane_id(&lane.id)
-                .map(|(base, _, _)| base == ctx)
-                .unwrap_or(false),
-            None => true,
-        })
-        .map(|lane| lane.id.as_str())
-        .collect();
-
-    let any_active = ordered_ids
-        .iter()
-        .any(|id| state.agents.active_turns.contains_key(id.as_str()))
-        || shadow_ids
-            .iter()
-            .any(|id| state.agents.active_turns.contains_key(*id));
-    let any_queued = ordered_ids.iter().any(|id| {
-        state
-            .agents
-            .queued_codex_turns
-            .iter()
-            .any(|turn| turn.agent_id == id.as_str())
-            || state
-                .agents
-                .queued_claude_turns
-                .iter()
-                .any(|turn| turn.agent_id == id.as_str())
-    }) || shadow_ids.iter().any(|id| {
-        state
-            .agents
-            .queued_codex_turns
-            .iter()
-            .any(|turn| turn.agent_id == *id)
-            || state
-                .agents
-                .queued_claude_turns
-                .iter()
-                .any(|turn| turn.agent_id == *id)
-    });
-    // Source of truth (production): the swarm runtime moves a run into
-    // `completed_runs` once the planner's synthesis step lands. Per-agent
-    // message scans miss clones whose tasks were skipped or never
-    // dispatched, leaving the UI stuck at "Waiting ..." even though the
-    // swarm was done. Fall back to the message scan only when no swarm
-    // runtime is provided (test-only path).
-    let all_swarm_done = swarm_mission_id.is_some_and(|mid| match swarm {
-        Some(s) => s.mission_is_complete(mid),
+    let all_swarm_done = mission.is_some_and(|m| match swarm {
+        Some(runtime) => runtime.mission_is_complete(&m.id),
         None => {
-            !swarm_assigned_ids.is_empty()
-                && swarm_assigned_ids.iter().all(|id| {
-                    state.agents.messages.iter().any(|msg| {
-                        msg.mission_id.as_deref() == Some(mid)
-                            && msg.agent_id.as_deref() == Some(id.as_str())
-                    })
-                })
+            let reported: HashSet<_> = state
+                .agents
+                .messages
+                .iter()
+                .filter(|msg| msg.mission_id.as_deref() == Some(&m.id))
+                .filter_map(|msg| msg.agent_id.as_deref())
+                .collect();
+            !m.assigned_agents.is_empty()
+                && m.assigned_agents
+                    .iter()
+                    .all(|id| reported.contains(id.as_str()))
         }
     });
     let completion = swarm_mission_id.and_then(|mid| swarm.and_then(|s| s.completion_label(mid)));
@@ -594,7 +656,6 @@ pub(super) fn breather_rows_for_user_prompt(
     // clones, this view would otherwise dominate the
     // chat pane. `NIT_ROSTER_NO_TRUNCATE=1` opts out of the cap.
     const BREATHER_VISIBLE_AGENTS: usize = 6;
-    ordered_ids.sort_by_key(|id| breather_running_priority(state, id.as_str()));
     let cap = if super::super::agent_ops_view::roster_truncation_disabled() {
         ordered_ids.len()
     } else {
@@ -604,315 +665,42 @@ pub(super) fn breather_rows_for_user_prompt(
     let hidden_agent_count = ordered_ids.len() - visible_count;
     let visible_ids = &ordered_ids[..visible_count];
 
-    let seed_id = primary_ids
-        .first()
-        .or_else(|| secondary_ids.first())
-        .or_else(|| ordered_ids.first())
-        .map(String::as_str);
+    let seed_id = ordered_ids.first().map(String::as_str);
     let animating = !matches!(label.as_ref(), "Done" | "Aborted" | "Failed" | "Error");
     let ecg = ecg_indicator(state.metrics.frame_count, seed_id, pulse_on, animating);
-
-    let mut rows = vec![ThreadRow {
-        text: format!("{ecg} {label}"),
-        kind: ThreadRowKind::Breather,
-    }];
-    if swarm_mission_id.is_none_or(|mid| swarm.is_some_and(|s| s.has_running_writer(mid))) {
+    let live = swarm_mission_id.zip(swarm);
+    let mut rows = vec![heading(
+        ecg,
+        &label,
+        width,
+        live.and_then(|(mid, s)| s.task_progress(mid)),
+    )];
+    let mut running = HashMap::new();
+    let mut writing = false;
+    if let Some((mid, runtime)) = live {
+        for task in runtime.running_tasks(mid) {
+            writing |= task.writes;
+            running.insert(task.agent_id.as_str(), task);
+        }
+    }
+    if mission.is_none() || writing {
         rows.extend(activity_row(
             state,
             &ordered_ids,
             swarm_mission_id,
             width,
-            now,
+            Instant::now(),
         ));
     }
-
-    let elap_w = 6usize;
-    let hb_w = 4usize;
-    let out_w = 4usize;
-    let times_and_spacing = elap_w + hb_w + out_w + 3;
-    let agent_w = inner.saturating_sub(times_and_spacing + 1).max(1);
-
-    if agent_w < 6 {
-        for id in visible_ids.iter() {
-            let agent = state
-                .agents
-                .agents
-                .iter()
-                .find(|agent| agent.id == id.as_str());
-            let badge = agent
-                .map(agent_roster_label)
-                .unwrap_or_else(|| id.to_string());
-            let turn = state.agents.active_turns.get(id.as_str());
-            let queued_for_swarm = swarm_mission_id.is_some_and(|mid| {
-                state.agents.queued_codex_turns.iter().any(|turn| {
-                    turn.agent_id == id.as_str() && turn.mission_id.as_deref() == Some(mid)
-                }) || state.agents.queued_claude_turns.iter().any(|turn| {
-                    turn.agent_id == id.as_str() && turn.mission_id.as_deref() == Some(mid)
-                })
-            });
-            let queued_any = state
-                .agents
-                .queued_codex_turns
-                .iter()
-                .any(|turn| turn.agent_id == id.as_str())
-                || state
-                    .agents
-                    .queued_claude_turns
-                    .iter()
-                    .any(|turn| turn.agent_id == id.as_str());
-            let has_message = swarm_mission_id.is_some_and(|mid| {
-                state.agents.messages.iter().any(|msg| {
-                    msg.mission_id.as_deref() == Some(mid)
-                        && msg.agent_id.as_deref() == Some(id.as_str())
-                })
-            });
-            let stage_raw = if let Some(turn) = turn {
-                turn.stage.as_deref().unwrap_or("starting")
-            } else if matches!(agent.map(|agent| agent.status), Some(AgentStatus::Error)) {
-                "error"
-            } else if queued_for_swarm {
-                "swarm_queued"
-            } else if queued_any {
-                "queued"
-            } else if swarm_assigned_ids.iter().any(|assigned| assigned == id) {
-                if has_message {
-                    "swarm_done"
-                } else if swarm_mission_complete {
-                    "swarm_skipped"
-                } else {
-                    "swarm_pending"
-                }
-            } else {
-                "pending"
-            };
-            let suppress_times = matches!(stage_raw, "queued" | "swarm_queued");
-            let stage = agent
-                .map(|agent| format_agent_stage_label(state, agent, stage_raw))
-                .unwrap_or_else(|| stage_raw.to_string());
-
-            let (elapsed_s, hb_s, out_s) = if suppress_times {
-                ("--".into(), "--".into(), "--".into())
-            } else {
-                let elapsed = turn.and_then(|turn| now.checked_duration_since(turn.started_at));
-                let hb_age = turn
-                    .and_then(|turn| now.checked_duration_since(turn.last_heartbeat_at))
-                    .map(|d| d.as_secs());
-                let out_age = turn
-                    .and_then(|turn| now.checked_duration_since(turn.last_output_at))
-                    .map(|d| d.as_secs());
-
-                let elapsed_s = elapsed
-                    .map(format_duration_compact)
-                    .unwrap_or_else(|| "--".into());
-                let hb_s = hb_age
-                    .map(|s| format!("{s}s"))
-                    .unwrap_or_else(|| "--".into());
-                let out_s = out_age
-                    .map(|s| format!("{s}s"))
-                    .unwrap_or_else(|| "--".into());
-
-                (elapsed_s, hb_s, out_s)
-            };
-
-            rows.push(ThreadRow {
-                text: pad_to_width(
-                    &format!("{indent_str}{badge} {elapsed_s} {hb_s} {out_s}"),
-                    width,
-                ),
-                kind: ThreadRowKind::StatusRow,
-            });
-            rows.push(ThreadRow {
-                text: pad_to_width(&format!("{indent_str}\u{21b3} {stage}"), width),
-                kind: ThreadRowKind::StatusSubRow,
-            });
-            super::progress::append(&mut rows, state, id, mission_ctx, width);
-        }
-        if hidden_agent_count > 0 {
-            rows.push(ThreadRow {
-                text: pad_to_width(
-                    &format!("{indent_str}\u{21b3} (+{hidden_agent_count} more)"),
-                    width,
-                ),
-                kind: ThreadRowKind::StatusSubRow,
-            });
-        }
-        if let Some(mission_id) = swarm_mission_id {
-            append_swarm_meta_footer_rows(
-                &mut rows,
-                state,
-                mission_id,
-                &indent_str,
-                width,
-                inner,
-                working,
-            );
-        }
-        return rows;
-    }
-
-    rows.push(ThreadRow {
-        text: pad_to_width(
-            &format!(
-                "{indent_str}{} {} {} {}",
-                fit_left("AGENT", agent_w),
-                fit_right("ELAP", elap_w),
-                fit_right("HB", hb_w),
-                fit_right("OUT", out_w),
-            ),
-            width,
-        ),
-        kind: ThreadRowKind::StatusHeader,
-    });
-    for id in visible_ids.iter() {
-        let agent = state
-            .agents
-            .agents
-            .iter()
-            .find(|agent| agent.id == id.as_str());
-        let badge = agent
-            .map(agent_roster_label)
-            .unwrap_or_else(|| id.to_string());
-        let turn = state.agents.active_turns.get(id.as_str());
-        let queued_for_swarm =
-            swarm_mission_id.is_some_and(|mid| {
-                state.agents.queued_codex_turns.iter().any(|turn| {
-                    turn.agent_id == id.as_str() && turn.mission_id.as_deref() == Some(mid)
-                }) || state.agents.queued_claude_turns.iter().any(|turn| {
-                    turn.agent_id == id.as_str() && turn.mission_id.as_deref() == Some(mid)
-                })
-            });
-        let queued_any = state
-            .agents
-            .queued_codex_turns
-            .iter()
-            .any(|turn| turn.agent_id == id.as_str())
-            || state
-                .agents
-                .queued_claude_turns
-                .iter()
-                .any(|turn| turn.agent_id == id.as_str());
-        let has_message = swarm_mission_id.is_some_and(|mid| {
-            state.agents.messages.iter().any(|msg| {
-                msg.mission_id.as_deref() == Some(mid)
-                    && msg.agent_id.as_deref() == Some(id.as_str())
-            })
-        });
-        let stage_raw = if let Some(turn) = turn {
-            turn.stage.as_deref().unwrap_or("starting")
-        } else if matches!(agent.map(|agent| agent.status), Some(AgentStatus::Error)) {
-            "error"
-        } else if queued_for_swarm {
-            "swarm_queued"
-        } else if queued_any {
-            "queued"
-        } else if swarm_assigned_ids.iter().any(|assigned| assigned == id) {
-            if has_message {
-                "swarm_done"
-            } else if swarm_mission_complete {
-                "swarm_skipped"
-            } else {
-                "swarm_pending"
-            }
-        } else {
-            "pending"
-        };
-        let suppress_times = matches!(stage_raw, "queued" | "swarm_queued");
-        let stage = agent
-            .map(|agent| format_agent_stage_label(state, agent, stage_raw))
-            .unwrap_or_else(|| stage_raw.to_string());
-
-        let task = swarm_mission_id
-            .filter(|_| turn.is_some())
-            .and_then(|mid| swarm?.running_task_title(mid, id));
-        let stage = if let Some(title) = task {
-            let title = title
-                .chars()
-                .take(width)
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect::<String>();
-            format!("{stage}  ·  {title}")
-        } else {
-            stage
-        };
-
-        let (elapsed_s, hb_s, out_s) = if suppress_times {
-            ("--".into(), "--".into(), "--".into())
-        } else {
-            let elapsed = turn.and_then(|turn| now.checked_duration_since(turn.started_at));
-            let hb_age = turn
-                .and_then(|turn| now.checked_duration_since(turn.last_heartbeat_at))
-                .map(|d| d.as_secs());
-            let out_age = turn
-                .and_then(|turn| now.checked_duration_since(turn.last_output_at))
-                .map(|d| d.as_secs());
-
-            let elapsed_s = elapsed
-                .map(format_duration_compact)
-                .unwrap_or_else(|| "--".into());
-            let hb_s = hb_age
-                .map(|s| format!("{s}s"))
-                .unwrap_or_else(|| "--".into());
-            let out_s = out_age
-                .map(|s| format!("{s}s"))
-                .unwrap_or_else(|| "--".into());
-
-            (elapsed_s, hb_s, out_s)
-        };
-        rows.push(ThreadRow {
-            text: pad_to_width(
-                &format!(
-                    "{indent_str}{} {} {} {}",
-                    fit_left(&badge, agent_w),
-                    fit_right(&elapsed_s, elap_w),
-                    fit_right(&hb_s, hb_w),
-                    fit_right(&out_s, out_w),
-                ),
-                width,
-            ),
-            kind: ThreadRowKind::StatusRow,
-        });
-        rows.push(ThreadRow {
-            text: pad_to_width(
-                &format!(
-                    "{indent_str}{} {} {} {}",
-                    fit_left(&format!("\u{21b3} {stage}"), agent_w),
-                    fit_right("", elap_w),
-                    fit_right("", hb_w),
-                    fit_right("", out_w),
-                ),
-                width,
-            ),
-            kind: ThreadRowKind::StatusSubRow,
-        });
-        super::progress::append(&mut rows, state, id, mission_ctx, width);
-    }
+    append_turns(&mut rows, state, visible_ids, width, mission_ctx, &running);
     if hidden_agent_count > 0 {
         rows.push(ThreadRow {
-            text: pad_to_width(
-                &format!(
-                    "{indent_str}{} {} {} {}",
-                    fit_left(&format!("\u{21b3} (+{hidden_agent_count} more)"), agent_w),
-                    fit_right("", elap_w),
-                    fit_right("", hb_w),
-                    fit_right("", out_w),
-                ),
-                width,
-            ),
-            kind: ThreadRowKind::StatusRow,
+            text: pad_to_width(&format!("↳ (+{hidden_agent_count} more)"), width),
+            kind: ThreadRowKind::StatusSubRow,
         });
     }
-
-    if let Some(mission_id) = swarm_mission_id {
-        append_swarm_meta_footer_rows(
-            &mut rows,
-            state,
-            mission_id,
-            &indent_str,
-            width,
-            inner,
-            working,
-        );
+    if let Some(mid) = swarm_mission_id {
+        append_swarm_meta_footer_rows(&mut rows, state, mid, width, swarm);
     }
-
     rows
 }

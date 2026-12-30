@@ -128,7 +128,7 @@ pub(super) fn transition(
 /// Emit only when the real provider dequeues a prompt that contains receipt
 /// markers. Multiple turns for a lane may be waiting ahead of the continuation.
 pub(crate) fn report_provider_followup_input(
-    tx: &std::sync::mpsc::Sender<nit_core::AgentBusEvent>,
+    tx: &crossbeam_channel::Sender<nit_core::AgentBusEvent>,
     agent: &str,
     mid: Option<&str>,
     prompt: &str,

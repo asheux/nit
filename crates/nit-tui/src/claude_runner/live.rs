@@ -17,7 +17,7 @@ pub struct ClaudeLiveTurn {
     session: String,
     input: String,
     prompt: Arc<str>,
-    tx: mpsc::Sender<Request>,
+    tx: crossbeam_channel::Sender<Request>,
 }
 impl ClaudeLiveTurn {
     pub fn matches_chat_prompt(&self, text: &str) -> bool {
@@ -102,9 +102,10 @@ pub(super) fn envelope(input: &str, session: &str, prompt: &str) -> String {
 pub(super) struct LiveInput {
     registry: Registry,
     target: ClaudeLiveTurn,
-    rx: mpsc::Receiver<Request>,
+    rx: crossbeam_channel::Receiver<Request>,
     pending: HashMap<String, Request>,
     seen: HashSet<String>,
+    prefer_steering: bool,
     advertised: bool,
     correlation: bool,
     closed: bool,
@@ -120,7 +121,7 @@ impl LiveInput {
         input: String,
         prompt: &str,
     ) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         Self {
             registry,
             target: ClaudeLiveTurn {
@@ -135,48 +136,79 @@ impl LiveInput {
             rx,
             pending: HashMap::new(),
             seen: HashSet::new(),
+            prefer_steering: false,
             advertised: false,
             correlation: false,
             closed: false,
             uncertain: false,
         }
     }
-    pub(super) fn pump(&mut self, worker: &mut PoolWorker) {
-        while let Ok(mut req) = self.rx.try_recv() {
-            if self.closed || self.uncertain {
-                continue;
+    pub(super) fn receive(
+        &mut self,
+        worker: &mut PoolWorker,
+        timeout: Duration,
+    ) -> Option<crate::claude_pool::PoolLine> {
+        // Give a queued result the first chance, then alternate when both
+        // sources stay busy. A steady stream of deltas must not starve input.
+        if self.prefer_steering && !worker.is_dead() {
+            if let Ok(request) = self.rx.try_recv() {
+                self.prefer_steering = false;
+                self.send_request(worker, request);
+                return None;
             }
-            if !self.seen.insert(req.id.clone()) {
-                req.finish(SteerOutcome::Unknown(
-                    "This input ID was already submitted. Check its original receipt.".into(),
-                ));
-                continue;
-            }
-            let id = req.id.clone();
-            if id.len() != 36
-                || !id.bytes().enumerate().all(|(i, b)| match i {
-                    8 | 13 | 18 | 23 => b == b'-',
-                    14 => b == b'4',
-                    19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
-                    _ => b.is_ascii_hexdigit(),
-                })
-            {
-                req.finish(SteerOutcome::Unavailable(
-                    "Invalid Claude input UUID".into(),
-                ));
-                continue;
-            }
-            req.written = true;
-            if worker
-                .write_envelope(envelope(&id, &self.target.session, &req.text).as_bytes())
-                .is_err()
-            {
-                self.uncertain = true;
-                self.close();
-                continue;
-            }
-            self.pending.insert(id, req);
         }
+        let next = if let Some(line) = worker.take_buffered() {
+            Some(line)
+        } else {
+            crossbeam_channel::select_biased! {
+                recv(worker.lines()) -> line => line.ok(),
+                recv(self.rx) -> request => {
+                    if let Ok(request) = request {
+                        self.send_request(worker, request);
+                    }
+                    None
+                }
+                default(timeout) => None,
+            }
+        };
+        self.prefer_steering = next.is_some();
+        next
+    }
+
+    fn send_request(&mut self, worker: &mut PoolWorker, mut req: Request) {
+        if self.closed || self.uncertain {
+            return;
+        }
+        if !self.seen.insert(req.id.clone()) {
+            req.finish(SteerOutcome::Unknown(
+                "This input ID was already submitted. Check its original receipt.".into(),
+            ));
+            return;
+        }
+        let id = req.id.clone();
+        if id.len() != 36
+            || !id.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                14 => b == b'4',
+                19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
+                _ => b.is_ascii_hexdigit(),
+            })
+        {
+            req.finish(SteerOutcome::Unavailable(
+                "Invalid Claude input UUID".into(),
+            ));
+            return;
+        }
+        req.written = true;
+        if worker
+            .write_owned_envelope(envelope(&id, &self.target.session, &req.text).into_bytes())
+            .is_err()
+        {
+            self.uncertain = true;
+            self.close();
+            return;
+        }
+        self.pending.insert(id, req);
     }
     pub(super) fn close(&mut self) {
         self.closed = true;
@@ -195,6 +227,10 @@ impl LiveInput {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return false;
         };
+        self.observe_value(&v)
+    }
+
+    pub(super) fn observe_value(&mut self, v: &Value) -> bool {
         let session = v["session_id"].as_str();
         if session.is_some_and(|id| id != self.target.session) {
             return true;
@@ -208,6 +244,14 @@ impl LiveInput {
             .chain(v["user_message_uuid"].as_str())
             .collect();
         let primary = ids.contains(&self.target.input.as_str());
+        // While replies overlap, both deltas and whole assistant messages
+        // need a primary ID before they can enter the primary transcript.
+        if !self.pending.is_empty()
+            && !primary
+            && matches!(v["type"].as_str(), Some("stream_event" | "assistant"))
+        {
+            return true;
+        }
         if matched_session && v["type"] == "system" && v["subtype"] == "init" && primary {
             self.correlation = true;
         }
@@ -326,6 +370,15 @@ mod tests {
         };
         let first = listener("first-followup");
         let second = listener("second-followup");
+        assert!(stream.observe_value(&json!({"type":"stream_event", "session_id":"session"})));
+        assert!(
+            stream.observe_value(&json!({"type":"stream_event", "session_id":"session",
+            "user_message_uuid":"first-followup"}))
+        );
+        assert!(
+            !stream.observe_value(&json!({"type":"stream_event", "session_id":"session",
+            "user_message_uuid":"primary"}))
+        );
         let result = |id: &str| {
             json!({
                 "type":"result", "session_id":"session", "subtype":"success",

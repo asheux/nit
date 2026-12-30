@@ -421,3 +421,60 @@ fn pool_enabled_from_env_round_trip() {
         None => std::env::remove_var("NIT_CLAUDE_POOL"),
     }
 }
+
+#[test]
+fn bursts_larger_than_the_output_queue_preserve_every_record_and_result() {
+    let (pool, _) = build_pool(1);
+    let key = key("claude", "/tmp/work", false);
+    let mut worker = pool.checkout(&key, "lane", Duration::ZERO).unwrap();
+    worker.set_write_limits(Arc::new(false.into()), Some(Duration::from_secs(5)));
+    // Each write exceeds both OS pipes and the line queue. cat must be able
+    // to flush its output before it reads the rest of our input.
+    for turn in ["primary", "followup"] {
+        let mut burst = String::new();
+        for i in 0..(8 * POOL_LINE_CAPACITY) {
+            burst.push_str(&format!("{turn} {i:04096}\n"));
+        }
+        burst.push_str("result\n");
+        worker.write_envelope(burst.as_bytes()).unwrap();
+        for expected in burst.split_inclusive('\n') {
+            assert_eq!(
+                worker.recv_timeout(Duration::from_secs(2)).unwrap().raw,
+                expected
+            );
+        }
+    }
+    worker.recycle(RecycleReason::Shutdown);
+}
+
+#[test]
+fn changed_session_settings_and_new_conversations_replace_stale_idle_workers() {
+    let (pool, stub) = build_pool(2);
+    let mut key = key("claude", "/tmp/work", false);
+    key.session = Some(DirectSession {
+        id: "first".into(),
+        resume: true,
+        agent: "claude".into(),
+        mission: None,
+        effort: None,
+        max_turns: None,
+    });
+    let run = |key: &WorkerKey| {
+        pool.checkout(key, "claude", Duration::ZERO)
+            .unwrap()
+            .check_in()
+    };
+    run(&key);
+    key.session.as_mut().unwrap().effort = Some("high".into());
+    run(&key);
+    assert_eq!(pool.snapshot_sizes(), (1, 0));
+    key.session.as_mut().unwrap().effort = None;
+    run(&key);
+    assert_eq!(stub.inner.spawn_count(), 3);
+    for id in ["second", "third", "third"] {
+        key.session.as_mut().unwrap().id = id.into();
+        run(&key);
+    }
+    assert_eq!(pool.snapshot_sizes(), (2, 0));
+    assert_eq!(stub.inner.spawn_count(), 5);
+}

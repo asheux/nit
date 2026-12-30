@@ -11,6 +11,24 @@ else:
 
 
 class ActivityTests(unittest.TestCase):
+    def test_live_roster_maps_only_unambiguous_running_rows(self):
+        mission = dict(id="mis-001", tasks=[
+            dict(id="a", agent_id="alpha", state="Running"),
+            dict(id="b", agent_id="alpha#swarm-mis-001-clone-03", state="Running"),
+            dict(id="c", agent_id="beta", state="Running")])
+        screen = ("nit\n3 agents active\n│mission=mis-001  ctx=98%\n"
+                  "│  ●  Review lead/alpha · Inspect private file  2m05s │\n"
+                  "│  ●  alpha #03                       9s │\n"
+                  "│     Compare two calculations            │\n"
+                  "│  ○  beta                         Queued │\n"
+                  "│  !  beta             No heartbeat · 12s │\n"
+                  "│  ●  beta…                           7s │\n")
+        data = activity.parse(screen, mission)
+        self.assertEqual(data["workers"], [
+            dict(id="a", elapsed="2m05s", waiting=False, output_age=None),
+            dict(id="b", elapsed="9s", waiting=False, output_age=None)])
+        self.assertNotIn("private", str(data))
+
     def test_large_roster_timings_match_only_complete_unique_rows(self):
         tasks = [dict(id=f"t{i}", agent_id=f"gpt#swarm-mis-001-clone-{i}", state="Running")
                  for i in range(3000)]

@@ -387,7 +387,7 @@ def conversation(terminal, workspace, home, *, mode):
             terminal.click("Allow & send")
         planning = "Planning" if turn == 1 else QUESTION
         for key, label in [("plan", planning), ("summary", "Synthesizing")]:
-            terminal.wait(chat=(label, "AGENT", "ELAP", "HB", "OUT"))
+            terminal.wait(chat=(label, "●", "Fixture Writer"))
             (home / f"{turn}-{key}.go").touch()
             if turn == 1 and key == "plan":
                 terminal.wait(chat=("Checking a mild dose.", "Checking a strong dose.",

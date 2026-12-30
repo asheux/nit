@@ -48,6 +48,15 @@ fn burst(
     dirs: &DirSearchRunner,
     events: impl IntoIterator<Item = Event>,
 ) -> bool {
+    burst_with_popup(state, dirs, &mut None, events)
+}
+
+fn burst_with_popup(
+    state: &mut AppState,
+    dirs: &DirSearchRunner,
+    popup: &mut Option<crate::pty::PtySession>,
+    events: impl IntoIterator<Item = Event>,
+) -> bool {
     let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
     let (claude, other) = crate::claude_runner::ClaudeRunner::test_channel();
     let quit = event_loop::drain_input_burst(
@@ -59,7 +68,7 @@ fn burst(
         &mut crate::shadow::ShadowRuntime::default(),
         dirs,
         &mut Default::default(),
-        &None,
+        popup,
         &mut None,
         &crate::theme::Theme::default(),
         SCREEN,
@@ -663,6 +672,60 @@ fn compact_completion_keeps_each_outcome_time_and_exact_reply() {
             .collect::<Vec<_>>();
         assert_eq!(hits, [0, 1, 2]);
     }
+}
+
+#[test]
+fn closing_terminal_popup_routes_the_rest_of_the_burst_to_chat() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dirs = DirSearchRunner::spawn();
+    for close in [key(KeyCode::F(4)), click(0, 0)[0].clone()] {
+        let mut state = chat(workspace.path(), 1);
+        state.terminal_popup.visible = true;
+        assert!(!burst(
+            &mut state,
+            &dirs,
+            [close, key(KeyCode::Char('a')), Event::Paste("bc".into())],
+        ));
+        assert!(!state.terminal_popup.visible);
+        assert!(!state.terminal_popup.toggle_requested);
+        assert_eq!(state.multipane.as_ref().unwrap().panes[0].chat_input, "abc");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn queued_enter_after_opening_the_terminal_does_not_submit_the_chat_draft() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dirs = DirSearchRunner::spawn();
+    let mut state = chat(workspace.path(), 1);
+    let mut popup = Some(
+        crate::pty::PtySession::spawn_program(
+            "/bin/cat",
+            &[],
+            workspace.path(),
+            crate::pty::PtySize { rows: 10, cols: 40 },
+        )
+        .unwrap(),
+    );
+    assert!(!burst_with_popup(
+        &mut state,
+        &dirs,
+        &mut popup,
+        [
+            Event::Paste("draft".into()),
+            key(KeyCode::F(4)),
+            key(KeyCode::Char('z')),
+            key(KeyCode::Enter),
+            key(KeyCode::F(4)),
+            key(KeyCode::Char('!')),
+        ],
+    ));
+    assert!(!state.terminal_popup.visible);
+    assert!(!state.terminal_popup.toggle_requested);
+    assert_eq!(
+        state.multipane.as_ref().unwrap().panes[0].chat_input,
+        "draft!"
+    );
 }
 
 #[test]

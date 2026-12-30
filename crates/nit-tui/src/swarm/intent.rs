@@ -152,6 +152,36 @@ pub(super) fn reply_requested(text: &str) -> bool {
     reply
 }
 
+/// Preserve requested checks and code reviews even when all workers only
+/// return text. A request to check an answer is not itself a project check.
+pub(super) fn mentions_project_checks(prompt: &str) -> bool {
+    const CHECKS: &[&str] = &[
+        "run", "verify", "build", "test", "tests", "ci", "gates", "lint", "clippy", "pytest", "npm",
+    ];
+    const PROJECT_TERMS: &[&str] = &[
+        "code",
+        "codebase",
+        "repo",
+        "repository",
+        "workspace",
+        "diff",
+        "patch",
+        "commit",
+        "parser",
+        "function",
+        "implementation",
+        "implementations",
+    ];
+    let lower = prompt.to_ascii_lowercase();
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| CHECKS.contains(&word) || PROJECT_TERMS.contains(&word))
+        || lower.split_whitespace().any(|token| {
+            let token = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+            (token.len() > 1 && token.ends_with('/')) || super::scope::has_source_basename(token)
+        })
+}
+
 /// Conservative routing for the current operator turn. Never infer edit
 /// authority from a prior mission, a planner reply or an attached diff.
 pub(crate) fn read_only_request(prompt: &str) -> bool {

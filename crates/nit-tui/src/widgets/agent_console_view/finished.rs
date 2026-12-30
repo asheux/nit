@@ -160,7 +160,7 @@ fn notice(text: &str, width: usize) -> ThreadRow {
     }
 }
 
-fn fit(text: &str, width: usize) -> String {
+pub(super) fn fit(text: &str, width: usize) -> String {
     let mut left = width;
     text.graphemes(true)
         .filter(|s| !s.chars().any(char::is_control))

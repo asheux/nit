@@ -128,7 +128,7 @@ fn drain_event_inner(
     let verify_agent = terminal_agent.filter(|agent| {
         state.verification.enabled && state.agents.active_turns.contains_key(*agent)
     });
-    let pinned_popup_ref = snapshot_pinned_popup_ref(state, swarm);
+    let pinned_popup_ref = snapshot_pinned_popup_ref(state, swarm, &event);
     let pending = pending_clear(&event);
 
     apply_fn(state, &event);
@@ -276,8 +276,22 @@ fn capture_verification_turn(state: &mut AppState, agent: &str) {
 fn snapshot_pinned_popup_ref(
     state: &AppState,
     swarm: &SwarmRuntime,
+    event: &AgentBusEvent,
 ) -> Option<agent_ops_view::ArtifactsPopupRef> {
     if !state.agents.artifacts_popup_open {
+        return None;
+    }
+    // Pinning and resolving can each rebuild the entire mission's artifact
+    // list. Live status updates never reorder it. Queued retries and
+    // interventions can still dispatch a turn during the same event.
+    if matches!(
+        event,
+        AgentBusEvent::TurnHeartbeat { .. }
+            | AgentBusEvent::TurnProgress { .. }
+            | AgentBusEvent::TurnStage { .. }
+    ) && state.pending_claim_retries.is_empty()
+        && state.pending_interventions.is_empty()
+    {
         return None;
     }
     agent_ops_view::artifacts_popup_ref(state, swarm, state.agents.ops_viewport_width)

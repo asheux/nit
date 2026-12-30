@@ -99,6 +99,7 @@ mod scroll;
 mod source_review;
 mod startup_proof;
 mod startup_source;
+pub(crate) mod ui_events;
 pub use startup_source::{scan_saved_sources, SavedScan};
 mod terminal;
 mod ui_selection;

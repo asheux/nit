@@ -1,13 +1,16 @@
+use crate::runner_output::direct_chat;
 use crate::verification::{ProviderEvents, TurnProof};
 mod approvals;
 mod live;
+mod partial;
+use crossbeam_channel::{Receiver, Sender};
 pub use live::ClaudeLiveTurn;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,11 +22,6 @@ use crate::claude_pool::{
     RecycleReason, SpawnedChild, WorkerKey, WorkerSpawn,
 };
 use crate::swarm::is_provider_quota_exhausted_in_result;
-
-// Worst-case time a pool checkout is allowed to wait before falling back
-// to a cold-spawn. The pool is a perf optimisation; if no worker is free in
-// 250ms it's cheaper to spawn a fresh process than block the dispatch loop.
-const POOL_CHECKOUT_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub struct ClaudeRunnerConfig {
@@ -157,8 +155,8 @@ impl ClaudeRunner {
     }
 
     fn channel_pair() -> (Self, Receiver<ClaudeCommand>) {
-        let (cmd_tx, commands) = mpsc::channel();
-        let (_, events) = mpsc::channel();
+        let (cmd_tx, commands) = crossbeam_channel::unbounded();
+        let (_, events) = crossbeam_channel::unbounded();
         (
             Self {
                 proof: Default::default(),
@@ -187,8 +185,8 @@ impl ClaudeRunner {
         config: ClaudeRunnerConfig,
         pool: Option<Arc<ClaudePool>>,
     ) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (event_tx, event_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let proof = TurnProof::default();
         let event_tx = proof.events(event_tx);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -222,7 +220,7 @@ impl ClaudeRunner {
         target: ClaudeLiveTurn,
         id: String,
         text: String,
-    ) -> Receiver<crate::steering::SteerOutcome> {
+    ) -> mpsc::Receiver<crate::steering::SteerOutcome> {
         self.live.steer(target, id, text)
     }
     // Returns `false` when the runner channel is disconnected (shut down or crashed).
@@ -290,176 +288,147 @@ fn runner_loop(
 ) {
     let mut seq = 0u64;
     let mut queue: VecDeque<ClaudeCommand> = VecDeque::new();
-    let mut active: Vec<ActiveTurn> = Vec::new();
-    let mut shutting_down = false;
-    let mut shutdown_deadline: Option<Instant> = None;
+    let mut active: HashMap<String, ActiveTurn> = HashMap::new();
+    let (done_tx, done_rx) = crossbeam_channel::unbounded::<String>();
     let max_parallel = config.max_parallel_turns.max(1);
 
     loop {
-        let cmd = if active.is_empty() && queue.is_empty() && !shutting_down {
-            cmd_rx.recv().ok()
-        } else {
-            match cmd_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(cmd) => Some(cmd),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    shutting_down = true;
-                    shutdown_deadline = Some(Instant::now() + Duration::from_millis(400));
-                    None
+        // The command channel includes operator cancellations, so service
+        // pending commands before a completion unlocks another queued turn.
+        let cmd = crossbeam_channel::select_biased! {
+            recv(cmd_rx) -> cmd => Some(cmd.unwrap_or(ClaudeCommand::Shutdown)),
+            recv(done_rx) -> agent => {
+                if let Ok(agent) = agent {
+                    if let Some(turn) = active.remove(&agent) {
+                        let _ = turn.handle.join();
+                    }
                 }
+                None
             }
         };
-
-        if let Some(cmd) = cmd {
-            match cmd {
-                ClaudeCommand::RunTurn { .. } if !shutting_down => queue.push_back(cmd),
-                ClaudeCommand::RunTurn { .. } => {}
-                ClaudeCommand::Shutdown => {
-                    shutting_down = true;
-                    shutdown_deadline = Some(Instant::now() + Duration::from_millis(400));
-                    queue.clear();
-                    for turn in active.iter() {
-                        turn.cancel.store(true, Ordering::Relaxed);
-                    }
+        match cmd {
+            Some(cmd @ ClaudeCommand::RunTurn { .. }) => queue.push_back(cmd),
+            Some(ClaudeCommand::Shutdown) => break,
+            Some(ClaudeCommand::CancelTurn { agent_id }) => {
+                if let Some(turn) = active.get(&agent_id) {
+                    turn.cancel.store(true, Ordering::Release);
                 }
-                ClaudeCommand::CancelTurn { agent_id } => {
-                    // Kill in-flight turn for this agent; worker checks
-                    // `cancel` between try_wait polls and child.kill()s
-                    // within ~50ms.
-                    for turn in active.iter() {
-                        if turn.agent_id == agent_id {
-                            turn.cancel.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    cancel_queued_turns(&mut queue, event_tx.unobserved(), Some(&agent_id));
-                }
-                ClaudeCommand::CancelAll => {
-                    cancel_queued_turns(&mut queue, event_tx.unobserved(), None);
-                    for turn in active.iter() {
-                        turn.cancel.store(true, Ordering::Relaxed);
-                    }
+                cancel_queued_turns(&mut queue, event_tx.unobserved(), Some(&agent_id));
+            }
+            Some(ClaudeCommand::CancelAll) => {
+                cancel_queued_turns(&mut queue, event_tx.unobserved(), None);
+                for turn in active.values() {
+                    turn.cancel.store(true, Ordering::Release);
                 }
             }
+            None => {}
         }
-
-        let mut idx = 0usize;
-        while idx < active.len() {
-            let done = match active[idx].done_rx.try_recv() {
-                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => true,
-                Err(mpsc::TryRecvError::Empty) => false,
-            };
-            if done {
-                let turn = active.remove(idx);
-                let _ = turn.handle.join();
-            } else {
-                idx += 1;
-            }
-        }
-
-        if !shutting_down {
-            while active.len() < max_parallel {
-                let idx = queue.iter().position(|cmd| match cmd {
-                    ClaudeCommand::RunTurn { model, .. } => !active
-                        .iter()
-                        .any(|turn| turn.agent_id.as_str() == model.as_str()),
-                    _ => false,
-                });
-                let Some(idx) = idx else {
-                    break;
-                };
-                let Some(cmd) = queue.remove(idx) else {
-                    break;
-                };
-                let ClaudeCommand::RunTurn {
-                    model,
-                    cwd,
-                    mission_id,
-                    resume_session_id,
-                    persist_session,
-                    effort,
-                    prompt,
-                    read_only,
-                    workspace_edits,
-                    auto,
-                    max_turns,
-                } = cmd
-                else {
-                    continue;
-                };
-                let auto = auto.is_some_and(|grant| grant.active());
-                let turn_config = config.for_turn(read_only, workspace_edits, auto);
-                // The foreground permission channel belongs to a single child.
-                let use_pool = turn_config.approvals.is_none()
-                    && config.permission_mode == turn_config.permission_mode;
-                // A cold resume updates the saved session outside the parked
-                // worker. Retire its stale context before changing permissions.
-                if !use_pool {
-                    if let (Some(pool), Some(id)) = (&pool, &resume_session_id) {
-                        pool.retire_session(id);
-                    }
-                }
-                let _ = event_tx.send(AgentBusEvent::McpStatus {
-                    status: McpStatus {
-                        state: McpConnectionState::Connecting,
-                        endpoint: claude_endpoint_label(&model, resume_session_id.as_deref()),
-                        latency_ms: None,
-                        last_error: None,
-                    },
-                });
-                let _ = event_tx.send(AgentBusEvent::TurnStarted {
-                    agent_id: model.clone(),
-                    mission_id: mission_id.clone(),
-                    resume_thread_id: resume_session_id.clone(),
-                });
-                seq = seq.wrapping_add(1);
-                let Some(turn) = spawn_turn_worker(
-                    &event_tx,
-                    seq,
-                    model,
-                    cwd,
-                    mission_id,
-                    resume_session_id,
-                    persist_session,
-                    effort,
-                    prompt,
-                    read_only,
-                    max_turns,
-                    turn_config,
-                    if use_pool { pool.clone() } else { None },
-                    live.clone(),
-                ) else {
-                    // Reap finished workers before attempting the next queued turn.
-                    break;
-                };
-                active.push(turn);
-            }
-        }
-
-        if shutting_down {
-            for turn in active.iter() {
-                turn.cancel.store(true, Ordering::Relaxed);
-            }
-            if active.is_empty() {
+        while active.len() < max_parallel {
+            let idx = queue.iter().position(|cmd| match cmd {
+                ClaudeCommand::RunTurn { model, .. } => !active.contains_key(model),
+                _ => false,
+            });
+            let Some(idx) = idx else {
                 break;
-            }
-            if let Some(deadline) = shutdown_deadline {
-                if Instant::now() >= deadline {
-                    break;
+            };
+            let Some(cmd) = queue.remove(idx) else {
+                break;
+            };
+            let ClaudeCommand::RunTurn {
+                model,
+                cwd,
+                mission_id,
+                resume_session_id,
+                persist_session,
+                effort,
+                prompt,
+                read_only,
+                workspace_edits,
+                auto,
+                max_turns,
+            } = cmd
+            else {
+                continue;
+            };
+            let auto = auto.is_some_and(|grant| grant.active());
+            let turn_config = config.for_turn(read_only, workspace_edits, auto);
+            // The foreground permission channel belongs to a single child.
+            let use_pool = turn_config.approvals.is_none()
+                && config.permission_mode == turn_config.permission_mode;
+            // A cold resume updates the saved session outside the parked
+            // worker. Retire its stale context before changing permissions.
+            if !use_pool {
+                if let (Some(pool), Some(id)) = (&pool, &resume_session_id) {
+                    pool.retire_session(id);
                 }
             }
+            let _ = event_tx.send(AgentBusEvent::McpStatus {
+                status: McpStatus {
+                    state: McpConnectionState::Connecting,
+                    endpoint: claude_endpoint_label(&model, resume_session_id.as_deref()),
+                    latency_ms: None,
+                    last_error: None,
+                },
+            });
+            let _ = event_tx.send(AgentBusEvent::TurnStarted {
+                agent_id: model.clone(),
+                mission_id: mission_id.clone(),
+                resume_thread_id: resume_session_id.clone(),
+            });
+            seq = seq.wrapping_add(1);
+            let agent = model.clone();
+            let Some(turn) = spawn_turn_worker(
+                &event_tx,
+                done_tx.clone(),
+                seq,
+                model,
+                cwd,
+                mission_id,
+                resume_session_id,
+                persist_session,
+                effort,
+                prompt,
+                read_only,
+                max_turns,
+                turn_config,
+                if use_pool { pool.clone() } else { None },
+                live.clone(),
+            ) else {
+                continue;
+            };
+            active.insert(agent, turn);
         }
     }
 
+    for turn in active.values() {
+        turn.cancel.store(true, Ordering::Release);
+    }
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while !active.is_empty() {
+        let Ok(agent) = done_rx.recv_deadline(deadline) else {
+            break;
+        };
+        if let Some(turn) = active.remove(&agent) {
+            let _ = turn.handle.join();
+        }
+    }
     if let Some(pool) = pool {
         pool.shutdown();
     }
 }
 
 struct ActiveTurn {
-    agent_id: String,
     cancel: Arc<AtomicBool>,
-    done_rx: Receiver<()>,
     handle: JoinHandle<()>,
+}
+
+// A panic must release the lane too. The runner joins the worker before
+// dispatching a successor so no checkout overlaps its own session.
+struct TurnFinished(Sender<String>, String);
+impl Drop for TurnFinished {
+    fn drop(&mut self) {
+        let _ = self.0.send(std::mem::take(&mut self.1));
+    }
 }
 
 /// See `codex_runner::STDOUT_TAIL_CAP_BYTES` — same rationale. 100 MB tail
@@ -539,6 +508,7 @@ fn bash_command_writes(cmd: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn spawn_turn_worker(
     event_tx: &ProviderEvents,
+    done_tx: Sender<String>,
     seq: u64,
     model: String,
     cwd: PathBuf,
@@ -555,7 +525,6 @@ fn spawn_turn_worker(
 ) -> Option<ActiveTurn> {
     let agent_id = model.clone();
     let cancel = Arc::new(AtomicBool::new(false));
-    let (done_tx, done_rx) = mpsc::channel();
     let events = event_tx.clone();
     let mission = mission_id.clone();
     let session = resume_session_id.clone();
@@ -563,6 +532,7 @@ fn spawn_turn_worker(
     let handle = thread::Builder::new()
         .name(format!("nit-claude-turn-{seq}"))
         .spawn(move || {
+            let _completion = TurnFinished(done_tx, model.clone());
             crate::swarm::report_provider_followup_input(
                 events.unobserved(),
                 &model,
@@ -586,7 +556,6 @@ fn spawn_turn_worker(
                 live,
                 cancel_worker,
             );
-            let _ = done_tx.send(());
         });
     let handle = match handle {
         Ok(handle) => handle,
@@ -610,12 +579,7 @@ fn spawn_turn_worker(
             return None;
         }
     };
-    Some(ActiveTurn {
-        agent_id,
-        cancel,
-        done_rx,
-        handle,
-    })
+    Some(ActiveTurn { cancel, handle })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -637,11 +601,7 @@ fn dispatch_turn(
     cancel: Arc<AtomicBool>,
 ) {
     if let Some(pool) = pool.as_ref() {
-        let direct = mission_id
-            .as_deref()
-            .is_none_or(crate::multipane::agent_id::is_pane_chat_mission_id)
-            && crate::shadow::parse_shadow_lane_id(&model).is_none()
-            && crate::intake::parse_intake_lane_id(&model).is_none();
+        let direct = direct_chat(&model, mission_id.as_deref());
         if turn_supports_pool(&resume_session_id, persist_session, &effort, max_turns)
             || (direct && persist_session)
         {
@@ -662,8 +622,10 @@ fn dispatch_turn(
                     });
                 }
             }
+            // A previous turn on this lane has already checked in. Waiting
+            // for unrelated busy sessions only delays a cold fallback.
             let worker = (!direct || key.session.is_some())
-                .then(|| pool.checkout(&key, model.as_str(), POOL_CHECKOUT_TIMEOUT))
+                .then(|| pool.checkout(&key, model.as_str(), Duration::ZERO))
                 .flatten();
             if let Some(worker) = worker {
                 run_turn_pooled(
@@ -724,7 +686,7 @@ fn run_turn(
     config: ClaudeRunnerConfig,
     cancel: Arc<AtomicBool>,
 ) {
-    let cmd = prepare_claude_command(
+    let mut cmd = prepare_claude_command(
         model.as_str(),
         cwd.as_path(),
         persist_session,
@@ -734,6 +696,9 @@ fn run_turn(
         max_turns,
         &config,
     );
+    if direct_chat(&model, mission_id.as_deref()) {
+        cmd.arg("--include-partial-messages");
+    }
     run_cold_process(
         cmd,
         event_tx,
@@ -837,6 +802,9 @@ fn run_cold_process(
     let idle_timeout = claude_turn_idle_timeout();
     let mut kill_reason = None;
     let mut exited = None;
+    // A private regular file doesn't signal readability when a new record
+    // arrives. Poll promptly after launch and bursts, then back off at idle.
+    let mut delay_ms = 1;
     let status = loop {
         if cancel.load(Ordering::Acquire) {
             kill_reason = Some(TurnKillReason::OperatorCancel);
@@ -929,16 +897,19 @@ fn run_cold_process(
             }
         };
         if n == 0 {
+            stream.publish_preview(event_tx.unobserved(), &model, &mission_id, false);
             if let Some(host) = &mut stream.host {
                 if host.waiting() {
                     last_stdout_at = Instant::now();
                 }
                 stream.protocol_failed = host.poll().is_err();
             }
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(delay_ms));
+            delay_ms = (delay_ms * 2).min(15);
             continue;
         }
         last_stdout_at = Instant::now();
+        delay_ms = 1;
         position += n as u64;
         for part in buf[..n].split_inclusive(|b| *b == b'\n') {
             pending.extend_from_slice(part);
@@ -1658,6 +1629,7 @@ fn build_pool_worker_args(key: &WorkerKey, config: &ClaudeRunnerConfig) -> Vec<S
     }
     args.extend(["--add-dir".into(), key.cwd.to_string_lossy().to_string()]);
     if let Some(session) = &key.session {
+        args.push("--include-partial-messages".into());
         if let Some(effort) = session.effort.as_deref().filter(|s| !s.trim().is_empty()) {
             args.extend(["--effort".into(), effort.into()]);
         }
@@ -1797,8 +1769,9 @@ fn run_turn_pooled(
             break;
         }
 
-        if let Some(s) = stream.as_mut() {
-            s.pump(&mut worker);
+        let timeout = Duration::from_millis(50);
+        let next = if let Some(s) = stream.as_mut() {
+            let line = s.receive(&mut worker, timeout);
             if s.uncertain {
                 worker.kill_child();
                 if cancel.load(Ordering::Acquire) {
@@ -1806,32 +1779,34 @@ fn run_turn_pooled(
                 }
                 break;
             }
-        }
-        let Some(line) = worker.recv_timeout(Duration::from_millis(50)) else {
+            line
+        } else {
+            worker.recv_timeout(timeout)
+        };
+        let Some(line) = next else {
+            state.publish_preview(event_tx.unobserved(), &model, &mission_id, false);
             // Read buffered terminal events before acting on EOF from a fast-exiting child.
-            if worker.is_dead() {
-                kill_reason = Some(TurnKillReason::ResultSeen);
+            if worker.is_dead() && !worker.has_output() {
                 break;
             }
             continue;
         };
         last_stdout_at = Instant::now();
-        if let Some(s) = stream.as_mut() {
-            let supplemental = s.observe(&line.raw);
-            if s.uncertain {
-                state.stdout_buf = br#"{"type":"result","is_error":true,"result":"Claude returned a result without its input ID. Check session history before retrying."}"#.to_vec();
-                state.result_seen = true;
-                break;
-            }
-            if supplemental {
-                continue;
-            }
+        state.observe_scoped(
+            &line.raw,
+            event_tx.unobserved(),
+            &model,
+            &mission_id,
+            &cwd,
+            stream.as_mut(),
+        );
+        if stream.as_ref().is_some_and(|s| s.uncertain) {
+            state.stdout_buf = br#"{"type":"result","is_error":true,"result":"Claude returned a result without its input ID. Check session history before retrying."}"#.to_vec();
+            state.result_seen = true;
+            break;
         }
-        state.observe(&line.raw, event_tx.unobserved(), &model, &mission_id, &cwd);
     }
 
-    let stdout = std::mem::take(&mut state.stdout_buf);
-    let json_errors = std::mem::take(&mut state.json_errors);
     let stderr = worker.stderr_snapshot();
 
     if let Some(s) = stream.as_mut() {
@@ -1846,8 +1821,7 @@ fn run_turn_pooled(
         started_at,
         kill_reason,
         idle_timeout,
-        stdout,
-        json_errors,
+        state,
         stderr,
     );
     if let Some(s) = stream.as_mut() {
@@ -1876,8 +1850,7 @@ fn finish_pooled_primary(
     started_at: Instant,
     kill_reason: Option<TurnKillReason>,
     idle_timeout: Option<Duration>,
-    stdout: Vec<u8>,
-    json_errors: Vec<String>,
+    state: TurnStream,
     stderr: Vec<u8>,
 ) {
     if kill_reason == Some(TurnKillReason::OperatorCancel) {
@@ -1891,24 +1864,12 @@ fn finish_pooled_primary(
         return;
     }
 
-    if let Some(reason) = kill_reason {
-        let elapsed_secs = started_at.elapsed().as_secs();
-        let msg = match reason {
-            TurnKillReason::ResultSeen => format!(
-                "Claude pool turn closed after `result` event ({elapsed_secs}s)"
-            ),
-            TurnKillReason::IdleTimeout => format!(
-                "Claude pool turn killed by idle timeout after {}s of stream silence; attempting to recover the final message from buffered stream-json",
-                idle_timeout.map(|d| d.as_secs()).unwrap_or_default(),
-            ),
-            TurnKillReason::OperatorCancel => unreachable!(),
-        };
-        let _ = event_tx.send(AgentBusEvent::TurnLog {
-            agent_id: model.clone(),
-            message: msg,
-        });
-    }
-
+    let TurnStream {
+        stdout_buf: stdout,
+        result_seen,
+        json_errors,
+        ..
+    } = state;
     let stderr_text = String::from_utf8_lossy(&stderr);
     for line in stderr_text.lines() {
         let line = line.trim();
@@ -1930,7 +1891,13 @@ fn finish_pooled_primary(
     ) {
         return;
     }
-    let message = extract_result_text_from_jsonl(&stdout).unwrap_or_default();
+    // Assistant records before a crash or timeout are intermediate work,
+    // never proof that the pooled request finished.
+    let message = if result_seen {
+        extract_result_text_from_jsonl(&stdout).unwrap_or_default()
+    } else {
+        String::new()
+    };
     if message.is_empty() {
         let session_id = extract_session_id_from_jsonl(&stdout);
         let token_count = extract_token_count_from_jsonl(&stdout);
@@ -1944,6 +1911,8 @@ fn finish_pooled_primary(
                     json_errors.join(" | ")
                 } else if !stderr_text.trim().is_empty() {
                     stderr_text.trim().to_string()
+                } else if !result_seen {
+                    "Claude pool stream ended before a result. Check session history before retrying.".into()
                 } else {
                     "Claude pool turn finished but produced an empty last message.".into()
                 }
@@ -2075,6 +2044,7 @@ fn elapsed_ms(started_at: Instant) -> u64 {
 }
 
 struct TurnStream {
+    preview: partial::Preview,
     // Claude can emit text and the next tool in separate assistant records.
     // Only surface that text once we know it preceded a tool.
     before_tool: Option<String>,
@@ -2093,6 +2063,7 @@ struct TurnStream {
 impl TurnStream {
     fn new() -> Self {
         Self {
+            preview: partial::Preview::default(),
             before_tool: None,
             host: None,
             protocol_failed: false,
@@ -2120,6 +2091,18 @@ impl TurnStream {
         mission_id: &Option<String>,
         cwd: &Path,
     ) {
+        self.observe_scoped(raw_line, event_tx, model, mission_id, cwd, None);
+    }
+
+    fn observe_scoped(
+        &mut self,
+        raw_line: &str,
+        event_tx: &Sender<AgentBusEvent>,
+        model: &str,
+        mission_id: &Option<String>,
+        cwd: &Path,
+        live: Option<&mut live::LiveInput>,
+    ) {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             return;
@@ -2135,6 +2118,11 @@ impl TurnStream {
             });
             return;
         };
+        // Share the parsed JSON between correlation and UI handling. Never
+        // forward foreign, ambiguous or supplemental replies to the primary.
+        if live.is_some_and(|s| s.observe_value(&value) || s.uncertain) {
+            return;
+        }
         if let Some(host) = &mut self.host {
             match host.handle(&value, model, mission_id.as_deref(), cwd) {
                 Ok(true) => return,
@@ -2144,6 +2132,12 @@ impl TurnStream {
                     return;
                 }
             }
+        }
+        if value["type"] == "stream_event" {
+            // Never treat partials as transcript, tool results or usage. In
+            // particular, a partial reply alone cannot complete a turn.
+            self.partial(&value, event_tx, model, mission_id);
+            return;
         }
         append_stdout_line_capped(&mut self.stdout_buf, raw_line.as_bytes());
 

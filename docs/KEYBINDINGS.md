@@ -255,7 +255,9 @@ For a team, check which task nit selects for a message such as `Review the error
 
 - Scroll with **Ctrl+↑** or **Ctrl+↓**. In the center chat, **PageUp** and **PageDown** move by a page. **Ctrl+PageDown** returns to the latest reply.
 - Click **team updates** to show or hide a group. **Ctrl+O** shows or hides the last visible group.
-- Each agent's latest update appears under its name until the turn ends. nit marks updates it shortens at 16 KiB (16,384 bytes). A heartbeat means the program is responding. nit counts edits from the agent's file reports. A change on disk could come from another editor.
+- During planning you see the planner. Once work begins, the bar counts finished tasks. Only agents with work appear. **●** means running, **○** means queued and **!** means the agent missed a heartbeat. Press **Ctrl+B** to see elapsed time, time since the last heartbeat and time since the last output.
+- The latest update appears under the agent's name. When a provider streams a direct reply, you can start reading as it arrives. nit marks live updates it shortens at 16 KiB (16,384 bytes). The completed reply replaces the live text.
+- nit counts edits from the agent's file reports. A change on disk could come from another editor.
 - Click **Artifacts** beside a reply to read the original. In the **Artifacts** tab, click a result or press **Enter**. Scroll with **↑** and **↓** or `k` and `j`. Press **Esc** or `q` to close.
 
 ### Stop work or reconnect

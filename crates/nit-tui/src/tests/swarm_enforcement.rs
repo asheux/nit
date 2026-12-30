@@ -671,3 +671,95 @@ fn shard_scope_drops_paths_rejected_by_the_judge() {
         );
     }
 }
+
+#[test]
+fn read_only_answer_in_a_rust_workspace_skips_auto_ci_for_this_turn_only() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+    let mut state = make_state_for_retry();
+    state.agents.agents.push(make_lane("s1", "worker"));
+    let mut runtime = planning(
+        "No edits. A train has 20 seats, 7 adults and 5 children. How many seats are free?",
+        false,
+    );
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.template = SwarmTemplate::Lab;
+    run.spawn_cwd = dir.path().to_owned();
+    run.gate_bundle = Some(GateBundle::Rust);
+    run.gate_selection = "auto:rust-ci(Cargo.toml)".into();
+    run.verifier_agent_id = Some("verify".into());
+    // Git may already have unrelated changes when the question arrives.
+    run.scope_files = vec!["src/unrelated.rs".into()];
+    let plan = completed(
+        "planner",
+        r#"```json
+{"version":2,"template":"lab","tasks":[
+  {"id":"sub","agent_id":"integ","role":"analyze","title":"Subtract","prompt":"Subtract each group","writes":false},
+  {"id":"add","agent_id":"s1","role":"analyze","title":"Sum","prompt":"Count the passengers","writes":false},
+  {"id":"choose","agent_id":"verify","role":"judge","title":"Compare","prompt":"Compare answers","writes":false,"deps":["sub","add"]}
+]}
+```"#,
+    );
+    let work = runtime.handle_event(&mut state, &plan);
+    assert_eq!(work.len(), 2, "{:?}", work.first().map(|d| &d.prompt));
+    assert!(runtime.runs[MID].verifier_agent_id.is_none());
+    assert!(state
+        .agents
+        .messages
+        .iter()
+        .any(|msg| msg.text.contains("gates: none (read-only reply)")));
+    assert!(runtime
+        .handle_event(&mut state, &completed(&work[0].agent_id, DONE))
+        .is_empty());
+    let judge = runtime.handle_event(&mut state, &completed(&work[1].agent_id, DONE));
+    let synth = runtime.handle_event(&mut state, &completed(&judge[0].agent_id, DONE));
+    assert!(synth[0].prompt.contains("SWARM SYNTHESIZER"));
+    runtime.handle_event(&mut state, &completed("planner", "8 free seats."));
+    let view = runtime.swarm_persistence(MID).unwrap();
+    assert_eq!(view.report_status.as_deref(), Some("DONE"));
+    assert_eq!(view.gate_selection, "auto:skipped(read-only reply)");
+    assert!(!view.has_verification());
+
+    assert!(runtime.reactivate_for_followup(&mut state, MID, Some("No edits. Run cargo test.")));
+    runtime.handle_event(&mut state, &plan);
+    assert!(runtime.runs[MID].verifier_agent_id.is_some());
+    let view = runtime.swarm_persistence(MID).unwrap();
+    assert_eq!(view.gate_bundle.as_deref(), Some("rust-ci"));
+    assert_eq!(view.gate_selection, "auto:rust-ci(Cargo.toml)");
+}
+
+#[test]
+fn read_only_replies_preserve_requested_checks_and_project_work() {
+    let mut runtime = planning("No edits. Calculate 18 / 3.", false);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks = vec![make_task("answer", "s1", Some("analyze"), vec![])];
+    run.gate_bundle = Some(GateBundle::Rust);
+    run.gate_selection = "config:rust-ci".into();
+    assert!(run_gates_label(run).is_some());
+    run.gate_selection = "auto:rust-ci(Cargo.toml)".into();
+    run.gate_custom = Some(GateBundle::Rust.gates());
+    assert_eq!(run_gates_label(run).as_deref(), Some("custom"));
+    run.gate_custom = None;
+    assert!(run_gates_label(run).is_none());
+    run.tasks[0].writes = true;
+    assert!(run_gates_label(run).is_some());
+    run.tasks[0].writes = false;
+    run.tasks
+        .push(make_task("test", "verify", Some("test"), vec!["answer"]));
+    assert!(run_gates_label(run).is_some());
+    run.tasks[1].role = Some("review".into());
+    assert!(run_gates_label(run).is_some());
+    run.tasks.pop();
+    for prompt in [
+        "No edits. Review the code.",
+        "No edits. Inspect the Makefile.",
+        "No edits. Explain this function.",
+        "No edits. Check src/lib.rs.",
+        "No edits. Run tests.",
+        "No edits. Audit this repo.",
+        "No edits. Run cargo clippy.",
+    ] {
+        run.root_prompt = prompt.into();
+        assert!(run_gates_label(run).is_some(), "{prompt}");
+    }
+}

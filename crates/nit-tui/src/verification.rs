@@ -198,7 +198,7 @@ impl TurnProof {
 
     pub(crate) fn events(
         &self,
-        tx: std::sync::mpsc::Sender<nit_core::AgentBusEvent>,
+        tx: crossbeam_channel::Sender<nit_core::AgentBusEvent>,
     ) -> ProviderEvents {
         ProviderEvents {
             tx,
@@ -209,14 +209,14 @@ impl TurnProof {
 
 #[derive(Clone)]
 pub(crate) struct ProviderEvents {
-    tx: std::sync::mpsc::Sender<nit_core::AgentBusEvent>,
+    tx: crossbeam_channel::Sender<nit_core::AgentBusEvent>,
     proof: TurnProof,
 }
 
 impl ProviderEvents {
     /// Only for helpers that never finish an active turn. Require an explicit
     /// opt-out so a new terminal path cannot bypass observation by coercion.
-    pub(crate) fn unobserved(&self) -> &std::sync::mpsc::Sender<nit_core::AgentBusEvent> {
+    pub(crate) fn unobserved(&self) -> &crossbeam_channel::Sender<nit_core::AgentBusEvent> {
         &self.tx
     }
 
@@ -276,13 +276,12 @@ impl TurnWatch {
 mod tests {
     use super::*;
     use nit_core::AgentBusEvent::{self, ProofObserved, TurnCompleted, TurnFailed, TurnStarted};
-    use std::sync::mpsc::{channel, Receiver};
 
     fn proof_events() -> (
         tempfile::TempDir,
         nit_verify::Plan,
         ProviderEvents,
-        Receiver<AgentBusEvent>,
+        crossbeam_channel::Receiver<AgentBusEvent>,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let harness = dir.path().join("proof.c");
@@ -290,7 +289,7 @@ mod tests {
         std::fs::write(&harness, "reviewed").unwrap();
         std::fs::write(&input, "A").unwrap();
         let plan = nit_verify::Plan::new(&harness, &[input], 4, 10).unwrap();
-        let (tx, rx) = channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let proof = TurnProof::default();
         let events = proof.events(tx);
         // A :prove session enrolls after the runner has started.

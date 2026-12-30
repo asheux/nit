@@ -59,6 +59,42 @@ fn fixture_state_no_backend() -> AppState {
 }
 
 #[test]
+fn mission_capture_keeps_pinned_overlays_and_recovers_stale_ones_once() {
+    let mut state = fixture_state_no_backend();
+    for id in ["pinned", "active"] {
+        state.agents.missions.push(MissionRecord {
+            id: id.into(),
+            title: id.into(),
+            phase: nit_core::MissionPhase::Plan,
+            swarm: true,
+            assigned_agents: vec![],
+            status: "Planning".into(),
+            updated_at: "t+0".into(),
+        });
+    }
+    state.agents.rebuild_agents_index();
+    state.agents.agents[0].current_mission = Some("active".into());
+    state.agents.agents[1].current_mission = Some("mp-pane-01-chat".into());
+    let panes = &mut state.multipane.as_mut().unwrap().panes;
+    panes[0].mission_id = Some("pinned".into());
+    panes[0].agent_id = state.agents.agents[0].id.clone();
+    panes[1].mission_id = Some("stale".into());
+    panes[1].selected_agent_id = Some(state.agents.agents[1].id.clone());
+    capture_pane_mission_ids(&mut state);
+    let panes = &state.multipane.as_ref().unwrap().panes;
+    assert_eq!(panes[0].mission_id.as_deref(), Some("pinned"));
+    assert!(panes[1].mission_ids.is_empty());
+
+    state.agents.agents[1].current_mission = Some("active".into());
+    capture_pane_mission_ids(&mut state);
+    capture_pane_mission_ids(&mut state);
+    let panes = &state.multipane.as_ref().unwrap().panes;
+    assert_eq!(panes[0].mission_ids, ["pinned"]);
+    assert_eq!(panes[1].mission_id.as_deref(), Some("active"));
+    assert_eq!(panes[1].mission_ids, ["active"]);
+}
+
+#[test]
 fn failed_launch_is_consumed_and_never_falls_back_to_the_restored_cwd() {
     let mut state = fixture_state_no_backend();
     let valid = tempfile::tempdir().unwrap();
@@ -1414,7 +1450,7 @@ fn size_warning_blocks_input_until_a_visible_frame_and_keeps_quit() {
             &mut shadow,
             &dirs,
             &mut Default::default(),
-            &None,
+            &mut None,
             &mut None,
             &crate::theme::Theme::default(),
             area,

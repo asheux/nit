@@ -335,7 +335,7 @@ impl SwarmRuntime {
             template: run.template.label().into(),
             phase: stage_label(run).into(),
             gate_bundle: run_gates_label(run),
-            gate_selection: run.gate_selection.clone(),
+            gate_selection: run.effective_gate_selection().to_owned(),
             gate_report: run.gate_report.clone(),
             gate_output: run.gate_output.clone(),
             report_status: run.report_status.clone(),
@@ -619,24 +619,38 @@ impl SwarmRuntime {
             .is_some_and(|run| matches!(run.launch, SwarmLaunch::Inferred(_)))
     }
 
-    /// The active assignment, never the next task queued on the same lane.
-    pub(crate) fn running_task_title(&self, mid: &str, agent: &str) -> Option<&str> {
-        let task = self
-            .runs
-            .get(mid)?
-            .tasks
-            .iter()
-            .find(|task| task.agent_id == agent && task.state == SwarmTaskState::Running)?;
-        let title = task.title.trim();
-        Some(if title.is_empty() { &task.id } else { title })
+    /// Borrow just the active tasks. Chat redraws must never materialize
+    /// dashboard rows, task outputs, dependencies or delivery histories.
+    pub(crate) fn running_tasks(&self, mid: &str) -> impl Iterator<Item = &SwarmTask> {
+        self.runs
+            .get(mid)
+            .into_iter()
+            .flat_map(|run| &run.tasks)
+            .filter(|task| task.state == SwarmTaskState::Running)
     }
 
-    pub(crate) fn has_running_writer(&self, mid: &str) -> bool {
-        self.runs.get(mid).is_some_and(|run| {
-            run.tasks
-                .iter()
-                .any(|task| task.writes && task.state == SwarmTaskState::Running)
-        })
+    pub(crate) fn task_progress(&self, mid: &str) -> Option<(usize, usize, usize)> {
+        let run = self.runs.get(mid)?;
+        if run.stage == SwarmStage::Planning || run.tasks.is_empty() {
+            return None;
+        }
+        let (mut done, mut failed) = (0, 0);
+        for task in &run.tasks {
+            match task.state {
+                SwarmTaskState::Done => done += 1,
+                SwarmTaskState::Failed => failed += 1,
+                _ => {}
+            }
+        }
+        Some((done, run.tasks.len(), failed))
+    }
+
+    pub(crate) fn active_checks(&self, mid: &str) -> Option<String> {
+        let run = self.runs.get(mid)?;
+        if run.stage == SwarmStage::Planning && run.gate_selection.starts_with("auto:") {
+            return None;
+        }
+        run_gates_label(run)
     }
 
     pub(super) fn run_for_mission(&self, mission_id: &str) -> Option<&SwarmRun> {
@@ -1004,7 +1018,7 @@ fn build_prior_followup_snapshot(
     FollowupContext {
         mission_kind: run.mission_kind,
         template: run.template,
-        gate_selection: run.gate_selection.clone(),
+        gate_selection: run.effective_gate_selection().to_owned(),
         gate_report: run.gate_report.clone(),
         report_status: run.report_status.clone(),
         report_output: run.report_output.clone(),

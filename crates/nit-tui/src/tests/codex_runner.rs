@@ -374,7 +374,7 @@ fn mcp_read_and_output_paths_never_trigger_agent_verification() {
     for name in ["target.rs", "other.rs"] {
         std::fs::write(root.join(name), "fn f() {}").unwrap();
     }
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let notify = |item| {
         let message = json!({"method":"codex/event", "params":{"msg":{
             "type":"item_completed", "item":item
@@ -416,7 +416,7 @@ fn mcp_read_and_output_paths_never_trigger_agent_verification() {
 
 #[test]
 fn mcp_token_count_notifications_emit_agent_bus_token_count() {
-    let (tx, rx) = mpsc::channel::<AgentBusEvent>();
+    let (tx, rx) = crossbeam_channel::unbounded::<AgentBusEvent>();
     let value = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "codex/event",
@@ -640,7 +640,7 @@ fn queue_len_returns_to_zero_after_cancel_all_with_queued_turns() {
         pending("other", "unrelated"),
         pending("gpt-test", "second"),
     ]);
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     super::cancel_queued_turns(
         &mut queue,
         &tx,
@@ -791,7 +791,7 @@ fn exec_verification_accepts_only_completed_local_file_changes() {
         "type": "item.completed",
         "item": {"type":"file_change", "status":"completed", "changes":[{"path":"escape/out.rs"}]}
     }));
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     seen.publish(&tx, "writer");
     seen.publish(&tx, "writer");
     let AgentBusEvent::VerificationHints { turn } = rx.try_recv().unwrap() else {
@@ -837,7 +837,7 @@ exit "$1"
             "shim",
             &exit.to_string(),
         ]);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let worker = thread::spawn(move || {
             super::run_exec_command(
                 cmd,
@@ -932,7 +932,7 @@ fn exec_falls_back_to_last_message_and_honors_failures_and_cancellation() {
         let stop = Arc::new(super::ExecStop::default());
         stop.cancelled
             .store(case == "cancel", std::sync::atomic::Ordering::Release);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         super::run_exec_command(
             command,
             &crate::verification::TurnProof::default().events(tx.clone()),
@@ -999,7 +999,7 @@ fi
     )
     .unwrap();
     let (request, cmds) = mpsc::channel();
-    let (events, rx) = mpsc::channel();
+    let (events, rx) = crossbeam_channel::unbounded();
     let runner = thread::spawn(move || {
         super::runner_loop_exec(
             cmds,
@@ -1088,7 +1088,7 @@ exit "$1"
             "shim",
             &status.to_string(),
         ]);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let (done, finished) = mpsc::channel();
         let file = root.path().join("last");
         let worker = thread::spawn(move || {
@@ -1134,7 +1134,7 @@ fn cancellation_does_not_wait_for_exec_prompt_reader() {
         time::Duration,
     };
     let root = tempfile::tempdir().unwrap();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let stop = Arc::new(super::ExecStop::default());
     let cancel = stop.clone();
     let cwd = root.path().to_owned();
@@ -1725,7 +1725,7 @@ read -r next
 
 #[test]
 fn provider_progress_is_bounded_and_never_copies_tool_fields() {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     for item in [
         json!({"type":"agent_message","phase":"commentary","text":"   "}),
         json!({"type":"agent_message","phase":null,"text":"unknown"}),
@@ -1855,7 +1855,7 @@ fn abort_during_discovery_prevents_dispatch_on_the_process_transport() {
         ..custom_config()
     };
     let (tx, commands) = mpsc::channel();
-    let (events, rx) = mpsc::channel();
+    let (events, rx) = crossbeam_channel::unbounded();
     // Simulate the commands already waiting when the help probe returns.
     tx.send(CodexCommand::RunTurn {
         model: "writer".into(),
@@ -1881,4 +1881,84 @@ fn abort_during_discovery_prevents_dispatch_on_the_process_transport() {
         if agent_id == "writer" && message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE)
     );
     assert!(rx.try_recv().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_bursts_do_not_delay_queued_calls_between_batches() {
+    use super::{CodexCommand, CodexRunner, CodexRuntimeMode};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mcp.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, sys
+if 'help' in sys.argv:
+    sys.exit()
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req['method']
+    if method == 'initialized':
+        continue
+    if method == 'initialize':
+        result = {}
+    elif method == 'tools/list':
+        result = dict(tools=[dict(name='codex'),dict(name='codex-reply')])
+    else:
+        if req['id'] == 3:
+            # A burst spanning 200 drain batches. No more output after the
+            # response until the client sends its next queued call.
+            sys.stdout.write('{"method":"notice"}\n' * 10000)
+        result = dict(threadId='session',content='answer-' + str(req['id']))
+    print(json.dumps(dict(id=req['id'],result=result)), flush=True)
+"#,
+    )
+    .unwrap();
+    let config = CodexRunnerConfig {
+        executable: Some("python3".into()),
+        fixture_script: Some(script),
+        max_parallel_turns: 1,
+        ..custom_config()
+    };
+    let runner = CodexRunner::spawn(CodexRuntimeMode::Mcp, config, None);
+    for prompt in ["first", "second"] {
+        assert!(runner.send(CodexCommand::RunTurn {
+            model: "writer".into(),
+            cwd: dir.path().to_owned(),
+            mission_id: Some(prompt.into()),
+            resume_thread_id: None,
+            persist_session: false,
+            reasoning_effort: None,
+            prompt: prompt.into(),
+            read_only: true,
+            workspace_edits: false,
+            auto: None,
+        }));
+    }
+    let started = Instant::now();
+    let mut deadline = started + Duration::from_secs(10);
+    let mut first = true;
+    for expected in ["answer-3", "answer-4"] {
+        loop {
+            match runner
+                .events
+                .recv_deadline(deadline)
+                .expect("MCP burst stalled")
+            {
+                AgentBusEvent::TurnStarted { .. } if first => {
+                    first = false;
+                    // Exclude startup. A 30 ms command wait between output
+                    // batches alone would add six seconds.
+                    deadline = Instant::now() + Duration::from_secs(3);
+                }
+                AgentBusEvent::TurnCompleted { message, .. } => {
+                    assert_eq!(message, expected);
+                    break;
+                }
+                AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
 }

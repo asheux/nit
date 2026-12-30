@@ -328,7 +328,7 @@ fn breather_rows_show_clone_source_model_name() {
     });
 
     let rows = thread_rows(&state, None, 120, true);
-    assert!(rows.iter().any(|row| row.text.contains("gpt-5.4#clone-01")));
+    assert!(rows.iter().any(|row| row.text.contains("gpt-5.4 #01")));
     assert!(!rows
         .iter()
         .any(|row| row.text.contains("gpt-5.4#swarm-mis-001-clone-01")));
@@ -952,6 +952,7 @@ fn breather_rows_include_multiple_running_agents() {
 #[test]
 fn breather_rows_hide_stage_column_and_show_stage_subrow() {
     let mut state = test_state();
+    state.debug = true;
     state.agents.selected_mission = None;
     state.agents.selected_agent = Some("planner".into());
     state.agents.messages.clear();
@@ -1002,7 +1003,7 @@ fn breather_rows_hide_stage_column_and_show_stage_subrow() {
         .any(|line| line.contains("AGENT") && line.contains("ELAP")));
     assert!(!flattened.iter().any(|line| line.contains("STAGE")));
     assert!(!flattened.iter().any(|line| line.contains("SIZE")));
-    assert!(flattened.iter().any(|line| line.contains("↳ Starting")));
+    assert!(flattened.iter().any(|line| line.contains("↳ starting")));
 }
 
 #[test]
@@ -1051,6 +1052,7 @@ fn breather_rows_show_when_prompt_queued_but_not_yet_started() {
 #[test]
 fn breather_rows_suppress_turn_metrics_when_queued_in_wide_layout() {
     let mut state = test_state();
+    state.debug = true;
     state.agents.selected_mission = None;
     state.agents.selected_agent = Some("planner".into());
     state.agents.messages.clear();
@@ -1091,6 +1093,7 @@ fn breather_rows_suppress_turn_metrics_when_queued_in_wide_layout() {
 #[test]
 fn breather_rows_suppress_turn_metrics_when_queued_in_narrow_layout() {
     let mut state = test_state();
+    state.debug = true;
     state.agents.selected_mission = None;
     state.agents.selected_agent = Some("a".into());
     state.agents.messages.clear();
@@ -1136,7 +1139,10 @@ fn breather_rows_suppress_turn_metrics_when_queued_in_narrow_layout() {
         .iter()
         .find(|line| line.trim_end().starts_with("a "))
         .expect("missing queued roster row");
-    assert_eq!(roster_line.trim_end(), "a -- -- --");
+    assert_eq!(
+        roster_line.split_whitespace().collect::<Vec<_>>(),
+        ["a", "--", "--"]
+    );
 }
 
 #[test]
@@ -1173,7 +1179,9 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
     progress(None, "Checking\ncarriers\u{202e} now.").apply(&mut state);
     assert_eq!(updates(&state, 80), ["  ╭ Checking", "  ╰ carriers now."]);
     let panel = super::breather::inline_breather_rows(&state, &["a".into()], false, 80, None);
-    assert!(panel.iter().any(|row| row.text.trim() == "↳ Working"));
+    assert!(panel
+        .iter()
+        .any(|row| matches!(row.kind, ThreadRowKind::LiveTurn { .. }) && row.text.contains("●")));
     let note = format!("{}Refund the exact fuel.", "風 ".repeat(700));
     progress(None, &note).apply(&mut state);
     assert_eq!(
@@ -1224,6 +1232,7 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
 #[test]
 fn direct_activity_separates_watcher_and_turn_reports_without_moving_the_roster() {
     let mut state = test_state();
+    state.debug = true;
     state.agents.agents = vec![make_lane(
         "a",
         "",
@@ -1288,6 +1297,7 @@ fn direct_activity_separates_watcher_and_turn_reports_without_moving_the_roster(
 fn writer_activity_counts_only_this_missions_reported_edits() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = test_state();
+    state.debug = true;
     state.workspace_root = dir.path().into();
     state.agents.agents = vec![make_lane(
         "planner",
@@ -1375,7 +1385,7 @@ fn writer_activity_counts_only_this_missions_reported_edits() {
 }
 
 #[test]
-fn breather_rows_include_swarm_assigned_agents_even_when_idle() {
+fn planning_lists_only_the_active_planner() {
     let mut state = test_state();
     state.agents.messages.clear();
     state.agents.missions.clear();
@@ -1456,8 +1466,8 @@ fn breather_rows_include_swarm_assigned_agents_even_when_idle() {
     let flattened = rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>();
     assert!(flattened.iter().any(|line| line.contains("Executing ...")));
     assert!(flattened.iter().any(|line| line.contains("Planner")));
-    assert!(flattened.iter().any(|line| line.contains("Coder")));
-    assert!(flattened.iter().any(|line| line.contains("Swarm pending")));
+    assert!(!flattened.iter().any(|line| line.contains("Coder")));
+    assert!(!flattened.iter().any(|line| line.contains("Swarm pending")));
     // Compact footer: only the "Swarm · template · mission" header and the
     // gates summary should appear. Integrator/Verifier/Status/Notes labels
     // are deliberately dropped — the clone agents for those roles are in the
@@ -1555,18 +1565,13 @@ fn breather_rows_show_done_when_swarm_idle_and_all_assigned_reported() {
 
     let rows = thread_rows(&state, None, 120, true);
     assert!(rows.iter().any(|row| {
-        matches!(row.kind, ThreadRowKind::Breather) && row.text.contains("▁▁▁▁▁▁ Done")
+        matches!(row.kind, ThreadRowKind::Breather) && row.text.contains("▁▁▁▁▁▁  Done")
     }));
     assert!(!rows.iter().any(|row| row.text.contains("Working ...")));
 }
 
 #[test]
-fn swarm_clones_without_message_render_as_skipped_after_mission_complete() {
-    // Regression: clones the planner never dispatched would stay
-    // "Swarm pending" forever once the run finished, because the per-agent
-    // status check fell back to "did this agent emit a message?". Once
-    // `mission_is_complete(mid)` is true, those clones should render as
-    // "Swarm skipped" instead.
+fn cancelled_mission_never_lists_unused_workers_as_skipped() {
     let workspace = tempfile::tempdir().unwrap();
     let mut state = AppState::new(
         workspace.path().to_path_buf(),
@@ -1625,8 +1630,8 @@ fn swarm_clones_without_message_render_as_skipped_after_mission_complete() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        flat.contains("Swarm skipped"),
-        "expected a 'Swarm skipped' row for the never-dispatched clone, got:\n{flat}"
+        flat.contains("Aborted") && !flat.contains("Swarm skipped") && !flat.contains("clone-02"),
+        "only the cancellation should be reported:\n{flat}"
     );
     assert!(
         !flat.contains("Swarm pending"),
@@ -1864,6 +1869,72 @@ fn state_with_active_clones_inner(clone_ids: &[&str], stage: Option<String>) -> 
         );
     }
     state
+}
+
+#[test]
+fn live_roster_fits_pane_and_keeps_the_task_owner_and_signal_distinct() {
+    let id = "読者-é#swarm-mis-001-clone-03";
+    let idle = "unused#swarm-mis-001-clone-04";
+    let mut state = state_with_active_clones_at_stage(&[id, idle], "Turn started");
+    state.agents.active_turns.remove(idle);
+    state.agents.messages.clear();
+    state.agents.missions = vec![MissionRecord {
+        id: "mis-001".into(),
+        title: "Swarm: demo".into(),
+        phase: MissionPhase::Plan,
+        swarm: true,
+        assigned_agents: vec![id.into(), idle.into()],
+        status: "EXEC".into(),
+        updated_at: "t+0".into(),
+    }];
+    state.agents.selected_mission = Some("mis-001".into());
+    for lane in &mut state.agents.agents {
+        lane.current_mission = Some("mis-001".into());
+    }
+    let runtime = test_runtime_with_running_tasks("mis-001", &[(id, "judge")]);
+    let render = |state: &AppState, width| {
+        super::breather::breather_rows_for_user_prompt(state, Some(&runtime), false, width, false)
+    };
+    for width in 1..=126 {
+        let rows = render(&state, width);
+        let flat = rows
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rows.iter().all(|r| r.text.width() <= width),
+            "{width}: {flat:?}"
+        );
+        assert!(!flat.contains("unused") && !flat.contains("Turn started") && !flat.contains("--"));
+        if width >= 20 {
+            assert!(
+                flat.contains("0/1 done") && flat.contains("#03") && flat.contains("judge task"),
+                "{width}: {flat}"
+            );
+        }
+        if width >= 30 {
+            assert!(flat.contains("●  読者-é #03"), "{width}: {flat}");
+        }
+        if width >= 50 {
+            assert!(flat.contains(" #03 · judge task"), "{width}: {flat}");
+        }
+    }
+    state
+        .agents
+        .active_turns
+        .get_mut(id)
+        .unwrap()
+        .last_heartbeat_at -= std::time::Duration::from_secs(8);
+    assert!(render(&state, 44).iter().any(|r| matches!(
+        r.kind,
+        ThreadRowKind::LiveTurn { warning: true, .. }
+    ) && r.text.contains("No heartbeat")
+        && r.text.contains("#03")));
+    state.agents.active_turns.get_mut(id).unwrap().stage = Some("queued".into());
+    assert!(render(&state, 44).iter().any(|r| r.text.contains("○")
+        && r.text.contains("Queued")
+        && !r.text.contains("heartbeat")));
 }
 
 #[test]

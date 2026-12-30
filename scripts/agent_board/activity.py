@@ -16,6 +16,12 @@ PROFILE = re.compile(
     r"(?:^|[│┃])[ \t]*(?:[\w@#.:+-]+/)?([\w@#.:+-]+)[ \t]+"
     r"([0-9]+(?:s|m[0-9]{2}s|h[0-9]{2}m))[ \t]+"
     r"(?:[0-9]+s|--)[ \t]+([0-9]+s|--)(?=[ \t│┃]|$)", re.M)
+# Compact rows show elapsed time only. Never treat a late heartbeat, an
+# ellipsized name, a queued turn or a time inside the title as that value.
+LIVE = re.compile(
+    r"(?:^|[│┃])[ \t]*●[ \t]+(?:[\w@#.:+ -]+/)?([\w@#.:+-]+)(?: #(\d+))?"
+    r"(?: · [^│┃\r\n]*[^│┃\s])?[ \t]{2,}([0-9]+(?:s|m[0-9]{2}s|h[0-9]{2}m))(?=[ \t]*(?:[│┃]|$))",
+    re.M)
 
 
 def read_status(path, mission):
@@ -83,7 +89,10 @@ def parse(screen, mission):
     profiles = {}
     for match in PROFILE.finditer(screen):
         badge = match[1].casefold()
-        profiles[badge] = None if badge in profiles else match
+        profiles[badge] = None if badge in profiles else (match[2], match[3])
+    for match in LIVE.finditer(screen):
+        badge = match[1].casefold() + (f"#clone-{match[2]}" if match[2] else "")
+        profiles[badge] = None if badge in profiles else (match[3], None)
     if not profiles and not pending_agent:
         return result
     # Terminal rows identify a worker. Several ready tasks can share that
@@ -104,6 +113,6 @@ def parse(screen, mission):
         timings = profiles.get(badge) if counts[badge] == 1 else None
         waiting = agent == pending_agent
         if timings or waiting:
-            result["workers"].append(dict(id=task["id"], elapsed=timings[2] if timings else None,
-                                          waiting=waiting, output_age=timings[3] if timings else None))
+            result["workers"].append(dict(id=task["id"], elapsed=timings[0] if timings else None,
+                                          waiting=waiting, output_age=timings[1] if timings else None))
     return result

@@ -441,6 +441,12 @@ pub enum AgentConsoleRowKind {
         panel_width: usize,
     },
     Breather,
+    /// Display-only activity strip. Indices are UTF-8 boundaries in the row.
+    LiveTurn {
+        marker_end: usize,
+        title_end: usize,
+        warning: bool,
+    },
     StatusHeader,
     StatusRow,
     StatusSubRow,
