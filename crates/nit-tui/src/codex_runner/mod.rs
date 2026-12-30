@@ -2008,14 +2008,40 @@ fn handle_codex_mcp_notification(
     true
 }
 
-// A path in a tool's result, a shell command, or a Read request is not
-// evidence of a write. Only use the targets of a completed edit.
-fn extract_file_write_paths(item: &serde_json::Value, cwd: &std::path::Path) -> Vec<PathBuf> {
-    if item.get("status").is_some_and(|s| s != "completed")
+// Only successful patches identify a writer. This also covers a rename's
+// destination, which may not exist by the time we read a terminal snapshot.
+fn confirmed_patch_paths<'a>(
+    item: &'a serde_json::Value,
+    cwd: &'a std::path::Path,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    let changes = item["changes"]
+        .as_array()
+        .filter(|_| item["status"] == "completed" && !unsuccessful_edit(item));
+    changes
+        .into_iter()
+        .flatten()
+        .filter(|change| !unsuccessful_edit(change))
+        .flat_map(|change| {
+            [
+                change["path"].as_str(),
+                change.pointer("/kind/move_path").and_then(|v| v.as_str()),
+            ]
+        })
+        .flatten()
+        .filter_map(|raw| crate::runner_output::workspace_change(cwd, raw))
+}
+
+fn unsuccessful_edit(item: &serde_json::Value) -> bool {
+    item.get("status").is_some_and(|s| s != "completed")
         || item["is_error"] == true
         || item["success"] == false
         || !item["error"].is_null()
-    {
+}
+
+// A path in a tool's result, a shell command, or a Read request is not
+// evidence of a write. Only use the targets of a completed edit.
+fn extract_file_write_paths(item: &serde_json::Value, cwd: &std::path::Path) -> Vec<PathBuf> {
+    if unsuccessful_edit(item) {
         return Vec::new();
     }
     let mut paths = std::collections::BTreeSet::new();
@@ -2025,19 +2051,7 @@ fn extract_file_write_paths(item: &serde_json::Value, cwd: &std::path::Path) -> 
         }
     };
     match item["type"].as_str() {
-        Some("file_change" | "fileChange") if item["status"] == "completed" => {
-            for change in item["changes"].as_array().into_iter().flatten() {
-                for raw in [
-                    change["path"].as_str(),
-                    change.pointer("/kind/move_path").and_then(|v| v.as_str()),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    add(raw);
-                }
-            }
-        }
+        Some("file_change" | "fileChange") => paths.extend(confirmed_patch_paths(item, cwd)),
         Some("tool_use" | "tool_call") => {
             let input = item.get("input").unwrap_or(&item["arguments"]);
             let name = item["name"].as_str().unwrap_or_default();
@@ -2456,9 +2470,11 @@ fn run_turn(
 }
 
 /// The exec protocol reports applied patches separately from shell commands.
-/// Keep one batch on the reader thread so large patches need only one event.
+/// Preserve verification-only batches for direct chats. A swarm must see
+/// confirmed edits, including non-code files, before the task signs off.
 #[derive(Default)]
 struct ExecChanges {
+    mission_id: Option<String>,
     paths: std::collections::BTreeSet<PathBuf>,
     truncated: bool,
 }
@@ -2466,30 +2482,13 @@ struct ExecChanges {
 impl ExecChanges {
     fn observe(&mut self, cwd: &std::path::Path, value: &serde_json::Value) {
         let item = &value["item"];
-        if self.truncated
-            || value["type"] != "item.completed"
-            || item["type"] != "file_change"
-            || item["status"] != "completed"
-        {
+        if self.truncated || value["type"] != "item.completed" || item["type"] != "file_change" {
             return;
         }
-        let Some(changes) = item["changes"].as_array() else {
-            return;
-        };
-        for change in changes {
-            for raw in [
-                change["path"].as_str(),
-                change.pointer("/kind/move_path").and_then(|v| v.as_str()),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let Some(path) = crate::runner_output::workspace_change(cwd, raw) else {
-                    continue;
-                };
-                if !crate::file_watcher::is_verification_file(&path) {
-                    continue;
-                }
+        for path in confirmed_patch_paths(item, cwd) {
+            if self.mission_id.is_some() {
+                self.paths.insert(path);
+            } else if crate::file_watcher::is_verification_file(&path) {
                 self.paths.insert(path);
                 if self.paths.len() > nit_core::verification::MAX_TURN_PATHS {
                     self.paths.pop_last();
@@ -2501,7 +2500,15 @@ impl ExecChanges {
     }
 
     fn publish(&mut self, events: &crossbeam_channel::Sender<AgentBusEvent>, agent: &str) {
-        if !self.paths.is_empty() {
+        if self.mission_id.is_some() {
+            for path in std::mem::take(&mut self.paths) {
+                let _ = events.send(AgentBusEvent::FileWrite {
+                    agent_id: agent.to_owned(),
+                    mission_id: self.mission_id.clone(),
+                    path,
+                });
+            }
+        } else if !self.paths.is_empty() {
             let _ = events.send(AgentBusEvent::VerificationHints {
                 turn: nit_core::verification::VerificationTurn {
                     agent: agent.into(),
@@ -2653,7 +2660,12 @@ fn run_exec_command(
             .spawn(move || {
                 let mut terminal = false;
                 let mut reply = jsonl::ExecReply::default();
-                let mut changes = ExecChanges::default();
+                let mut changes = ExecChanges {
+                    mission_id: mission_id
+                        .clone()
+                        .filter(|id| !crate::multipane::agent_id::is_pane_chat_mission_id(id)),
+                    ..Default::default()
+                };
                 let mut buf = Vec::new();
                 let mut json_errors = Vec::new();
                 let mut failed = false;
@@ -2738,16 +2750,13 @@ fn run_exec_command(
 
                             let payload = value.get("payload").unwrap_or(&value);
                             let kind = payload.get("type").and_then(|v| v.as_str());
-                            if matches!(
+                            let terminal_error = matches!(
                                 kind,
                                 Some("turn.failed" | "turn.cancelled" | "turn.aborted")
-                            ) {
-                                failed = true;
-                            }
-                            if matches!(
-                                kind,
-                                Some("error" | "turn.failed" | "turn.cancelled" | "turn.aborted")
-                            ) {
+                            ) || (kind == Some("turn.completed")
+                                && !payload["error"].is_null());
+                            failed |= terminal_error;
+                            if terminal_error || kind == Some("error") {
                                 if let Some(msg) = exec_error_message(payload) {
                                     push_json_error_capped(&mut json_errors, msg.to_string());
                                     let _ = event_tx.send(AgentBusEvent::TurnLog {

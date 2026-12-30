@@ -5,7 +5,6 @@ pub(super) mod reuse;
 use reuse::{Connection, Parked};
 
 use super::{args, CodexRunnerConfig, ExecOutput, ExecStop, ToolStages};
-use crate::runner_output::workspace_change;
 use crate::steering::SteerOutcome;
 use nit_core::{AgentBusEvent, AgentTokenCount};
 use serde_json::{json, Value};
@@ -609,37 +608,25 @@ impl Session<'_> {
         if !self.final_answer_seen {
             self.text = None;
         }
-        if item["type"] == "fileChange" && item["status"] == "completed" {
-            if let Some(changes) = item["changes"].as_array() {
-                for change in changes {
-                    for candidate in [
-                        change["path"].as_str(),
-                        change.pointer("/kind/move_path").and_then(Value::as_str),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        if let Some(path) = workspace_change(&self.target.cwd, candidate) {
-                            if self.written.insert(path.clone()) {
-                                let _ = self.events.send(AgentBusEvent::FileWrite {
-                                    agent_id: self.target.agent_id.clone(),
-                                    mission_id: self.target.mission_id.clone(),
-                                    path,
-                                });
-                            }
-                        }
-                    }
+        if item["type"] == "fileChange" {
+            for path in super::confirmed_patch_paths(item, &self.target.cwd) {
+                if self.written.insert(path.clone()) {
+                    let _ = self.events.send(AgentBusEvent::FileWrite {
+                        agent_id: self.target.agent_id.clone(),
+                        mission_id: self.target.mission_id.clone(),
+                        path,
+                    });
                 }
             }
         }
 
+        // A partial turn/completed snapshot may replay older, unphased
+        // messages after the explicit answer arrived via item/completed.
+        let explicit_final = item["phase"] == "final_answer";
         if item["type"] == "agentMessage"
-            && item
-                .get("phase")
-                .and_then(Value::as_str)
-                .is_none_or(|p| p == "final_answer")
+            && (explicit_final || (!self.final_answer_seen && item["phase"].is_null()))
         {
-            self.final_answer_seen = item["phase"].as_str() == Some("final_answer");
+            self.final_answer_seen = explicit_final;
             self.text = item["text"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())

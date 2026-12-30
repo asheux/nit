@@ -964,7 +964,7 @@ fn run_cold_process(
                 "Claude turn closed after `result` event (Claude CLI was still alive after {elapsed_secs}s; killed to release the swarm)"
             ),
             TurnKillReason::IdleTimeout => format!(
-                "Claude turn killed by idle timeout after {}s of stream silence; attempting to recover the final message from buffered stream-json",
+                "Claude turn killed by idle timeout after {}s of stream silence without a result",
                 idle_timeout.map(|d| d.as_secs()).unwrap_or_default(),
             ),
             TurnKillReason::OperatorCancel => unreachable!(),
@@ -999,8 +999,7 @@ fn run_cold_process(
 
     // Skip the subprocess-error path when WE killed the child — the
     // non-zero status is from our `child.kill()`, not from Claude
-    // genuinely crashing.  The buffered stream-json still holds the
-    // model's final assistant message and can be extracted below.
+    // genuinely crashing. Check the terminal event separately below.
     if !stream.result_seen && kill_reason.is_none() && !status.success() {
         // Persist raw stdout + stderr to a debug log so the failure can be
         // inspected even when the subprocess dies without emitting any JSON
@@ -1069,6 +1068,9 @@ fn run_cold_process(
                 "Claude turn killed by idle timeout after {}s of stream silence; no extractable result.",
                 idle_timeout.map(|d| d.as_secs()).unwrap_or_default(),
             ),
+            _ if !stream.result_seen => {
+                "Claude stream ended before a result. Check session history before retrying.".into()
+            }
             _ => "Claude finished but produced an empty last message.".into(),
         };
         let _ = event_tx.send(AgentBusEvent::TurnFailed {
@@ -1398,17 +1400,13 @@ fn extract_result_text_from_jsonl(stdout: &[u8]) -> Option<String> {
 
     // The result event typically duplicates the last assistant text.
     // Replace it so we don't double-up, then join all parts.
-    if let Some(result) = result_text {
-        if assistant_texts.is_empty() {
-            return Some(result);
-        }
-        // Replace last assistant text with the (authoritative) result text.
-        *assistant_texts.last_mut().unwrap() = result;
-        Some(assistant_texts.join("\n\n"))
-    } else if !assistant_texts.is_empty() {
+    // An assistant record alone may be progress before a crash or timeout.
+    let result = result_text?;
+    if let Some(last) = assistant_texts.last_mut() {
+        *last = result;
         Some(assistant_texts.join("\n\n"))
     } else {
-        None
+        Some(result)
     }
 }
 
@@ -1535,10 +1533,12 @@ fn claude_turn_idle_timeout() -> Option<Duration> {
     }
 }
 
-/// `true` when `value` is a Claude stream-json `{"type":"result", ...}`
-/// envelope — the canonical end-of-turn marker.
+fn is_primary_event(value: &serde_json::Value) -> bool {
+    value["isReplay"] != true && value["parent_tool_use_id"].is_null()
+}
+
 fn is_stream_result_event(value: &serde_json::Value) -> bool {
-    value["type"] == "result"
+    value["type"] == "result" && is_primary_event(value)
 }
 
 /// Production [`WorkerSpawn`] that boots a real `claude` CLI process with the
@@ -1980,8 +1980,17 @@ fn terminal_result_error(stdout: &[u8]) -> Option<String> {
         .rsplit(|byte| *byte == b'\n')
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
         .find(is_stream_result_event)?;
+    result_error(&result)
+}
+
+fn result_error(result: &serde_json::Value) -> Option<String> {
     let subtype = result["subtype"].as_str().unwrap_or_default();
-    if result["is_error"].as_bool() != Some(true) && !subtype.starts_with("error_") {
+    let failed = result["is_error"] == true
+        || subtype.starts_with("error")
+        || result["api_error_status"]
+            .as_u64()
+            .is_some_and(|n| n >= 400);
+    if !failed {
         return if result["result"]
             .as_str()
             .is_some_and(|s| !s.trim().is_empty())
@@ -2139,9 +2148,18 @@ impl TurnStream {
             self.partial(&value, event_tx, model, mission_id);
             return;
         }
+        let kind = value["type"].as_str();
+        if !is_primary_event(&value) {
+            // Subagents can modify the workspace, but their replies, usage
+            // and results must never become part of the parent's answer.
+            if value["isReplay"] != true && matches!(kind, Some("assistant" | "user")) {
+                self.observe_tools(&value, event_tx, model, mission_id, cwd);
+            }
+            return;
+        }
         append_stdout_line_capped(&mut self.stdout_buf, raw_line.as_bytes());
 
-        if is_stream_result_event(&value) {
+        if kind == Some("result") {
             self.result_seen = true;
         }
 
@@ -2153,10 +2171,7 @@ impl TurnStream {
             });
         }
 
-        let kind = value.get("type").and_then(|v| v.as_str());
-        if let Some(kind) =
-            kind.filter(|_| value["isReplay"] != true && value["parent_tool_use_id"].is_null())
-        {
+        if let Some(kind) = kind {
             self.observe_stage(kind, &value, event_tx, model, mission_id);
         }
 
@@ -2174,7 +2189,7 @@ impl TurnStream {
             }
         }
 
-        if matches!(kind, Some("assistant" | "user")) && value["isReplay"] != true {
+        if matches!(kind, Some("assistant" | "user")) {
             self.observe_tools(&value, event_tx, model, mission_id, cwd);
         }
     }

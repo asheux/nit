@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use crate::runner_output::workspace_change;
 
 fn target() -> CodexLiveTurn {
     CodexLiveTurn {
@@ -242,6 +244,9 @@ fn only_completed_workspace_changes_are_attributed_to_the_turn_once() {
     );
     assert!(out.try_recv().is_err());
     change["status"] = json!("completed");
+    session.observe_item(&json!({"type":"fileChange", "status":"completed", "is_error":true,"changes":[{"path":"denied.rs"}]}));
+    session.observe_item(&json!({"type":"fileChange", "status":"completed", "changes":[{"path":"skipped.rs","status":"failed"}]}));
+    assert!(out.try_recv().is_err());
     session.observe_item(&change);
     session.observe_item(&change);
     let paths = out
@@ -395,7 +400,9 @@ fn progress_is_live_commentary_for_this_turn_only_and_not_replayed_from_the_snap
     }
     rpc.early
         .push_back(json!({"method":"turn/completed","params":{
-            "threadId":"thread","turn":{"id":"turn","status":"completed","items":[live, answer]}
+            "threadId":"thread","turn":{"id":"turn","status":"completed","items":[
+                live, {"type":"agentMessage","text":"legacy"}
+            ]}
         }}));
     let (events, rx) = crossbeam_channel::unbounded();
     let mut session = Session {

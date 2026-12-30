@@ -652,6 +652,13 @@ fn provider_error_result_never_completes_the_turn() {
         .as_deref(),
         Some("bad argument")
     );
+    assert_eq!(
+        terminal_result_error(
+            br#"{"type":"result","api_error_status":503,"result":"provider unavailable"}"#
+        )
+        .as_deref(),
+        Some("provider unavailable")
+    );
     assert!(terminal_result_error(
         br#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#
     )
@@ -724,6 +731,11 @@ fn cold_error_malformed_and_cancel_emit_one_failure_while_streams_are_inherited(
             "provider error",
         ),
         (r#"{"type":"result"}"#, false, "incomplete result"),
+        (
+            r#"{"type":"assistant","message":"I am still working"}"#,
+            false,
+            "before a result",
+        ),
         (
             r#"{"type":"result","result":"late answer"}"#,
             true,
@@ -987,6 +999,45 @@ fn claude_stage_bounds_tracking_and_deduplicates_streamed_calls() {
     stream.finish_tool(&json!({"tool_use_id":"63"}));
     assert_eq!(stream.active_tools.len(), 31);
     assert_eq!(stream.active_tools.back().unwrap().1, "Reading a file");
+}
+
+#[test]
+fn nested_and_replayed_events_cannot_complete_or_pollute_a_claude_turn() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut stream = TurnStream::new();
+    for item in [
+        json!({"type":"assistant","isReplay":true,"message":"previous reply"}),
+        json!({"type":"assistant","parent_tool_use_id":"child","message":{"content":[
+            {"type":"text","text":"nested reply"},
+            {"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":"child.rs"}}
+        ]}}),
+        json!({"type":"user","parent_tool_use_id":"child","message":{"content":[
+            {"type":"tool_result","tool_use_id":"edit","content":"ok"}
+        ]}}),
+        json!({"type":"result","parent_tool_use_id":"child","result":"nested result"}),
+        json!({"type":"result","isReplay":true,"result":"previous result"}),
+        json!({"type":"assistant","message":"parent reply"}),
+    ] {
+        stream.observe(&format!("{item}\n"), &tx, "sonnet", &None, dir.path());
+        assert!(!stream.result_seen);
+    }
+    assert!(rx.try_iter().any(
+        |ev| matches!(ev, AgentBusEvent::FileWrite { path, .. } if path.ends_with("child.rs"))
+    ));
+    stream.observe(
+        r#"{"type":"result","result":"parent reply"}"#,
+        &tx,
+        "sonnet",
+        &None,
+        dir.path(),
+    );
+    assert!(stream.result_seen);
+    assert_eq!(
+        extract_result_text_from_jsonl(&stream.stdout_buf).as_deref(),
+        Some("parent reply")
+    );
 }
 
 #[test]

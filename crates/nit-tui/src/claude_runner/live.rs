@@ -231,6 +231,9 @@ impl LiveInput {
     }
 
     pub(super) fn observe_value(&mut self, v: &Value) -> bool {
+        if v["type"] == "result" && !super::is_primary_event(v) {
+            return true;
+        }
         let session = v["session_id"].as_str();
         if session.is_some_and(|id| id != self.target.session) {
             return true;
@@ -288,19 +291,19 @@ impl LiveInput {
                 self.pending.clear();
             }
             if secondary {
+                let error = super::result_error(v);
+                let message = error
+                    .as_deref()
+                    .or_else(|| v["result"].as_str())
+                    .unwrap_or_default();
+                let failed =
+                    error.is_some() || super::is_provider_quota_exhausted_in_result(message);
                 for id in ids {
                     if let Some(mut req) = self.pending.remove(id) {
-                        if let Some(message) = v["result"].as_str().filter(|s| !s.is_empty()) {
-                            let failed = v["is_error"].as_bool() == Some(true)
-                                || v["subtype"]
-                                    .as_str()
-                                    .is_some_and(|s| s.starts_with("error"))
-                                || v["api_error_status"].as_u64().is_some_and(|n| n >= 400);
-                            req.finish(SteerOutcome::Completed {
-                                message: message.into(),
-                                failed,
-                            });
-                        }
+                        req.finish(SteerOutcome::Completed {
+                            message: message.into(),
+                            failed,
+                        });
                     }
                 }
             }
@@ -370,6 +373,22 @@ mod tests {
         };
         let first = listener("first-followup");
         let second = listener("second-followup");
+        let third = listener("failed-followup");
+        for event in [
+            json!({"type":"result","session_id":"session","parent_tool_use_id":"child","result":"nested"}),
+            json!({"type":"result","session_id":"session","isReplay":true,"user_message_uuid":"first-followup","result":"previous"}),
+        ] {
+            assert!(stream.observe_value(&event));
+        }
+        assert!(!stream.uncertain);
+        assert!(first.try_recv().is_err());
+        assert!(stream.observe_value(&json!({
+            "type":"result", "session_id":"session", "user_message_uuid":"failed-followup",
+            "subtype":"error_during_execution","errors":["provider failed"]
+        })));
+        assert!(
+            matches!(third.try_recv(), Ok(SteerOutcome::Completed { message, failed: true }) if message == "provider failed")
+        );
         assert!(stream.observe_value(&json!({"type":"stream_event", "session_id":"session"})));
         assert!(
             stream.observe_value(&json!({"type":"stream_event", "session_id":"session",

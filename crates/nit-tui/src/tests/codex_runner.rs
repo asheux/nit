@@ -805,6 +805,58 @@ fn exec_verification_accepts_only_completed_local_file_changes() {
 
 #[cfg(unix)]
 #[test]
+fn exec_scopes_confirmed_patch_paths_to_the_mission_before_the_reply() {
+    use std::{process::Command, sync::Arc};
+    let root = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.current_dir(root.path()).args(["-c", r#"
+echo '{"type":"thread.started","thread_id":"session"}'
+echo '{"type":"item.completed","item":{"type":"file_change","status":"failed","changes":[{"path":"failed.rs"}]}}'
+echo '{"type":"item.completed","item":{"type":"file_change","status":"completed","success":false,"changes":[{"path":"bad.rs"}]}}'
+echo '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"old.md","kind":{"move_path":"new.md"}},{"path":"old.md"},{"path":"not-written.rs","status":"failed"},{"path":"../outside.rs"}]}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Moved the docs"}}'
+echo '{"type":"turn.completed"}'
+"#]);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    super::run_exec_command(
+        cmd,
+        &crate::verification::TurnProof::default().events(tx),
+        1,
+        "codex".into(),
+        Some("mission".into()),
+        None,
+        "move docs".into(),
+        root.path().join("last-message"),
+        Arc::new(super::ExecStop::default()),
+        Instant::now(),
+    );
+    let mut writes = Vec::new();
+    let mut complete = false;
+    for event in rx.try_iter() {
+        match event {
+            AgentBusEvent::FileWrite {
+                agent_id,
+                mission_id,
+                path,
+            } => {
+                assert!(!complete);
+                assert_eq!(agent_id, "codex");
+                assert_eq!(mission_id.as_deref(), Some("mission"));
+                writes.push(path);
+            }
+            AgentBusEvent::TurnCompleted { .. } => complete = true,
+            AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    assert!(complete);
+    writes.sort();
+    let root = root.path().canonicalize().unwrap();
+    assert_eq!(writes, [root.join("new.md"), root.join("old.md")]);
+}
+
+#[cfg(unix)]
+#[test]
 fn exec_publishes_before_exit_and_reaps_without_a_second_terminal_event() {
     use std::{process::Command, sync::Arc, thread, time::Duration};
     for exit in [0, 9] {
@@ -917,6 +969,11 @@ fn exec_falls_back_to_last_message_and_honors_failures_and_cancellation() {
         (
             "protocol-failure",
             r#"cat >/dev/null; echo 'Partial' > last-message; echo '{"type":"turn.failed","error":{"message":"provider failed"}}'"#,
+            false,
+        ),
+        (
+            "terminal-error",
+            r#"cat >/dev/null; echo 'Partial' > last-message; echo '{"type":"turn.completed","error":{"message":"provider failed"}}'"#,
             false,
         ),
         (
