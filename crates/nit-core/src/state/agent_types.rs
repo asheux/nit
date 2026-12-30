@@ -438,7 +438,8 @@ pub enum AgentConsoleRowKind {
     /// Live public text. Keep the speaker available when the roster scrolls away.
     Progress {
         speaker: std::sync::Arc<str>,
-        panel_width: usize,
+        /// Byte offset after the connector, including the left margin.
+        body_start: usize,
     },
     Breather,
     /// Display-only activity strip. Indices are UTF-8 boundaries in the row.
@@ -447,6 +448,8 @@ pub enum AgentConsoleRowKind {
         title_end: usize,
         warning: bool,
     },
+    /// Secondary activity on the normal chat background.
+    LiveDetail,
     StatusHeader,
     StatusRow,
     StatusSubRow,

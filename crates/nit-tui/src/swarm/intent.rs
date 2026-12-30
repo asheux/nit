@@ -152,9 +152,27 @@ pub(super) fn reply_requested(text: &str) -> bool {
     reply
 }
 
-/// Preserve requested checks and code reviews even when all workers only
-/// return text. A request to check an answer is not itself a project check.
-pub(super) fn mentions_project_checks(prompt: &str) -> bool {
+/// Match only complete prohibitions. "Do not edit files but run tests"
+/// and "do not run tests unless ..." must still count as requests.
+fn declines_tests(clause: &str) -> bool {
+    let words = clause.split_whitespace().collect::<Vec<_>>();
+    let words = words.strip_prefix(&["please"]).unwrap_or(&words);
+    let action = match words {
+        ["no", "tests"] | ["no", "edits", "or", "tests"] => return true,
+        ["do", "not", rest @ ..] | ["don't", rest @ ..] => rest,
+        _ => return false,
+    };
+    let check = match action {
+        ["edit" | "change" | "modify", "files", "or", rest @ ..]
+        | ["edit" | "change" | "modify", "any", "files", "or", rest @ ..] => rest,
+        _ => action,
+    };
+    matches!(check, ["run", "tests"] | ["run", "the" | "any", "tests"])
+}
+
+/// An explicit opt-out can disambiguate a proposal for a chat answer.
+/// Keep project references and positive requests in other clauses intact.
+pub(super) fn can_skip_project_checks(prompt: &str, require_opt_out: bool) -> bool {
     const CHECKS: &[&str] = &[
         "run", "verify", "build", "test", "tests", "ci", "gates", "lint", "clippy", "pytest", "npm",
     ];
@@ -172,11 +190,22 @@ pub(super) fn mentions_project_checks(prompt: &str) -> bool {
         "implementation",
         "implementations",
     ];
-    let lower = prompt.to_ascii_lowercase();
-    lower
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| CHECKS.contains(&word) || PROJECT_TERMS.contains(&word))
-        || lower.split_whitespace().any(|token| {
+    let lower = prompt.to_ascii_lowercase().replace('’', "'");
+    let mut declined = false;
+    for clause in lower.split(['.', '!', '?', ';', ',', '\n']) {
+        if !clause
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| CHECKS.contains(&word) || PROJECT_TERMS.contains(&word))
+        {
+            continue;
+        }
+        if !declines_tests(clause) {
+            return false;
+        }
+        declined = true;
+    }
+    (!require_opt_out || declined)
+        && !lower.split_whitespace().any(|token| {
             let token = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
             (token.len() > 1 && token.ends_with('/')) || super::scope::has_source_basename(token)
         })

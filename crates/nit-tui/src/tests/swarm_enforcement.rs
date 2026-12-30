@@ -729,6 +729,47 @@ fn read_only_answer_in_a_rust_workspace_skips_auto_ci_for_this_turn_only() {
 }
 
 #[test]
+fn no_tests_in_a_chat_request_does_not_schedule_a_project_check() {
+    let mut runtime = planning(
+        "A ferry has 48 passenger seats. There are 31 passengers aboard and 15 more with \
+         confirmed reservations. Can a group of 4 board together? Assign two independent \
+         workers and a judge. Have one worker count remaining seats and the other compare \
+         total demand with capacity. Each worker should post a brief progress update, then \
+         send its calculation directly to the judge using @judge evidence: followed by the \
+         calculation on one line. Have the judge reconcile both results and explain the \
+         decision in chat. Do not edit files or run tests.",
+        false,
+    );
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.gate_bundle = Some(GateBundle::Rust);
+    run.gate_selection = "auto:rust-ci(Cargo.toml)".into();
+    for role in ["analyze", "draft", "propose"] {
+        run.tasks = vec![
+            make_task("free", "integ", Some(role), vec![]),
+            make_task("total", "s1", Some(role), vec![]),
+            make_task("judge", "verify", Some("judge"), vec!["free", "total"]),
+        ];
+        assert!(run_gates_label(run).is_none(), "{role}");
+    }
+    run.tasks[0].role = Some("review".into());
+    assert!(run_gates_label(run).is_some());
+    run.tasks[0].role = Some("propose".into());
+    run.root_prompt = "No edits. Compare the options.".into();
+    assert!(run_gates_label(run).is_some());
+    for request in [
+        "Please don’t run tests.",
+        "Do not change any files or run the tests.",
+        "Do not modify files or run any tests.",
+        "No tests.",
+    ] {
+        run.root_prompt = format!("No edits. Compare the options. {request}");
+        assert!(run_gates_label(run).is_none(), "{request}");
+    }
+    run.tasks[0].writes = true;
+    assert!(run_gates_label(run).is_some());
+}
+
+#[test]
 fn read_only_replies_preserve_requested_checks_and_project_work() {
     let mut runtime = planning("No edits. Calculate 18 / 3.", false);
     let run = runtime.runs.get_mut(MID).unwrap();
@@ -758,6 +799,11 @@ fn read_only_replies_preserve_requested_checks_and_project_work() {
         "No edits. Run tests.",
         "No edits. Audit this repo.",
         "No edits. Run cargo clippy.",
+        "Do not edit files but run tests.",
+        "No edits. Do not run tests unless the project builds.",
+        "Do not edit files or run tests. Run cargo clippy.",
+        "No edits. Review src/lib.rs. Do not run tests.",
+        "No edits. Review the code. No tests.",
     ] {
         run.root_prompt = prompt.into();
         assert!(run_gates_label(run).is_some(), "{prompt}");

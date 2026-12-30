@@ -1177,7 +1177,7 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
     progress(Some("other".into()), "other task").apply(&mut state);
     assert!(updates(&state, 80).is_empty());
     progress(None, "Checking\ncarriers\u{202e} now.").apply(&mut state);
-    assert_eq!(updates(&state, 80), ["  ╭ Checking", "  ╰ carriers now."]);
+    assert_eq!(updates(&state, 80), ["  │  Checking", "  ╰─ carriers now."]);
     let panel = super::breather::inline_breather_rows(&state, &["a".into()], false, 80, None);
     assert!(panel
         .iter()
@@ -1191,12 +1191,16 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
     for width in 15..95 {
         let lines = updates(&state, width);
         assert!(lines.len() > 2);
-        assert!(lines[0].starts_with("  ╭ "));
-        assert!(lines.last().unwrap().starts_with("  ╰ "));
+        assert!(lines[0].trim_start().starts_with('│'));
+        assert!(lines.last().unwrap().trim_start().starts_with('╰'));
         assert!(lines.iter().all(|line| line.width() <= width));
         let body = lines
             .iter()
-            .map(|line| &line["  │ ".len()..])
+            .map(|line| {
+                line.chars()
+                    .skip(if width >= 18 { 5 } else { 2 })
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join(" ");
         assert_eq!(body, note);
@@ -1261,7 +1265,14 @@ fn direct_activity_separates_watcher_and_turn_reports_without_moving_the_roster(
     let seen = render(&state, 80);
     assert!(seen[1].text.contains("Workspace source change seen"));
     assert!(seen[1].text.contains("Agent reported 0 files"));
-    let bottom = super::breather::breather_rows_for_user_prompt(&state, None, false, 80, false);
+    let bottom = super::breather::breather_rows_for_user_prompt(
+        &state,
+        None,
+        false,
+        80,
+        false,
+        &Default::default(),
+    );
     assert!(bottom[1].text.contains("Workspace source change seen"));
     assert_eq!(seen.len(), before.len());
     state
@@ -1296,6 +1307,7 @@ fn direct_activity_separates_watcher_and_turn_reports_without_moving_the_roster(
 #[test]
 fn writer_activity_counts_only_this_missions_reported_edits() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "[workspace]").unwrap();
     let mut state = test_state();
     state.debug = true;
     state.workspace_root = dir.path().into();
@@ -1335,11 +1347,18 @@ fn writer_activity_counts_only_this_missions_reported_edits() {
     swarm.handle_event(&mut state, &plan);
     swarm.set_scope_files_for_test(&mid, vec!["planned.rs".into()]);
     let render = |state: &AppState, swarm: &SwarmRuntime, width| {
-        super::breather::breather_rows_for_user_prompt(state, Some(swarm), false, width, false)
-            .into_iter()
-            .map(|row| row.text)
-            .collect::<Vec<_>>()
-            .join("\n")
+        super::breather::breather_rows_for_user_prompt(
+            state,
+            Some(swarm),
+            false,
+            width,
+            false,
+            &Default::default(),
+        )
+        .into_iter()
+        .map(|row| row.text)
+        .collect::<Vec<_>>()
+        .join("\n")
     };
     assert!(!render(&state, &swarm, 80).contains("edits reported"));
     let start = AgentBusEvent::TurnStarted {
@@ -1361,6 +1380,10 @@ fn writer_activity_counts_only_this_missions_reported_edits() {
         .insert("other.rs".into());
     let initial = render(&state, &swarm, 80);
     assert!(initial.contains("No edits reported"), "{initial}");
+    assert!(initial.contains("Gates: rust-ci"), "{initial}");
+    state.debug = false;
+    assert!(!render(&state, &swarm, 80).contains("rust-ci"));
+    state.debug = true;
     for _ in 0..2 {
         AgentBusEvent::FileWrite {
             agent_id: writer.clone(),
@@ -1468,10 +1491,12 @@ fn planning_lists_only_the_active_planner() {
     assert!(flattened.iter().any(|line| line.contains("Planner")));
     assert!(!flattened.iter().any(|line| line.contains("Coder")));
     assert!(!flattened.iter().any(|line| line.contains("Swarm pending")));
-    // Compact footer: only the "Swarm · template · mission" header and the
-    // gates summary should appear. Integrator/Verifier/Status/Notes labels
-    // are deliberately dropped — the clone agents for those roles are in the
-    // breather rows above, and the "Done" badge covers overall status.
+    assert!(!rows
+        .iter()
+        .any(|row| row.text.contains("rust-ci") || row.text.contains("Swarm · lab")));
+    // Check configuration remains available in the debug view.
+    state.debug = true;
+    let rows = thread_rows(&state, None, 120, true);
     assert!(!rows.iter().any(|row| row.text.contains("Template:")));
     assert!(!rows.iter().any(|row| row.text.contains("Mission:")));
     assert!(!rows.iter().any(|row| row.text.contains("Integrator:")));
@@ -1893,7 +1918,14 @@ fn live_roster_fits_pane_and_keeps_the_task_owner_and_signal_distinct() {
     }
     let runtime = test_runtime_with_running_tasks("mis-001", &[(id, "judge")]);
     let render = |state: &AppState, width| {
-        super::breather::breather_rows_for_user_prompt(state, Some(&runtime), false, width, false)
+        super::breather::breather_rows_for_user_prompt(
+            state,
+            Some(&runtime),
+            false,
+            width,
+            false,
+            &Default::default(),
+        )
     };
     for width in 1..=126 {
         let rows = render(&state, width);
@@ -2192,6 +2224,7 @@ fn swarm_exec_label_ignores_protocol_shaped_turn_stages() {
         "thread.started",
         "turn.started",
         "starting",
+        "Working", // TurnProgress sets this even when a more specific task role is known.
         "running",
         "system",
         "result",
@@ -2542,6 +2575,55 @@ fn start_followup_turn(state: &mut AppState, agent: &str) {
 }
 
 #[test]
+fn progress_only_appears_once_when_another_agent_has_no_prompt_anchor() {
+    let mut state = followup_thread("codex");
+    start_followup_turn(&mut state, "codex");
+    state.agents.agents.push(make_lane(
+        "codex#chat-clone-01",
+        "",
+        "Helper",
+        AgentLaneKind::Codex,
+        AgentStatus::Idle,
+    ));
+    AgentBusEvent::TurnStarted {
+        agent_id: "codex#chat-clone-01".into(),
+        mission_id: None,
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
+    AgentBusEvent::TurnProgress {
+        agent_id: "codex#chat-clone-01".into(),
+        mission_id: None,
+        message: "Counting tickets".into(),
+    }
+    .apply(&mut state);
+    for rows in [
+        thread_rows(&state, None, 90, false),
+        super::breather::build_pane_thread_rows_with_breathers(&state, None, None, None, 90, false),
+    ] {
+        for text in ["Checking the schedule", "Counting tickets"] {
+            assert_eq!(
+                rows.iter().filter(|r| r.text.contains(text)).count(),
+                1,
+                "{text}: {rows:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn queued_turn_cannot_show_the_previous_progress() {
+    let mut state = followup_thread("codex");
+    start_followup_turn(&mut state, "codex");
+    state.agents.active_turns.get_mut("codex").unwrap().stage = Some("queued".into());
+    let rows = thread_rows(&state, None, 90, false);
+    assert!(rows.iter().any(|r| r.text.contains("Queued")));
+    assert!(rows
+        .iter()
+        .all(|r| !matches!(r.kind, ThreadRowKind::Progress { .. })));
+}
+
+#[test]
 fn direct_and_team_updates_reflow_to_the_same_insets() {
     let mut state = test_state();
     let agents = ["crew-01".to_owned(), "crew-02".to_owned()];
@@ -2569,7 +2651,8 @@ fn direct_and_team_updates_reflow_to_the_same_insets() {
             }
             .apply(&mut state);
         }
-        for width in [126, 86, 156, 7] {
+        for width in [126, 86, 156, 7, 17, 18] {
+            let inset = if width >= 18 { 5 } else { 2 };
             let rows = super::breather::inline_breather_rows(&state, lanes, false, width, mission);
             let updates = rows
                 .iter()
@@ -2577,16 +2660,16 @@ fn direct_and_team_updates_reflow_to_the_same_insets() {
                 .collect::<Vec<_>>();
             if width == 156 {
                 assert_eq!(updates.len(), lanes.len());
-                assert!(updates.iter().all(|r| r.text.starts_with("  ▸ ")));
+                assert!(updates.iter().all(|r| r.text.starts_with("  ╰─ ")));
             } else {
                 assert!(updates.len() > lanes.len());
                 let first = &updates[0].text;
-                assert_eq!(first.width(), width - usize::min(2, width - 6));
+                assert_eq!(first.width(), inset + ((width - 1 - inset) / 2) * 2);
             }
             assert!(updates.iter().all(|r| r.text.width() < width));
             let text = updates
                 .iter()
-                .map(|r| &r.text["  │ ".len()..])
+                .flat_map(|r| r.text.chars().skip(inset))
                 .collect::<String>();
             assert_eq!(text.matches('風').count(), 60 * lanes.len());
             for id in lanes {
@@ -2597,7 +2680,7 @@ fn direct_and_team_updates_reflow_to_the_same_insets() {
 }
 
 #[test]
-fn progress_tint_reaches_the_chat_edge_without_padding_the_transcript() {
+fn progress_uses_the_chat_background_and_keeps_selection_aligned() {
     use ratatui::widgets::{Paragraph, Widget};
     let theme = Theme::default();
     let mut state = followup_thread("codex");
@@ -2616,17 +2699,17 @@ fn progress_tint_reaches_the_chat_edge_without_padding_the_transcript() {
             .collect();
         assert!(updates.len() > 1);
         for (i, row) in updates.iter().enumerate() {
-            assert!(row.text.width() <= width - 2);
+            assert!(row.text.width() < width);
             if i + 1 < updates.len() {
                 // The next word needs at most eight cells with its space.
-                assert!(row.text.width() + 8 > width - 2, "{width}: {}", row.text);
+                assert!(row.text.width() + 8 >= width, "{width}: {}", row.text);
             }
             assert!(!row.text.ends_with(' '));
         }
         let area = Rect::new(0, 0, width as u16, updates.len() as u16);
         let single = nit_core::PaneSelection {
             anchor_line: 3,
-            anchor_col: 4,
+            anchor_col: 5,
             end_line: 3,
             end_col: 8,
         };
@@ -2634,19 +2717,22 @@ fn progress_tint_reaches_the_chat_edge_without_padding_the_transcript() {
             anchor_line: 4,
             anchor_col: 8,
             end_line: 3,
-            end_col: 4,
+            end_col: 5,
         };
         for selection in [None, Some(&single), Some(&backward)] {
             let rows = super::visible_thread_lines(&updates, &theme, 3, selection);
             let mut buffer = ratatui::buffer::Buffer::empty(area);
-            Paragraph::new(rows).render(area, &mut buffer);
+            Paragraph::new(rows)
+                .style(ratatui::style::Style::default().bg(theme.background))
+                .render(area, &mut buffer);
             if selection.is_some() {
-                assert_eq!(buffer.get(4, 0).bg, theme.selection_bg);
+                assert_eq!(buffer.get(5, 0).bg, theme.selection_bg);
             }
+            assert_eq!(buffer.get(2, 0).bg, theme.background);
             for y in 0..area.height {
                 assert_eq!(
                     buffer.get(area.right() - 1, y).bg,
-                    user_prompt_bg(&theme),
+                    theme.background,
                     "width {width}, row {y}"
                 );
             }

@@ -1068,7 +1068,8 @@ impl SwarmRun {
         }
         let mut draft = false;
         let mut analysis = false;
-        let mut review_or_proposal = false;
+        let mut review = false;
+        let mut proposal = false;
         for task in tasks {
             if task.writes {
                 return false;
@@ -1076,16 +1077,17 @@ impl SwarmRun {
             match task.role.as_deref() {
                 Some("draft") => draft = true,
                 Some("analyze" | "check") => analysis = true,
-                Some("review" | "propose") => review_or_proposal = true,
+                Some("review") => review = true,
+                Some("propose") => proposal = true,
                 Some("judge" | "integrate") => {}
                 _ => return false,
             }
         }
         (draft
-            || (analysis
-                && !review_or_proposal
+            || ((analysis || proposal)
+                && !review
                 && super::intent::read_only_request(&self.root_prompt)))
-            && !super::intent::mentions_project_checks(&self.root_prompt)
+            && super::intent::can_skip_project_checks(&self.root_prompt, proposal && !draft)
     }
 
     pub(super) fn effective_gate_selection(&self) -> &str {

@@ -1423,7 +1423,14 @@ fn live_rows(
     if any_remaining || (has_swarm_context && inline_shown.is_empty()) {
         inserts.push((
             history.rows.len(),
-            breather::breather_rows_for_user_prompt(state, swarm, pulse_on, thread_width, false),
+            breather::breather_rows_for_user_prompt(
+                state,
+                swarm,
+                pulse_on,
+                thread_width,
+                false,
+                &inline_shown,
+            ),
         ));
     }
 
@@ -1767,8 +1774,7 @@ pub(crate) fn chat_input_display_pos_for_char_idx(
     last
 }
 
-/// Clamp selection to the copyable text in both chat layouts. A progress
-/// row's trailing tint is display padding, even during a multiline drag.
+/// Clamp selection to the copyable text in both chat layouts.
 fn visible_thread_lines(
     rows: &[ThreadRow],
     theme: &Theme,
@@ -1908,12 +1914,12 @@ pub(super) fn thread_lines<'a>(
                 artifact,
                 label_end,
             } => finished::line(&row.text, label_end, artifact.is_some(), theme),
-            ThreadRowKind::TeamUpdates { .. } => {
+            ThreadRowKind::TeamUpdates { .. } | ThreadRowKind::LiveDetail => {
                 Line::styled(row.text.clone(), theme.status_idle_style())
             }
             ThreadRowKind::Reply { ref spans } => finished::body_line(&row.text, spans, theme),
-            ThreadRowKind::Progress { panel_width, .. } => {
-                progress::line(&row.text, panel_width, theme)
+            ThreadRowKind::Progress { body_start, .. } => {
+                progress::line(&row.text, body_start, theme)
             }
             ThreadRowKind::ArtifactLink => artifact_link_line(&row.text, theme),
             ThreadRowKind::Breather => breather_line(&row.text, theme),
@@ -3006,6 +3012,11 @@ pub(super) fn append_swarm_meta_footer_rows(
     width: usize,
     swarm: Option<&SwarmRuntime>,
 ) {
+    // Keep diagnostics out of the live roster. In particular, a configured
+    // check says nothing about whether a worker is currently running it.
+    if !state.debug {
+        return;
+    }
     // Launch metadata is provisional. Only consult the transcript for saved runs.
     let meta = if let Some(runtime) = swarm {
         let Some((template, mission)) = runtime.conversation_labels(mission_id) else {
@@ -3021,15 +3032,6 @@ pub(super) fn append_swarm_meta_footer_rows(
     } else {
         return;
     };
-    if swarm.is_some() && !state.debug {
-        if let Some(checks) = meta.gates {
-            rows.push(ThreadRow {
-                text: pad_to_width(&format!("     Checks · {checks}"), width),
-                kind: ThreadRowKind::StatusSubRow,
-            });
-        }
-        return;
-    }
     let mut line = "Swarm".to_owned();
     for label in [meta.template, meta.mission].into_iter().flatten() {
         line.push_str(" · ");
@@ -3740,6 +3742,7 @@ fn is_semantic_stage_label(stage: &str) -> bool {
         "starting"
             | "turn started"
             | "running"
+            | "working"
             | "system"
             | "assistant"
             | "user"

@@ -73,7 +73,7 @@ pub fn build_pane_thread_rows_with_breathers_for_pane(
     let pulse_on = pulse_on(state);
 
     let pending = super::pending_by_message(state, &ordered.anchors);
-    let mut inline_shown = std::collections::HashSet::<String>::new();
+    let mut inline_shown = HashSet::<&str>::new();
     let mut combined: Vec<ThreadRow> = Vec::new();
     for (msg_idx, msg) in ordered.messages {
         let msg_rows = format_indexed_message_rows(
@@ -95,7 +95,7 @@ pub fn build_pane_thread_rows_with_breathers_for_pane(
             msg.mission_id.as_deref(),
         ));
         for id in agent_ids {
-            inline_shown.insert(id.clone());
+            inline_shown.insert(id.as_str());
         }
     }
 
@@ -123,7 +123,12 @@ pub fn build_pane_thread_rows_with_breathers_for_pane(
         mission.is_some_and(|mid| state.agents.missions.iter().any(|m| m.id == mid && m.swarm));
     if any_remaining || (has_swarm_context && inline_shown.is_empty()) {
         combined.extend(breather_rows_for_user_prompt(
-            state, swarm, pulse_on, width, true,
+            state,
+            swarm,
+            pulse_on,
+            width,
+            true,
+            &inline_shown,
         ));
     }
 
@@ -249,9 +254,13 @@ fn activity_row(
             format!("{files} reported")
         }
     };
-    Some(ThreadRow {
-        text: pad_to_width(&text, width),
-        kind: ThreadRowKind::StatusSubRow,
+    Some(if state.debug {
+        ThreadRow {
+            text: pad_to_width(&text, width),
+            kind: ThreadRowKind::StatusSubRow,
+        }
+    } else {
+        live_detail(&text, width)
     })
 }
 
@@ -274,6 +283,16 @@ pub(super) fn inline_breather_rows(
     rows
 }
 
+/// The owner, task and public progress share the same left margin.
+pub(super) const WIDE_TURN: usize = 18;
+
+fn live_detail(text: &str, width: usize) -> ThreadRow {
+    ThreadRow {
+        text: super::finished::fit(text, width),
+        kind: ThreadRowKind::LiveDetail,
+    }
+}
+
 /// One line when the task and its owner both fit. On smaller panes the
 /// task moves under the owner, keeping its distinguishing suffix visible.
 fn live_turn(
@@ -294,7 +313,7 @@ fn live_turn(
         (_, true) => "○",
         _ => "●",
     };
-    let mut text = if width >= 18 {
+    let mut text = if width >= WIDE_TURN {
         format!("  {marker}  ")
     } else if width >= 3 {
         format!("{marker} ")
@@ -365,11 +384,8 @@ fn live_turn(
         })
         .or_else(|| (late.is_some() && !show_age).then_some(age));
     if let Some(note) = note.filter(|s| !s.is_empty()) {
-        let indent = if width >= 18 { "     " } else { "  " };
-        rows.push(ThreadRow {
-            text: super::finished::fit(&format!("{indent}{note}"), width),
-            kind: ThreadRowKind::StatusSubRow,
-        });
+        let indent = if width >= WIDE_TURN { "     " } else { "  " };
+        rows.push(live_detail(&format!("{indent}{note}"), width));
     }
 }
 
@@ -461,6 +477,10 @@ fn append_turns(
         } else {
             stage
         };
+        let progress = turn
+            .filter(|_| stage_raw != "queued")
+            .filter(|_| agent.is_some_and(|a| !a.shadow && a.current_mission.as_deref() == mission))
+            .and_then(|turn| turn.progress_for(mission));
         if !state.debug {
             let activity = if !running.contains_key(id.as_str())
                 && matches!(
@@ -472,7 +492,9 @@ fn append_turns(
                 stage.as_str()
             };
             live_turn(rows, width, &badge, activity, turn, now);
-            super::progress::append(rows, state, id, mission, width);
+            if let Some(text) = progress {
+                super::progress::append(rows, &badge, text, width);
+            }
             continue;
         }
         let suppress = stage_raw == "queued";
@@ -506,7 +528,9 @@ fn append_turns(
             text: pad_to_width(&format!("↳ {stage}"), width),
             kind: ThreadRowKind::StatusSubRow,
         });
-        super::progress::append(rows, state, id, mission, width);
+        if let Some(text) = progress {
+            super::progress::append(rows, &badge, text, width);
+        }
     }
 }
 
@@ -516,6 +540,7 @@ pub(super) fn breather_rows_for_user_prompt(
     pulse_on: bool,
     width: usize,
     pane_isolate: bool,
+    inline_shown: &HashSet<&str>,
 ) -> Vec<ThreadRow> {
     let mission_ctx = state.agents.selected_context_mission();
     let agent_ctx = state.agents.selected_context_agent();
@@ -542,6 +567,11 @@ pub(super) fn breather_rows_for_user_prompt(
     let mut shadow_queued = false;
     for agent in &state.agents.agents {
         let id = agent.id.as_str();
+        // Another worker may need this block even though this one already
+        // has a place under its own prompt.
+        if inline_shown.contains(id) {
+            continue;
+        }
         let active = state.agents.active_turns.contains_key(id);
         let in_queue = queued.contains(id);
         if !active && !in_queue {
@@ -646,10 +676,7 @@ pub(super) fn breather_rows_for_user_prompt(
     // A summary can arrive before verification finishes. Keep the live
     // roster until the runtime records a terminal mission outcome.
     if state.station_chat_center() && swarm_mission_complete && !working {
-        return vec![ThreadRow {
-            text: pad_to_width(&format!("  Mission · {label}"), width),
-            kind: ThreadRowKind::StatusSubRow,
-        }];
+        return vec![live_detail(&format!("  Mission · {label}"), width)];
     }
 
     // Cap the breather agent table to a manageable height. With many
@@ -694,10 +721,10 @@ pub(super) fn breather_rows_for_user_prompt(
     }
     append_turns(&mut rows, state, visible_ids, width, mission_ctx, &running);
     if hidden_agent_count > 0 {
-        rows.push(ThreadRow {
-            text: pad_to_width(&format!("↳ (+{hidden_agent_count} more)"), width),
-            kind: ThreadRowKind::StatusSubRow,
-        });
+        rows.push(live_detail(
+            &format!("  ↳ {hidden_agent_count} more"),
+            width,
+        ));
     }
     if let Some(mid) = swarm_mission_id {
         append_swarm_meta_footer_rows(&mut rows, state, mid, width, swarm);

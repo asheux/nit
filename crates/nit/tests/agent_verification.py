@@ -298,7 +298,8 @@ def exercise_earlier_model(terminal, workspace, home):
     terminal.wait("1 model · 1 passed", chat=("Fixture resume complete",))
     terminal.send("BreakEdge\r")
     current = ("SYNTAX", "1 file scanned", "Earlier model")
-    terminal.wait(*current, chat=("Fixture broken complete",))
+    # The PTY can split a repaint between the heading and the model path.
+    terminal.wait(*current, chat=("Fixture broken complete",), steady=0.15)
     overview = pane()
     assert "edge.c" in overview and "queue" in overview, overview
 
