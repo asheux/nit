@@ -177,6 +177,7 @@ fn stopped_worker_stays_out_and_failure_preserves_other_queues() {
                 .queued_codex_turns
                 .push_back(nit_core::QueuedCodexTurn {
                     session: Default::default(),
+                    auto: None,
                     operator_workspace: None,
                     agent_id: "b".into(),
                     mission_id: mission.map(str::to_owned),

@@ -628,6 +628,7 @@ fn compact_completion_keeps_each_outcome_time_and_exact_reply() {
             prompt_msg_idx: None,
             kind: None,
             turn: Some(AgentTurnReceipt {
+                team_update: None,
                 outcome,
                 elapsed_ms: Some(3250),
             }),

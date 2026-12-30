@@ -30,7 +30,8 @@ use crate::vitals::VitalsState;
 use super::dispatch::{
     dispatch_agent_prompt, dispatch_swarm_prompt, enqueue_claude_turn, enqueue_codex_turn,
     estimate_codex_context_tokens, maybe_dispatch_claude_turn, maybe_dispatch_codex_turn,
-    maybe_dispatch_next_queued_claude_turn, maybe_dispatch_next_queued_codex_turn, TurnPrompt,
+    maybe_dispatch_next_queued_claude_turn, maybe_dispatch_next_queued_codex_turn, TurnOrigin,
+    TurnPrompt,
 };
 use super::{
     chat_current_line_indent, chat_cursor_move_word_left, chat_cursor_move_word_right,
@@ -345,7 +346,7 @@ fn dispatch_agent_turn_for_model_kind(
             Some(agent_id.to_string()),
             mission_id.clone(),
             prompt,
-            true,
+            TurnOrigin::Direct,
         );
     } else {
         state
@@ -359,7 +360,7 @@ fn dispatch_agent_turn_for_model_kind(
             Some(agent_id.to_string()),
             mission_id.clone(),
             prompt,
-            true,
+            TurnOrigin::Direct,
         );
     }
 }

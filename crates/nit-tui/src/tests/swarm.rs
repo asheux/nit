@@ -4886,6 +4886,7 @@ fn mcp_stop_connection_loss_does_not_retry_a_sibling_writer() {
             .queued_codex_turns
             .push_back(nit_core::QueuedCodexTurn {
                 session: Default::default(),
+                auto: None,
                 operator_workspace: None,
                 agent_id: "integ".into(),
                 mission_id: mission.map(str::to_owned),
@@ -5037,6 +5038,7 @@ fn abort_mission_drains_queued_turns_for_assigned_agents() {
         .queued_codex_turns
         .push_back(nit_core::QueuedCodexTurn {
             session: Default::default(),
+            auto: None,
             operator_workspace: None,
             agent_id: "a-1".into(),
             mission_id: Some("mis-001".into()),
@@ -5049,6 +5051,7 @@ fn abort_mission_drains_queued_turns_for_assigned_agents() {
         .queued_codex_turns
         .push_back(nit_core::QueuedCodexTurn {
             session: Default::default(),
+            auto: None,
             operator_workspace: None,
             agent_id: "outsider".into(),
             mission_id: Some("mis-other".into()),
@@ -5105,6 +5108,7 @@ fn abort_all_clears_ad_hoc_turns_before_the_runner_responds() {
         .queued_codex_turns
         .push_back(nit_core::QueuedCodexTurn {
             session: Default::default(),
+            auto: None,
             operator_workspace: None,
             agent_id: "standalone-codex".into(),
             mission_id: None,
@@ -5116,6 +5120,7 @@ fn abort_all_clears_ad_hoc_turns_before_the_runner_responds() {
         .queued_claude_turns
         .push_back(nit_core::QueuedClaudeTurn {
             session: Default::default(),
+            auto: None,
             operator_workspace: None,
             agent_id: "standalone-claude".into(),
             mission_id: None,

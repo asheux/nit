@@ -456,7 +456,7 @@ fn tool_stages_follow_overlapping_items_and_clear_after_the_last_completion() {
 
 #[cfg(unix)]
 #[test]
-fn public_deltas_are_scoped_to_one_direct_turn_and_do_not_replace_the_result() {
+fn commentary_streams_in_swarms_but_answer_deltas_stay_in_direct_chat() {
     for direct in [true, false] {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "read -r request"]);
@@ -464,6 +464,8 @@ fn public_deltas_are_scoped_to_one_direct_turn_and_do_not_replace_the_result() {
         let mut target = target();
         if direct {
             target.mission_id = None;
+        } else {
+            target.agent_id = "writer#swarm-mission-clone-01".into();
         }
         let mut emit = |method: &str, mut params: Value| {
             params
@@ -489,7 +491,10 @@ fn public_deltas_are_scoped_to_one_direct_turn_and_do_not_replace_the_result() {
         }
         let note =
             json!({"id":"note","type":"agentMessage","phase":"commentary","text":"Checking."});
-        emit("item/started", json!({"item":note}));
+        emit(
+            "item/started",
+            json!({"item":{"id":"note","type":"agentMessage","phase":"commentary"}}),
+        );
         emit(
             delta,
             json!({"itemId":"note","threadId":"other","delta":"wrong thread"}),
@@ -499,14 +504,21 @@ fn public_deltas_are_scoped_to_one_direct_turn_and_do_not_replace_the_result() {
             json!({"itemId":"note","turnId":"old","delta":"previous turn"}),
         );
         emit(delta, json!({"itemId":"other","delta":"wrong item"}));
-        emit(delta, json!({"itemId":"note","delta":"Checking."}));
+        // The first fragment must appear before completion, even for a worker.
+        emit(delta, json!({"itemId":"note","delta":"Check"}));
+        emit(delta, json!({"itemId":"note","delta":"ing."}));
         emit("item/completed", json!({"item":note}));
         emit(delta, json!({"itemId":"note","delta":"late"}));
         emit(
             "item/started",
-            json!({"item":{"type":"agentMessage","id":"reply","phase":null}}),
+            json!({"item":{"type":"agentMessage","id":"legacy","phase":null}}),
         );
-        emit(delta, json!({"itemId":"reply","delta":"First words"}));
+        emit(delta, json!({"itemId":"legacy","delta":"First words"}));
+        emit(
+            "item/started",
+            json!({"item":{"type":"agentMessage","id":"reply","phase":"final_answer"}}),
+        );
+        emit(delta, json!({"itemId":"reply","delta":"Full"}));
         let answer =
             json!({"type":"agentMessage","id":"reply","phase":"final_answer","text":"Full reply."});
         emit(
@@ -533,14 +545,22 @@ fn public_deltas_are_scoped_to_one_direct_turn_and_do_not_replace_the_result() {
         let updates: Vec<_> = rx
             .try_iter()
             .filter_map(|event| match event {
-                AgentBusEvent::TurnProgress { message, .. } => Some(message),
+                AgentBusEvent::TurnProgress {
+                    agent_id,
+                    mission_id,
+                    message,
+                } => {
+                    assert_eq!(agent_id, target.agent_id);
+                    assert_eq!(mission_id, target.mission_id);
+                    Some(message)
+                }
                 _ => None,
             })
             .collect();
         if direct {
-            assert_eq!(updates, ["Checking.", "First words"]);
+            assert_eq!(updates, ["Check", "Checking.", "First words", "Full"]);
         } else {
-            assert_eq!(updates, ["Checking."]);
+            assert_eq!(updates, ["Check", "Checking."]);
         }
     }
 }

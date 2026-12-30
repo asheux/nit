@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use nit_core::state::TurnSession;
+use nit_core::state::{AutoGrant, TurnSession, WorkspaceAccess};
 use nit_core::{AgentAlertSeverity, AgentBusEvent, AgentDiagnosticEvent, AgentStatus, AppState};
 
 use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
@@ -146,6 +146,48 @@ impl From<&str> for TurnPrompt {
     }
 }
 
+/// A submitted turn can lose Auto while waiting, but it must never pick up
+/// a newer grant. Direct dispatch and dequeue share the same workspace check.
+pub(super) enum TurnOrigin {
+    Direct,
+    Queued(Option<AutoGrant>),
+}
+
+impl TurnOrigin {
+    fn auto(self, state: &AppState, cwd: &Path, read_only: bool) -> Option<AutoGrant> {
+        if read_only {
+            return None;
+        }
+        let current = state.workspace_access.grant_for(cwd)?;
+        match self {
+            Self::Direct => Some(current.clone()),
+            Self::Queued(grant) => grant.filter(|submitted| submitted == current),
+        }
+    }
+}
+
+fn queued_access(
+    state: &AppState,
+    model: &str,
+    mission: Option<&str>,
+    session: TurnSession,
+    operator: bool,
+) -> (Option<PathBuf>, Option<AutoGrant>) {
+    // Keep the common case (a background reader) free of path allocations.
+    let eligible = matches!(state.workspace_access, WorkspaceAccess::Unattended(..))
+        && session_for_lane(model, session) != TurnSession::FreshReadOnly;
+    if !operator && !eligible {
+        return (None, None);
+    }
+    let cwd = turn_workspace(state, model, mission);
+    let auto = state
+        .workspace_access
+        .grant_for(&cwd)
+        .filter(|_| eligible)
+        .cloned();
+    (operator.then_some(cwd), auto)
+}
+
 fn session_for_lane(model: &str, requested: TurnSession) -> TurnSession {
     // These two single-agent helpers are always advisory, including when
     // dispatched through the ordinary chat queue.
@@ -205,7 +247,7 @@ pub(super) fn dispatch_codex_prompt(
             Some(agent_id),
             mission_id,
             prompt,
-            true,
+            TurnOrigin::Direct,
         );
     }
 }
@@ -279,11 +321,17 @@ pub(super) fn enqueue_codex_turn(
         }
     }
 
-    let operator_workspace =
-        prompt_msg_idx.map(|_| turn_workspace(state, &model, mission_id.as_deref()));
+    let (operator_workspace, auto) = queued_access(
+        state,
+        &model,
+        mission_id.as_deref(),
+        session,
+        prompt_msg_idx.is_some(),
+    );
     queue_in_prompt_order(
         &mut state.agents.queued_codex_turns,
         nit_core::QueuedCodexTurn {
+            auto,
             operator_workspace,
             session,
             agent_id: model,
@@ -373,7 +421,7 @@ pub(super) fn maybe_dispatch_next_queued_codex_turn(
                 text: queued.prompt,
                 session: queued.session,
             },
-            false,
+            TurnOrigin::Queued(queued.auto),
         );
     }
 }
@@ -385,7 +433,7 @@ pub(super) fn maybe_dispatch_codex_turn(
     model: Option<String>,
     mission_id: Option<String>,
     prompt: TurnPrompt,
-    count_new_turn: bool,
+    origin: TurnOrigin,
 ) {
     let TurnPrompt {
         text: prompt,
@@ -524,7 +572,7 @@ pub(super) fn maybe_dispatch_codex_turn(
     if !matches!(agent.status, AgentStatus::Running | AgentStatus::Error) {
         agent.status = AgentStatus::Waiting;
     }
-    if count_new_turn {
+    if matches!(origin, TurnOrigin::Direct) {
         agent.queue_len = agent.queue_len.saturating_add(1).max(1);
     } else {
         agent.queue_len = agent.queue_len.max(1);
@@ -567,11 +615,7 @@ pub(super) fn maybe_dispatch_codex_turn(
     let cwd = turn_workspace(state, &model, mission_id.as_deref());
     let ok = codex.send(CodexCommand::RunTurn {
         model: model.clone(),
-        auto: state
-            .workspace_access
-            .grant_for(&cwd)
-            .filter(|_| !read_only)
-            .cloned(),
+        auto: origin.auto(state, &cwd, read_only),
         workspace_edits: !read_only && state.workspace_access.allows_edits(&cwd),
         cwd,
         mission_id: mission_id.clone(),
@@ -654,7 +698,7 @@ pub(super) fn dispatch_claude_prompt(
             Some(agent_id),
             mission_id,
             prompt,
-            true,
+            TurnOrigin::Direct,
         );
     }
 }
@@ -706,11 +750,17 @@ pub(super) fn enqueue_claude_turn(
         }
     }
 
-    let operator_workspace =
-        prompt_msg_idx.map(|_| turn_workspace(state, &model, mission_id.as_deref()));
+    let (operator_workspace, auto) = queued_access(
+        state,
+        &model,
+        mission_id.as_deref(),
+        session,
+        prompt_msg_idx.is_some(),
+    );
     queue_in_prompt_order(
         &mut state.agents.queued_claude_turns,
         nit_core::QueuedClaudeTurn {
+            auto,
             operator_workspace,
             session,
             agent_id: model,
@@ -795,7 +845,7 @@ pub(super) fn maybe_dispatch_next_queued_claude_turn(
                 text: queued.prompt,
                 session: queued.session,
             },
-            false,
+            TurnOrigin::Queued(queued.auto),
         );
     }
 }
@@ -834,7 +884,7 @@ pub(super) fn maybe_dispatch_claude_turn(
     model: Option<String>,
     mission_id: Option<String>,
     prompt: TurnPrompt,
-    count_new_turn: bool,
+    origin: TurnOrigin,
 ) {
     let TurnPrompt {
         text: prompt,
@@ -963,7 +1013,7 @@ pub(super) fn maybe_dispatch_claude_turn(
     if !matches!(agent.status, AgentStatus::Running | AgentStatus::Error) {
         agent.status = AgentStatus::Waiting;
     }
-    if count_new_turn {
+    if matches!(origin, TurnOrigin::Direct) {
         agent.queue_len = agent.queue_len.saturating_add(1).max(1);
     } else {
         agent.queue_len = agent.queue_len.max(1);
@@ -1042,11 +1092,7 @@ pub(super) fn maybe_dispatch_claude_turn(
     // the cold-spawn fallback inside the runner.
     let ok = claude.send(ClaudeCommand::RunTurn {
         model: model.clone(),
-        auto: state
-            .workspace_access
-            .grant_for(&cwd)
-            .filter(|_| !read_only)
-            .cloned(),
+        auto: origin.auto(state, &cwd, read_only),
         workspace_edits: !read_only && state.workspace_access.allows_edits(&cwd),
         cwd,
         mission_id: mission_id.clone(),

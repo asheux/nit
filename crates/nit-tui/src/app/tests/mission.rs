@@ -87,7 +87,7 @@ fn codex_dispatch_marks_turn_waiting_until_backend_starts() {
         Some("gpt-test".into()),
         Some("mis-001".into()),
         "hello".into(),
-        true,
+        TurnOrigin::Direct,
     );
 
     assert!(matches!(
@@ -546,7 +546,7 @@ fn codex_dispatch_uses_stored_thread_id_for_context_continuity() {
         Some("gpt-test".into()),
         None,
         "follow-up question".into(),
-        true,
+        TurnOrigin::Direct,
     );
 
     assert!(matches!(
@@ -681,7 +681,7 @@ fn claude_dispatch_uses_stored_session_id_for_context_continuity() {
         Some("claude-opus".into()),
         None,
         "follow-up question".into(),
-        true,
+        TurnOrigin::Direct,
     );
 
     assert!(matches!(

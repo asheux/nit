@@ -306,7 +306,10 @@ def exercise_earlier_model(terminal, workspace, home):
     terminal.send("ClaimProof\r")
     terminal.wait(*current, chat=("invented.nit-model.json passed.",), steady=0.3)
     terminal.send(":verification\rw")
-    terminal.wait("saved snapshot", "1 file scanned", "Reported paths", "Earlier model")
+    # The previous overview also says "Earlier model". Wait for the last
+    # detail unique to this report before checking the rows above it.
+    terminal.wait("saved snapshot", "1 file scanned", "Reported paths", "Earlier model",
+                  "Every stream reaches done within 1 event")
     report = pane()
     assert "edge.c" in report.partition("Reported paths")[2], report
     assert "queue.nit-model.json" in report.partition("Earlier model")[2], report

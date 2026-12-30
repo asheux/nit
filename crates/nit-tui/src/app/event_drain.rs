@@ -202,6 +202,7 @@ fn capture_verification_turn(state: &mut AppState, agent: &str) {
         message.agent_id.as_deref() == Some(agent)
             && message
                 .turn
+                .as_ref()
                 .is_some_and(|t| t.outcome == nit_core::state::TurnOutcome::Aborted)
     }) {
         return;

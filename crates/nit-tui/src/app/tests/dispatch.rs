@@ -256,6 +256,68 @@ fn queued_claude_turns_only_send_selected_or_configured_effort() {
 }
 
 #[test]
+fn queued_writers_never_inherit_auto_from_a_later_toggle() {
+    use crate::claude_runner::ClaudeCommand;
+    use crate::codex_runner::CodexCommand;
+    use nit_core::state::WorkspaceAccess;
+    use nit_core::AgentLaneKind::{Claude, Codex};
+
+    let mut state = state_for_test();
+    let root = state.workspace_root.clone();
+    let mut vitals = VitalsState::default();
+    let (codex, codex_rx) = CodexRunner::test_channel();
+    let (claude, claude_rx) = ClaudeRunner::test_channel();
+    state.agents.agents.push(fresh_lane("codex", Codex));
+    state.agents.agents.push(fresh_lane("claude", Claude));
+    let mut queue = |state: &mut AppState, text: &str| {
+        enqueue_codex_turn(
+            state,
+            &mut vitals,
+            Some("codex".into()),
+            None,
+            text.into(),
+            None,
+        );
+        enqueue_claude_turn(
+            state,
+            &mut vitals,
+            Some("claude".into()),
+            None,
+            text.into(),
+            None,
+        );
+    };
+    state.workspace_access = WorkspaceAccess::Ask;
+    queue(&mut state, "before Auto");
+    state.workspace_access = WorkspaceAccess::enable_auto(root.clone());
+    queue(&mut state, "first grant");
+    state.workspace_access.grant_for(&root).unwrap().revoke();
+    state.workspace_access = WorkspaceAccess::enable_auto(root.clone());
+    queue(&mut state, "new grant");
+    let current = state.workspace_access.grant_for(&root).unwrap().clone();
+
+    for (text, expected) in [
+        ("before Auto", None),
+        ("first grant", None),
+        ("new grant", Some(current.clone())),
+    ] {
+        maybe_dispatch_next_queued_codex_turn(&mut state, &mut vitals, Some(&codex));
+        maybe_dispatch_next_queued_claude_turn(&mut state, &mut vitals, Some(&claude));
+        let CodexCommand::RunTurn { auto, prompt, .. } = codex_rx.try_recv().unwrap() else {
+            panic!("expected Codex turn");
+        };
+        assert_eq!(prompt, text);
+        assert_eq!(auto, expected);
+        let ClaudeCommand::RunTurn { auto, prompt, .. } = claude_rx.try_recv().unwrap() else {
+            panic!("expected Claude turn");
+        };
+        assert_eq!(prompt, text);
+        assert_eq!(auto, expected);
+        state.agents.active_turns.clear();
+    }
+}
+
+#[test]
 fn swarm_dispatch_keeps_per_task_permissions_when_a_lane_is_reused() {
     use crate::claude_runner::ClaudeCommand;
     use crate::codex_runner::CodexCommand;
@@ -467,7 +529,7 @@ fn reset_context_waits_for_claude_then_dispatches_without_the_old_session() {
             Some("worker".into()),
             mission.clone(),
             "old".into(),
-            true,
+            TurnOrigin::Direct,
         );
         let ClaudeCommand::RunTurn {
             resume_session_id, ..
@@ -538,7 +600,7 @@ fn reset_context_waits_for_claude_then_dispatches_without_the_old_session() {
             Some("worker".into()),
             mission,
             "fresh".into(),
-            true,
+            TurnOrigin::Direct,
         );
         assert!(matches!(
             commands.try_recv(),

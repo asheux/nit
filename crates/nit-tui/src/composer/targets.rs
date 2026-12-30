@@ -545,6 +545,7 @@ mod tests {
             mission_id: None,
             prompt: "".into(),
             prompt_msg_idx: None,
+            auto: None,
             operator_workspace: None,
         });
         a.queued_claude_turns.push_back(QueuedClaudeTurn {
@@ -553,6 +554,7 @@ mod tests {
             mission_id: None,
             prompt: "".into(),
             prompt_msg_idx: None,
+            auto: None,
             operator_workspace: None,
         });
         a.chat_input = "@".into();

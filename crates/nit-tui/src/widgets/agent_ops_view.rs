@@ -3033,6 +3033,7 @@ fn legacy_planner_reply(msg: &AgentMessage) -> bool {
         && msg.kind.is_none()
         && msg
             .turn
+            .as_ref()
             .is_none_or(|r| r.outcome == nit_core::state::TurnOutcome::Completed)
 }
 

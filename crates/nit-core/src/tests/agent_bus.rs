@@ -156,7 +156,7 @@ fn turn_completed_stores_thread_id_in_codex_maps() {
         message: "Done.".into(),
     }
     .apply(&mut state);
-    let receipt = state.agents.messages.last().unwrap().turn.unwrap();
+    let receipt = state.agents.messages.last().unwrap().turn.as_ref().unwrap();
     assert_eq!(receipt.outcome, crate::state::TurnOutcome::Completed);
     assert!(receipt.elapsed_ms.is_some());
     assert!(!state.agents.pending_provenance_agent_ids.is_empty());
@@ -210,7 +210,7 @@ fn turn_failed_source_label_matches_backend() {
         message: "rate limited".into(),
     }
     .apply(&mut state);
-    let receipt = state.agents.messages.last().unwrap().turn.unwrap();
+    let receipt = state.agents.messages.last().unwrap().turn.as_ref().unwrap();
     assert_eq!(receipt.outcome, crate::state::TurnOutcome::Failed);
     assert!(receipt.elapsed_ms.is_some());
     assert!(!state.agents.pending_provenance_agent_ids.is_empty());
@@ -256,7 +256,14 @@ fn retry_clears_only_its_own_turn_failure_banner_and_keeps_history() {
         "[writer] rate limited"
     );
     assert_eq!(
-        agents.messages.last().unwrap().turn.unwrap().outcome,
+        agents
+            .messages
+            .last()
+            .unwrap()
+            .turn
+            .as_ref()
+            .unwrap()
+            .outcome,
         crate::state::TurnOutcome::Failed
     );
     std::fs::remove_dir_all(root).unwrap();
@@ -324,7 +331,7 @@ fn turn_failed_with_operator_cancel_routes_soft_path() {
         message: OPERATOR_CANCEL_TURN_MESSAGE.into(),
     }
     .apply(&mut state);
-    let receipt = state.agents.messages.last().unwrap().turn.unwrap();
+    let receipt = state.agents.messages.last().unwrap().turn.as_ref().unwrap();
     assert_eq!(receipt.outcome, crate::state::TurnOutcome::Aborted);
     assert!(receipt.elapsed_ms.is_some());
     assert!(!state.agents.pending_provenance_mission_ids.is_empty());

@@ -1801,7 +1801,7 @@ fn artifact_popup_dispatches_idle_agent_even_when_other_agents_busy() {
         Some("agent-b".into()),
         None,
         "question about artifact".into(),
-        true,
+        TurnOrigin::Direct,
     );
 
     assert!(matches!(

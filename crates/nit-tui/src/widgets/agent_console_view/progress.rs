@@ -16,6 +16,24 @@ pub(super) fn append(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: 
     } else {
         ("│ ", "╰ ")
     };
+    append_note(rows, badge, text, width, stem, end);
+}
+
+pub(super) fn append_finished(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: usize) {
+    if width < WIDE_TURN {
+        return append(rows, badge, text, width);
+    }
+    append_note(rows, badge, text, width, "    │  ", "    ╰─ ");
+}
+
+fn append_note(
+    rows: &mut Vec<ThreadRow>,
+    badge: &str,
+    text: &str,
+    width: usize,
+    stem: &str,
+    end: &str,
+) {
     let lines = wrap(text, width - stem.width() - 1);
     let speaker: std::sync::Arc<str> = badge.replace("#clone-", " #").into();
     for (i, body) in lines.iter().enumerate() {

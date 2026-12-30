@@ -18,11 +18,6 @@ pub(super) fn handle_turn_completed(
 ) {
     super::turn_error::clear_turn_failure_banner(state, agent_id, mission_id.as_deref());
     let source = backend_source_for_agent(state, agent_id);
-    let elapsed = state
-        .agents
-        .active_turns
-        .remove(agent_id)
-        .map(|turn| turn.started_at.elapsed());
     if let Some(token_count) = token_count.as_ref() {
         apply_codex_token_count(state, agent_id, mission_id.as_deref(), token_count);
     }
@@ -53,7 +48,6 @@ pub(super) fn handle_turn_completed(
         message,
         &at,
         TurnOutcome::Completed,
-        elapsed,
     );
 
     state.agents.diag_events.push(AgentDiagnosticEvent {
@@ -131,8 +125,9 @@ pub(super) fn push_terminal_message(
     message: &str,
     at: &str,
     outcome: TurnOutcome,
-    elapsed: Option<std::time::Duration>,
 ) {
+    let turn = state.agents.active_turns.remove(agent_id);
+    let elapsed = turn.as_ref().map(|t| t.started_at.elapsed());
     if let Some(mission) = mission_id {
         mark_mission_provenance_dirty(state, mission);
     } else {
@@ -165,6 +160,20 @@ pub(super) fn push_terminal_message(
             .find(|(_, msg)| msg.agent_id.is_none() && msg.mission_id == *mission_id)
             .map(|(idx, _)| idx)
     });
+    // An update can arrive in the same frame as completion. Keep it with
+    // that exact worker receipt, even if the lane is immediately reused.
+    let team_update = turn
+        .and_then(|t| t.progress)
+        .filter(|p| {
+            outcome == TurnOutcome::Completed
+                && !broadcast
+                && p.mission_id == *mission_id
+                && mission_id
+                    .as_ref()
+                    .is_some_and(|id| state.agents.missions.iter().any(|m| m.swarm && m.id == *id))
+                && state.agents.agents_get(agent_id).is_some_and(|a| !a.shadow)
+        })
+        .map(|p| p.text.into());
     state.agents.messages.push(AgentMessage {
         at: at.to_string(),
         channel: AgentChannel::Agent,
@@ -173,6 +182,7 @@ pub(super) fn push_terminal_message(
         text: message.to_string(),
         prompt_msg_idx: parent_prompt_idx,
         turn: Some(AgentTurnReceipt {
+            team_update,
             outcome,
             elapsed_ms: elapsed.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
         }),

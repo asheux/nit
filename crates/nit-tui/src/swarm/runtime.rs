@@ -35,6 +35,10 @@ impl SwarmRuntime {
         self.runs.contains_key(mission_id)
     }
 
+    pub(crate) fn has_active_missions(&self) -> bool {
+        !self.runs.is_empty()
+    }
+
     /// Mission ids of every still-running swarm, in insertion order. Used
     /// by the abort orchestrator to find a fallback target when the
     /// operator's "current" mission has already terminated.

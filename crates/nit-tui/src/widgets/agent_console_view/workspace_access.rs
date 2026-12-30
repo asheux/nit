@@ -31,6 +31,11 @@ pub(super) fn render_notice(
             "Claude and Codex · This session only",
             "Claude and Codex",
         ),
+        AutoNotice::EnabledDuringTurn => (
+            " Auto on ",
+            "Running and queued turns keep their access",
+            "New turns only",
+        ),
         AutoNotice::Disabled => (
             " Auto off ",
             "New turns use default permissions",
@@ -158,7 +163,14 @@ fn prompt(inner: Rect, composer: Rect, state: &AppState, theme: &Theme) -> Optio
                 .map(|line| Line::styled(format!(" {line}"), style)),
         );
     };
-    paragraph("Both backends · This session only", normal);
+    paragraph(
+        if full {
+            "New turns · Both backends · This session only"
+        } else {
+            "Both backends · This session only"
+        },
+        normal,
+    );
     paragraph(
         &root.to_string_lossy().replace(char::is_control, "�"),
         Style::default().fg(theme.muted),

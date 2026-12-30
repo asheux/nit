@@ -11,6 +11,7 @@ fn busy(state: &AppState, swarm: &SwarmRuntime) -> bool {
     !agents.active_turns.is_empty()
         || !agents.queued_codex_turns.is_empty()
         || !agents.queued_claude_turns.is_empty()
+        || swarm.has_active_missions()
         || agents.pending_multiway.is_some()
         || agents
             .multiway_view
@@ -20,7 +21,6 @@ fn busy(state: &AppState, swarm: &SwarmRuntime) -> bool {
             .agents
             .iter()
             .any(|lane| lane.status == AgentStatus::Running)
-        || !swarm.active_mission_ids().is_empty()
 }
 
 fn requests_edits(prompt: &str) -> bool {
@@ -106,13 +106,7 @@ fn set_auto(state: &mut AppState, swarm: &SwarmRuntime, enable: bool, from_comma
             grant.revoke();
         }
         state.workspace_access = WorkspaceAccess::Ask;
-        let running = !state.agents.active_turns.is_empty()
-            || state
-                .agents
-                .agents
-                .iter()
-                .any(|lane| lane.status == AgentStatus::Running);
-        let notice = if running {
+        let notice = if busy(state, swarm) {
             AutoNotice::DisabledDuringTurn
         } else {
             AutoNotice::Disabled
@@ -120,10 +114,6 @@ fn set_auto(state: &mut AppState, swarm: &SwarmRuntime, enable: bool, from_comma
         state.auto_notice = Some((Instant::now(), notice));
     } else if state.workspace_access.unattended(&state.workspace_root) {
         state.auto_notice = Some((Instant::now(), AutoNotice::Enabled));
-    } else if busy(state, swarm) {
-        state.status =
-            Some("Wait for running and queued work to finish before enabling Auto.".into());
-        return false;
     } else {
         clear_chat_esc_state();
         state.auto_notice = None;
@@ -198,7 +188,12 @@ pub(in crate::app) fn key(
         (KeyCode::Char('c'), KeyModifiers::CONTROL)
         | (KeyCode::Char('\u{3}'), KeyModifiers::NONE) => {
             cancel(state);
-            return Some(Decision::Abort);
+            // Closing the switch must not interrupt a running mission.
+            return Some(if auto_command.is_some() {
+                Decision::Handled
+            } else {
+                Decision::Abort
+            });
         }
         (KeyCode::Esc, _) => cancel(state),
         _ if !current => {
@@ -206,18 +201,26 @@ pub(in crate::app) fn key(
             state.status =
                 Some("Workspace or draft changed. Review the draft and press Enter again.".into());
         }
-        (KeyCode::Char('y' | 'n'), KeyModifiers::CONTROL) if busy(state, swarm) => {
+        // Only the edit prompt submits a draft on confirmation. The Auto
+        // switch is a session preference and can change while agents work.
+        (KeyCode::Char('y' | 'n'), KeyModifiers::CONTROL)
+            if auto_command.is_none() && busy(state, swarm) =>
+        {
             cancel(state);
             state.status = Some("Work started. Wait for it to finish and try again.".into());
         }
         (KeyCode::Char('y'), KeyModifiers::CONTROL) => {
-            // Recheck on confirmation. Work may have started since the prompt appeared.
             if let Some(from_command) = auto_command {
                 state.workspace_access = WorkspaceAccess::enable_auto(state.workspace_root.clone());
                 if from_command {
                     reset_chat_input_and_history_nav(state);
                 }
-                state.auto_notice = Some((Instant::now(), AutoNotice::Enabled));
+                let notice = if busy(state, swarm) {
+                    AutoNotice::EnabledDuringTurn
+                } else {
+                    AutoNotice::Enabled
+                };
+                state.auto_notice = Some((Instant::now(), notice));
             } else {
                 state.workspace_access = WorkspaceAccess::Auto(state.workspace_root.clone());
                 return Some(Decision::Send);

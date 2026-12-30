@@ -746,21 +746,18 @@ impl Session<'_> {
                 });
             }
             match method {
-                "item/started" if direct && p["item"]["type"] == "agentMessage" => {
-                    // Legacy servers omit the phase. Only the public message
-                    // stream for this exact thread, turn and item is eligible.
+                "item/started" if p["item"]["type"] == "agentMessage" => {
+                    // Swarm replies can contain task mail or other structured
+                    // output. Only explicit public commentary may stream there.
+                    // Direct chat also accepts answers from older servers
+                    // that omit the phase.
                     let item = &p["item"];
                     live = Default::default();
+                    let eligible = item["phase"] == "commentary"
+                        || (direct && (item["phase"].is_null() || item["phase"] == "final_answer"));
                     streaming_item = item["id"]
                         .as_str()
-                        .filter(|id| {
-                            !id.is_empty()
-                                && (item["phase"].is_null()
-                                    || matches!(
-                                        item["phase"].as_str(),
-                                        Some("final_answer" | "commentary")
-                                    ))
-                        })
+                        .filter(|id| eligible && !id.is_empty())
                         .map(str::to_owned);
                 }
                 "item/agentMessage/delta"

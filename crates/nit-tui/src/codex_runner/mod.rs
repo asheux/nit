@@ -30,7 +30,7 @@ use jsonl::{
 
 pub use evaluate_genome::handle_evaluate_genome_request;
 
-/// Only completed, explicitly public messages belong in the live feed.
+/// Publish public commentary when deltas are missing or need correction.
 fn publish_commentary(
     events: &crossbeam_channel::Sender<AgentBusEvent>,
     agent: &str,

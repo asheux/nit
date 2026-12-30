@@ -16,11 +16,6 @@ pub(super) fn handle_turn_failed(
     message: &str,
 ) {
     let source = backend_source_for_agent(state, agent_id);
-    let elapsed = state
-        .agents
-        .active_turns
-        .remove(agent_id)
-        .map(|turn| turn.started_at.elapsed());
     if let Some(token_count) = token_count.as_ref() {
         apply_codex_token_count(state, agent_id, mission_id.as_deref(), token_count);
     }
@@ -44,7 +39,6 @@ pub(super) fn handle_turn_failed(
         } else {
             crate::state::TurnOutcome::Failed
         },
-        elapsed,
     );
     let new_status = if is_soft_cancel {
         AgentStatus::Idle

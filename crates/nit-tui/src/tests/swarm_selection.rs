@@ -138,6 +138,7 @@ fn queue_claude(state: &mut AppState, id: &str) {
         .queued_claude_turns
         .push_back(nit_core::QueuedClaudeTurn {
             session: Default::default(),
+            auto: None,
             operator_workspace: None,
             agent_id: id.into(),
             mission_id: None,

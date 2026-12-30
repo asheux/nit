@@ -392,6 +392,15 @@ def conversation(terminal, workspace, home, *, mode):
             if turn == 1 and key == "plan":
                 terminal.wait(chat=("Checking a mild dose.", "Checking a strong dose.",
                                     "Confirming the first batch.", "Confirming the second batch."))
+                if mode == "auto":
+                    # Switch mid-swarm, with both workers still running.
+                    # Only the later writer should receive the new grant.
+                    terminal.click("Auto  ON")
+                    terminal.wait("Auto  OFF")
+                    terminal.click("Auto  OFF")
+                    terminal.wait("Enable Auto?", "outside this workspace")
+                    terminal.click("Ctrl+Y")
+                    terminal.wait("Auto  ON", chat=("Checking a mild dose.", "Checking a strong dose."))
                 terminal.send("Use metric units.\r")
                 frame = terminal.wait(chat=("Queued for integrate · writer", "Checking a mild dose."))
                 assert frame.index("Use metric units.") < frame.index("Queued for integrate") < frame.index("Checking a mild dose."), frame
@@ -403,6 +412,13 @@ def conversation(terminal, workspace, home, *, mode):
             chat=("Team summary", ANSWERS[turn - 1], "Mission · Done"), steady=0.3
         )
         assert "Checking a mild dose." not in frame and "Checking a strong dose." not in frame
+        if turn == 1 and mode == "auto":
+            terminal.send("\x0f")
+            expanded = terminal.wait(chat=("▾", "Checking a mild dose.", "Checking a strong dose.", "Team summary"))
+            assert expanded.count("Checking a mild dose.") == 1
+            assert "Private note" not in expanded and "SWARM_TASK_COMPLETE" not in expanded
+            terminal.send("\x0f")
+            terminal.wait(chat=("▸", "Team summary"))
         check_calls(home, turn, template, "workspace-write" if mode == "lab" else "danger-full-access")
         check_board(workspace, inspection=turn == 2 and template == "lab")
         for path, text in OUTPUTS.items():

@@ -277,6 +277,7 @@ impl Followup {
                     text: message.clone(),
                     prompt_msg_idx: Some(self.prompt),
                     turn: Some(nit_core::state::AgentTurnReceipt {
+                        team_update: None,
                         outcome: if failed {
                             nit_core::state::TurnOutcome::Failed
                         } else {

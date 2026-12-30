@@ -65,11 +65,11 @@ Read-only agents cannot ask to become writers. nit rejects requests it cannot ha
 
 **Auto allows Codex to run commands without asking and change files outside the project.** Use it only in an environment you trust. For unfamiliar code, use a separate, isolated development machine.
 
-1. Wait for running and queued work to finish. In **Agent Chat**, click **Auto** or type `/auto on`.
+1. In **Agent Chat**, click **Auto** or type `/auto on`. You can do this while agents work.
 2. Read the confirmation and choose **Enable Auto**. The dialog lists the selected provider first. Your recipient and draft stay in place.
 3. Click **Auto** again or send `/auto off` to restore the usual permission checks for future turns.
 
-Auto applies to both Codex and Claude writers for this project session, even when you switch models.
+Auto applies to new Codex and Claude writer turns in this project session, including later tasks in a running team. Enabling it leaves running turns, queued prompts, and open permission requests unchanged. Read-only tasks stay read-only.
 
 - Codex gets `danger-full-access` and an approval policy of `never`.
 - Claude Code gets `--permission-mode auto`. Claude can still refuse an action or ask for manual review if the account lacks automatic review.

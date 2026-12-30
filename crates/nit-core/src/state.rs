@@ -276,6 +276,7 @@ impl WorkspaceAccess {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoNotice {
     Enabled,
+    EnabledDuringTurn,
     Disabled,
     DisabledDuringTurn,
 }

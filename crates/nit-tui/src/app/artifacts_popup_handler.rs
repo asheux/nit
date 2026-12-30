@@ -22,7 +22,7 @@ use super::{
     bump_scroll_clamped, chat_current_line_bounds, chat_current_line_indent,
     chat_cursor_move_vertical, chat_cursor_move_word_left, chat_cursor_move_word_right,
     dynamic_popup_rect, is_global_quit_key, maybe_dispatch_claude_turn, maybe_dispatch_codex_turn,
-    normalize_chat_input_text, popup_text_area,
+    normalize_chat_input_text, popup_text_area, TurnOrigin,
 };
 
 pub(super) fn copy_popup_chat_input_selection(
@@ -956,7 +956,7 @@ pub(crate) fn handle_artifacts_popup_key(
                         Some(agent_id),
                         mission_id,
                         prompt_text.into(),
-                        true,
+                        TurnOrigin::Direct,
                     );
                 } else {
                     state
@@ -970,7 +970,7 @@ pub(crate) fn handle_artifacts_popup_key(
                         Some(agent_id),
                         mission_id,
                         prompt_text.into(),
-                        true,
+                        TurnOrigin::Direct,
                     );
                 }
             }

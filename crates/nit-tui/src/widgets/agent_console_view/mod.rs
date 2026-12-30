@@ -639,29 +639,34 @@ pub fn render(
 
     let history = &state.agents.console_rows_cache;
     let inserts = live_rows(state, Some(swarm), thread_width, pulse_on, history);
-    // Opening a completed group anchors the reader. At the live tail, keep
-    // the newest worker visible even when the group above it grows.
     let following = state.station_chat_center()
-        && state.agents.console_scroll == state.agents.console_max_scroll
-        && (!hold_scroll
-            || inserts.iter().any(|(pos, rows)| {
-                *pos == history.rows.len()
-                    && rows.iter().any(|row| {
-                        matches!(
-                            row.kind,
-                            ThreadRowKind::LiveTurn { .. } | ThreadRowKind::StatusRow
-                        )
-                    })
-            }));
+        && state.agents.console_scroll == state.agents.console_max_scroll;
     let total_rows = history.rows.len() + inserts.iter().map(|(_, rows)| rows.len()).sum::<usize>();
     let max_scroll = total_rows.saturating_sub(thread_height);
     state.agents.console_max_scroll = max_scroll;
-    state.agents.console_scroll =
-        if following || state.agents.console_scroll == CONSOLE_SCROLL_BOTTOM {
+    state.agents.console_scroll = if following && hold_scroll {
+        // During a run keep the newest worker visible. After completion
+        // reveal as much of the opened group as fits below its heading.
+        if inserts.iter().any(|(pos, rows)| {
+            *pos == history.rows.len()
+                && rows.iter().any(|row| {
+                    matches!(
+                        row.kind,
+                        ThreadRowKind::LiveTurn { .. } | ThreadRowKind::StatusRow
+                    )
+                })
+        }) {
             max_scroll
         } else {
-            state.agents.console_scroll.min(max_scroll)
-        };
+            expanded_heading(history, &inserts)
+                .unwrap_or(max_scroll)
+                .min(max_scroll)
+        }
+    } else if following || state.agents.console_scroll == CONSOLE_SCROLL_BOTTOM {
+        max_scroll
+    } else {
+        state.agents.console_scroll.min(max_scroll)
+    };
     let scroll_usize = state.agents.console_scroll;
     if state.station_chat_center() && scroll_usize < max_scroll {
         let below = max_scroll - scroll_usize;
@@ -1391,6 +1396,19 @@ fn pending_by_message(
 }
 
 type Inserts = Vec<(usize, Vec<ThreadRow>)>;
+
+fn expanded_heading(history: &AgentConsoleRowsCache, inserts: &Inserts) -> Option<usize> {
+    let group = history.expanded_updates?;
+    let index = history.rows.iter().rposition(
+        |row| matches!(row.kind, ThreadRowKind::TeamUpdates { first } if first == group),
+    )?;
+    let above: usize = inserts
+        .iter()
+        .take_while(|(pos, _)| *pos <= index)
+        .map(|(_, rows)| rows.len())
+        .sum();
+    Some(index + above)
+}
 
 fn live_rows(
     state: &AppState,
@@ -2864,7 +2882,7 @@ fn format_indexed_message_rows(
     let mut out = Vec::new();
     let artifact_target = message_idx
         .and_then(|idx| agent_ops_view::artifacts_popup_ref_for_message(state, swarm, width, idx));
-    let legacy_status = match msg.turn.map(|turn| turn.outcome) {
+    let legacy_status = match msg.turn.as_ref().map(|turn| turn.outcome) {
         Some(nit_core::state::TurnOutcome::Failed) => "failed",
         Some(nit_core::state::TurnOutcome::Aborted) => "aborted",
         _ => "done",

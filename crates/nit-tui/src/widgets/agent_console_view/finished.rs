@@ -5,7 +5,7 @@ use nit_core::state::{ConsoleAction, ReplyTone, TurnOutcome};
 use unicode_segmentation::UnicodeSegmentation;
 
 fn failed(msg: &AgentMessage) -> Option<&'static str> {
-    match msg.turn.map(|t| t.outcome) {
+    match msg.turn.as_ref().map(|t| t.outcome) {
         Some(TurnOutcome::Failed) => {
             Some(nit_core::agent_bus::provider_failure(&msg.text).unwrap_or("Failed"))
         }
@@ -22,7 +22,7 @@ pub(super) fn work_kind(state: &AppState, msg: &AgentMessage) -> Option<&'static
         || src == "swarm"
         || crate::swarm::is_chat_clone_agent_id(src)
         || matches!(
-            msg.turn.map(|t| t.outcome),
+            msg.turn.as_ref().map(|t| t.outcome),
             Some(TurnOutcome::Failed | TurnOutcome::Aborted)
         )
     {
@@ -80,13 +80,17 @@ pub(super) fn rows(
         .map(|a| a.role.trim())
         .filter(|role| !role.is_empty())
         .unwrap_or(src);
-    let elapsed = msg.turn.and_then(|turn| turn.elapsed_ms).map(|ms| {
-        if ms < 1000 {
-            "<1s".into()
-        } else {
-            format_duration_compact(Duration::from_millis(ms))
-        }
-    });
+    let elapsed = msg
+        .turn
+        .as_ref()
+        .and_then(|turn| turn.elapsed_ms)
+        .map(|ms| {
+            if ms < 1000 {
+                "<1s".into()
+            } else {
+                format_duration_compact(Duration::from_millis(ms))
+            }
+        });
     if msg.kind.as_deref() == Some("compile-retry") && msg.turn.is_none() {
         return vec![header(
             &format!("  ↳ Compile retry · {agent}"),
@@ -97,15 +101,19 @@ pub(super) fn rows(
     }
     if let Some(kind) = work_kind(state, msg) {
         let name = compact_swarm_clone_label(src).unwrap_or_else(|| agent.to_owned());
-        return vec![header(
+        let mut rows = vec![header(
             &format!("    ↳ {kind} · {name}"),
             elapsed.as_deref(),
             width,
             artifact,
         )];
+        if let Some(note) = msg.turn.as_ref().and_then(|t| t.team_update.as_deref()) {
+            super::progress::append_finished(&mut rows, &name, note, width);
+        }
+        return rows;
     }
     let mut rows = if state.multipane.is_some() {
-        let outcome = match msg.turn.map(|turn| turn.outcome) {
+        let outcome = match msg.turn.as_ref().map(|turn| turn.outcome) {
             Some(TurnOutcome::Failed) => "Failed",
             Some(TurnOutcome::Aborted) => "Aborted",
             _ => "Done",

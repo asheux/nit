@@ -335,8 +335,12 @@ pub struct AgentAlert {
 }
 
 /// Facts captured when the provider finished a single turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentTurnReceipt {
+    /// Latest public note for the expanded team view in this session.
+    /// Keep it out of saved history, artifacts and downstream prompts.
+    #[serde(skip)]
+    pub team_update: Option<std::sync::Arc<str>>,
     pub outcome: TurnOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
@@ -554,7 +558,7 @@ pub struct AgentTurnState {
     pub last_heartbeat_at: Instant,
     pub last_output_at: Instant,
     pub stage: Option<String>,
-    /// Latest public update, dropped with the turn. Never a transcript entry.
+    /// Latest public update. Never a separate transcript entry.
     pub progress: Option<AgentTurnProgress>,
 }
 
@@ -595,6 +599,8 @@ pub enum TurnSession {
 /// preserved so the eventual reply can be linked back in the chat log.
 #[derive(Clone, Debug)]
 pub struct QueuedCodexTurn {
+    /// Only this grant can authorize Auto when the runner becomes available.
+    pub auto: Option<AutoGrant>,
     pub session: TurnSession,
     pub agent_id: String,
     pub mission_id: Option<String>,
@@ -607,6 +613,8 @@ pub struct QueuedCodexTurn {
 /// Claude analogue of [`QueuedCodexTurn`] — see that struct for semantics.
 #[derive(Clone, Debug)]
 pub struct QueuedClaudeTurn {
+    /// Only this grant can authorize Auto when the runner becomes available.
+    pub auto: Option<AutoGrant>,
     pub session: TurnSession,
     pub agent_id: String,
     pub mission_id: Option<String>,

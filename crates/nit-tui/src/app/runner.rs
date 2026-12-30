@@ -40,6 +40,32 @@ pub(super) const CHORD_TIMEOUT: Duration = Duration::from_millis(300);
 
 pub(super) const INITIAL_SIZE_SETTLE: Duration = Duration::from_millis(80);
 
+/// Auto and a provider request both use Ctrl+Y. Keep the current question in
+/// front until it is answered, including on frames drawn for other reasons.
+pub(crate) fn provider_approval_ready(
+    state: &mut AppState,
+    approvals: &crate::approval_ui::ApprovalUi,
+) -> bool {
+    use nit_core::state::WorkspaceAccess;
+    if !matches!(
+        state.workspace_access,
+        WorkspaceAccess::ConfirmAuto { .. } | WorkspaceAccess::Pending { .. }
+    ) {
+        return true;
+    }
+    let in_chat = state.focus == PaneId::Notes
+        && !state.terminal_pane_active
+        && !state.terminal_popup.visible
+        && !state.agents.artifacts_popup_open;
+    if !approvals.visible() && (in_chat || !approvals.changed()) {
+        return false;
+    }
+    // A hidden composer must not strand a provider. Keep the draft and
+    // restore the previous setting before showing the provider request.
+    super::chat_input::workspace_access::cancel(state);
+    true
+}
+
 pub fn run(
     state: AppState,
     theme: Theme,
@@ -397,7 +423,7 @@ pub(super) fn run_loop(
             ui.wait(timeout)?
         };
         buffered_input += usize::from(next_event.is_some());
-        if approvals.changed() {
+        if provider_approval_ready(state, &approvals) && approvals.changed() {
             if let Some(r) = state.verification.session_request.as_mut() {
                 r.shown = None;
             }
@@ -879,6 +905,7 @@ pub(super) fn run_loop(
                             nit_core::state::WorkspaceAccess::Pending { .. }
                                 | nit_core::state::WorkspaceAccess::ConfirmAuto { .. }
                         ) {
+                            approvals.workspace_clicked();
                             super::agent_station::handle_agent_console_key(
                                 choice,
                                 state,
