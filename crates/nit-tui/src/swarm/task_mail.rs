@@ -67,22 +67,32 @@ pub struct Note {
 }
 
 fn address(id: &str) -> bool {
-    id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && id.len() <= 64
+    id.starts_with(char::is_alphanumeric)
         && id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn directive(line: &str) -> Option<(&str, &'static str, &str)> {
-    let (to, body) = line.strip_prefix('@')?.split_once(' ')?;
-    let (kind, text) = body.split_once(": ")?;
-    let kind = match kind {
+    // Providers align addresses with spaces. One padded line must not
+    // make every preceding note part of the shared answer. Keep indented
+    // Markdown code literal and require the exact syntax for offers.
+    let command = line.trim_start_matches(' ');
+    if line.len() - command.len() >= 4 {
+        return None;
+    }
+    let (to, body) = command.strip_prefix('@')?.split_once(' ')?;
+    let (kind, text) = body.split_once(':')?;
+    let kind = match kind.trim_ascii() {
         "evidence" => "evidence",
         "question" => "question",
         "risk" => "risk",
         "note" => "note",
-        "offer" => return Some((to, "offer", text.trim_end_matches(['\r', '\n']))),
+        "offer" => {
+            let exact =
+                line.starts_with('@') && body.trim_end_matches(['\r', '\n']) == "offer: context";
+            return Some((to, "offer", if exact { "context" } else { "" }));
+        }
         _ => return None,
     };
     Some((to, kind, text.trim()))
@@ -356,6 +366,7 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
         .into_iter()
         .filter_map(|(offset, line)| {
             let (to, kind, text) = directive(line)?;
+            let offset = offset + line.find('@')?;
             (!text.is_empty()
                 && !text.chars().any(char::is_control)
                 && seen.insert((to, kind, text)))

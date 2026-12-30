@@ -60,13 +60,10 @@ fn label(token: &str) -> bool {
 }
 
 fn topic(file: &str, claim: &str) -> Option<Topic> {
-    (file.len() <= 200
-        && file.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && part
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
-        })
+    // A filename is one token, not an ASCII label. Fresh checks require
+    // exact membership in the dispatch snapshot, relays in the inbox.
+    (file.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && !file.chars().any(|c| c.is_control() || c.is_whitespace())
         && label(claim))
     .then(|| Topic {
         file: file.into(),
@@ -295,20 +292,21 @@ pub(super) fn append(
             // full counts and the first current failure that fits, even
             // when it arrives through a relay with many other observations.
             line.truncate(prefix);
-            line.push_str(" (case details omitted)");
-            if line.len() > space {
-                continue;
-            }
-            let short = line.len();
             for check in &claim.checks {
-                if !check.pass && current(check) && check.case.len() <= space - short {
+                if !check.pass && current(check) && check.case.len() <= space - prefix {
                     write_case(&mut line, check, true);
                     if line.len() <= space {
                         sent.insert(&claim.topic, Some(check));
                         break;
                     }
-                    line.truncate(short);
+                    line.truncate(prefix);
                 }
+            }
+            // Show the omission notice only when it fits alongside the
+            // evidence. Counts alone never grant permission to forward.
+            const OMITTED: &str = " (case details omitted)";
+            if OMITTED.len() <= space - line.len() {
+                line.push_str(OMITTED);
             }
         } else {
             continue;
@@ -392,6 +390,33 @@ mod tests {
             start(&mut run, 0);
             assert!(fresh(&run, 0, check));
         }
+    }
+
+    #[test]
+    fn a_short_counterexample_takes_precedence_over_the_omission_notice() {
+        let (_dir, run) = fixture();
+        let id = &run.tasks[0].id;
+        let fail = parse(&run, id, "check parser.rs size fail test empty").unwrap();
+        let pass = parse(
+            &run,
+            id,
+            "check parser.rs size pass test very-long-ordinary-input",
+        )
+        .unwrap();
+        let claims =
+            evidence::summarize([&fail, &pass].into_iter(), &run.mail.evidence.current, None);
+        let mut full = String::new();
+        let mut room = usize::MAX;
+        append(&mut full, &mut [], &claims, &mut room);
+        let prefix = full.split_once(" pass test/").unwrap().0;
+        assert!(prefix.contains("Contested") && prefix.contains("fail test/empty"));
+
+        // Exactly enough for the totals, failure and newline.
+        let mut room = prefix.len() + 1;
+        let mut compact = String::new();
+        append(&mut compact, &mut [], &claims, &mut room);
+        assert_eq!(compact.trim_end(), prefix);
+        assert_eq!(room, 0);
     }
 
     #[test]

@@ -124,9 +124,11 @@ impl Board {
     ) -> Result<Self, BoardError> {
         let mut inboxes = HashMap::new();
         for agent in agents {
-            if !field(agent, 128)
+            // Clone IDs include the provider name and mission suffix. Keep
+            // the whole ID so one long name cannot disable the team's board.
+            if agent.is_empty()
                 || agent.starts_with('@')
-                || agent.chars().any(char::is_whitespace)
+                || agent.chars().any(|c| c.is_control() || c.is_whitespace())
                 || inboxes.insert(agent.to_owned(), VecDeque::new()).is_some()
             {
                 return Err(BoardError::Invalid);

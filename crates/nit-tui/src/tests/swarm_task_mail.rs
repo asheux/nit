@@ -735,6 +735,113 @@ fn task_mail_ignores_drafts_late_replies_and_invalid_addresses() {
 }
 
 #[test]
+fn aligned_mail_stays_addressed_even_when_the_last_line_has_extra_spaces() {
+    let (mut state, mut runtime) = fan_in(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks.push(make_task(
+        "peer",
+        "gpt-fixture-0",
+        Some("judge"),
+        vec!["part0"],
+    ));
+    let body = "Public result.\r\n@check note: first detail\r\n  @check   risk:second detail\r\n<SWARM_TASK_COMPLETE>";
+    let turns = runtime.handle_event(&mut state, &finish(0, body));
+    assert_eq!(turns.len(), 2);
+    for turn in &turns {
+        assert!(turn.prompt.contains("Public result."));
+        for note in ["first detail", "second detail"] {
+            assert_eq!(
+                turn.prompt.matches(note).count(),
+                usize::from(turn.agent_id == RECEIVER)
+            );
+        }
+    }
+    let run = &runtime.runs[MID];
+    let mail = serde_json::to_value(&run.handoffs["check"][0].mail).unwrap();
+    assert_eq!(mail[1]["offset"], body.rfind("@check").unwrap());
+    let summary = build_synthesis_prompt(&state, run);
+    assert!(!summary.contains("first detail") && !summary.contains("second detail"));
+    // Markdown indented code remains literal.
+    let code = "Example:\n\n    @check note: program output\n";
+    assert_eq!(task_mail::ordinary(code), code);
+}
+
+#[test]
+fn dotted_task_ids_receive_directed_mail_and_only_their_own_checks() {
+    let (mut state, mut runtime) = fan_in(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks[0].id = "inspect.engine".into();
+    run.tasks[1].id = "review.engine".into();
+    run.tasks[1].deps = vec!["inspect.engine".into()];
+    let _dir = dispatch_sources(run, 1);
+    assert!(task_mail::hint(run, &run.tasks[0]).contains("@review.engine"));
+    let reply = "@review.engine note: verify the trace\n\
+                 @review.engine evidence: check relay.py cooldown fail trace zero\n\
+                 <SWARM_TASK_COMPLETE>";
+    let turns = runtime.handle_event(&mut state, &finish(0, reply));
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0]
+        .prompt
+        .contains("@inspect.engine note: verify the trace"));
+    assert!(turns[0].prompt.contains("fail trace/zero"));
+    assert!(!build_synthesis_prompt(&state, &runtime.runs[MID]).contains("verify the trace"));
+}
+
+#[test]
+fn a_long_clone_id_cannot_drop_the_entire_teams_mail() {
+    let (mut state, mut runtime) = fan_in(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    let clone = format!("{}#swarm-{MID}-clone-900", "long-provider-".repeat(9));
+    run.agent_ids.push(clone.clone());
+    for (id, agent) in [("peer", clone.as_str()), ("absent", "not-in-roster")] {
+        run.tasks
+            .push(make_task(id, agent, Some("review"), vec!["part0"]));
+    }
+    run.tasks[0].state = SwarmTaskState::Done;
+    run.tasks[0].output = Some(
+        "@check note: timer\n@peer note: input\n@absent risk: unknown\n<SWARM_TASK_COMPLETE>"
+            .into(),
+    );
+    task_mail::capture(run, &mut state.substrate, "part0");
+    assert_eq!(run.mail.addressed("part0", "check").len(), 1);
+    assert_eq!(run.mail.addressed("part0", "peer").len(), 1);
+    assert!(run.mail.addressed("part0", "absent").is_empty());
+}
+
+#[test]
+fn a_scoped_unicode_path_preserves_conflicts_and_stales_after_an_edit() {
+    let (mut state, mut runtime) = fan_in(2);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("港.py");
+    std::fs::write(&path, "value = 1\n").unwrap();
+    run.spawn_cwd = dir.path().into();
+    run.scope_files = vec!["港.py".into()];
+    for task in &mut run.tasks[..2] {
+        task.state = SwarmTaskState::Ready;
+    }
+    assert_eq!(graph_exec::dispatch_ready_tasks(run).len(), 2);
+    for (n, verdict) in ["pass", "fail"].into_iter().enumerate() {
+        let body = format!(
+            "@check evidence: check 港.py timer {verdict} trace zero\n<SWARM_TASK_COMPLETE>"
+        );
+        run.tasks[n].state = SwarmTaskState::Done;
+        run.tasks[n].output = Some(body);
+        task_mail::capture(run, &mut state.substrate, &format!("part{n}"));
+    }
+    let prompt = dispatch_task_prompt(run, 2);
+    assert!(prompt.contains("港.py timer Contested pass=1 fail=1"));
+    std::fs::write(&path, "value = 2\n").unwrap();
+    evidence::refresh(run);
+    let claims = run.mail.summaries();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(
+        (claims[0].support, claims[0].against, claims[0].stale),
+        (0, 0, 2)
+    );
+}
+
+#[test]
 fn a_check_across_an_edit_stays_stale_even_after_a_rollback() {
     let (mut state, mut runtime) = fan_in(1);
     let run = runtime.runs.get_mut(MID).unwrap();
