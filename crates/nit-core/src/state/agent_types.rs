@@ -444,6 +444,15 @@ pub enum AgentConsoleRowKind {
         speaker: std::sync::Arc<str>,
         /// Byte offset after the connector, including the left margin.
         body_start: usize,
+        frame_width: Option<u16>,
+    },
+    /// Activity between the agent and its update shares the same connector.
+    ProgressDetail {
+        body_start: usize,
+        frame_width: Option<u16>,
+    },
+    ProgressBottom {
+        width: u16,
     },
     Breather,
     /// Display-only activity strip. Indices are UTF-8 boundaries in the row.
@@ -451,6 +460,8 @@ pub enum AgentConsoleRowKind {
         marker_end: usize,
         title_end: usize,
         warning: bool,
+        /// Byte offset of the clock when the agent heads a framed update.
+        frame_clock: Option<std::num::NonZeroUsize>,
     },
     /// Secondary activity on the normal chat background.
     LiveDetail,

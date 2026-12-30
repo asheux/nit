@@ -302,7 +302,11 @@ fn live_turn(
     activity: &str,
     turn: Option<&nit_core::state::AgentTurnState>,
     now: Instant,
+    update: Option<&str>,
 ) {
+    let update = update.filter(|text| super::progress::visible(text, width));
+    let frame = update.and_then(|_| super::progress::frame_width(width));
+    let header_width = frame.map_or(width, |w| usize::from(w) - 3);
     let queued = turn.is_none_or(|t| t.stage.as_deref() == Some("queued"));
     let late = turn
         .filter(|_| !queued)
@@ -321,16 +325,22 @@ fn live_turn(
         String::new()
     };
     let marker_end = text.len();
-    let room = width.saturating_sub(text.width() + 1);
+    let room = header_width.saturating_sub(text.width() + 1);
     let age = match (turn, late) {
-        (_, Some(age)) if room < 26 => format!("Late {}", format_duration_compact(age)),
-        (_, Some(age)) => format!("No heartbeat · {}", format_duration_compact(age)),
+        (_, Some(age)) => {
+            let elapsed = format_duration_compact(age);
+            if room < 26 || room < "No heartbeat · ".width() + elapsed.width() + 6 {
+                format!("Late {elapsed}")
+            } else {
+                format!("No heartbeat · {elapsed}")
+            }
+        }
         (Some(t), _) if !queued => {
             format_duration_compact(now.saturating_duration_since(t.started_at))
         }
         _ => "Queued".to_owned(),
     };
-    let show_age = room >= age.width() + 6;
+    let show_age = frame.is_some() || room >= age.width() + 6;
     let available = room.saturating_sub(if show_age { age.width() + 2 } else { 0 });
     let (name, suffix) = badge
         .rsplit_once("#clone-")
@@ -362,8 +372,10 @@ fn live_turn(
             below = Some(super::finished::fit(activity, room));
         }
     }
+    let mut frame_clock = None;
     if show_age {
-        text.push_str(&" ".repeat(width.saturating_sub(text.width() + age.width() + 1)));
+        text.push_str(&" ".repeat(header_width.saturating_sub(text.width() + age.width() + 1)));
+        frame_clock = frame.and_then(|_| std::num::NonZeroUsize::new(text.len()));
         text.push_str(&age);
     }
     rows.push(ThreadRow {
@@ -372,20 +384,28 @@ fn live_turn(
             marker_end,
             title_end,
             warning: late.is_some(),
+            frame_clock,
         },
     });
-    let note = below
-        .map(|s| {
-            if late.is_some() && !show_age {
-                format!("{s} · {age}")
-            } else {
-                s
-            }
-        })
-        .or_else(|| (late.is_some() && !show_age).then_some(age));
+    // A long task must never push a missing-heartbeat warning off the edge.
+    let note = if late.is_some() && !show_age {
+        match below {
+            Some(s) if room > age.width() + 3 => Some(format!("{age} · {s}")),
+            _ => Some(age),
+        }
+    } else {
+        below
+    };
     if let Some(note) = note.filter(|s| !s.is_empty()) {
-        let indent = if width >= WIDE_TURN { "     " } else { "  " };
-        rows.push(live_detail(&format!("{indent}{note}"), width));
+        if update.is_some() {
+            rows.push(super::progress::detail(&note, width));
+        } else {
+            let indent = if width >= WIDE_TURN { "     " } else { "  " };
+            rows.push(live_detail(&format!("{indent}{note}"), width));
+        }
+    }
+    if let Some(text) = update {
+        super::progress::append(rows, badge, text, width);
     }
 }
 
@@ -491,10 +511,7 @@ fn append_turns(
             } else {
                 stage.as_str()
             };
-            live_turn(rows, width, &badge, activity, turn, now);
-            if let Some(text) = progress {
-                super::progress::append(rows, &badge, text, width);
-            }
+            live_turn(rows, width, &badge, activity, turn, now, progress);
             continue;
         }
         let suppress = stage_raw == "queued";
@@ -529,7 +546,7 @@ fn append_turns(
             kind: ThreadRowKind::StatusSubRow,
         });
         if let Some(text) = progress {
-            super::progress::append(rows, &badge, text, width);
+            super::progress::append_debug(rows, &badge, text, width);
         }
     }
 }

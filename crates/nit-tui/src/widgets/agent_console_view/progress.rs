@@ -6,33 +6,85 @@ use super::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-// Keep the quote beside the message even when a task takes a separate row
-// between the speaker and the update. The text aligns with the speaker.
-const LIVE: &str = "   ▎ ";
-const FINISHED: &str = "     ▎ ";
-const COMPACT: &str = "▎ ";
+// Both ends of each link occupy the same number of cells. The last row
+// turns toward the message, including when there is only one row.
+const LIVE: (&str, &str) = ("  │  ", "  ╰─ ");
+const FINISHED: (&str, &str) = ("    │  ", "    ╰─ ");
+const COMPACT: (&str, &str) = ("│ ", "╰ ");
+const MIN_WIDTH: usize = 7;
+
+/// Leave the full task width in small splits. The frame uses two extra
+/// cells on the right and fits the connector in the existing left margin.
+pub(super) fn frame_width(width: usize) -> Option<u16> {
+    u16::try_from(width)
+        .ok()
+        .filter(|w| *w >= 40)
+        .map(|w| w - 1)
+}
+
+pub(super) fn detail(text: &str, width: usize) -> ThreadRow {
+    let stem = if width < WIDE_TURN { COMPACT.0 } else { LIVE.0 };
+    let frame_width = frame_width(width);
+    let room = body_width(width, stem, frame_width);
+    ThreadRow {
+        text: format!("{stem}{}", super::finished::fit(text, room)),
+        kind: ThreadRowKind::ProgressDetail {
+            body_start: stem.len(),
+            frame_width,
+        },
+    }
+}
+
+fn body_width(width: usize, stem: &str, frame_width: Option<u16>) -> usize {
+    frame_width.map_or(width - 1, |w| usize::from(w) - 2) - stem.width()
+}
+
+pub(super) fn visible(text: &str, width: usize) -> bool {
+    width >= MIN_WIDTH && !text.is_empty()
+}
 
 pub(super) fn append(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: usize) {
-    append_note(rows, badge, text, width, LIVE);
+    append_note(rows, badge, text, width, LIVE, frame_width(width));
+}
+
+pub(super) fn append_debug(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: usize) {
+    append_note(rows, badge, text, width, LIVE, None);
 }
 
 pub(super) fn append_finished(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: usize) {
-    append_note(rows, badge, text, width, FINISHED);
+    append_note(rows, badge, text, width, FINISHED, None);
 }
 
-fn append_note(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: usize, prefix: &str) {
-    if width < 7 {
+fn append_note(
+    rows: &mut Vec<ThreadRow>,
+    badge: &str,
+    text: &str,
+    width: usize,
+    link: (&str, &str),
+    frame_width: Option<u16>,
+) {
+    if !visible(text, width) {
         return;
     }
-    let prefix = if width < WIDE_TURN { COMPACT } else { prefix };
+    let (stem, end) = if width < WIDE_TURN { COMPACT } else { link };
     let speaker: std::sync::Arc<str> = badge.replace("#clone-", " #").into();
-    for body in wrap(text, width - prefix.width() - 1) {
+    let room = body_width(width, stem, frame_width);
+    let mut lines = wrap(text, room).into_iter().peekable();
+    while let Some(body) = lines.next() {
+        let prefix = if lines.peek().is_some() { stem } else { end };
         rows.push(ThreadRow {
             text: format!("{prefix}{body}"),
             kind: ThreadRowKind::Progress {
                 speaker: speaker.clone(),
                 body_start: prefix.len(),
+                frame_width,
             },
+        });
+    }
+    if let Some(width) = frame_width {
+        rows.push(ThreadRow {
+            text: String::new(),
+            kind: ThreadRowKind::ProgressBottom { width },
         });
     }
 }
@@ -91,11 +143,33 @@ pub(super) fn speaker_label(speaker: &str, free: usize) -> Option<String> {
     .find(|label| label.width() <= free)
 }
 
-pub(super) fn line(text: &str, body_start: usize, theme: &Theme) -> Line<'static> {
+pub(super) fn edge(theme: &Theme) -> Style {
+    let tint = dim_bg_towards(theme.accent, theme.muted, 50);
+    Style::default().fg(dim_bg_towards(tint, theme.background, 62))
+}
+
+pub(super) fn line(
+    text: &str,
+    body_start: usize,
+    frame_width: Option<u16>,
+    detail: bool,
+    theme: &Theme,
+) -> Line<'static> {
     let (prefix, mut body) = text.split_at_checked(body_start).unwrap_or(("", text));
     let bar = dim_bg_towards(theme.accent, theme.background, 35);
     let normal = Style::default().fg(theme.hl.heading);
-    let mut spans = vec![Span::styled(prefix.to_owned(), Style::default().fg(bar))];
+    let mut spans = Vec::with_capacity(4);
+    let prefix = if frame_width.is_some() {
+        spans.push(Span::styled("│", edge(theme)));
+        prefix.strip_prefix(' ').unwrap_or(prefix)
+    } else {
+        prefix
+    };
+    spans.push(Span::styled(prefix.to_owned(), Style::default().fg(bar)));
+    if detail {
+        spans.push(Span::styled(body.to_owned(), theme.status_idle_style()));
+        body = "";
+    }
 
     // Preserve the original characters for selection. A streamed code span
     // stays plain until its closing backtick appears on the same line.
@@ -115,6 +189,13 @@ pub(super) fn line(text: &str, body_start: usize, theme: &Theme) -> Line<'static
     }
     if !body.is_empty() {
         spans.push(Span::styled(body.to_owned(), normal));
+    }
+    // Paint the right margin only for visible rows. Keep it out of copied text.
+    if let Some(width) = frame_width {
+        let gap = usize::from(width).saturating_sub(text.width() + 1);
+        let mut right = " ".repeat(gap);
+        right.push('│');
+        spans.push(Span::styled(right, edge(theme)));
     }
     Line::from(spans)
 }
@@ -138,9 +219,12 @@ mod tests {
     #[test]
     fn progress_keeps_the_chat_background_and_highlights_complete_code() {
         let theme = Theme::default();
-        for prefix in [LIVE, FINISHED, COMPACT] {
+        for prefix in [LIVE, FINISHED, COMPACT]
+            .into_iter()
+            .flat_map(|(stem, end)| [stem, end])
+        {
             let text = format!("{prefix}Running `cargo test` on 風 and `unfinished");
-            let row = line(&text, prefix.len(), &theme);
+            let row = line(&text, prefix.len(), None, false, &theme);
             assert_eq!(row.width(), text.width());
             assert_eq!(row.to_string(), text);
             assert!(row.style.bg.is_none());

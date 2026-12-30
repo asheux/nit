@@ -1179,7 +1179,7 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
     progress(Some("other".into()), "other task").apply(&mut state);
     assert!(updates(&state, 80).is_empty());
     progress(None, "Checking\ncarriers\u{202e} now.").apply(&mut state);
-    assert_eq!(updates(&state, 80), ["   ▎ Checking", "   ▎ carriers now."]);
+    assert_eq!(updates(&state, 80), ["  │  Checking", "  ╰─ carriers now."]);
     let panel = super::breather::inline_breather_rows(&state, &["a".into()], false, 80, None);
     assert!(panel
         .iter()
@@ -1193,11 +1193,19 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
     for width in 15..95 {
         let lines = updates(&state, width);
         assert!(lines.len() > 2);
-        let prefix = if width >= 18 { "   ▎ " } else { "▎ " };
+        let (stem, end) = if width >= 18 {
+            ("  │  ", "  ╰─ ")
+        } else {
+            ("│ ", "╰ ")
+        };
         assert!(lines.iter().all(|line| line.width() <= width));
         let body = lines
             .iter()
-            .map(|line| line.strip_prefix(prefix).unwrap())
+            .enumerate()
+            .map(|(i, line)| {
+                line.strip_prefix(if i + 1 == lines.len() { end } else { stem })
+                    .unwrap()
+            })
             .collect::<Vec<_>>()
             .join(" ");
         assert_eq!(body, note);
@@ -2658,11 +2666,12 @@ fn direct_and_team_updates_reflow_to_the_same_insets() {
                 .collect::<Vec<_>>();
             if width == 156 {
                 assert_eq!(updates.len(), lanes.len());
-                assert!(updates.iter().all(|r| r.text.starts_with("   ▎ ")));
+                assert!(updates.iter().all(|r| r.text.starts_with("  ╰─ ")));
             } else {
                 assert!(updates.len() > lanes.len());
                 let first = &updates[0].text;
-                assert_eq!(first.width(), inset + ((width - 1 - inset) / 2) * 2);
+                let right = if width >= 40 { 3 } else { 1 };
+                assert_eq!(first.width(), inset + ((width - right - inset) / 2) * 2);
             }
             assert!(updates.iter().all(|r| r.text.width() < width));
             let text = updates
@@ -2678,7 +2687,7 @@ fn direct_and_team_updates_reflow_to_the_same_insets() {
 }
 
 #[test]
-fn progress_callout_stays_with_the_message_when_activity_moves_below_the_agent() {
+fn progress_link_crosses_wrapped_activity_and_stops_on_the_last_message_row() {
     let mut state = followup_thread("codex");
     start_followup_turn(&mut state, "codex");
     state.agents.active_turns.get_mut("codex").unwrap().stage = Some("Searching the web".into());
@@ -2689,26 +2698,85 @@ fn progress_callout_stays_with_the_message_when_activity_moves_below_the_agent()
         message: message.into(),
     }
     .apply(&mut state);
-    for width in [26, 100] {
+    for width in 7..=120 {
         let rows =
             super::breather::inline_breather_rows(&state, &["codex".into()], false, width, None);
         let owner = rows
             .iter()
             .position(|r| matches!(r.kind, ThreadRowKind::LiveTurn { .. }))
             .unwrap();
-        let activity = owner + usize::from(width == 26);
-        assert!(rows[activity].text.contains("Searching the web"));
-        let notes = &rows[activity + 1..];
-        assert_eq!(notes.len() > 1, width == 26);
-        assert!(notes
+        let lines = thread_lines(&rows[owner..], &Theme::default());
+        let framed = width >= 40;
+        let last = lines.len() - 1 - usize::from(framed);
+        let col = if width >= 18 { 2 } else { 0 };
+        assert_eq!(lines[0].to_string().chars().nth(col), Some('●'));
+        assert!(lines.iter().all(|line| line.width() < width));
+        if framed {
+            assert!(lines[0].to_string().starts_with("╭─●"));
+            assert!(lines[0].to_string().ends_with("─╮"));
+            assert!(lines[last + 1].to_string().ends_with("─╯"));
+            assert!(lines.iter().all(|line| line.width() == width - 1));
+        }
+        for (i, line) in lines[1..=last].iter().enumerate() {
+            let text = line.to_string();
+            assert_eq!(
+                text.chars().nth(col),
+                Some(if i + 1 == last { '╰' } else { '│' }),
+                "{text}"
+            );
+            if framed {
+                assert!(text.starts_with('│') && text.ends_with('│'));
+            }
+        }
+        if width == 26 {
+            assert_eq!(lines[1].to_string(), "  │  Searching the web");
+        }
+        if width == 100 {
+            assert!(lines[0].to_string().contains("Searching the web"));
+            assert!(lines[1]
+                .to_string()
+                .starts_with("│ ╰─ Checking the timetable"));
+        }
+        let body: String = rows
             .iter()
-            .all(|r| matches!(r.kind, ThreadRowKind::Progress { .. }) && r.text.width() < width));
-        let body = notes
-            .iter()
-            .map(|r| r.text.strip_prefix("   ▎ ").unwrap())
+            .filter_map(|r| match r.kind {
+                ThreadRowKind::Progress { body_start, .. } => Some(&r.text[body_start..]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(body.replace(' ', ""), message.replace(' ', ""));
+    }
+}
+
+#[test]
+fn wrapped_task_only_links_to_visible_updates_and_keeps_late_warnings() {
+    let mut state = followup_thread("codex");
+    start_followup_turn(&mut state, "codex");
+    let turn = state.agents.active_turns.get_mut("codex").unwrap();
+    turn.stage = Some("Checking two approaches to dock scheduling".into());
+    turn.last_heartbeat_at -= std::time::Duration::from_secs(9);
+    let task = |state: &AppState, width| {
+        let rows =
+            super::breather::inline_breather_rows(state, &["codex".into()], false, width, None);
+        thread_lines(&rows, &Theme::default())
+            .into_iter()
+            .map(|line| line.to_string())
             .collect::<Vec<_>>()
-            .join(" ");
-        assert_eq!(body, message);
+            .join("\n")
+    };
+    for width in [17, 18, 39, 40, 65] {
+        let view = task(&state, width);
+        assert!(
+            view.contains("Late ") || view.contains("No heartbeat"),
+            "{view}"
+        );
+        assert!(view.contains('!') && view.contains('╰'), "{view}");
+        assert_eq!(view.contains("╭─!"), width >= 40, "{view}");
+    }
+    state.agents.active_turns.get_mut("codex").unwrap().progress = None;
+    for width in [17, 18, 39, 40, 65] {
+        let view = task(&state, width);
+        assert!(!view.contains(['│', '╭', '╰']), "{view}");
     }
 }
 
@@ -2735,7 +2803,7 @@ fn progress_uses_the_chat_background_and_keeps_selection_aligned() {
             assert!(row.text.width() < width);
             if i + 1 < updates.len() {
                 // The next word needs at most eight cells with its space.
-                assert!(row.text.width() + 8 >= width, "{width}: {}", row.text);
+                assert!(row.text.width() + 8 >= width - 3, "{width}: {}", row.text);
             }
             assert!(!row.text.ends_with(' '));
         }
@@ -2761,7 +2829,7 @@ fn progress_uses_the_chat_background_and_keeps_selection_aligned() {
             if selection.is_some() {
                 assert_eq!(buffer.get(5, 0).bg, theme.selection_bg);
             } else {
-                assert_eq!(buffer.get(3, 0).symbol(), "▎");
+                assert_eq!(buffer.get(2, 0).symbol(), "│");
                 assert_eq!(buffer.get(5, 0).fg, theme.hl.heading);
             }
             assert_eq!(buffer.get(2, 0).bg, theme.background);
@@ -3088,10 +3156,18 @@ fn quick_workers_keep_their_last_public_update_only_in_the_expanded_session() {
     assert!(closed.contains("3 team updates") && !closed.contains("Counting arrivals"));
     super::toggle_updates(&mut state, 0);
     let expanded = super::thread_lines_for_selection(&state, 60).join("\n");
-    for note in ["     ▎ Counting arrivals.", "     ▎ Checking docks."] {
+    for note in ["    ╰─ Counting arrivals.", "    ╰─ Checking docks."] {
         assert_eq!(expanded.matches(note).count(), 1, "{expanded}");
     }
     assert!(!expanded.contains("Earlier fragment") && !expanded.contains("Internal task output"));
+    for width in [14, 17, 18, 40] {
+        let rows = super::finished::rows(&state, &state.agents.messages[0], width, Some(0));
+        let column = rows[0].text.chars().position(|c| c == '↳').unwrap();
+        assert!(rows.len() > 1);
+        assert!(rows[1..]
+            .iter()
+            .all(|row| matches!(row.text.chars().nth(column), Some('│' | '╰'))));
+    }
 }
 
 #[test]

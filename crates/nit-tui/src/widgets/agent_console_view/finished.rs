@@ -101,8 +101,13 @@ pub(super) fn rows(
     }
     if let Some(kind) = work_kind(state, msg) {
         let name = compact_swarm_clone_label(src).unwrap_or_else(|| agent.to_owned());
+        let indent = if width < super::breather::WIDE_TURN {
+            ""
+        } else {
+            "    "
+        };
         let mut rows = vec![header(
-            &format!("    ↳ {kind} · {name}"),
+            &format!("{indent}↳ {kind} · {name}"),
             elapsed.as_deref(),
             width,
             artifact,

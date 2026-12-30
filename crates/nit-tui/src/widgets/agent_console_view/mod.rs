@@ -697,8 +697,13 @@ pub fn render(
     // Long updates can scroll the speaker's row out of view. Reuse the
     // free end of the context strip without consuming a transcript line.
     if state.station_chat_center() && scroll_usize == max_scroll {
-        if let Some(ThreadRowKind::Progress { speaker, .. }) = visible_rows.first().map(|r| &r.kind)
-        {
+        let leading = match visible_rows.as_slice() {
+            [row, next, ..] if matches!(row.kind, ThreadRowKind::ProgressDetail { .. }) => {
+                Some(&next.kind)
+            }
+            _ => visible_rows.first().map(|r| &r.kind),
+        };
+        if let Some(ThreadRowKind::Progress { speaker, .. }) = leading {
             let free = (chunks[0].width as usize).saturating_sub(context_width + 1);
             if let Some(label) = progress::speaker_label(speaker, free) {
                 frame.render_widget(
@@ -1946,17 +1951,54 @@ pub(super) fn thread_lines<'a>(
                 Line::styled(row.text.clone(), theme.status_idle_style())
             }
             ThreadRowKind::Reply { ref spans } => finished::body_line(&row.text, spans, theme),
-            ThreadRowKind::Progress { body_start, .. } => {
-                progress::line(&row.text, body_start, theme)
-            }
+            ThreadRowKind::Progress {
+                body_start,
+                frame_width,
+                ..
+            } => progress::line(&row.text, body_start, frame_width, false, theme),
+            ThreadRowKind::ProgressDetail {
+                body_start,
+                frame_width,
+            } => progress::line(&row.text, body_start, frame_width, true, theme),
+            ThreadRowKind::ProgressBottom { width } => Line::styled(
+                format!("╰{}╯", "─".repeat(usize::from(width) - 2)),
+                progress::edge(theme),
+            ),
             ThreadRowKind::ArtifactLink => artifact_link_line(&row.text, theme),
             ThreadRowKind::Breather => breather_line(&row.text, theme),
             ThreadRowKind::LiveTurn {
                 marker_end,
                 title_end,
                 warning,
+                frame_clock,
             } => {
                 let color = if warning { theme.warning } else { theme.accent };
+                let status = if warning {
+                    theme.status_warn_style()
+                } else {
+                    theme.status_idle_style()
+                };
+                if let Some(clock) = frame_clock {
+                    let (label, elapsed) = row.text.split_at(clock.get());
+                    let task = label[title_end..].trim_end_matches(' ');
+                    let gap = label.len() - title_end - task.len();
+                    let edge = progress::edge(theme);
+                    return Line::from(vec![
+                        Span::styled("╭─", edge),
+                        Span::styled(
+                            row.text[2..marker_end].to_owned(),
+                            Style::default().fg(color),
+                        ),
+                        Span::styled(
+                            row.text[marker_end..title_end].to_owned(),
+                            Style::default().fg(theme.foreground),
+                        ),
+                        Span::styled(task.to_owned(), status),
+                        Span::styled(format!(" {} ", "─".repeat(gap.saturating_sub(2))), edge),
+                        Span::styled(elapsed.to_owned(), status),
+                        Span::styled("  ─╮", edge),
+                    ]);
+                }
                 Line::from(vec![
                     Span::styled(
                         row.text[..marker_end].to_owned(),
@@ -1966,14 +2008,7 @@ pub(super) fn thread_lines<'a>(
                         row.text[marker_end..title_end].to_owned(),
                         Style::default().fg(theme.foreground),
                     ),
-                    Span::styled(
-                        row.text[title_end..].to_owned(),
-                        if warning {
-                            theme.status_warn_style()
-                        } else {
-                            theme.status_idle_style()
-                        },
-                    ),
+                    Span::styled(row.text[title_end..].to_owned(), status),
                 ])
             }
             ThreadRowKind::StatusHeader | ThreadRowKind::StatusSubRow => {
