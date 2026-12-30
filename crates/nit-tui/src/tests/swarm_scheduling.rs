@@ -633,6 +633,55 @@ fn thousands_of_checks_use_distinct_workers_and_exclude_the_author() {
 }
 
 #[test]
+fn overlapping_checks_only_exclude_reviewers_of_each_draft() {
+    let (state, mut run) = team(&["a", "b", "c"]);
+    run.tasks = vec![
+        ready("first", "a"),
+        ready("second", "b"),
+        make_task("both", "a", Some("check"), vec!["first", "second"]),
+        make_task("one", "b", Some("check"), vec!["first"]),
+    ];
+    assert_eq!(scheduler::select(Some(&state), &mut run), [0, 1]);
+    assert_eq!(run.tasks[0].agent_id, "c");
+    assert_eq!(run.tasks[1].agent_id, "b");
+}
+
+#[test]
+fn many_pending_checks_keep_their_shared_inputs_independent() {
+    let n = 1024;
+    let workers: Vec<_> = (0..2 * n).map(|i| format!("w{i}")).collect();
+    let (state, mut run) = team(&workers.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut summary = make_task("summary", "w0", Some("analyze"), vec![]);
+    for id in &workers[..n] {
+        let draft = ready(&format!("draft-{id}"), id);
+        summary.deps.push(draft.id.clone());
+        run.tasks.push(draft);
+    }
+    run.tasks.push(summary);
+    for id in &workers[..n] {
+        run.tasks.push(make_task(
+            &format!("check-{id}"),
+            id,
+            Some("check"),
+            vec!["summary"],
+        ));
+    }
+    let now = std::time::Instant::now();
+    let wave = scheduler::select(Some(&state), &mut run);
+    eprintln!(
+        "Schedule {n} drafts feeding {n} checks: {:?}",
+        now.elapsed()
+    );
+    assert_eq!(wave.len(), n);
+    let assigned: std::collections::HashSet<_> = wave
+        .iter()
+        .map(|&i| run.tasks[i].agent_id.as_str())
+        .collect();
+    assert_eq!(assigned.len(), n);
+    assert!(workers[n..].iter().all(|id| assigned.contains(id.as_str())));
+}
+
+#[test]
 fn draft_moves_off_its_future_reviewer_if_a_peer_is_idle() {
     let (state, mut run) = team(&["a", "b"]);
     let mut draft = ready("story", "a");

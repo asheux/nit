@@ -4,7 +4,7 @@ mod matching;
 
 use std::cell::{Cell, OnceCell};
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{hash_map::Entry, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -27,6 +27,10 @@ pub(super) struct Schedule {
 impl Schedule {
     pub(super) fn pin(&mut self, id: &str) {
         self.pinned.insert(id.into());
+    }
+
+    pub(super) fn pinned(&self, id: &str) -> bool {
+        self.pinned.contains(id)
     }
 
     pub(super) fn history(&self, id: &str) -> Vec<ScheduleDecision> {
@@ -139,12 +143,12 @@ struct Worker {
 }
 
 // Ready checks need past authors. Future checks need the reverse mapping:
-// which ready inputs must each worker avoid? Walk once per future checker
+// which ready inputs must each worker avoid? Walk once per set of inputs
 // and stop at the completed part of the plan.
 #[derive(Default)]
 struct Independence {
     authors: HashMap<usize, Rc<Exclusions>>,
-    checking: HashMap<usize, HashSet<usize>>,
+    checking: HashMap<usize, Rc<Exclusions>>,
 }
 
 fn check_inputs(
@@ -175,7 +179,10 @@ fn check_inputs(
         if task.state == State::Pending {
             if ownership(state, run, task, roster) != Ownership::RoleConflict {
                 if let Some(&slot) = slots.get(task.agent_id.as_str()) {
-                    future.entry(slot).or_default().push(index);
+                    future
+                        .entry(slot)
+                        .or_default()
+                        .extend(task.deps.iter().filter_map(|dep| ids.get(dep).copied()));
                 }
             }
             continue;
@@ -208,15 +215,38 @@ fn check_inputs(
         by_deps.insert(group, Rc::clone(&authors));
         inputs.authors.insert(index, authors);
     }
+    // Many reviewers can depend on the same summary of thousands of drafts.
+    // Store that checker set once, instead of one copy per draft.
+    let mut groups = HashMap::<Vec<usize>, Vec<usize>>::new();
+    for (worker, mut pending) in future {
+        pending.sort_unstable();
+        pending.dedup();
+        groups.entry(pending).or_default().push(worker);
+    }
     seen.fill(usize::MAX);
-    for (stamp, (worker, mut pending)) in future.into_iter().enumerate() {
+    for (stamp, (mut pending, checkers)) in groups.into_iter().enumerate() {
+        // Exclusions cache positions in a role-specific worker ranking.
+        let mut by_role = HashMap::new();
         while let Some(i) = pending.pop() {
             if seen[i] == stamp {
                 continue;
             }
             seen[i] = stamp;
             if tasks[i].state == State::Ready {
-                inputs.checking.entry(i).or_default().insert(worker);
+                match inputs.checking.entry(i) {
+                    Entry::Vacant(entry) => {
+                        let shared = by_role.entry(tasks[i].role.as_deref()).or_insert_with(|| {
+                            Rc::new(Exclusions {
+                                slots: checkers.iter().copied().collect(),
+                                ..Exclusions::default()
+                            })
+                        });
+                        entry.insert(Rc::clone(shared));
+                    }
+                    Entry::Occupied(mut entry) => {
+                        Rc::make_mut(entry.get_mut()).slots.extend(&checkers);
+                    }
+                }
             } else if tasks[i].state == State::Pending {
                 pending.extend(
                     tasks[i]
@@ -246,7 +276,7 @@ fn ownership(
     if !transferable(task)
         || task.retries > 0
         || task.output.is_some()
-        || run.schedule.pinned.contains(&task.id)
+        || run.schedule.pinned(&task.id)
         || run.schedule.decisions.contains_key(&task.id)
         || !roster.contains(task.agent_id.as_str())
         || task.failed
@@ -375,7 +405,7 @@ struct Ranking {
 
 // Checks of the same inputs share their authors and a cursor past the
 // workers that are either excluded or already assigned in this wave.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Exclusions {
     slots: HashSet<usize>,
     count: OnceCell<usize>,
@@ -568,16 +598,19 @@ fn job(
                 }
             }
         }
-        let checkers = inputs.checking.remove(&index);
-        if let Some(extra) = checkers {
-            // Additional exclusions need a fresh cursor.
-            let mut slots = Rc::try_unwrap(excluded)
-                .map_or_else(|shared| shared.slots.clone(), |set| set.slots);
-            slots.extend(extra);
-            excluded = Rc::new(Exclusions {
-                slots,
-                ..Exclusions::default()
-            });
+        if let Some(extra) = inputs.checking.remove(&index) {
+            if excluded.slots.is_empty() {
+                excluded = extra;
+            } else {
+                // Merging author and checker sets needs a fresh ranking cursor.
+                let mut slots = Rc::try_unwrap(excluded)
+                    .map_or_else(|shared| shared.slots.clone(), |set| set.slots);
+                slots.extend(&extra.slots);
+                excluded = Rc::new(Exclusions {
+                    slots,
+                    ..Exclusions::default()
+                });
+            }
         }
         let role = task
             .role
@@ -633,7 +666,7 @@ fn reason(
     if task.writes {
         return "Writer ownership";
     }
-    if task.retries > 0 || run.schedule.pinned.contains(&task.id) {
+    if task.retries > 0 || run.schedule.pinned(&task.id) {
         return "Retain context";
     }
     match job.urgency {

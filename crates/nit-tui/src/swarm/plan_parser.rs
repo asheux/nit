@@ -460,40 +460,6 @@ fn read_workspace_role_deps(
     }
 }
 
-pub(super) fn would_create_cycle(
-    tasks: &[SwarmTask],
-    idx_by_id: &HashMap<String, usize>,
-    task_id: &str,
-    dep_id: &str,
-) -> bool {
-    if task_id == dep_id {
-        return true;
-    }
-    let Some(&start) = idx_by_id.get(dep_id) else {
-        return false;
-    };
-    let Some(&target) = idx_by_id.get(task_id) else {
-        return false;
-    };
-
-    let mut seen: HashSet<usize> = HashSet::new();
-    let mut stack = vec![start];
-    while let Some(idx) = stack.pop() {
-        if idx == target {
-            return true;
-        }
-        if !seen.insert(idx) {
-            continue;
-        }
-        for dep in tasks[idx].deps.iter() {
-            if let Some(&next) = idx_by_id.get(dep) {
-                stack.push(next);
-            }
-        }
-    }
-    false
-}
-
 fn apply_role_deps(
     tasks: &mut [SwarmTask],
     role_deps: &HashMap<String, Vec<String>>,
@@ -504,82 +470,49 @@ fn apply_role_deps(
         return stats;
     }
 
-    let idx_by_id = tasks
-        .iter()
-        .enumerate()
-        .map(|(idx, task)| (task.id.clone(), idx))
-        .collect::<HashMap<_, _>>();
-
-    let mut tasks_by_role: HashMap<String, Vec<String>> = HashMap::new();
-    for task in tasks.iter() {
-        if let Some(role) = task.role.as_deref().and_then(normalize_role_label) {
-            tasks_by_role.entry(role).or_default().push(task.id.clone());
-        }
-        if task.writes {
+    let mut graph = super::dag::DependencyIndex::new(tasks);
+    let mut tasks_by_role: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        let role = task.role.as_deref().and_then(normalize_role_label);
+        if task.writes && role.as_deref() != Some("integrate") {
             // Treat writer tasks as integrate-like for role-based ordering.
-            let entry = tasks_by_role.entry("integrate".into()).or_default();
-            if !entry.iter().any(|id| id == &task.id) {
-                entry.push(task.id.clone());
-            }
+            tasks_by_role
+                .entry("integrate".into())
+                .or_default()
+                .push(idx);
+        }
+        if let Some(role) = role {
+            tasks_by_role.entry(role).or_default().push(idx);
         }
     }
 
-    let mut consumer_roles = role_deps.keys().cloned().collect::<Vec<_>>();
+    let mut consumer_roles = role_deps.keys().collect::<Vec<_>>();
     consumer_roles.sort();
-    for consumer_role in consumer_roles.iter() {
-        let Some(producer_roles) = role_deps.get(consumer_role) else {
+    for consumer_role in consumer_roles {
+        let Some(consumers) = tasks_by_role.get(consumer_role) else {
             continue;
         };
-        let Some(consumer_task_ids) = tasks_by_role.get(consumer_role) else {
-            continue;
-        };
-        if consumer_task_ids.is_empty() {
-            continue;
-        }
-        for consumer_task_id in consumer_task_ids.iter() {
-            let Some(&consumer_idx) = idx_by_id.get(consumer_task_id) else {
-                continue;
-            };
-            for producer_role in producer_roles.iter() {
-                let Some(producer_task_ids) = tasks_by_role.get(producer_role) else {
+        for &consumer in consumers {
+            for producer_role in &role_deps[consumer_role] {
+                let Some(producers) = tasks_by_role.get(producer_role) else {
                     continue;
                 };
-                // A parallel reviewer assigned a specific output should not
-                // receive unrelated drafts or depend on their successful delivery.
-                // Missing writer edges and explicit workspace rules still apply.
+                // Keep parallel reviews scoped to explicitly assigned writers.
+                // Each role's indices are already sorted in plan order.
                 if scoped_reviews
                     && matches!(consumer_role.as_str(), "review" | "test")
                     && producer_role == "integrate"
-                    && tasks[consumer_idx]
+                    && tasks[consumer]
                         .deps
                         .iter()
-                        .any(|id| id != consumer_task_id && producer_task_ids.contains(id))
+                        .filter_map(|id| graph.lookup(id))
+                        .any(|idx| idx != consumer && producers.binary_search(&idx).is_ok())
                 {
                     continue;
                 }
-                for producer_task_id in producer_task_ids.iter() {
-                    if producer_task_id == consumer_task_id {
-                        continue;
-                    }
-                    if tasks[consumer_idx]
-                        .deps
-                        .iter()
-                        .any(|existing| existing == producer_task_id)
-                    {
-                        continue;
-                    }
-                    if would_create_cycle(
-                        tasks,
-                        &idx_by_id,
-                        consumer_task_id.as_str(),
-                        producer_task_id.as_str(),
-                    ) {
-                        stats.skipped_cycle = stats.skipped_cycle.saturating_add(1);
-                        continue;
-                    }
-                    tasks[consumer_idx].deps.push(producer_task_id.clone());
-                    stats.added = stats.added.saturating_add(1);
-                }
+                let before = tasks[consumer].deps.len();
+                stats.skipped_cycle += graph.add_inputs(tasks, consumer, producers);
+                stats.added += tasks[consumer].deps.len() - before;
             }
         }
     }

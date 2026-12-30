@@ -645,6 +645,80 @@ fn lab_does_not_duplicate_lens_markers_in_titles() {
 }
 
 #[test]
+fn judge_repair_preserves_an_early_decision_that_guides_research() {
+    let mut tasks = [
+        make_task("pick", "judge", Some("judge"), vec![]),
+        make_task("plan", "analyst", Some("analyze"), vec!["pick"]),
+        make_task("survey", "worker", Some("research"), vec!["plan"]),
+    ];
+    apply_role_dependency_ordering(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        &Default::default(),
+        SwarmMissionKind::Research,
+        None,
+        &mut tasks,
+        true,
+    );
+    assert!(tasks[0].deps.is_empty());
+    assert!(ensure_deps_resolve(&mut tasks, SwarmTemplate::Parallel).is_empty());
+    assert!(analyze_swarm_dag(&tasks).is_empty());
+}
+
+#[test]
+fn writer_repair_only_uses_independent_inputs() {
+    let mut tasks = [
+        make_task("write", "w", Some("integrate"), vec!["missing"]),
+        make_task("inspect", "a", Some("analyze"), vec!["write"]),
+        make_task("followup", "b", Some("propose"), vec!["inspect"]),
+        make_task("source", "c", Some("research"), vec![]),
+    ];
+    tasks[0].writes = true;
+    assert_eq!(
+        ensure_deps_resolve(&mut tasks, SwarmTemplate::Parallel).len(),
+        1
+    );
+    assert_eq!(tasks[0].deps, ["source"]);
+    assert!(analyze_swarm_dag(&tasks).is_empty());
+}
+
+#[test]
+fn judge_repair_sees_edges_added_by_the_verifier_pass() {
+    let mut tasks = [
+        make_task("judge", "j", Some("judge"), vec![]),
+        make_task("write", "w", Some("integrate"), vec!["judge"]),
+        make_task("verify", "v", Some("review"), vec![]),
+        make_task("followup", "p", Some("propose"), vec!["verify"]),
+    ];
+    ensure_deps_resolve(&mut tasks, SwarmTemplate::Parallel);
+    assert_eq!(tasks[2].deps, ["write"]);
+    assert!(tasks[0].deps.is_empty());
+    assert!(analyze_swarm_dag(&tasks).is_empty());
+}
+
+#[test]
+fn role_ordering_handles_a_large_partly_wired_judge_in_plan_order() {
+    let mut tasks = vec![make_task("judge", "j", Some("judge"), vec!["r9", "r0"])];
+    for index in 0..10_000 {
+        let id = format!("r{index}");
+        tasks.push(make_task(&id, &id, Some("research"), vec![]));
+    }
+    let start = std::time::Instant::now();
+    apply_role_dependency_ordering(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        &Default::default(),
+        SwarmMissionKind::Research,
+        None,
+        &mut tasks,
+        true,
+    );
+    eprintln!("10k judge inputs in {:?}", start.elapsed());
+    assert_eq!(tasks[0].deps.len(), 10_000);
+    assert_eq!(tasks[0].deps[..3], ["r9", "r0", "r1"]);
+    assert_eq!(tasks[0].deps[10], "r10");
+    assert_eq!(tasks[0].deps[9_999], "r9999");
+}
+
+#[test]
 fn verifier_repair_does_not_reverse_an_existing_transitive_dependency() {
     let mut tasks = [
         make_task("early", "verify", Some("review"), vec![]),

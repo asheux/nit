@@ -21,6 +21,35 @@ fn prepare_deliverables(state: &mut AppState, run: &mut SwarmRun, tasks: Vec<Swa
 }
 
 #[test]
+fn read_only_parallel_choices_do_not_require_an_implementation_or_file_list() {
+    let (mut state, mut run) = team(&["a", "b", "c"]);
+    run.template = SwarmTemplate::Parallel;
+    run.root_prompt = "No edits. Compare two ferry schedules and recommend one in chat.".into();
+    run.scope_files = vec!["unrelated.rs".into()];
+    prepare_deliverables(
+        &mut state,
+        &mut run,
+        vec![
+            make_task("early", "a", Some("propose"), vec![]),
+            make_task("late", "b", Some("propose"), vec![]),
+        ],
+    );
+    assert_eq!(run.tasks.len(), 3);
+    let judge = &run.tasks[2];
+    assert_eq!(judge.role.as_deref(), Some("judge"));
+    assert_eq!(judge.deps, ["early", "late"]);
+    assert!(judge.artifacts.is_empty());
+    for task in &run.tasks {
+        let prompt = super::graph_exec::build_task_prompt(&run, task);
+        assert!(prompt.contains("ferry schedules"));
+        assert!(!prompt.contains("integrator must"), "{prompt}");
+        assert!(!prompt.contains("verdict binds the writer"), "{prompt}");
+        assert!(!prompt.contains("implementation plan"), "{prompt}");
+        assert!(!prompt.contains("STRUCTURED ARTIFACTS"), "{prompt}");
+    }
+}
+
+#[test]
 fn separate_parallel_deliverables_keep_their_writers_all_the_way_to_dispatch() {
     let ids: Vec<_> = (0..255).map(|i| format!("worker-{i}")).collect();
     let (mut state, mut run) = team(&ids.iter().map(String::as_str).collect::<Vec<_>>());

@@ -595,11 +595,25 @@ pub(super) fn wrap_task_prompt(
     let mut out = String::with_capacity(root_prompt.len() + task.task_prompt.len() + 1024);
     let role = task.role.as_deref().and_then(normalize_role_label);
     let role = role.as_deref();
+    // A proposal or decision can be the requested answer. Only implementation
+    // handoffs need the writer's file checklist and mandatory artifacts.
+    let reply_handoff = matches!(role, Some("propose" | "judge"))
+        && !task.writes
+        && super::intent::read_only_request(root_prompt);
     append_task_continuation_preamble(&mut out, task);
     append_task_header(&mut out, task);
     append_task_execution_mode(&mut out, task);
     append_task_mission_contract(&mut out, mission_kind);
-    append_task_role_contract(&mut out, task.writes, role);
+    if reply_handoff {
+        let instruction = if role == Some("judge") {
+            "Compare the proposals against the requested criteria. Explain the decision and flag unsupported claims."
+        } else {
+            "Present one alternative. Explain the evidence, assumptions and tradeoffs."
+        };
+        out.push_str(&format!("ROLE CONTRACT:\n{instruction}\n{REPLY_ONLY}\n"));
+    } else {
+        append_task_role_contract(&mut out, task.writes, role);
+    }
     append_task_done_and_artifacts(&mut out, task);
 
     out.push_str("\nOperator request:\n");
@@ -612,7 +626,7 @@ pub(super) fn wrap_task_prompt(
         if task.shard_index.is_some() && task.writes {
             append_task_shard_section(&mut out, task, shard_files);
         } else {
-            append_task_scope_section(&mut out, role, scope_files, spawn_cwd);
+            append_task_scope_section(&mut out, role, scope_files, spawn_cwd, reply_handoff);
         }
     }
 
@@ -621,7 +635,7 @@ pub(super) fn wrap_task_prompt(
     out.push('\n');
 
     let footer_start = out.len();
-    append_task_structured_artifacts(&mut out, task, role);
+    append_task_structured_artifacts(&mut out, task, role, reply_handoff);
     if task.writes {
         out.push_str(&super::delivery::blocked_instruction());
     }
@@ -765,11 +779,12 @@ fn append_task_scope_section(
     role_kind: Option<&str>,
     scope_files: &[String],
     spawn_cwd: &Path,
+    reply_handoff: bool,
 ) {
     if scope_files.is_empty() {
         return;
     }
-    if matches!(role_kind, Some("analyze" | "draft" | "check")) {
+    if reply_handoff || matches!(role_kind, Some("analyze" | "draft" | "check")) {
         out.push_str("\nRead-only references. Use only those relevant to your assigned item.\n");
         for path in scope_files {
             out.push_str(&format!("- {path}\n"));
@@ -920,8 +935,13 @@ fn append_task_dependency_header(
     }
 }
 
-fn append_task_structured_artifacts(out: &mut String, task: &SwarmTask, role: Option<&str>) {
-    let handoff = matches!(role, Some("propose" | "judge"));
+fn append_task_structured_artifacts(
+    out: &mut String,
+    task: &SwarmTask,
+    role: Option<&str>,
+    reply_handoff: bool,
+) {
+    let handoff = !reply_handoff && matches!(role, Some("propose" | "judge"));
     let verifier = matches!(role, Some("test" | "review"));
     if task.artifacts.is_empty() && !handoff && !task.writes && !verifier {
         return;
@@ -935,7 +955,7 @@ fn append_task_structured_artifacts(out: &mut String, task: &SwarmTask, role: Op
         out.push_str("List only created or updated workspace-relative paths in `files`. Give path and summary per diff. Put deletions, audits and no-ops in `notes`.\n");
     } else if handoff {
         out.push_str("Include EVERY file the integrator must MODIFY or CREATE in `files`. Put paths read for context and AUDIT-ONLY decisions in `notes`.\n");
-    } else if matches!(role, Some("analyze" | "draft" | "check")) {
+    } else if reply_handoff || matches!(role, Some("analyze" | "draft" | "check")) {
         out.push_str("Keep the result in your reply. Put evidence and open questions in `notes`. Leave `files`, `diffs` and `commands` empty.\n");
     }
 }

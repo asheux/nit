@@ -623,6 +623,7 @@ pub(super) fn enrich_plan_with_required_tasks(
         run.template,
         available,
         integrator.as_deref(),
+        read_only,
     ));
     // Runtime invariant: large-scope Parallel runs with a single integrate
     // task get fanned into N sequential shards (one writer agent, smaller

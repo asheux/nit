@@ -371,6 +371,7 @@ pub(super) fn ensure_judge_task_for_multi_proposer(
     template: SwarmTemplate,
     available_agents: &[String],
     integrator_agent_id: Option<&str>,
+    read_only: bool,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     if !matches!(template, SwarmTemplate::Parallel) {
@@ -408,25 +409,34 @@ pub(super) fn ensure_judge_task_for_multi_proposer(
         return warnings;
     };
 
+    let (title, prompt, artifacts, done_when) = if read_only {
+        (
+            "Compare the proposed answers",
+            "Compare the alternatives against the request. Explain your recommendation in chat, including any disagreements or missing evidence.",
+            Vec::new(),
+            "The answer explains the decision and any remaining uncertainty.",
+        )
+    } else {
+        (
+            "Reconcile parallel proposer plans",
+            "Compare the independent plans and reconcile them into one implementation plan. \
+             List exact file paths, identifiers and the order of changes. Explain which \
+             recommendations you rejected and why. Do not edit the workspace.",
+            vec!["files".into(), "plan".into(), "rejections".into()],
+            "Single reconciled plan produced, with conflicts explicitly resolved.",
+        )
+    };
     let task_id = unused_task_id(tasks, "judge-merge-proposals");
     let judge_task = SwarmTask {
         id: task_id.clone(),
         agent_id: judge_agent.clone(),
         role: Some("judge".into()),
-        title: "Reconcile parallel proposer plans".into(),
-        task_prompt: "Two or more proposers drafted independent plans for this mission. \
-             Compare them, pick the stronger one (or synthesize a better hybrid), and \
-             produce a SINGLE reconciled implementation plan for the integrator(s) to \
-             follow verbatim. Be decisive: list exact file paths, identifiers, and ordering \
-             the integrator must apply. Flag any proposer recommendation you rejected and \
-             why. Do NOT edit the workspace; this is a text-only decision step."
-            .into(),
+        title: title.into(),
+        task_prompt: prompt.into(),
         deps: proposer_ids.clone(),
         writes: false,
-        artifacts: vec!["files".into(), "plan".into(), "rejections".into()],
-        done_when: Some(
-            "Single reconciled plan produced; proposer conflicts explicitly resolved.".into(),
-        ),
+        artifacts,
+        done_when: Some(done_when.into()),
         state: SwarmTaskState::Pending,
         output: None,
         parsed_artifacts: None,
@@ -439,7 +449,7 @@ pub(super) fn ensure_judge_task_for_multi_proposer(
     };
     tasks.push(judge_task);
     warnings.push(format!(
-        "Parallel judge auto-inserted: {} proposers detected (no judge in plan) → judge '{}' on agent '{}' wired between proposers and integrator(s).",
+        "Parallel judge auto-inserted: {} proposers detected (no judge in plan) → judge '{}' on agent '{}' will compare their proposals.",
         proposer_ids.len(),
         task_id,
         judge_agent,
