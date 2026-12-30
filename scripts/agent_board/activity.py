@@ -16,11 +16,14 @@ PROFILE = re.compile(
     r"(?:^|[│┃])[ \t]*(?:[\w@#.:+-]+/)?([\w@#.:+-]+)[ \t]+"
     r"([0-9]+(?:s|m[0-9]{2}s|h[0-9]{2}m))[ \t]+"
     r"(?:[0-9]+s|--)[ \t]+([0-9]+s|--)(?=[ \t│┃]|$)", re.M)
-# Compact rows show elapsed time only. Never treat a late heartbeat, an
-# ellipsized name, a queued turn or a time inside the title as that value.
+# Live turns with a public update can put the agent and clock in the top
+# border. Require both corners so a time in a clipped title cannot match.
 LIVE = re.compile(
-    r"(?:^|[│┃])[ \t]*●[ \t]+(?:[\w@#.:+ -]+/)?([\w@#.:+-]+)(?: #(\d+))?"
-    r"(?: · [^│┃\r\n]*[^│┃\s])?[ \t]{2,}([0-9]+(?:s|m[0-9]{2}s|h[0-9]{2}m))(?=[ \t]*(?:[│┃]|$))",
+    r"(?:^|[│┃])[ \t]*(?P<frame>╭─)?●[ \t]+(?:[\w@#.:+ -]+/)?"
+    r"(?P<agent>[\w@#.:+-]+)(?: #(?P<clone>\d+))?"
+    r"(?: · [^│┃\r\n]*[^│┃\s])?(?(frame) ─* |[ \t]{2,})"
+    r"(?P<elapsed>[0-9]+(?:s|m[0-9]{2}s|h[0-9]{2}m))(?(frame)  ─╮)"
+    r"(?=[ \t]*(?:[│┃]|$))",
     re.M)
 
 
@@ -91,8 +94,10 @@ def parse(screen, mission):
         badge = match[1].casefold()
         profiles[badge] = None if badge in profiles else (match[2], match[3])
     for match in LIVE.finditer(screen):
-        badge = match[1].casefold() + (f"#clone-{match[2]}" if match[2] else "")
-        profiles[badge] = None if badge in profiles else (match[3], None)
+        badge = match["agent"].casefold()
+        if match["clone"]:
+            badge += "#clone-" + match["clone"]
+        profiles[badge] = None if badge in profiles else (match["elapsed"], None)
     if not profiles and not pending_agent:
         return result
     # Terminal rows identify a worker. Several ready tasks can share that

@@ -35,15 +35,19 @@ pub(super) fn flush_agent_run_provenance(
     state: &mut AppState,
     swarm: &mut SwarmRuntime,
 ) -> io::Result<()> {
-    flush_mission_snapshots(state, swarm, write_agent_run_provenance)?;
+    let mut result = flush_mission_snapshots(state, swarm, write_agent_run_provenance);
     let pending_agents = std::mem::take(&mut state.agents.pending_provenance_agent_ids);
     if !pending_agents.is_empty() {
         let unique = pending_agents.into_iter().collect::<BTreeSet<_>>();
         for agent_id in unique {
-            write_ad_hoc_run_provenance(state, &agent_id)?;
+            // Each archive is independent. A broken path must not discard
+            // other terminal receipts already drained from the queue.
+            if let Err(err) = write_ad_hoc_run_provenance(state, &agent_id) {
+                result = Err(err);
+            }
         }
     }
-    Ok(())
+    result
 }
 
 /// Drain once per event batch. A full save already publishes run.json

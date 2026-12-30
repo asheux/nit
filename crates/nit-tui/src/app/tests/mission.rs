@@ -834,6 +834,31 @@ fn turn_completed_stores_mission_scoped_session_for_claude() {
 }
 
 #[test]
+fn failed_archive_does_not_drop_unrelated_turns_in_the_same_batch() {
+    let mut state = state_for_test_in_workspace("archive-failure");
+    let mut swarm = SwarmRuntime::default();
+    state.agents.missions = vec![verifying_swarm()];
+    let root = state.workspace_root.join(".nit/agents");
+    fs::create_dir_all(root.join("runs")).unwrap();
+    fs::create_dir_all(root.join("ad-hoc")).unwrap();
+    // A single unwritable run must not prevent another conversation saving.
+    fs::write(root.join("runs/mis-001"), "blocked").unwrap();
+    fs::write(root.join("ad-hoc/alpha"), "blocked").unwrap();
+    state
+        .agents
+        .pending_provenance_mission_ids
+        .push("mis-001".into());
+    state
+        .agents
+        .pending_provenance_agent_ids
+        .extend(["alpha".into(), "beta".into()]);
+    assert!(flush_agent_run_provenance(&mut state, &mut swarm).is_err());
+    assert!(swarm.failed_full_saves.contains("mis-001"));
+    assert!(root.join("ad-hoc/beta/run.json").is_file());
+    assert!(state.agents.pending_provenance_agent_ids.is_empty());
+}
+
+#[test]
 fn terminal_receipts_are_flushed_after_the_prompt_was_persisted() {
     for (outcome, message) in [
         ("completed", "Answer"),

@@ -11,6 +11,28 @@ else:
 
 
 class ActivityTests(unittest.TestCase):
+    def test_framed_progress_tracks_elapsed_without_parsing_the_message(self):
+        mission = dict(id="mis-001", tasks=[
+            dict(id="one", agent_id="alpha#swarm-mis-001-clone-01", state="Running"),
+            dict(id="two", agent_id="alpha#swarm-mis-001-clone-02", state="Running"),
+            dict(id="three", agent_id="beta", state="Running")])
+        screen = ("nit\n3 agents active\n│mission=mis-001  ctx=98%\n"
+                  "│╭─●  alpha #01 ────────────────── 1m18s  ─╮ │\n"
+                  "││ │  Research the earlier 5s delay        │ │\n"
+                  "││ ╰─ Private commentary.                  │ │\n"
+                  "│╰─────────────────────────────────────────╯ │\n"
+                  "│╭─●  alpha #02 · Wait  23s  1h02m  ─╮ │\n"
+                  "│╭─●  beta · Time inside title  9s ──────\n"
+                  "│╭─!  beta ─────── No heartbeat · 8s  ─╮ │\n")
+        data = activity.parse(screen, mission)
+        self.assertEqual(data["workers"], [
+            dict(id="one", elapsed="1m18s", waiting=False, output_age=None),
+            dict(id="two", elapsed="1h02m", waiting=False, output_age=None)])
+        self.assertNotIn("Private", str(data))
+        # Do not assign the wrong time when an old and a new row coexist.
+        ambiguous = screen + "│  ●  alpha #01                 6s │\n"
+        self.assertEqual(activity.parse(ambiguous, mission)["workers"], data["workers"][1:])
+
     def test_live_roster_maps_only_unambiguous_running_rows(self):
         mission = dict(id="mis-001", tasks=[
             dict(id="a", agent_id="alpha", state="Running"),
