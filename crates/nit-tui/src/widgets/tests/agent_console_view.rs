@@ -1226,6 +1226,14 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
         )
     };
     assert!(pane_rows(&state).iter().all(|row| !row.text.contains('風')));
+    // A heartbeat from a different pane cannot take over this turn.
+    assert!(!updates(&state, 80).is_empty());
+    AgentBusEvent::TurnStarted {
+        agent_id: "a".into(),
+        mission_id: Some("mp-pane-01-chat".into()),
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
     assert!(updates(&state, 80).is_empty());
     progress(Some("mp-pane-01-chat".into()), "Checking this pane.").apply(&mut state);
     assert!(updates(&state, 80).is_empty());

@@ -176,7 +176,11 @@ fn clone_insert_pos(state: &AppState, base_id: &str) -> usize {
 /// drains queued turns for every agent in the slice in one pass so a
 /// large-mission abort doesn't do N separate Vec scans. Mirrors the
 /// queue_len bookkeeping in the single-agent function.
-pub(super) fn drain_queued_turns_for_mission_agents(state: &mut AppState, agent_ids: &[String]) {
+pub(crate) fn drain_queued_turns_for_agents(
+    state: &mut AppState,
+    agent_ids: &[String],
+    mission: Option<&str>,
+) {
     if agent_ids.is_empty() {
         return;
     }
@@ -184,7 +188,9 @@ pub(super) fn drain_queued_turns_for_mission_agents(state: &mut AppState, agent_
 
     let mut removed_per_agent: HashMap<String, usize> = HashMap::new();
     state.agents.queued_codex_turns.retain(|t| {
-        if target.contains(t.agent_id.as_str()) {
+        if mission.is_none_or(|mid| t.mission_id.as_deref() == Some(mid))
+            && target.contains(t.agent_id.as_str())
+        {
             *removed_per_agent.entry(t.agent_id.clone()).or_insert(0) += 1;
             false
         } else {
@@ -192,7 +198,9 @@ pub(super) fn drain_queued_turns_for_mission_agents(state: &mut AppState, agent_
         }
     });
     state.agents.queued_claude_turns.retain(|t| {
-        if target.contains(t.agent_id.as_str()) {
+        if mission.is_none_or(|mid| t.mission_id.as_deref() == Some(mid))
+            && target.contains(t.agent_id.as_str())
+        {
             *removed_per_agent.entry(t.agent_id.clone()).or_insert(0) += 1;
             false
         } else {

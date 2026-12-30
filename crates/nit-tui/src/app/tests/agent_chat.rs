@@ -1120,6 +1120,98 @@ fn scoped_abort_keeps_codex_targets_in_one_command() {
 }
 
 #[test]
+fn abort_named_agent_preserves_a_queued_team_planner() {
+    let (_workspace, mut state) = isolated_test_state();
+    let (runner, commands) = select_test_recipient(&mut state);
+    let mut vitals = VitalsState::default();
+    let mut swarm = SwarmRuntime::default();
+    let mut shadow = crate::shadow::ShadowRuntime::default();
+    for prompt in [
+        "Direct question",
+        "@swarm 2 template=lab compare schedules",
+        "/abort codex-test",
+    ] {
+        state.agents.chat_input = prompt.into();
+        assert!(submit_chat_input_and_dispatch(
+            &mut state,
+            &mut vitals,
+            Some(&runner),
+            None,
+            &mut swarm,
+            &mut shadow,
+        ));
+    }
+    let mid = state.agents.selected_mission.clone().unwrap();
+    assert!(swarm.is_active_mission(&mid));
+    assert_eq!(
+        state.agents.queued_codex_turns.len(),
+        1,
+        "a queued planner has no runner to send a cancellation event"
+    );
+    assert_eq!(
+        state.agents.queued_codex_turns[0].mission_id.as_ref(),
+        Some(&mid)
+    );
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(crate::codex_runner::CodexCommand::RunTurn {
+            mission_id: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(crate::codex_runner::CodexCommand::CancelTurn { .. })
+    ));
+}
+
+#[test]
+fn abort_selected_swarm_queued_behind_an_unrelated_shadow() {
+    for (command, abort_team) in [("/abort", true), ("/abort codex-test", false)] {
+        let (_workspace, mut state) = isolated_test_state();
+        let (runner, _commands) = select_test_recipient(&mut state);
+        let mut vitals = VitalsState::default();
+        let mut swarm = SwarmRuntime::default();
+        let mut shadow = crate::shadow::ShadowRuntime::default();
+        for prompt in [
+            "@shadow original",
+            "@swarm 2 template=lab compare schedules",
+        ] {
+            state.agents.chat_input = prompt.into();
+            assert!(submit_chat_input_and_dispatch(
+                &mut state,
+                &mut vitals,
+                Some(&runner),
+                None,
+                &mut swarm,
+                &mut shadow,
+            ));
+        }
+        let mid = state.agents.selected_mission.clone().unwrap();
+        assert!(swarm.is_active_mission(&mid));
+        assert!(shadow.has_run_for("codex-test"));
+        assert_eq!(state.agents.queued_codex_turns.len(), 1);
+        assert_eq!(
+            state.agents.queued_codex_turns[0].mission_id.as_ref(),
+            Some(&mid)
+        );
+
+        state.agents.chat_input = command.into();
+        assert!(submit_chat_input_and_dispatch(
+            &mut state,
+            &mut vitals,
+            Some(&runner),
+            None,
+            &mut swarm,
+            &mut shadow,
+        ));
+        assert_eq!(swarm.mission_was_aborted(&mid), abort_team);
+        assert_eq!(shadow.has_run_for("codex-test"), abort_team);
+        assert_eq!(state.agents.queued_codex_turns.is_empty(), abort_team);
+    }
+}
+
+#[test]
 fn direct_abort_preserves_other_mission_turns_on_the_same_agent() {
     use crate::codex_runner::CodexCommand;
     for already_started in [false, true] {

@@ -251,13 +251,13 @@ pub(super) fn handle_agent_ops_key(
                 .get(state.agents.mission_selected)
                 .cloned()
             {
-                let agent_ids = swarm.abort_mission(state, &mission.id);
-                if agent_ids.is_empty() {
+                if !swarm.is_active_mission(&mission.id) {
                     state.status = Some(format!(
                         "Mission `{}` is not active (already complete).",
                         mission.id
                     ));
                 } else {
+                    let agent_ids = swarm.abort_mission(state, &mission.id);
                     chat_input::cancel_targets(codex, claude, swarm, &agent_ids);
                     changed = true;
                 }

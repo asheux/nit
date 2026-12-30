@@ -977,12 +977,18 @@ pub(crate) fn handle_abort(
     scope: AbortScope,
 ) -> bool {
     let multipane_focus = state.multipane.as_ref().map(|mp| mp.focused);
-    // Resolve a targeted shadow stop before the broader mission fallback.
-    // No runner event is guaranteed when review is waiting for the writer.
+    // A selected team can be waiting behind a shadow on the same main
+    // lane. Only an explicit agent stop should target that shadow instead.
+    let current = scope == AbortScope::Current;
+    let selected = state
+        .agents
+        .selected_context_mission()
+        .filter(|mid| current && swarm.is_active_mission(mid))
+        .map(str::to_owned);
     let shadow_agent = match &scope {
-        AbortScope::Current => state.agents.selected_context_agent(),
+        AbortScope::Current if selected.is_none() => state.agents.selected_context_agent(),
         AbortScope::Agent(id) => Some(id.as_str()),
-        AbortScope::All => None,
+        AbortScope::Current | AbortScope::All => None,
     };
     if let Some(main) = shadow_agent
         .filter(|id| {
@@ -1003,7 +1009,7 @@ pub(crate) fn handle_abort(
     }
     let abort_pane = multipane_focus.is_some() && scope == AbortScope::All;
     let agents_to_cancel = match scope {
-        AbortScope::Current => resolve_current_abort(state, swarm, multipane_focus),
+        AbortScope::Current => resolve_current_abort(state, swarm, multipane_focus, selected),
         AbortScope::All => {
             let mut targets = shadow.abort_all(state, multipane_focus);
             targets.extend(
@@ -1013,8 +1019,12 @@ pub(crate) fn handle_abort(
             targets.dedup();
             Some(targets)
         }
-        AbortScope::Agent(agent_id) => resolve_agent_abort(state, agent_id, multipane_focus),
+        AbortScope::Agent(agent_id) => resolve_agent_abort(state, swarm, agent_id, multipane_focus),
     };
+    // An aborted mission may have been queued entirely behind other work.
+    if current && agents_to_cancel.as_ref().is_some_and(Vec::is_empty) {
+        return true;
+    }
     let targets = agents_to_cancel.unwrap_or_default();
     if abort_pane && targets.is_empty() {
         state.status = Some("/abort all: no active work for this pane.".into());
@@ -1064,12 +1074,8 @@ fn resolve_current_abort(
     state: &mut AppState,
     swarm: &mut SwarmRuntime,
     multipane_focus: Option<usize>,
+    selected: Option<String>,
 ) -> Option<Vec<String>> {
-    let selected = state
-        .agents
-        .selected_context_mission()
-        .map(|s| s.to_string())
-        .filter(|mid| swarm.is_active_mission(mid));
     // A direct conversation has a live runner but no swarm mission.
     // Scope cancellation to its recipient even if a background team is busy.
     let mission_target = if selected.is_some() {
@@ -1092,7 +1098,7 @@ fn resolve_current_abort(
         } else {
             format!("Cancelled {removed} queued turn(s) for {agent}.")
         });
-        return None;
+        return (removed > 0).then(Vec::new);
     } else if multipane_focus.is_some() {
         let agent = state
             .agents
@@ -1114,14 +1120,7 @@ fn resolve_current_abort(
         );
         return None;
     };
-    let aborted = swarm.abort_mission(state, &mission_id);
-    if aborted.is_empty() {
-        state.status = Some(format!(
-            "/abort: mission `{mission_id}` is not active (already complete or unknown)."
-        ));
-        return None;
-    }
-    Some(aborted)
+    Some(swarm.abort_mission(state, &mission_id))
 }
 
 /// Resolve `AbortScope::All`. Single-pane is global (`swarm.abort_all` +
@@ -1153,6 +1152,7 @@ fn resolve_all_abort(
 /// can't kill sibling-pane work via the surgical path.
 fn resolve_agent_abort(
     state: &mut AppState,
+    swarm: &SwarmRuntime,
     agent_id: String,
     multipane_focus: Option<usize>,
 ) -> Option<Vec<String>> {
@@ -1170,7 +1170,12 @@ fn resolve_agent_abort(
             return None;
         }
     }
-    drain_queued_turns_for_agent_pub(state, &agent_id);
+    // An active team's queued planner or task is already dispatched in
+    // its graph. Only the running turn will receive a cancellation event.
+    // Leave other teams queued until explicitly stopped by mission.
+    crate::swarm::drain_matching_turns(state, &agent_id, |mid| {
+        !mid.is_some_and(|mid| swarm.is_active_mission(mid))
+    });
     Some(vec![agent_id])
 }
 
@@ -1186,28 +1191,37 @@ fn abort_all_for_pane(
     use crate::multipane::agent_id::pane_owns_agent;
 
     let pane_missions = collect_pane_missions(state, swarm, pane_idx);
-    let mut aborted: Vec<String> = Vec::new();
+    // The caller combines and deduplicates these IDs with shadow stops.
+    let mut aborted = Vec::new();
     for mid in &pane_missions {
-        for agent in swarm.abort_mission(state, mid) {
-            if !aborted.contains(&agent) {
-                aborted.push(agent);
-            }
-        }
+        aborted.extend(swarm.abort_mission(state, mid));
     }
-    let pane_lanes: Vec<String> = state
-        .agents
+    // Scan each queue once even if the pane has thousands of agent lanes.
+    let agents = &state.agents;
+    let queued: std::collections::HashSet<_> = agents
+        .queued_codex_turns
+        .iter()
+        .map(|t| t.agent_id.as_str())
+        .chain(
+            agents
+                .queued_claude_turns
+                .iter()
+                .map(|t| t.agent_id.as_str()),
+        )
+        .collect();
+    let pane_lanes: Vec<_> = agents
         .agents
         .iter()
-        .filter(|lane| pane_owns_agent(&lane.id, pane_idx))
+        .filter(|lane| {
+            pane_owns_agent(&lane.id, pane_idx)
+                && (lane.status == AgentStatus::Running
+                    || agents.active_turns.contains_key(&lane.id)
+                    || queued.contains(lane.id.as_str()))
+        })
         .map(|lane| lane.id.clone())
         .collect();
-    for lane_id in pane_lanes {
-        if aborted.contains(&lane_id) || !lane_has_in_flight_turn(state, &lane_id) {
-            continue;
-        }
-        drain_queued_turns_for_agent_pub(state, &lane_id);
-        aborted.push(lane_id);
-    }
+    crate::swarm::drain_queued_turns_for_agents(state, &pane_lanes, None);
+    aborted.extend(pane_lanes);
     aborted
 }
 

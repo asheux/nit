@@ -674,7 +674,7 @@ impl SwarmRuntime {
 
     /// Aborts a single in-flight swarm. Marks the run cancelled (moves it
     /// from `runs` to `completed_runs` with a synthetic "ABORTED" status),
-    /// drains queued turns for every agent in the run, pushes a
+    /// drains only this mission’s queued turns, pushes a
     /// `SYSTEM_ALERT_KIND` message, and returns agent ids whose in-flight
     /// subprocess turns the caller still needs to kill via `CancelTurn`.
     ///
@@ -689,7 +689,7 @@ impl SwarmRuntime {
             run.report_output = None;
         }
         crate::app::mark_mission_provenance_dirty(state, mission_id);
-        let agent_ids: Vec<String> = run.agent_ids.clone();
+        let mut agent_ids = run.agent_ids.clone();
         run.report_status = Some("ABORTED".into());
         for task in run.tasks.iter_mut() {
             if !task.state.is_terminal() {
@@ -701,9 +701,16 @@ impl SwarmRuntime {
 
         self.close_undelivered(state, mission_id);
 
-        // Drop queued turns for this mission's agents and bring queue_len
-        // back to zero — otherwise the UI shows ghost queues.
-        super::clones::drain_queued_turns_for_mission_agents(state, &agent_ids);
+        // A base lane can also serve direct chat and other missions. The
+        // runner cancels by agent ID, so exclude unrelated active turns.
+        super::clones::drain_queued_turns_for_agents(state, &agent_ids, Some(mission_id));
+        agent_ids.retain(|id| {
+            state.agents.agents_get(id).is_none_or(|lane| {
+                lane.current_mission.as_deref() == Some(mission_id)
+                    || (lane.status != nit_core::AgentStatus::Running
+                        && !state.agents.active_turns.contains_key(id))
+            })
+        });
 
         // Compute the timestamp first to release the &mut state borrow
         // before grabbing the mission record.
@@ -763,7 +770,7 @@ impl SwarmRuntime {
         );
         all_agents.sort_unstable();
         all_agents.dedup();
-        super::clones::drain_queued_turns_for_mission_agents(state, &all_agents);
+        super::clones::drain_queued_turns_for_agents(state, &all_agents, None);
         all_agents
     }
 }

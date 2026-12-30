@@ -216,6 +216,7 @@ pub(crate) use clones::{
 };
 pub(crate) use clones::{
     drain_matching_turns, drain_queued_turns_for_agent as drain_queued_turns_for_agent_pub,
+    drain_queued_turns_for_agents,
 };
 pub(crate) use command::SwarmLaunch;
 pub use command::{parse_swarm_command, SwarmCommand};

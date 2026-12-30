@@ -8076,3 +8076,70 @@ fn legacy_plans_keep_more_tasks_than_workers() {
     assert_eq!(parsed.tasks.len(), 4096);
     assert_eq!(parsed.tasks.last().unwrap().id, "task-4096");
 }
+
+#[test]
+fn aborting_a_mission_keeps_independent_work_on_shared_lanes() {
+    let mut state = new_state();
+    let mut runtime = build_active_swarm_run(&mut state, "mis-001", &["c", "d"]);
+    for mid in [Some("mis-001"), None, Some("mis-002")] {
+        state
+            .agents
+            .queued_codex_turns
+            .push_back(nit_core::QueuedCodexTurn {
+                session: Default::default(),
+                auto: None,
+                operator_workspace: None,
+                agent_id: "c".into(),
+                mission_id: mid.map(str::to_owned),
+                prompt: "test".into(),
+                prompt_msg_idx: None,
+            });
+        state
+            .agents
+            .queued_claude_turns
+            .push_back(nit_core::QueuedClaudeTurn {
+                session: Default::default(),
+                auto: None,
+                operator_workspace: None,
+                agent_id: "d".into(),
+                mission_id: mid.map(str::to_owned),
+                prompt: "test".into(),
+                prompt_msg_idx: None,
+            });
+    }
+    for id in ["c", "d"] {
+        let lane = state.agents.agents_get_mut(id).unwrap();
+        lane.status = nit_core::AgentStatus::Running;
+        lane.current_mission = if id == "c" {
+            None
+        } else {
+            Some("mis-002".into())
+        };
+        lane.queue_len = 3;
+    }
+    let cancelled = runtime.abort_mission(&mut state, "mis-001");
+    let expected = vec![None, Some("mis-002")];
+    assert_eq!(
+        state
+            .agents
+            .queued_codex_turns
+            .iter()
+            .map(|t| t.mission_id.as_deref())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        state
+            .agents
+            .queued_claude_turns
+            .iter()
+            .map(|t| t.mission_id.as_deref())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(cancelled.is_empty(), "must not cancel sibling active turns");
+    for id in ["c", "d"] {
+        assert_eq!(state.agents.agents_get(id).unwrap().queue_len, 2);
+    }
+    assert!(runtime.mission_is_complete("mis-001"));
+}

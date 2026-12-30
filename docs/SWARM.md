@@ -22,7 +22,7 @@ The team size includes the planner. Spare workers can help when a new task is re
 3. Check the team size in chat. Open **Agent Ops → DAG** to see the task map. It shows who owns each task and what must finish before it can start.
 4. When the team finishes, open **Changes** for the Git diff and **Artifacts** for [task results](#find-the-evidence). Check that the tests ran and covered the bug.
 
-To stop the mission, enter `/abort` in chat. Changes already made stay on disk.
+To stop the mission, enter `/abort` in chat. Changes already made stay on disk. Other conversations can keep using the same agents.
 
 ### When nit starts a team automatically
 
@@ -255,7 +255,7 @@ To limit incoming text for one mission, add `budget=integrate:600000` to `@swarm
 
 ### Stop a team or a single agent
 
-- In chat, enter `/abort` for the current mission, `/abort AGENT-ID` for one agent or `/abort all` for everything. In **Missions**, select a mission and press **x**.
+- Use `/abort` for the current mission or select it in **Missions** and press **x**. Use `/abort AGENT-ID` to stop one agent’s current work. Other teams waiting for that agent stay queued. Use `/abort all` for all work in the current pane.
 - nit drops queued work and asks active turns to stop. Look for **ABORTED** and **Skipped**. Inspect `:changes` for edits already made.
 
 ### If Codex stops responding

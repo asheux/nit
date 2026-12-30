@@ -303,6 +303,55 @@ fn completion_without_start_clears_turn_failure_banner_but_preserves_newer_statu
 }
 
 #[test]
+fn stale_status_cannot_move_the_active_turn_to_another_mission() {
+    let mut state = test_state();
+    let agent = "worker";
+    add_codex_agent(&mut state, agent);
+    AgentBusEvent::TurnStarted {
+        agent_id: agent.into(),
+        mission_id: Some("current".into()),
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
+    let heartbeat = state.agents.active_turns[agent].last_heartbeat_at;
+    for mid in [None, Some("previous".to_owned())] {
+        AgentBusEvent::TurnStage {
+            agent_id: agent.into(),
+            mission_id: mid.clone(),
+            stage: "Stale update".into(),
+        }
+        .apply(&mut state);
+        AgentBusEvent::TurnHeartbeat {
+            agent_id: agent.into(),
+            mission_id: mid,
+        }
+        .apply(&mut state);
+        assert_eq!(
+            state
+                .agents
+                .agents_get(agent)
+                .unwrap()
+                .current_mission
+                .as_deref(),
+            Some("current")
+        );
+        let live = &state.agents.active_turns[agent];
+        assert_eq!(live.last_heartbeat_at, heartbeat);
+        assert!(live.stage.is_none());
+    }
+    AgentBusEvent::TurnStage {
+        agent_id: agent.into(),
+        mission_id: Some("current".into()),
+        stage: "Checking".into(),
+    }
+    .apply(&mut state);
+    assert_eq!(
+        state.agents.active_turns[agent].stage.as_deref(),
+        Some("Checking")
+    );
+}
+
+#[test]
 fn turn_failed_with_operator_cancel_routes_soft_path() {
     // Pins the OPERATOR_CANCEL_TURN_MESSAGE soft-cancel branch in the bus.
     // Drift on either side (the const, the runner emit sites, or the bus
@@ -322,6 +371,15 @@ fn turn_failed_with_operator_cancel_routes_soft_path() {
     });
     let alerts_before = state.agents.alerts.len();
     let signals_before = state.substrate.signals.len();
+
+    // The UI may abort before it drains the runner's already queued start.
+    AgentBusEvent::TurnStarted {
+        agent_id: "claude-opus".into(),
+        mission_id: Some("mis-001".into()),
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
+    assert_eq!(state.agents.missions.last().unwrap().status, "ABORTED");
 
     AgentBusEvent::TurnFailed {
         agent_id: "claude-opus".into(),
