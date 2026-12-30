@@ -1277,7 +1277,18 @@ fn handle_failed_executing(
             mission_id: run.mission_id.clone(),
             task_id: completed.task_id.clone(),
         });
-        if is_provider_rate_limit_failure(message) {
+        if run
+            .review_mail
+            .as_ref()
+            .and_then(|mail| mail.recheck_id.as_ref())
+            == Some(&completed.task_id)
+        {
+            let report = format!(
+                "The independent recheck '{}' failed. Inspect the reviewer's output before continuing.",
+                completed.task_id
+            );
+            fail_signoff(state, run, &completed.task_id, report);
+        } else if is_provider_rate_limit_failure(message) {
             // A quota banner is not a result. Finish unrelated tasks but
             // don't pass the provider error to a draft or writer as input.
             let report = format!(

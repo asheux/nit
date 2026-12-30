@@ -1009,16 +1009,8 @@ pub(super) struct SwarmRun {
     /// (default 3). Each increment dispatches a fix task to the integrator
     /// and re-enters `Verifying`.
     pub(super) gate_retry_count: u8,
-    /// Remaining auto-retries left for the verifier-findings loop.
-    /// Starts at `VERIFIER_RETRY_BUDGET_DEFAULT` (= 1). When a
-    /// test/review task completes with `parsed_artifacts.findings`
-    /// non-empty AND this is still positive, the runtime synthesises an
-    /// integrator turn scoped to those findings and decrements this
-    /// budget. Once it reaches zero, findings flow into synthesis as
-    /// advisory only and the operator dispatches any further fix.
-    /// Distinct from `gate_retry_count` (which counts post-verify
-    /// gate-bundle failures, a structural retry path, not an
-    /// agent-finding-driven one).
+    /// One automatic repair wave per plan. Later findings go to the
+    /// independent recheck. Local gate retries use a separate counter.
     pub(super) verifier_retry_budget: u8,
     /// Repair rounds attempted on the planner output (validator → repair
     /// prompt → planner). Capped by `REPAIR_RETRY_LIMIT`. Once the validator

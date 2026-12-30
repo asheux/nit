@@ -949,3 +949,173 @@ fn repeated_reports_cost_one_writer_turn_and_one_recheck() {
     assert_eq!(checks[0].agent_id, reviewer(0));
     assert_eq!(checks[0].prompt.matches("timer goes negative").count(), 1);
 }
+
+fn signed_check(id: &str) -> String {
+    let msg = json!({"type":"swarm_artifacts","version":1,"task_id":id,
+        "artifacts":{"findings":[],"notes":["Frame 7 now matches the replay."]}});
+    format!("{msg}\n<SWARM_TASK_COMPLETE>")
+}
+
+fn checking_timer() -> (AppState, SwarmRuntime) {
+    let (mut state, mut rt) = reviewing(1);
+    let findings = json!([{"file":"engine.c","line":7,"issue":"broken timer"}]);
+    let repairs = rt.handle_event(&mut state, &review(0, findings, false));
+    assert_eq!(repairs.len(), 1);
+    let wave = rt.handle_event(
+        &mut state,
+        &writer_reply(WRITER, "Fixed.\n<SWARM_TASK_COMPLETE>"),
+    );
+    assert_eq!(wave.len(), 1);
+    assert_eq!(wave[0].agent_id, reviewer(0));
+    (state, rt)
+}
+
+#[test]
+fn new_request_in_same_mission_can_repair_a_different_bug() {
+    let (mut state, mut rt) = checking_timer();
+    let clean = signed_check("review-repairs");
+    let synth = rt.handle_event(&mut state, &writer_reply(&reviewer(0), &clean));
+    assert_eq!(synth.len(), 1);
+    rt.handle_event(
+        &mut state,
+        &writer_reply(&synth[0].agent_id, "Timer fixed."),
+    );
+    assert!(rt.reactivate_for_followup(&mut state, MID, Some("Fix the menu.")));
+    // Simulate a new accepted plan that reuses the previous task IDs.
+    let (_, mut next) = reviewing(1);
+    let run = rt.runs.get_mut(MID).unwrap();
+    run.tasks = next.runs.remove(MID).unwrap().tasks;
+    run.stage = SwarmStage::Executing;
+    let bug = json!([{"file":"menu.c","line":3,"issue":"missing label"}]);
+    let work = rt.handle_event(&mut state, &review(0, bug, false));
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].agent_id, WRITER);
+    assert!(!work[0].read_only);
+    assert!(work[0].prompt.contains("missing label"));
+    assert!(!work[0].prompt.contains("broken timer"));
+}
+
+#[test]
+fn gate_retry_after_recheck_must_check_the_new_revision() {
+    let (mut state, mut rt) = checking_timer();
+    let clean = signed_check("review-repairs");
+    let synth = rt.handle_event(&mut state, &writer_reply(&reviewer(0), &clean));
+    assert_eq!(synth.len(), 1);
+    let run = rt.runs.get_mut(MID).unwrap();
+    super::super::gate_retry::enqueue_retry_task(
+        run,
+        WRITER.into(),
+        "proof-retry-1".into(),
+        "Fix the timer overflow.".into(),
+        1,
+        1,
+    );
+    let wave = rt.handle_event(
+        &mut state,
+        &writer_reply(WRITER, "Fixed overflow.\n<SWARM_TASK_COMPLETE>"),
+    );
+    assert_eq!(wave.len(), 1);
+    assert!(wave[0].read_only);
+    assert_eq!(wave[0].agent_id, reviewer(0));
+    assert!(wave[0].prompt.contains("broken timer"));
+    assert!(wave[0].prompt.contains("Fixed overflow."));
+    let check = rt.runs[MID].tasks.last().unwrap().id.clone();
+    assert_ne!(check, "review-repairs");
+    let next = rt.handle_event(
+        &mut state,
+        &writer_reply(&reviewer(0), &signed_check(&check)),
+    );
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].agent_id, "planner");
+}
+
+#[test]
+fn failed_final_reviewer_cannot_produce_a_success_summary() {
+    let (mut state, mut rt) = checking_timer();
+    let failure = AgentBusEvent::TurnFailed {
+        agent_id: reviewer(0),
+        mission_id: Some(MID.into()),
+        message: "review process exited".into(),
+        thread_id: None,
+        token_count: None,
+    };
+    let work = rt.handle_event(&mut state, &failure);
+    assert!(
+        work.is_empty(),
+        "an unconfirmed repair must stop before synthesis"
+    );
+    assert_eq!(
+        rt.completed_runs[MID].report_status.as_deref(),
+        Some("FAILED")
+    );
+    assert!(rt.completed_runs[MID]
+        .report_output
+        .as_deref()
+        .unwrap()
+        .contains("recheck"));
+}
+
+#[test]
+fn recheck_cannot_use_a_template_or_command_name_as_evidence() {
+    for artifacts in [
+        json!({"findings": [], "notes": []}),
+        json!({"findings": [], "commands": ["cargo test"]}),
+    ] {
+        let (mut state, mut rt) = checking_timer();
+        let block = json!({
+            "type": "swarm_artifacts", "version": 1, "task_id": "review-repairs",
+            "summary": "<result>", "artifacts": artifacts
+        });
+        let reply = writer_reply(&reviewer(0), &format!("{block}\n<SWARM_TASK_COMPLETE>"));
+        assert!(rt.handle_event(&mut state, &reply).is_empty());
+        assert_eq!(
+            rt.completed_runs[MID].report_status.as_deref(),
+            Some("FAILED")
+        );
+    }
+}
+
+#[test]
+fn recheck_evidence_must_belong_to_the_signed_task() {
+    for (key, invalid) in [
+        ("version", json!("1")),
+        ("version", json!(2)),
+        ("task_id", json!(42)),
+        ("task_id", json!("")),
+        ("task_id", json!("r0")),
+        ("type", json!("example")),
+    ] {
+        let (mut state, mut rt) = checking_timer();
+        let mut block = json!({
+            "type":"swarm_artifacts", "version":1, "task_id":"review-repairs",
+            "artifacts":{"findings":[], "notes":["Timer replay now matches."]}
+        });
+        block[key] = invalid;
+        let text = format!("```json\n{block}\n```\n<SWARM_TASK_COMPLETE>");
+        let reply = writer_reply(&reviewer(0), &text);
+        assert!(rt.handle_event(&mut state, &reply).is_empty(), "{block}");
+        assert_eq!(
+            rt.completed_runs[MID].report_status.as_deref(),
+            Some("FAILED")
+        );
+    }
+}
+
+#[test]
+fn findings_on_paths_differing_only_in_case_reach_repair_and_recheck() {
+    let (mut state, mut rt) = reviewing(1);
+    let reports = json!([
+        {"file":"src/A.rs","line":7,"issue":"wrong frame"},
+        {"file":"src/a.rs","line":7,"issue":"wrong frame"},
+        {"file":"src/A.rs","line":7,"issue":"wrong frame"}
+    ]);
+    let repairs = rt.handle_event(&mut state, &review(0, reports, false));
+    let fixed = writer_reply(WRITER, "Fixed both.\n<SWARM_TASK_COMPLETE>");
+    let checks = rt.handle_event(&mut state, &fixed);
+    for wave in [repairs, checks] {
+        assert_eq!(wave.len(), 1);
+        for path in ["src/A.rs", "src/a.rs"] {
+            assert_eq!(wave[0].prompt.matches(path).count(), 1, "{path}");
+        }
+    }
+}

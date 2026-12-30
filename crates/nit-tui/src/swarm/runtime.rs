@@ -218,6 +218,7 @@ impl SwarmRuntime {
         run.report_status = None;
         run.report_output = None;
         run.gate_retry_count = 0;
+        run.verifier_retry_budget = super::constants::VERIFIER_RETRY_BUDGET_DEFAULT;
         run.repair_round = 0;
         run.last_plan_json = None;
         run.prior_violations.clear();

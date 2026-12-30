@@ -59,7 +59,7 @@ To see how nit handles repeated reports, add `--agents 512` to the test command 
 
 ### Check who gets a repair request
 
-With the same setup, run the following offline test. Two writers edit separate files at the same time. Each should receive only the issue in its own file. A read-only reviewer then checks both fixes. The test runs Codex in `exec` and `app-server` modes, each with and without Claude.
+With the same setup, run the following offline test. Two writers edit separate files at the same time. Each should receive only the issue in its own file. A read-only reviewer then checks both fixes. The test repeats the request in the same mission and checks that each writer gets a fresh repair request. It uses scripted replies for Codex in `exec` and `app-server` modes, each with and without Claude.
 
 ```sh
 python3 -B scripts/test_swarm_reviews.py target/debug/nit

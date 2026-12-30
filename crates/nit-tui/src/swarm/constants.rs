@@ -6,7 +6,7 @@ pub(crate) const DEFAULT_SWARM_SIZE: usize = 4;
 // abort, rather than burn unbounded planner tokens on a stuck plan.
 pub(super) const REPAIR_RETRY_LIMIT: u8 = 2;
 
-// One repair wave per mission. Parallel writers receive only their own
+// One repair wave per plan. Parallel writers receive only their own
 // findings. The independent recheck cannot start another repair wave.
 pub(super) const VERIFIER_RETRY_BUDGET_DEFAULT: u8 = 1;
 

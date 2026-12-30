@@ -73,7 +73,9 @@ A review or test task must include the file and issue in `artifacts.findings` an
 
 nit waits for the checks already running or ready on that version, groups duplicate reports by file, line and issue, and sends one request per responsible writer. A blocked write stops pending repairs. If you set a prompt limit, check the handoff records for omitted details.
 
-Once the work finishes, one independent reviewer checks the repairs together. The reviewer must report an empty findings list and describe what they checked. Unresolved findings or a missing confirmation prevent a successful recheck. This check cannot start another round of edits. Reviewers report what they observed. Project tests and formal proofs have separate results.
+One independent reviewer checks the repairs together. The reviewer must identify the task in a version 1 report, describe what they checked in `artifacts.notes` and return an empty `artifacts.findings` list in that same report. If the reviewer stops, leaves issues open or skips the evidence, nit cannot mark the recheck as passed. Project tests and formal proofs have separate results.
+
+If a later task edits the files, nit asks for a fresh check. Each plan gets one automatic round of repairs. When you send a new request to the same team after it finishes, the new plan gets its own repair round.
 
 Agents can also [send short notes to dependent tasks](SWARM.md#send-a-note-to-the-next-task). The [local agent board](SUBSTRATE_TESTING.md#watch-a-swarm-on-the-local-board) shows the sender, recipient and which messages fit in the request. The replay separately demonstrates simulated teams replying and acknowledging messages.
 

@@ -330,12 +330,31 @@ fn repair_task(id: String, owner: String, deps: Vec<String>) -> SwarmTask {
 /// reporter checks the current workspace, even if hundreds filed duplicates.
 fn queue_recheck(run: &mut SwarmRun, state: &mut AppState) {
     let mail = run.review_mail.as_ref().unwrap();
-    if mail.recheck_id.is_some()
-        || run.tasks.iter().any(|t| !t.state.is_terminal())
-        || run.repair_blocked()
-    {
+    if run.tasks.iter().any(|t| !t.state.is_terminal()) || run.repair_blocked() {
         return;
     }
+    // A follow-up, gate failure or local counterexample can add edits
+    // after a clean check. Check the resulting revision without granting
+    // another automatic round of repairs.
+    let deps = if let Some(id) = &mail.recheck_id {
+        let Some(&index) = run.mail.task_ids.get(id) else {
+            return;
+        };
+        let check = &run.tasks[index];
+        let later = &run.tasks[index + 1..];
+        if check.state != SwarmTaskState::Done || !later.iter().any(|t| t.writes) {
+            return;
+        }
+        let mut deps = check.deps.clone();
+        deps.extend(later.iter().filter(|t| t.writes).map(|t| t.id.clone()));
+        deps
+    } else {
+        run.tasks
+            .iter()
+            .filter(|t| mail.routes.contains_key(&t.id))
+            .map(|t| t.id.clone())
+            .collect()
+    };
     let ineligible: HashSet<_> = run
         .tasks
         .iter()
@@ -356,12 +375,6 @@ fn queue_recheck(run: &mut SwarmRun, state: &mut AppState) {
         run.report_output = Some(warning);
         return;
     };
-    let deps = run
-        .tasks
-        .iter()
-        .filter(|t| mail.routes.contains_key(&t.id))
-        .map(|t| t.id.clone())
-        .collect();
     let id = super::bulk_plan::unused_task_id(&run.tasks, "review-repairs");
     let mut check = SwarmTask::pending(
         id.clone(),

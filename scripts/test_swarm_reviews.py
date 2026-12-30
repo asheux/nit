@@ -22,7 +22,9 @@ SCRIPT = Path(__file__).resolve()
 sys.path.insert(0, str(SCRIPT.parent))
 from test_swarm_scheduling import roster, task
 
-FILES = {"left": "left.py", "right": "right.py"}
+# These IDs used to share one directory after punctuation was replaced.
+FILES = {"value.1": "left.py", "value_1": "right.py"}
+REVIEW = "CheckBoth"
 RUN = Path(".nit/swarm/mis-001/run.json")
 SIGN_OFF = "\n<SWARM_TASK_COMPLETE>"
 
@@ -37,9 +39,9 @@ def plan(prompt):
     first = re.search(r"Primary integrator: `([^`]+)`", prompt)[1]
     second = next(a for a in agents if a.split("#")[0] != first.split("#")[0])
     reviewer = next(a for a in agents if a not in (first, second))
-    tasks = [task("left", first, "integrate", "Update left.py"),
-             task("right", second, "integrate", "Update right.py"),
-             task("review", reviewer, "review", "Check both values", ["left", "right"])]
+    tasks = [task("value.1", first, "integrate", "Update left.py"),
+             task("value_1", second, "integrate", "Update right.py"),
+             task(REVIEW, reviewer, "review", "Check both values", list(FILES))]
     return block(dict(version=2, template="parallel", integrator_agent_id=first, tasks=tasks))
 
 
@@ -49,9 +51,9 @@ def respond(prompt, model, read_only, transport):
         return plan(prompt), None
     if "You are the SWARM SYNTHESIZER" in prompt:
         return "Both files checked.", None
-    match = re.search(r"^SWARM TASK: .*? \(([\w-]+)\)", prompt, re.M)
+    match = re.search(r"^SWARM TASK: .*? \(([\w.-]+)\)", prompt, re.M)
     key = match[1] if match else "repair"
-    issues = re.findall(r"CHECK_(left|right)", prompt)
+    issues = re.findall(r"CHECK_([\w.-]+)", prompt)
     # Log attempts before checking the prompt so a retry cannot hide a bad dispatch.
     with (home / "calls").open("a") as log:
         print(json.dumps(dict(key=key, model=model, issues=issues, transport=transport,
@@ -71,7 +73,7 @@ def respond(prompt, model, read_only, transport):
         with (home / "barrier").open() as barrier:
             fcntl.flock(barrier, fcntl.LOCK_SH)
         artifacts["files"] = [dict(path=path)]
-    elif key == "review":
+    elif key == REVIEW:
         assert all(Path(p).read_text() == "VALUE = 1\n" for p in FILES.values())
         artifacts["findings"] = [
             dict(file=p, issue=f"CHECK_{side} expected 2", line=1, severity="error",
@@ -155,7 +157,7 @@ def provider(backend):
         send(type="turn.completed")
 
 
-def exercise(terminal, workspace, home, mixed):
+def exercise(terminal, workspace, home, mixed, runtime):
     (workspace / ".nit").mkdir(exist_ok=True)
     (workspace / ".nit/config.toml").write_text("[swarm.gates]\ndefault = 'none'\n")
     for path in FILES.values():
@@ -170,35 +172,50 @@ def exercise(terminal, workspace, home, mixed):
     terminal.click("Fixture Writer")
     terminal.send("\r")
     terminal.wait("FOCUS: AGENT CHAT")
-    terminal.send("@swarm 4 t=parallel Update left.py and right.py in parallel. Use one writer per file, "
-                  "then review both files and fix any issues.\r")
-    terminal.wait("Allow workspace edits?")
+    # Reuse every task ID on a second request in the same mission. Each
+    # plan needs its own repair round, even when the first one used it up.
+    prompt = ("Update left.py and right.py in parallel. Use one writer per file, "
+              "then review both files and fix any issues.")
+    for prefix in ("@swarm 4 t=parallel ", "Once more. "):
+        complete_round(terminal, workspace, home, prefix + prompt)
+        run = json.loads((workspace / RUN).read_text())
+        log = home / "calls"
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        verify(workspace, run, calls, runtime, mixed)
+        log.unlink()
+        terminal.wait("Both files checked.", steady=0.2)
+    terminal.quit()
+
+
+def complete_round(terminal, workspace, home, prompt):
     run = workspace / RUN
     with (home / "barrier").open("w") as barrier:
         fcntl.flock(barrier, fcntl.LOCK_EX)
-        terminal.click("Allow & send")
+        terminal.send(prompt + "\r")
+        approved = False
         deadline = time.monotonic() + 30
         waiting = True
         while time.monotonic() < deadline:
             terminal.pump()
+            if not approved and any("Allow & send" in line for line in terminal.screen.display):
+                terminal.click("Allow & send")
+                approved = True
             if waiting and all((workspace / p).read_text() == "VALUE = 1\n" for p in FILES.values()):
                 fcntl.flock(barrier, fcntl.LOCK_UN)
                 waiting = False
-            if run.exists() and json.loads(run.read_text())["status"] in ("DONE", "ERROR", "FAILED"):
+            status = json.loads(run.read_text())["status"] if run.exists() else None
+            if status in ("ERROR", "FAILED") or (not waiting and status == "DONE"):
                 break
         else:
             raise TimeoutError("Writers did not overlap or the review did not finish")
-    terminal.quit()
 
 
-def verify(base, runtime, mixed):
-    run = json.loads((base / "workspace" / RUN).read_text())
-    calls = [json.loads(line) for line in (base / "home/calls").read_text().splitlines()]
+def verify(workspace, run, calls, runtime, mixed):
     assert run["status"] == "DONE", (run["status"], calls)
     assert {c["transport"] for c in calls} == ({runtime, "claude"} if mixed else {runtime}), calls
-    expected = [*FILES, "review", "repair", "repair", "review-repairs"]
+    expected = [*FILES, REVIEW, "repair", "repair", "review-repairs"]
     assert Counter(c["key"] for c in calls) == Counter(expected), calls
-    assert all(c["read_only"] == (c["key"] in ("review", "review-repairs")) for c in calls), calls
+    assert all(c["read_only"] == (c["key"] in (REVIEW, "review-repairs")) for c in calls), calls
     writers = {c["key"]: c["model"] for c in calls if c["key"] in FILES}
     repairs = [c for c in calls if c["key"] == "repair"]
     assert len(set(writers.values())) == 2 and all(len(c["issues"]) == 1 for c in repairs)
@@ -206,6 +223,10 @@ def verify(base, runtime, mixed):
     recheck, = (c for c in calls if c["key"] == "review-repairs")
     assert set(recheck["issues"]) == set(FILES), recheck
     tasks = {t["id"]: t for t in run["tasks"]}
+    for key in (*FILES, REVIEW):
+        directory = tasks[key].get("evidence_dir", key)
+        saved = workspace / RUN.parent / "tasks" / directory / "output.md"
+        assert f"Finished {key}" in saved.read_text(), (key, directory)
     check = tasks["review-repairs"]
     assert not check["writes"] and check["agent_id"] not in {tasks[k]["agent_id"] for k in FILES}
     assert set(check["deps"]) == {k for k in tasks if tasks[k]["writes"] and k not in FILES}
@@ -225,12 +246,11 @@ def main():
             print(f"Testing {label}", flush=True)
             with tempfile.TemporaryDirectory(prefix="nit-reviews-") as temp:
                 base = Path(temp).resolve()
-                run(binary, base, scenario=partial(exercise, mixed=mixed), runtime=runtime,
+                run(binary, base, scenario=partial(exercise, mixed=mixed, runtime=runtime), runtime=runtime,
                     extra_args=("--codex-max-parallel-turns", "4"), second_agent=not mixed,
                     codex=f'#!/bin/sh\nexec {cmd} codex "$@"\n',
                     claude_fixture=f'exec {cmd} claude "$@"\n' if mixed else None)
-                verify(base, runtime, mixed)
-    print("Each writer received only its own finding. An independent reviewer checked both repairs.")
+    print("In both rounds each writer received only its own finding. An independent reviewer checked both repairs.")
 
 
 if __name__ == "__main__":

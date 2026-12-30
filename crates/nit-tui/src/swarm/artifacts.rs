@@ -118,10 +118,11 @@ pub(super) fn parse_task_artifacts(task_id: &str, message: &str) -> Option<Swarm
     parse_report(task_id, message).0
 }
 
-/// A recheck needs an explicit empty findings list. Ordinary parsing
-/// intentionally ignores malformed records and cannot certify that.
+/// Rechecks require evidence and an explicit empty findings list in the
+/// same signed task report. Ordinary handoffs can still use legacy formats.
 pub(super) fn parse_report(task_id: &str, message: &str) -> (Option<SwarmTaskArtifacts>, bool) {
-    let mut clean = None;
+    let mut confirmed = false;
+    let mut unresolved = false;
     let mut merged = SwarmTaskArtifacts::default();
     let ordinary = super::task_mail::ordinary(message);
     let mut rest = ordinary.as_ref();
@@ -140,15 +141,23 @@ pub(super) fn parse_report(task_id: &str, message: &str) -> (Option<SwarmTaskArt
         if let Some(parsed) = parse_task_artifacts_value(task_id, &value, prefix) {
             if let Some(items) = value.get("artifacts").unwrap_or(&value).get("findings") {
                 let empty = items.as_array().is_some_and(Vec::is_empty);
-                clean = Some(clean.unwrap_or(true) && empty);
+                // A command describes what to run, and the prompt itself
+                // includes a sample summary. Neither records what happened.
+                unresolved |= !empty;
+                confirmed |= empty
+                    && !parsed.notes.is_empty()
+                    && typed_artifacts(&value)
+                    && value["version"].as_u64() == Some(1)
+                    && value["task_id"].as_str() == Some(task_id)
+                    && value["artifacts"].is_object();
             }
             merge_task_artifacts(&mut merged, parsed);
         }
     }
-    let confirmed = clean == Some(true)
-        && merged.findings.is_empty()
-        && (merged.summary.is_some() || !merged.notes.is_empty() || !merged.commands.is_empty());
-    ((!merged.is_empty()).then_some(merged), confirmed)
+    (
+        (!merged.is_empty()).then_some(merged),
+        confirmed && !unresolved,
+    )
 }
 
 fn typed_artifacts(value: &serde_json::Value) -> bool {
@@ -517,7 +526,7 @@ pub(super) fn merge_task_artifacts(dst: &mut SwarmTaskArtifacts, src: SwarmTaskA
     dedup_extend(&mut dst.findings, src.findings, |finding| {
         format!(
             "{}|{}|{}",
-            finding.file.to_ascii_lowercase(),
+            finding.file,
             finding.line.map(|n| n.to_string()).unwrap_or_default(),
             finding.issue.to_ascii_lowercase()
         )
