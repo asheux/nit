@@ -1487,8 +1487,25 @@ mod tests {
         })
         .unwrap();
         assert_eq!(sample.coverage.visited, 800);
-        assert_eq!(sample.coverage.parsed, 800);
         assert_eq!(progress, 799);
+        assert!(sample.record.is_none());
+
+        // A busy host can preempt a cold parser for its entire time slice.
+        // Only explicit timeouts may be partial, and the next scan must
+        // retry them even when the file contents haven't changed.
+        let timed_out = cache
+            .values()
+            .filter(|entry| matches!(entry.guards, Err(AnalysisError::Other("analysis timeout"))))
+            .count();
+        let coverage = &sample.coverage;
+        assert_eq!(coverage.parsed + timed_out, 800, "{:?}", coverage.issues);
+        assert_eq!(coverage.skipped, timed_out, "{:?}", coverage.issues);
+        assert_eq!(coverage.truncated, timed_out > 0);
+        // Exercise recovery on fast machines too.
+        cache.get_mut(&root.join("file0.rs")).unwrap().guards =
+            Err(AnalysisError::Other("analysis timeout"));
+        let sample = check(&root, paths(), &mut cache, |_| true).unwrap();
+        assert_eq!(sample.coverage.parsed, 800, "{:?}", sample.coverage.issues);
         assert!(!sample.coverage.truncated);
         assert!(sample.record.is_none());
         assert!(unchanged(&root, &cache, None));
@@ -1498,7 +1515,7 @@ mod tests {
         assert!(!unchanged(&root, &cache, None));
         assert!((0..AUDIT_GROUPS).any(|g| !unchanged(&root, &cache, Some(g))));
         let sample = check(&root, paths(), &mut cache, |_| true).unwrap();
-        assert_eq!(sample.coverage.parsed, 800);
+        assert_eq!(sample.coverage.parsed, 800, "{:?}", sample.coverage.issues);
         assert_eq!(sample.coverage.guard_files, 1);
         assert_eq!(sample.record.unwrap().harness, "file799.rs");
     }
