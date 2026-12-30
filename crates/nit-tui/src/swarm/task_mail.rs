@@ -95,10 +95,27 @@ fn mail_lines(text: &str) -> Vec<(usize, &str)> {
     let mut mail = Vec::new();
     let mut offset = 0;
     let mut start = 0;
+    let mut fence = None;
     for line in text.split_inclusive('\n') {
-        if line.trim() == TASK_COMPLETE_SENTINEL {
+        let trimmed = line.trim();
+        if trimmed == TASK_COMPLETE_SENTINEL {
             mail_tail(&text[..offset], start, &mut mail);
             start = offset + line.len();
+        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = char::from(trimmed.as_bytes()[0]);
+            let suffix = trimmed.trim_start_matches(marker);
+            let width = trimmed.len() - suffix.len();
+            if let Some((opener, min_width, previous)) = fence {
+                if marker == opener && width >= min_width && suffix.is_empty() {
+                    // A complete example can include its own sign-off. Undo
+                    // only those tentative matches. An unclosed artifact
+                    // fence must still let us strip the real trailing mail.
+                    mail.truncate(previous);
+                    fence = None;
+                }
+            } else if marker != '`' || !suffix.contains('`') {
+                fence = Some((marker, width, mail.len()));
+            }
         }
         offset += line.len();
     }
@@ -370,7 +387,7 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
     let mut edges = HashMap::<String, EdgeMail>::new();
     // A single judge may relay the same set of observations to many
     // reviewers. Resolve the inbox once and share the immutable roots.
-    let mut relays = HashMap::new();
+    let mut relays = None;
     for (offset, to, kind, text) in lines {
         let target = targets[to].map(|i| &run.tasks[i]);
         if target.is_none() && (!local_board || to != "board") {
@@ -384,11 +401,15 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
             None
         } else if text.starts_with("forward ") && text.split_ascii_whitespace().count() == 3 {
             // A relay must point at an actual delivery. It cannot invent a root.
-            let Some(report) = relays
-                .entry(text)
-                .or_insert_with(|| super::evidence::parse(run, from, text))
-                .clone()
-            else {
+            let inbox = relays.get_or_insert_with(|| {
+                let receipts = run
+                    .handoffs
+                    .get(from)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                super::evidence::Relays::new(receipts)
+            });
+            let Some(report) = inbox.forward(text, to) else {
                 continue;
             };
             Some(report)

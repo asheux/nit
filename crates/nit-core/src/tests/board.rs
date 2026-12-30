@@ -64,6 +64,12 @@ fn reply_and_ack_must_address_the_author_in_the_same_mission() {
         a.publish(&mut state, "other", "1", ack.clone()),
         Err(BoardError::InvalidParent)
     );
+    // Authoring the request does not make dev a recipient of it.
+    assert_eq!(
+        a.publish(&mut state, "dev", "self-ack", ack.clone()),
+        Err(BoardError::InvalidParent)
+    );
+    assert!(a.drain("dev").unwrap().is_empty());
     let response = a.publish(&mut state, "test", "1", ack).unwrap();
     let mut reply = post(Kind::Reply, &["other"]);
     reply.reply_to = Some(response.id);

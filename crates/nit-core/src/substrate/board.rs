@@ -273,7 +273,9 @@ impl Board {
         }
         if let Some(parent_id) = &post.reply_to {
             let parent = self.get(parent_id).ok_or(BoardError::InvalidParent)?;
-            if parent.from != from
+            // An author can add context to their own thread. Only a
+            // recipient can acknowledge receiving the parent message.
+            if (post.kind == Kind::Ack || parent.from != from)
                 && parent
                     .post
                     .mentions

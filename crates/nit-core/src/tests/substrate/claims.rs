@@ -263,6 +263,30 @@ fn reused_id_cannot_evict_an_unrelated_claim_or_refresh_on_failure() {
 }
 
 #[test]
+fn same_owner_cannot_repurpose_a_live_claim_id() {
+    let mut state = SubstrateState::new();
+    let held = mk_claim(
+        "writer",
+        ClaimKind::ExclusiveWrite,
+        ClaimTarget::Global,
+        0,
+        2,
+    );
+    state.assert_claim(held.clone()).unwrap();
+    let file = claim_on("writer", ClaimKind::ExclusiveWrite, "a.rs", 0, 5);
+    let mut weaker = held.clone();
+    weaker.kind = ClaimKind::Soft;
+    for attempt in [file.clone(), weaker] {
+        let err = state.assert_claim(attempt).unwrap_err();
+        assert_eq!(err.conflicts[0].id, held.id);
+        assert_eq!(state.claims["writer"].target, ClaimTarget::Global);
+        assert_eq!(state.claims["writer"].kind, ClaimKind::ExclusiveWrite);
+    }
+    state.generation = 2;
+    state.assert_claim(file).unwrap();
+}
+
+#[test]
 fn same_owner_refresh_extends_the_deadline_and_releases_the_id_at_expiry() {
     let mut state = SubstrateState::new();
     let mut writer = claim_on("owner", ClaimKind::ExclusiveWrite, "a.rs", 0, 2);

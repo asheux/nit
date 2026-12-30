@@ -19,6 +19,20 @@ fn task_mail_preserves_documentation_and_cannot_declare_artifacts() {
 }
 
 #[test]
+fn signed_examples_inside_markdown_fences_remain_in_shared_text() {
+    for (open, close) in [("```text", "```"), ("  ~~~", "~~~~ "), ("````", "````")] {
+        let example = format!(
+            "Example:\n{open}\r\n@check note: example only\r\n<SWARM_TASK_COMPLETE>\r\n{close}\n"
+        );
+        let output = format!("{example}@check note: real note\n<SWARM_TASK_COMPLETE>");
+        assert_eq!(
+            task_mail::ordinary(&output),
+            format!("{example}<SWARM_TASK_COMPLETE>")
+        );
+    }
+}
+
+#[test]
 fn mail_tail_stops_at_prose_examples_and_unrelated_json() {
     for example in [
         "Here is the sample output.",
@@ -489,6 +503,7 @@ fn forwarding_requires_a_check_delivered_to_the_relay() {
     assert!(relay[0].prompt.contains("fail python/timer-0"));
     assert!(!relay[0].prompt.contains("relay.py omitted"));
     let response = "@audit evidence: forward relay.py cooldown\n\
+                    @audit evidence: forward  ./relay.py   cooldown\n\
                     @audit evidence: forward relay.py omitted\n\
                     @audit evidence: forward relay.py invented\n\
                     <SWARM_TASK_COMPLETE>";
@@ -506,6 +521,45 @@ fn forwarding_requires_a_check_delivered_to_the_relay() {
     let claim = claims.iter().find(|c| c.topic.claim == "cooldown").unwrap();
     assert_eq!((claim.against, claim.forwards), (1, 1));
     assert_eq!(claim.sources, ["part0".to_string()].into());
+}
+
+#[test]
+fn large_relay_delivers_each_topic_once_per_successor() {
+    use std::fmt::Write;
+    let (mut state, mut runtime) = fan_in(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    for id in ["audit", "build"] {
+        run.tasks
+            .push(make_task(id, RECEIVER, Some("judge"), vec!["check"]));
+    }
+    let _dir = dispatch_sources(run, 1);
+    let mut checks = String::new();
+    let mut forwards = String::new();
+    for i in 0..1024 {
+        writeln!(
+            checks,
+            "@check evidence: check relay.py rule-{i} pass test case-{i}"
+        )
+        .unwrap();
+        writeln!(forwards, "@build evidence: forward relay.py rule-{i}").unwrap();
+        writeln!(forwards, "@audit evidence: forward ./relay.py rule-{i}").unwrap();
+        writeln!(forwards, "@audit evidence: forward relay.py rule-{i}").unwrap();
+    }
+    checks.push_str("<SWARM_TASK_COMPLETE>");
+    forwards.push_str("<SWARM_TASK_COMPLETE>");
+    run.tasks[0].state = SwarmTaskState::Done;
+    run.tasks[0].output = Some(checks);
+    task_mail::capture(run, &mut state.substrate, "part0");
+    dispatch_task_prompt(run, 1);
+    run.tasks[1].state = SwarmTaskState::Done;
+    run.tasks[1].output = Some(forwards);
+    task_mail::capture(run, &mut state.substrate, "check");
+    for id in ["audit", "build"] {
+        assert_eq!(run.mail.addressed("check", id).len(), 1024);
+    }
+    let summaries = run.mail.summaries();
+    assert_eq!(summaries.len(), 1024);
+    assert!(summaries.iter().all(|s| s.support == 1 && s.forwards == 2));
 }
 
 #[test]

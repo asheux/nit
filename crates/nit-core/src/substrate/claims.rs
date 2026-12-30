@@ -132,8 +132,8 @@ impl SubstrateState {
         id
     }
 
-    /// Reject access conflicts and attempts to replace another owner's live
-    /// claim by ID. A refresh replaces an identical target only. A file
+    /// Reject access conflicts and attempts to reuse a live ID for a different
+    /// owner, kind or target. A refresh replaces an identical claim only. A file
     /// auto-claim must never release a wider workspace or region claim.
     #[allow(clippy::result_large_err)]
     pub fn assert_claim(&mut self, claim: Claim) -> Result<(), ClaimConflict> {
@@ -143,9 +143,11 @@ impl SubstrateState {
         // Check for conflicts and renewals in one pass. Delay every removal
         // until admission succeeds, so rejection cannot change a deadline.
         for (id, existing) in &self.claims {
-            if existing.claimed_by == claim.claimed_by {
-                if existing.kind == claim.kind && existing.target == claim.target && id != &claim.id
-                {
+            if existing.claimed_by == claim.claimed_by
+                && existing.kind == claim.kind
+                && existing.target == claim.target
+            {
+                if id != &claim.id {
                     refresh.push(id.clone());
                 }
             } else if !existing.is_expired(current_gen)

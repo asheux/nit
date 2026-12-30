@@ -74,19 +74,52 @@ fn topic(file: &str, claim: &str) -> Option<Topic> {
     })
 }
 
-fn received<'a>(run: &'a SwarmRun, from: &str) -> impl Iterator<Item = &'a Report> {
-    let receipts = run
-        .handoffs
-        .get(from)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    receipts
-        .iter()
-        .rev()
-        .take_while(|r| Some(r.dispatch) == receipts.last().map(|last| last.dispatch))
-        .flat_map(|r| &r.mail)
-        .filter(|note| note.aggregated)
-        .filter_map(|note| note.report.as_ref())
+#[derive(Default)]
+struct Relay<'a> {
+    received: Vec<&'a Report>,
+    shared: Option<Report>,
+    targets: BTreeSet<&'a str>,
+}
+
+/// Build once per forwarding task. A judge forwarding many distinct claims
+/// should never rescan the whole inbox for each one.
+pub(super) struct Relays<'a>(BTreeMap<&'a Topic, Relay<'a>>);
+
+impl<'a> Relays<'a> {
+    pub(super) fn new(receipts: &'a [SwarmHandoff]) -> Self {
+        let mut topics = BTreeMap::<_, Relay>::new();
+        let latest = receipts.last().map(|r| r.dispatch);
+        for report in receipts
+            .iter()
+            .rev()
+            .take_while(|r| Some(r.dispatch) == latest)
+            .flat_map(|r| &r.mail)
+            .filter(|note| note.aggregated)
+            .filter_map(|note| note.report.as_ref())
+        {
+            topics
+                .entry(&report.topic)
+                .or_default()
+                .received
+                .push(report);
+        }
+        Self(topics)
+    }
+
+    pub(super) fn forward(&mut self, text: &str, to: &'a str) -> Option<Report> {
+        let (_, rest) = field(text)?;
+        let (file, claim) = field(rest)?;
+        let topic = topic(file.strip_prefix("./").unwrap_or(file), claim)?;
+        let relay = self.0.get_mut(&topic)?;
+        // Treat path and whitespace aliases as one delivery per recipient.
+        if !relay.targets.insert(to) {
+            return None;
+        }
+        if relay.shared.is_none() {
+            relay.shared = Report::forward(topic, relay.received.iter().copied());
+        }
+        relay.shared.clone()
+    }
 }
 
 fn field(text: &str) -> Option<(&str, &str)> {
@@ -98,9 +131,6 @@ pub(super) fn parse(run: &SwarmRun, from: &str, text: &str) -> Option<Report> {
     let (command, rest) = field(text.trim_ascii())?;
     let (file, rest) = field(rest)?;
     let file = file.strip_prefix("./").unwrap_or(file);
-    if command == "forward" {
-        return Report::forward(topic(file, rest)?, received(run, from));
-    }
     if command != "check" {
         return None;
     }
