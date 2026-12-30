@@ -29,6 +29,7 @@ pub(super) struct TaskMail {
     // Validated task IDs are unique and the live graph is append-only.
     // Agent assignments can change, so look them up at the time of use.
     pub(super) task_ids: HashMap<String, usize>,
+    pub(super) deps_validated_at_len: usize,
 }
 
 struct SentMail {

@@ -4552,6 +4552,41 @@ fn collect_unresolved_deps_walks_all_tasks() {
 }
 
 #[test]
+fn a_changed_plan_rechecks_missing_dependencies_until_they_resolve() {
+    let mut state = new_state();
+    let mut run = make_run_with_tasks(
+        SwarmTemplate::Parallel,
+        vec![make_task("a", "worker", Some("propose"), vec![])],
+    );
+    let warnings = |state: &AppState| {
+        state
+            .substrate
+            .signals
+            .values()
+            .filter(|s| s.payload["reason"] == "unresolved_dep")
+            .count()
+    };
+    emit_unresolved_dep_signals(&mut state, &mut run);
+    assert_eq!(warnings(&state), 0);
+    run.tasks
+        .push(make_task("check", "judge", Some("review"), vec!["a", "b"]));
+    emit_unresolved_dep_signals(&mut state, &mut run);
+    assert_eq!(warnings(&state), 1);
+    for _ in 0..6 {
+        state.substrate.advance_generation();
+    }
+    emit_unresolved_dep_signals(&mut state, &mut run);
+    assert_eq!(warnings(&state), 2);
+    run.tasks
+        .push(make_task("b", "worker", Some("propose"), vec![]));
+    for _ in 0..6 {
+        state.substrate.advance_generation();
+    }
+    emit_unresolved_dep_signals(&mut state, &mut run);
+    assert_eq!(warnings(&state), 2);
+}
+
+#[test]
 fn collect_unresolved_deps_empty_when_all_resolve() {
     let tasks = vec![
         make_task("a", "ag", Some("propose"), vec![]),

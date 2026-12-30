@@ -681,29 +681,36 @@ fn reason(
 }
 
 pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize> {
-    let parallel = run.template == SwarmTemplate::Parallel;
+    // A burst of completions can leave just one join waiting for the
+    // last result. Don't rebuild the set of busy agents for each reply.
+    let mut ready: Vec<_> = run
+        .tasks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| (t.state == State::Ready).then_some(i))
+        .collect();
     let mut occupied = HashSet::new();
-    let mut writer_taken = false;
-    for task in &run.tasks {
-        if matches!(task.state, State::Dispatched | State::Running) {
-            occupied.insert(task.agent_id.as_str());
-            writer_taken |= task.writes;
+    if !ready.is_empty() {
+        let parallel = run.template == SwarmTemplate::Parallel;
+        let mut writer_taken = false;
+        for task in &run.tasks {
+            if matches!(task.state, State::Dispatched | State::Running) {
+                occupied.insert(task.agent_id.as_str());
+                writer_taken |= task.writes;
+            }
         }
-    }
-    let mut ready = Vec::new();
-    for (index, task) in run.tasks.iter().enumerate() {
-        if task.state != State::Ready {
-            continue;
-        }
-        if task.writes {
-            // Preserve the existing single writer and plan order. Parallel
-            // writers still keep their original disjoint regions.
+        // Preserve plan order and admit at most one writer outside Parallel.
+        ready.retain(|&i| {
+            let task = &run.tasks[i];
+            if !task.writes {
+                return true;
+            }
             if (!parallel && writer_taken) || occupied.contains(task.agent_id.as_str()) {
-                continue;
+                return false;
             }
             writer_taken = true;
-        }
-        ready.push(index);
+            true
+        });
     }
     if ready.is_empty() {
         if run.mail.writer_finished || run.tasks.iter().all(|t| t.state.is_terminal()) {

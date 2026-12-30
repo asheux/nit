@@ -29,8 +29,15 @@ pub(super) fn collect_unresolved_deps(run: &mut SwarmRun) -> Vec<UnresolvedDep> 
 // Dedup against the last 5 generations of matching signals so the planner
 // doesn't re-emit warnings on every refresh tick.
 pub(super) fn emit_unresolved_dep_signals(state: &mut AppState, run: &mut SwarmRun) {
+    // Tasks are appended until a replan resets the index. Any new edge
+    // between existing tasks points to an already registered repair.
+    // Cache only success so missing dependencies keep producing warnings.
+    if run.mail.deps_validated_at_len == run.tasks.len() {
+        return;
+    }
     let unresolved = collect_unresolved_deps(run);
     if unresolved.is_empty() {
+        run.mail.deps_validated_at_len = run.tasks.len();
         return;
     }
     let posted_by = format!("planner:{}", run.planner_agent_id);
