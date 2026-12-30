@@ -946,6 +946,7 @@ mod tests {
             ("void f() { if (true) {} }", "sample.cpp", 0),
             ("int x;", "sample.cpp", 1),
             ("{}", "sample.json", 1),
+            ("theorem sample : True := by\n  trivial\n", "sample.lean", 1),
         ] {
             assert_eq!(
                 analyze_with_budget(source, Path::new(path), limit, Duration::ZERO),
@@ -955,6 +956,34 @@ mod tests {
             assert_eq!(
                 analyze_with_budget(source, Path::new(path), limit, Duration::MAX),
                 Ok(vec![]),
+            );
+        }
+    }
+
+    #[test]
+    fn lean_proofs_parse_without_guard_claims_and_reject_incomplete_declarations() {
+        // Exercise the full grammar corpus independently of the CLI's wall-clock limit.
+        let proofs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nit-verify/proofs");
+        for name in [
+            "Inspect",
+            "Claims",
+            "GuardDomain",
+            "Recovery",
+            "Progress",
+            "Visible",
+        ] {
+            let path = proofs.join(format!("{name}.lean"));
+            let mut source = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                scan_with_budget(&source, &path, 1, Duration::MAX),
+                Ok((vec![], UnmodeledConditions::default())),
+                "{name}"
+            );
+            source.push_str("\ntheorem partialProof : True := by\n");
+            let broken = scan_with_budget(&source, &path, 1, Duration::MAX);
+            assert!(
+                matches!(broken, Err(AnalysisError::Syntax { .. })),
+                "{name}: {broken:?}"
             );
         }
     }

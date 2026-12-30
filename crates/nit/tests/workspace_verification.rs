@@ -597,19 +597,11 @@ fn workspace_distinguishes_unmodeled_guards_from_skipped_files() {
 #[test]
 fn lean_proofs_get_syntax_coverage_without_elaboration_or_guard_claims() {
     let dir = tempfile::tempdir().unwrap();
-    let proofs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nit-verify/proofs");
-    let names = [
-        "Inspect",
-        "Claims",
-        "GuardDomain",
-        "Recovery",
-        "Progress",
-        "Visible",
-    ];
-    for name in names {
-        let file = format!("{name}.lean");
-        fs::copy(proofs.join(&file), dir.path().join(file)).unwrap();
-    }
+    // Keep the real CLI deadline here. nit-core tests the full proof files.
+    let path = dir.path().join("Capped.lean");
+    let proof = "def capped (n : Nat) : Nat := if n < 2 then n else 2\n\n\
+                 theorem capped_zero : capped 0 = 0 := by\n  rfl\n";
+    fs::write(&path, proof).unwrap();
     // Keep these separate so the unresolved import cannot prevent #eval.
     fs::write(dir.path().join("Import.lean"), "import Missing.Module\n").unwrap();
     fs::write(
@@ -619,24 +611,29 @@ fn lean_proofs_get_syntax_coverage_without_elaboration_or_guard_claims() {
     .unwrap();
     let report = scan(dir.path(), 0, "checked");
     let c = &report["coverage"];
-    assert_eq!(c["languages"]["lean"]["parsed"], names.len() + 2);
+    assert_eq!(c["languages"]["lean"]["parsed"], 3);
     assert_eq!(c["errors"], 0);
+    assert_eq!(c["skipped"], 0);
     assert_eq!(c["guards"], 0);
+    assert_eq!(c["unmodeled_conditions"], 0);
     assert!(report["branch_certificate"].is_null());
     assert!(!dir.path().join("executed").exists());
 
-    // A broken declaration after any of those proof constructs must still
-    // cause recovery. Keep the two other files clean to check mixed coverage.
-    for name in names {
-        let file = dir.path().join(format!("{name}.lean"));
-        let mut text = fs::read_to_string(&file).unwrap();
-        text.push_str("\ntheorem partialProof : True := by\n");
-        fs::write(file, text).unwrap();
-    }
+    fs::write(
+        path,
+        format!("{proof}\ntheorem partialProof : True := by\n"),
+    )
+    .unwrap();
     let report = scan(dir.path(), 2, "incomplete");
     let c = &report["coverage"];
-    assert_eq!(c["errors"], names.len());
+    assert_eq!(c["errors"], 1);
+    assert_eq!(c["skipped"], 0);
     assert_eq!(c["languages"]["lean"]["parsed"], 2);
+    assert!(c["issues"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("Parser warning · Capped.lean:"));
+    assert!(report["branch_certificate"].is_null());
     assert!(!dir.path().join("executed").exists());
 }
 
