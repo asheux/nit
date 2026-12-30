@@ -6,43 +6,32 @@ use super::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-pub(super) fn append(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: usize) {
-    if width < 7 {
-        return;
-    }
+// Keep the quote beside the message even when a task takes a separate row
+// between the speaker and the update. The text aligns with the speaker.
+const LIVE: &str = "   ▎ ";
+const FINISHED: &str = "     ▎ ";
+const COMPACT: &str = "▎ ";
 
-    let (stem, end) = if width >= WIDE_TURN {
-        ("  │  ", "  ╰─ ")
-    } else {
-        ("│ ", "╰ ")
-    };
-    append_note(rows, badge, text, width, stem, end);
+pub(super) fn append(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: usize) {
+    append_note(rows, badge, text, width, LIVE);
 }
 
 pub(super) fn append_finished(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: usize) {
-    if width < WIDE_TURN {
-        return append(rows, badge, text, width);
-    }
-    append_note(rows, badge, text, width, "    │  ", "    ╰─ ");
+    append_note(rows, badge, text, width, FINISHED);
 }
 
-fn append_note(
-    rows: &mut Vec<ThreadRow>,
-    badge: &str,
-    text: &str,
-    width: usize,
-    stem: &str,
-    end: &str,
-) {
-    let lines = wrap(text, width - stem.width() - 1);
+fn append_note(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: usize, prefix: &str) {
+    if width < 7 {
+        return;
+    }
+    let prefix = if width < WIDE_TURN { COMPACT } else { prefix };
     let speaker: std::sync::Arc<str> = badge.replace("#clone-", " #").into();
-    for (i, body) in lines.iter().enumerate() {
-        let rail = if i + 1 == lines.len() { end } else { stem };
+    for body in wrap(text, width - prefix.width() - 1) {
         rows.push(ThreadRow {
-            text: format!("{rail}{body}"),
+            text: format!("{prefix}{body}"),
             kind: ThreadRowKind::Progress {
                 speaker: speaker.clone(),
-                body_start: rail.len(),
+                body_start: prefix.len(),
             },
         });
     }
@@ -103,13 +92,10 @@ pub(super) fn speaker_label(speaker: &str, free: usize) -> Option<String> {
 }
 
 pub(super) fn line(text: &str, body_start: usize, theme: &Theme) -> Line<'static> {
-    let (rail, mut body) = text.split_at_checked(body_start).unwrap_or(("", text));
-    let connector = dim_bg_towards(theme.accent, theme.background, 45);
-    let normal = Style::default().fg(theme.foreground);
-    let mut spans = vec![Span::styled(
-        rail.to_owned(),
-        Style::default().fg(connector),
-    )];
+    let (prefix, mut body) = text.split_at_checked(body_start).unwrap_or(("", text));
+    let bar = dim_bg_towards(theme.accent, theme.background, 35);
+    let normal = Style::default().fg(theme.hl.heading);
+    let mut spans = vec![Span::styled(prefix.to_owned(), Style::default().fg(bar))];
 
     // Preserve the original characters for selection. A streamed code span
     // stays plain until its closing backtick appears on the same line.
@@ -152,17 +138,18 @@ mod tests {
     #[test]
     fn progress_keeps_the_chat_background_and_highlights_complete_code() {
         let theme = Theme::default();
-        for rail in ["  │  ", "  ╰─ ", "│ ", "╰ "] {
-            let text = format!("{rail}Running `cargo test` on 風 and `unfinished");
-            let row = line(&text, rail.len(), &theme);
+        for prefix in [LIVE, FINISHED, COMPACT] {
+            let text = format!("{prefix}Running `cargo test` on 風 and `unfinished");
+            let row = line(&text, prefix.len(), &theme);
             assert_eq!(row.width(), text.width());
             assert_eq!(row.to_string(), text);
             assert!(row.style.bg.is_none());
             assert!(row.spans.iter().all(|span| span.style.bg.is_none()));
-            assert_eq!(row.spans[0].content, rail);
-            assert_eq!(row.spans[1].style.fg, Some(theme.foreground));
+            assert_eq!(row.spans[0].content, prefix);
+            assert_ne!(row.spans[0].style.fg, row.spans[1].style.fg);
+            assert_eq!(row.spans[1].style.fg, Some(theme.hl.heading));
             assert_eq!(row.spans[2].style.fg, Some(theme.accent));
-            assert_eq!(row.spans[3].style.fg, Some(theme.foreground));
+            assert_eq!(row.spans[3].style.fg, Some(theme.hl.heading));
         }
     }
 

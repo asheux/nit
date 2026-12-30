@@ -1179,7 +1179,7 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
     progress(Some("other".into()), "other task").apply(&mut state);
     assert!(updates(&state, 80).is_empty());
     progress(None, "Checking\ncarriers\u{202e} now.").apply(&mut state);
-    assert_eq!(updates(&state, 80), ["  │  Checking", "  ╰─ carriers now."]);
+    assert_eq!(updates(&state, 80), ["   ▎ Checking", "   ▎ carriers now."]);
     let panel = super::breather::inline_breather_rows(&state, &["a".into()], false, 80, None);
     assert!(panel
         .iter()
@@ -1193,16 +1193,11 @@ fn live_update_is_bounded_scoped_and_replaced_without_changing_history() {
     for width in 15..95 {
         let lines = updates(&state, width);
         assert!(lines.len() > 2);
-        assert!(lines[0].trim_start().starts_with('│'));
-        assert!(lines.last().unwrap().trim_start().starts_with('╰'));
+        let prefix = if width >= 18 { "   ▎ " } else { "▎ " };
         assert!(lines.iter().all(|line| line.width() <= width));
         let body = lines
             .iter()
-            .map(|line| {
-                line.chars()
-                    .skip(if width >= 18 { 5 } else { 2 })
-                    .collect::<String>()
-            })
+            .map(|line| line.strip_prefix(prefix).unwrap())
             .collect::<Vec<_>>()
             .join(" ");
         assert_eq!(body, note);
@@ -2663,7 +2658,7 @@ fn direct_and_team_updates_reflow_to_the_same_insets() {
                 .collect::<Vec<_>>();
             if width == 156 {
                 assert_eq!(updates.len(), lanes.len());
-                assert!(updates.iter().all(|r| r.text.starts_with("  ╰─ ")));
+                assert!(updates.iter().all(|r| r.text.starts_with("   ▎ ")));
             } else {
                 assert!(updates.len() > lanes.len());
                 let first = &updates[0].text;
@@ -2679,6 +2674,41 @@ fn direct_and_team_updates_reflow_to_the_same_insets() {
                 assert!(text.contains(id), "{text}");
             }
         }
+    }
+}
+
+#[test]
+fn progress_callout_stays_with_the_message_when_activity_moves_below_the_agent() {
+    let mut state = followup_thread("codex");
+    start_followup_turn(&mut state, "codex");
+    state.agents.active_turns.get_mut("codex").unwrap().stage = Some("Searching the web".into());
+    let message = "Checking the timetable and return trip.";
+    AgentBusEvent::TurnProgress {
+        agent_id: "codex".into(),
+        mission_id: None,
+        message: message.into(),
+    }
+    .apply(&mut state);
+    for width in [26, 100] {
+        let rows =
+            super::breather::inline_breather_rows(&state, &["codex".into()], false, width, None);
+        let owner = rows
+            .iter()
+            .position(|r| matches!(r.kind, ThreadRowKind::LiveTurn { .. }))
+            .unwrap();
+        let activity = owner + usize::from(width == 26);
+        assert!(rows[activity].text.contains("Searching the web"));
+        let notes = &rows[activity + 1..];
+        assert_eq!(notes.len() > 1, width == 26);
+        assert!(notes
+            .iter()
+            .all(|r| matches!(r.kind, ThreadRowKind::Progress { .. }) && r.text.width() < width));
+        let body = notes
+            .iter()
+            .map(|r| r.text.strip_prefix("   ▎ ").unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(body, message);
     }
 }
 
@@ -2730,6 +2760,9 @@ fn progress_uses_the_chat_background_and_keeps_selection_aligned() {
                 .render(area, &mut buffer);
             if selection.is_some() {
                 assert_eq!(buffer.get(5, 0).bg, theme.selection_bg);
+            } else {
+                assert_eq!(buffer.get(3, 0).symbol(), "▎");
+                assert_eq!(buffer.get(5, 0).fg, theme.hl.heading);
             }
             assert_eq!(buffer.get(2, 0).bg, theme.background);
             for y in 0..area.height {
@@ -3055,7 +3088,7 @@ fn quick_workers_keep_their_last_public_update_only_in_the_expanded_session() {
     assert!(closed.contains("3 team updates") && !closed.contains("Counting arrivals"));
     super::toggle_updates(&mut state, 0);
     let expanded = super::thread_lines_for_selection(&state, 60).join("\n");
-    for note in ["╰─ Counting arrivals.", "╰─ Checking docks."] {
+    for note in ["     ▎ Counting arrivals.", "     ▎ Checking docks."] {
         assert_eq!(expanded.matches(note).count(), 1, "{expanded}");
     }
     assert!(!expanded.contains("Earlier fragment") && !expanded.contains("Internal task output"));
