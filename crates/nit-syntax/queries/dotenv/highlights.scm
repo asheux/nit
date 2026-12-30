@@ -1,4 +1,4 @@
-; Dotenv highlights, riding on the bash grammar (tree-sitter-bash 0.23).
+; Dotenv highlighting uses the Bash grammar.
 ;
 ; `.env` files are shell-flavoured `KEY=value` assignments. The bash
 ; grammar parses each line as a `variable_assignment`, so we lean on
@@ -11,7 +11,7 @@
 ; given node, so the generic bash captures come first and the
 ; dotenv-specific overrides (constant LHS, boolean/number RHS) come
 ; last. Every named node and anonymous token below is confirmed present
-; in tree-sitter-bash 0.23.3's grammar (src/node-types.json); the
+; in the Bash grammar (src/node-types.json); the
 ; grammar has no escape-sequence / char / boolean / type / decorator
 ; nodes, so those capture groups are intentionally absent.
 
