@@ -3,7 +3,7 @@
 Requires pyte 0.8.2. Run from the repo root with
 python3 scripts/test_swarm_evidence.py target/debug/nit --save runs/games/evidence
 
-Use --agents 256 to stress the inbox if nit's open-file limit permits.
+Use --agents 512 to stress the inbox. The provider queues pace active turns.
 Pass a pre-change binary and --baseline to compare the same workload.
 """
 
@@ -113,7 +113,7 @@ def provider(backend):
         print(json.dumps(dict(type="turn.completed", usage=dict(input_tokens=8, output_tokens=6))))
 
 
-def exercise(terminal, workspace, home, agents):
+def exercise(terminal, workspace, home, agents, timeout=90):
     (workspace / "game").mkdir()
     (workspace / "game/relay.py").write_text(inspect.getsource(tick))
     (workspace / "game/score.py").write_text("BONUS = 1\n")
@@ -130,7 +130,7 @@ def exercise(terminal, workspace, home, agents):
     terminal.wait("Allow workspace edits?")
     terminal.click("Allow & send")
     path = workspace / ".nit/swarm/mis-001/run.json"
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         terminal.pump()
         if path.exists() and json.loads(path.read_text())["status"] in ("DONE", "ERROR", "FAILED"):
@@ -182,16 +182,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--baseline", action="store_true", help="measure a binary without structured evidence")
-    parser.add_argument("--agents", type=int, default=7, help="7 to 256, including the planner")
+    parser.add_argument("--agents", type=int, default=7, help="at least 7, including the planner")
     parser.add_argument("--save", type=Path, help="copy workspace and board data to a new directory")
     args = parser.parse_args()
-    if not 7 <= args.agents <= 256:
-        parser.error("choose 7 to 256 agents")
+    if args.agents < 7:
+        parser.error("choose at least 7 agents")
     cmd = shlex.join([sys.executable, "-IB", str(Path(__file__).resolve()), "--fixture"])
     with tempfile.TemporaryDirectory(prefix="nit-evidence-") as temp:
         base = Path(temp).resolve()
         started = time.monotonic()
-        run(args.binary.resolve(strict=True), base, scenario=partial(exercise, agents=args.agents),
+        run(args.binary.resolve(strict=True), base, scenario=partial(exercise, agents=args.agents, timeout=max(90, args.agents * 0.35)),
             extra_args=("--codex-max-parallel-turns", "8"),
             codex=f'#!/bin/sh\nexec {cmd} codex "$@"\n', claude_fixture=f'exec {cmd} claude "$@"\n')
         work = base / "workspace"

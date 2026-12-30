@@ -11,6 +11,21 @@ else:
 
 
 class ActivityTests(unittest.TestCase):
+    def test_large_roster_timings_match_only_complete_unique_rows(self):
+        tasks = [dict(id=f"t{i}", agent_id=f"gpt#swarm-mis-001-clone-{i}", state="Running")
+                 for i in range(3000)]
+        tasks.append(dict(id="writer", agent_id="claude", state="Running"))
+        mission = dict(id="mis-001", tasks=tasks)
+        screen = ("nit\n3001 agents active\n│mission=mis-001  ctx=98%\n"
+                  "│gpt#clone-1   3s  0s  1s\n│gpt#clone-1  7s  0s  2s\n"
+                  "│gpt#clone-2 \n23s  0s  3s\n│gpt#clone-3  --  --  --\n"
+                  "│ gpt#clone-2999  1h02m  0s  6s │\n┃ Write/Claude  2m05s  1s  -- ┃")
+        expected = [dict(id="t2999", elapsed="1h02m", output_age="6s", waiting=False),
+                    dict(id="writer", elapsed="2m05s", output_age="--", waiting=False)]
+        self.assertEqual(activity.parse(screen, mission)["workers"], expected)
+        tasks.append(dict(id="alias", agent_id="gpt#clone-2999", state="Running"))
+        self.assertEqual(activity.parse(screen, mission)["workers"], expected[1:])
+
     def test_one_worker_does_not_put_its_whole_queue_on_hold(self):
         screen = ("nit\n1 agent active\n│mission=mis-001     ctx=98%\n"
                   "│worker  16s  1s  3s\nAgent worker Approval required Allow once")

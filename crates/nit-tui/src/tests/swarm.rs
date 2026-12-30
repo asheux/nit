@@ -297,7 +297,7 @@ fn auto_swarm_keeps_one_provider_and_skips_project_commands_even_on_followup() {
     state.agents.agents.push(other);
     state.agents.claude_cli_available = true;
     state.agents.swarm_priority_agent_ids.insert("other".into());
-    state.agents.codex_max_parallel_turns = 3;
+    state.agents.codex_max_parallel_turns = 1;
     let config_dir = state.workspace_root.join(".nit");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
@@ -315,7 +315,7 @@ fn auto_swarm_keeps_one_provider_and_skips_project_commands_even_on_followup() {
     let run = swarm.run_for_mission(&mid).unwrap();
     assert_eq!(run.template, SwarmTemplate::Lab);
     assert_eq!(run.root_prompt, request);
-    assert_eq!(run.agent_ids.len(), 3);
+    assert_eq!(run.agent_ids.len(), 4);
     assert!(run
         .agent_ids
         .iter()
@@ -334,7 +334,7 @@ fn auto_swarm_keeps_one_provider_and_skips_project_commands_even_on_followup() {
         .agents
         .messages
         .iter()
-        .any(|m| m.text.contains("Auto swarm chose lab with 3 agents")));
+        .any(|m| m.text.contains("Auto swarm chose lab with 4 agents")));
     assert_eq!(state.agents.chat_prompt_history, [request]);
     assert!(state.agents.chat_input.is_empty());
 
@@ -1423,7 +1423,7 @@ Plan:
 #[test]
 fn bulk_fallback_sizes_the_team_to_the_decision_with_one_writer() {
     use std::collections::HashSet;
-    for count in [1, 2, 3, 4, 16, 159, MAX_SWARM_SIZE - 1] {
+    for count in [1, 2, 3, 4, 16, 159, 255] {
         let workers: Vec<_> = (0..count).map(|i| format!("worker-{i}")).collect();
         let writer = workers.last().unwrap();
         let parsed = fallback_tasks(
@@ -5207,15 +5207,15 @@ fn integrate_role_contract_calls_out_deferral_as_failure() {
 }
 
 #[test]
-fn recommended_writer_count_clamps_to_policy_bands() {
+fn writer_shards_grow_with_file_scope() {
     use super::recommended_writer_count;
     assert_eq!(recommended_writer_count(0), 1);
     assert_eq!(recommended_writer_count(15), 1);
     assert_eq!(recommended_writer_count(16), 2);
     // 46 files (the historical mis-001 case) → ceil(46/12)=4 writers.
     assert_eq!(recommended_writer_count(46), 4);
-    // 200 files clamps to MAX_WRITERS=8.
-    assert_eq!(recommended_writer_count(200), 8);
+    assert_eq!(recommended_writer_count(200), 17);
+    assert_eq!(recommended_writer_count(12 * 512), 512);
 }
 
 #[test]
@@ -5252,6 +5252,20 @@ fn shard_integrate_skips_non_parallel_template() {
     assert_eq!(tasks.len(), 1);
     assert!(tasks[0].shard_index.is_none());
     assert!(warns.is_empty());
+}
+
+#[test]
+fn sharding_preserves_existing_addresses_and_large_indices() {
+    let mut tasks = vec![
+        dag_task("edit", "integrate", vec![], true),
+        dag_task("edit-shard-9", "review", vec!["edit"], false),
+    ];
+    super::shard_integrate_for_large_scope(&mut tasks, SwarmTemplate::Parallel, 12 * 512);
+    let ids: std::collections::HashSet<_> = tasks.iter().map(|t| &t.id).collect();
+    assert_eq!(ids.len(), 513);
+    assert_eq!(tasks[1].id, "edit-shard-9");
+    assert_eq!(tasks[1].deps, [tasks.last().unwrap().id.as_str()]);
+    assert_eq!(tasks.last().unwrap().shard_index, Some((512, 512)));
 }
 
 #[test]
@@ -5308,7 +5322,7 @@ fn shard_integrate_fans_single_integrate_into_n_sequential_shards() {
     }
 
     // shard_index stamps are 1-based and total=4.
-    let mut indices: Vec<u8> = shards
+    let mut indices: Vec<usize> = shards
         .iter()
         .filter_map(|s| s.shard_index.map(|p| p.0))
         .collect();
@@ -5824,7 +5838,7 @@ fn collect_dependency_payload_skips_proposers_when_judge_present() {
     let mut propose_b = make_task("propose-b", "p2", Some("propose"), Vec::new());
     propose_b.state = SwarmTaskState::Done;
     propose_b.output = Some("propose-b raw output".into());
-    let mut judge = make_task("judge", "j1", Some("judge"), Vec::new());
+    let mut judge = make_task("judge", "j1", Some("judge"), vec!["propose-a", "propose-b"]);
     judge.state = SwarmTaskState::Done;
     judge.parsed_artifacts = Some(SwarmTaskArtifacts {
         summary: Some("consolidated".into()),
@@ -5925,7 +5939,7 @@ fn integrate_prompt_breadcrumbs_proposer_skip() {
     use super::SwarmTaskArtifacts;
     let mut propose_a = make_task("propose-a", "p1", Some("propose"), Vec::new());
     propose_a.state = SwarmTaskState::Done;
-    let mut judge = make_task("judge", "j1", Some("judge"), Vec::new());
+    let mut judge = make_task("judge", "j1", Some("judge"), vec!["propose-a"]);
     judge.state = SwarmTaskState::Done;
     judge.parsed_artifacts = Some(SwarmTaskArtifacts::default());
     let mut int_task = make_task(
@@ -7023,9 +7037,6 @@ fn unknown_dep_does_not_create_phantom_cycle() {
 
 #[test]
 fn repair_breaks_two_cycle_via_back_edge() {
-    // Integration test for find_swarm_cycle_back_edge through repair_swarm_dag:
-    // the back-edge primitive must still produce the (task_idx, dep_id) payload
-    // that break_dependency_cycles consumes after the walker consolidation.
     let mut tasks = vec![
         dag_task("t1", "propose", vec!["t2"], false),
         dag_task("t2", "propose", vec!["t1"], false),
@@ -7039,9 +7050,42 @@ fn repair_breaks_two_cycle_via_back_edge() {
 }
 
 #[test]
-fn ceiling_saturates_at_max_when_fds_abundant() {
-    assert_eq!(compute_effective_max_swarm_size(65_536), MAX_SWARM_SIZE);
-    assert_eq!(compute_effective_max_swarm_size(usize::MAX), MAX_SWARM_SIZE);
+fn deep_plan_repairs_every_back_edge_without_losing_forward_dependencies() {
+    let count = 12_000;
+    let mut tasks: Vec<_> = (0..count)
+        .map(|i| {
+            let mut task = dag_task(&format!("step{i}"), "research", vec![], false);
+            if i + 1 < count {
+                task.deps.push(format!("step{}", i + 1));
+            }
+            task
+        })
+        .collect();
+    assert!(find_swarm_cycle_path(&tasks).is_none());
+    for i in (1..count).step_by(2) {
+        tasks[i].deps.insert(0, format!("step{}", i - 1));
+        if i > 1 {
+            tasks[i].deps.push("step0".into());
+        }
+    }
+    let cycle = find_swarm_cycle_path(&tasks).unwrap();
+    assert_eq!(cycle, ["step0", "step1", "step0"]);
+    let warnings = repair_swarm_dag(&mut tasks);
+    assert!(warnings.iter().any(|w| w.contains("11999 dep(s)")));
+    assert!(find_swarm_cycle_path(&tasks).is_none());
+    for pair in tasks.windows(2) {
+        assert_eq!(pair[0].deps, [pair[1].id.as_str()]);
+    }
+    assert!(tasks.last().unwrap().deps.is_empty());
+}
+
+#[test]
+fn active_turn_estimate_scales_with_open_files() {
+    assert_eq!(compute_effective_max_swarm_size(65_536), 16_376);
+    assert_eq!(
+        compute_effective_max_swarm_size(usize::MAX),
+        (usize::MAX - 32) / 4
+    );
 }
 
 #[test]
@@ -7072,10 +7116,10 @@ fn warn_threshold_fires_below_static_when_fd_bound() {
 
 #[test]
 fn warn_threshold_uses_static_when_fds_abundant() {
-    // ulimit -n 4096 → ceiling 256 (saturated) → static threshold 64.
+    // ulimit -n 4096 → ceiling 1016 → static threshold 64.
     assert_eq!(
         compute_large_swarm_warn_threshold(4096),
-        LARGE_SWARM_WARN_THRESHOLD
+        super::constants::LARGE_SWARM_WARN_THRESHOLD
     );
 }
 
@@ -7086,7 +7130,7 @@ fn warn_threshold_never_zero() {
 
 #[test]
 fn current_soft_limit_is_positive() {
-    assert!(current_fd_soft_limit() > NIT_BASELINE_FDS);
+    assert!(super::limits::current_fd_soft_limit() > NIT_BASELINE_FDS);
 }
 
 #[test]
@@ -7967,4 +8011,28 @@ mod local_proof_tests {
             );
         }
     }
+}
+
+#[test]
+fn legacy_plans_keep_more_tasks_than_workers() {
+    let tasks = (0..4096)
+        .map(|i| {
+            serde_json::json!({
+                "agent_id": "worker", "title": format!("work {i}"), "prompt": "observe"
+            })
+        })
+        .collect::<Vec<_>>();
+    let raw = serde_json::json!({"tasks":tasks});
+    let parsed = parse_plan_from_planner(
+        &format!("```json\n{raw}\n```"),
+        SwarmTemplate::Lab,
+        SwarmMissionKind::General,
+        "scope",
+        &["worker".into()],
+        None,
+        false,
+        false,
+    );
+    assert_eq!(parsed.tasks.len(), 4096);
+    assert_eq!(parsed.tasks.last().unwrap().id, "task-4096");
 }

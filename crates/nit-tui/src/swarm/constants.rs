@@ -1,7 +1,5 @@
 pub(crate) const DEFAULT_SWARM_SIZE: usize = 4;
 
-pub(super) use super::capacity::MAX_SWARM_SIZE;
-
 // Bounded LLM repair attempts when the validator finds structural defects
 // in a parsed plan. Two retries = three planner calls worst case (1 initial
 // + 2 repairs). Past this we fall back to the deterministic template or

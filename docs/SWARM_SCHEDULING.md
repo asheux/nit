@@ -244,7 +244,23 @@ take a draft. Look for **Agent request** on the board.
 Each test opens the real terminal editor with local scripts standing in for
 both providers. The timer test deliberately gives one worker all 156 checks, waits
 80 ms in each check and verifies the prompts, message recipients, dependency
-order, assignment history and writer. Try 7 or 256 agents as well. To
-compare a binary built before this change, pass its path and add `--baseline`. That older fixture used the proposal role for each timer.
+order, assignment history and writer. To compare a binary built before
+this change, pass its path and add `--baseline`. That older fixture used
+the proposal role for each timer.
+
+To test a long queue, give 64 agents 1,024 checks. To test a large roster,
+give 2,048 agents 2,044 checks. The scripts run local processes and report
+the peak number of checks running together.
+
+```sh
+python3 -B scripts/test_swarm_scheduling.py target/debug/nit --agents 64 --checks 1024
+python3 -B scripts/test_swarm_scheduling.py target/debug/nit --agents 2048 --checks 2044
+```
+
+If a worker fails after all retries, nit skips tasks that need the missing
+result. Independent work can continue. A reviewer can still inspect files
+a writer changed before the failure.
+
+
 This exercise measures how well nit distributes uneven work. Hosted models
 can have different runtimes, queue delays and approval requirements.

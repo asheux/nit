@@ -208,13 +208,12 @@ fn emit_done_marker(
 }
 
 fn advance_substrate_phase(state: &mut AppState) {
-    state.substrate.advance_generation();
+    let generation = state.substrate.advance_generation();
     state
         .substrate
         .prune_signals_below(crate::substrate::SubstrateState::DEFAULT_PRUNE_THRESHOLD);
-    state
-        .substrate
-        .expire_claims(state.substrate.current_generation());
+    state.substrate.expire_claims(generation);
+    state.substrate.expire_assumptions(generation);
 }
 
 // Phase 5: observers run AFTER advance + prune. Emissions are frozen to a Vec

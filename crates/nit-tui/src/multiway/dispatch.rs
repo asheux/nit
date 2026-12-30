@@ -17,7 +17,9 @@ use nit_core::{MultiwaySearchMood, MultiwaySource};
 use super::runtime::clamp_fork_width;
 use super::{Budget, Mood, SearchPolicy, Task};
 use crate::shadow::{parse_shadow_command, shadow_multiway_policy};
-use crate::swarm::{effective_max_swarm_size, parse_swarm_command, swarm_multiway_policy};
+use crate::swarm::{
+    effective_max_swarm_size, parse_swarm_command, swarm_multiway_policy, SwarmSize,
+};
 
 /// Strip the first whitespace-delimited `mode=multiway` token from `raw`,
 /// returning `(found, cleaned)`. The value is matched case-insensitively; the
@@ -132,7 +134,8 @@ pub fn all_multiway_policy(body: &str, fan_out: usize) -> (SearchPolicy, Task) {
 /// mapper. Returns `None` when the cleaned command no longer parses (an empty
 /// body). [`MultiwaySource::Explicit`] is resolved by the run loop in the app
 /// layer (where `@multiway`'s `mood=`/`k=` parser lives), so it maps to `None`
-/// here; `@all`'s fork width is the broadcast `fan_out` the caller supplies.
+/// here. Both `@all` and `@swarm all` use the caller's eligible broadcast
+/// roster. A missing roster leaves `@swarm all` at the usual search width.
 pub fn resolve_multiway_policy(
     source: MultiwaySource,
     command: &str,
@@ -140,7 +143,13 @@ pub fn resolve_multiway_policy(
 ) -> Option<(SearchPolicy, Task)> {
     match source {
         MultiwaySource::Shadow => Some(shadow_multiway_policy(&parse_shadow_command(command)?)),
-        MultiwaySource::Swarm => Some(swarm_multiway_policy(&parse_swarm_command(command)?)),
+        MultiwaySource::Swarm => {
+            let mut cmd = parse_swarm_command(command)?;
+            if cmd.size == SwarmSize::All && fan_out > 0 {
+                cmd.size = SwarmSize::Count(fan_out);
+            }
+            Some(swarm_multiway_policy(&cmd))
+        }
         MultiwaySource::All => Some(all_multiway_policy(all_command_body(command)?, fan_out)),
         MultiwaySource::Bare => {
             let body = command.trim();

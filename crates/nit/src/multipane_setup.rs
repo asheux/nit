@@ -5,7 +5,6 @@ use nit_core::{AgentsState, AppState, Buffer, Mode, PaneId, SubstrateState};
 use nit_tui::claude_runner::ClaudeRunnerConfig;
 use nit_tui::codex_runner::{CodexRunnerConfig, CodexRuntimeMode};
 use nit_tui::multipane;
-use nit_tui::swarm::effective_max_swarm_size;
 use nit_tui::{run, Theme};
 
 use crate::bootstrap;
@@ -38,7 +37,6 @@ pub(crate) fn run_multipane(
     )?;
 
     state.workspace_access = access.for_root(&state.workspace_root);
-    let (codex_config, claude_config) = clamp_runner_concurrency(codex_config, claude_config);
 
     run(
         state,
@@ -125,20 +123,6 @@ fn bootstrap_state(
     Ok((state, theme, log_receiver))
 }
 
-// More panes may queue work. They never increase the runner limit.
-fn clamp_runner_concurrency(
-    mut codex: CodexRunnerConfig,
-    mut claude: ClaudeRunnerConfig,
-) -> (CodexRunnerConfig, ClaudeRunnerConfig) {
-    let ceiling = effective_max_swarm_size();
-    if codex.max_parallel_turns > ceiling || claude.max_parallel_turns > ceiling {
-        eprintln!("nit multipane: limiting runner concurrency to {ceiling} due to the host file descriptor limit.");
-    }
-    codex.max_parallel_turns = codex.max_parallel_turns.min(ceiling);
-    claude.max_parallel_turns = claude.max_parallel_turns.min(ceiling);
-    (codex, claude)
-}
-
 fn sorted_backend_ids(roster: &AgentsState) -> Vec<String> {
     let mut ids: Vec<String> = roster.agents.iter().map(|lane| lane.id.clone()).collect();
     ids.sort();
@@ -194,10 +178,12 @@ mod tests {
     }
 
     #[test]
-    fn multipane_respects_the_configured_cap_even_with_more_panes() {
-        for (limit, panes) in [(1, 2), (3, 12), (8, 32)] {
+    fn multipane_uses_the_same_turn_pacing_as_the_station() {
+        for (limit, panes) in [(1, 2), (3, 12), (8, 32), (1024, 2), (usize::MAX, 32)] {
             let cli = crate::cli::Cli::try_parse_from([
                 "nit",
+                "--agents",
+                "codex",
                 "--codex-max-parallel-turns",
                 &limit.to_string(),
                 "multipane",
@@ -206,8 +192,7 @@ mod tests {
             ])
             .unwrap();
             let (_, codex, claude) = crate::bootstrap::build_runner_configs(&cli);
-            let (codex, claude) = clamp_runner_concurrency(codex, claude);
-            let expected = limit.min(effective_max_swarm_size());
+            let expected = limit.min(nit_tui::swarm::effective_max_swarm_size());
             assert_eq!(codex.max_parallel_turns, expected);
             assert_eq!(claude.max_parallel_turns, expected);
         }

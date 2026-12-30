@@ -229,6 +229,7 @@ impl SwarmRuntime {
         mission_id: &str,
     ) -> Option<SwarmDashboardView> {
         let run = self.run_for_mission(mission_id)?;
+        let blocked = blocked_on(run);
         let tasks = run
             .tasks
             .iter()
@@ -239,7 +240,7 @@ impl SwarmRuntime {
                 agent_id: task.agent_id.clone(),
                 state: task_state_dashboard_label(task.state).into(),
                 deps: task.deps.clone(),
-                blocked_on: blocked_on(run, task),
+                blocked_on: blocked(task),
                 writes: task.writes,
                 done_when: task.done_when.clone(),
                 output_present: task.output.is_some(),
@@ -291,12 +292,7 @@ impl SwarmRuntime {
                 .get(mission_id)
                 .filter(|run| run.stage == SwarmStage::Executing)?
         };
-        let unfinished = run
-            .tasks
-            .iter()
-            .filter(|task| !task.state.is_terminal())
-            .map(|task| &task.id)
-            .collect::<std::collections::HashSet<_>>();
+        let blocked = blocked_on(run);
         let tasks = run
             .tasks
             .iter()
@@ -309,12 +305,7 @@ impl SwarmRuntime {
                 agent_id: task.agent_id.clone(),
                 state: task_state_dashboard_label(task.state).into(),
                 deps: task.deps.clone(),
-                blocked_on: task
-                    .deps
-                    .iter()
-                    .filter(|id| unfinished.contains(*id))
-                    .cloned()
-                    .collect(),
+                blocked_on: blocked(task),
                 writes: task.writes,
                 done_when: task.done_when.clone(),
                 expected_artifacts: task.artifacts.clone(),
@@ -458,14 +449,17 @@ impl SwarmRuntime {
             }
         };
 
-        scale_clones_preserving_roster(
+        if !scale_clones_preserving_roster(
             state,
             &mission_id,
             template_kind,
             size,
             &planner_agent_id,
             &mut agents,
-        );
+        ) {
+            let _ = std::fs::remove_dir(spawn_cwd.join(".nit/swarm").join(&mission_id));
+            return None;
+        }
 
         if agents.len() < 2 {
             let _ = std::fs::remove_dir(spawn_cwd.join(".nit/swarm").join(&mission_id));
@@ -799,21 +793,18 @@ fn filter_dispatchable_agents(
     planner_agent_id: &str,
     agent_ids: Vec<String>,
 ) -> Vec<String> {
-    let mut agents = Vec::new();
-    for agent_id in agent_ids {
-        if agents.iter().any(|id: &String| id == &agent_id) {
-            continue;
-        }
-        let is_codex_or_claude = state
-            .agents
-            .agents
-            .iter()
-            .find(|lane| lane.id == agent_id)
-            .is_some_and(|lane| lane.is_codex() || lane.is_claude());
-        if is_codex_or_claude {
-            agents.push(agent_id);
-        }
-    }
+    let mut seen = std::collections::HashSet::with_capacity(agent_ids.len());
+    let mut agents: Vec<_> = agent_ids
+        .iter()
+        .filter(|id| seen.insert(id.as_str()))
+        .filter(|id| {
+            state
+                .agents
+                .agents_get(id)
+                .is_some_and(|lane| !lane.shadow && (lane.is_codex() || lane.is_claude()))
+        })
+        .cloned()
+        .collect();
     if !agents.iter().any(|id| id == planner_agent_id) {
         agents.insert(0, planner_agent_id.to_string());
     }
@@ -827,14 +818,16 @@ pub(super) fn scale_clones_preserving_roster(
     size: SwarmSize,
     planner_agent_id: &str,
     agents: &mut Vec<String>,
-) {
+) -> bool {
     let restore_id = state
         .agents
         .agents
         .get(state.agents.roster_selected)
         .map(|lane| lane.id.clone());
 
-    ensure_size_clones(state, mission_id, template, size, planner_agent_id, agents);
+    if !ensure_size_clones(state, mission_id, template, size, planner_agent_id, agents) {
+        return false;
+    }
 
     if let Some(selected_id) = restore_id {
         if let Some(idx) = state
@@ -846,6 +839,7 @@ pub(super) fn scale_clones_preserving_roster(
             state.agents.roster_selected = idx;
         }
     }
+    true
 }
 
 fn record_mission_in_state(

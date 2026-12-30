@@ -56,6 +56,69 @@ fn forwarded_evidence_requires_an_exact_inbox_match_and_excludes_the_recipient()
 }
 
 #[test]
+fn partial_receipts_can_only_relay_checks_the_recipient_actually_saw() {
+    let revisions = Revisions::from([(TIMER.into(), "v1".into())]);
+    let observations = [
+        check("a", "test", "zero", true, "v1"),
+        check("b", "test", "three", false, "v1"),
+        check("c", "test", "four", true, "v1"),
+    ];
+    let all = Report::forward(topic(), observations.iter()).unwrap();
+    let mut visible = all.clone();
+    assert!(visible.retain_checks(|_| true));
+    assert!(std::sync::Arc::ptr_eq(&visible.roots, &all.roots));
+    let mut calls = 0;
+    assert!(visible.retain_checks(|obs| {
+        calls += 1;
+        !obs.pass
+    }));
+    assert_eq!(calls, 3);
+    assert!(visible.original().is_none());
+    let relay = Report::forward(topic(), std::iter::once(&visible)).unwrap();
+    let row = &summarize(std::iter::once(&relay), &revisions, None)[0];
+    assert_eq!((row.support, row.against, row.forwards), (0, 1, 1));
+    assert_eq!(row.sources, ["b".into()].into());
+    assert_eq!(all.roots.len(), 3);
+    assert!(!visible.retain_checks(|_| false));
+    assert!(std::sync::Arc::ptr_eq(&visible.roots, &relay.roots));
+}
+
+#[test]
+fn rejoining_thousands_of_identical_relays_shares_roots_and_counts_deliveries() {
+    const WORKERS: usize = 4096;
+    let revisions = Revisions::from([(TIMER.into(), "v1".into())]);
+    let reports: Vec<_> = (0..WORKERS)
+        .map(|i| {
+            check(
+                &i.to_string(),
+                "test",
+                &i.to_string(),
+                i + 1 < WORKERS,
+                "v1",
+            )
+        })
+        .collect();
+    let batch = Report::forward(topic(), reports.iter()).unwrap();
+    let start = Instant::now();
+    let relays: Vec<_> = (0..WORKERS)
+        .map(|_| Report::forward(topic(), std::iter::once(&batch)).unwrap())
+        .collect();
+    let rejoined = Report::forward(topic(), relays.iter()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&batch.roots, &rejoined.roots));
+    let rows = summarize(relays.iter(), &revisions, Some("0"));
+    eprintln!(
+        "4096 relays of 4096 checks merged and summarized in {:?}",
+        start.elapsed()
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, State::Contested);
+    assert_eq!(rows[0].support, WORKERS - 2);
+    assert_eq!(rows[0].against, 1);
+    assert_eq!(rows[0].forwards, (WORKERS - 1) * WORKERS);
+    assert_eq!(rows[0].example_failure.as_deref(), Some("test/4095"));
+}
+
+#[test]
 fn repeated_forwarding_converges_without_inventing_support() {
     let revisions = Revisions::from([(TIMER.into(), "v1".into())]);
     let source = check("origin", "test", "zero", true, "v1");

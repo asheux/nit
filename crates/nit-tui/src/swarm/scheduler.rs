@@ -2,9 +2,11 @@
 //! point: no provider sees a prompt until the whole wave has been matched.
 mod matching;
 
+use std::cell::{Cell, OnceCell};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::rc::Rc;
 
 use nit_core::{AgentStatus, AppState};
 
@@ -101,7 +103,7 @@ pub(super) fn can_offer(task: &SwarmTask) -> bool {
 
 // Longest remaining chain in tasks, including the task itself. Plans may
 // arrive out of order. Unresolved cycles remain the deadlock handler's job.
-fn depths(tasks: &[SwarmTask], ids: &HashMap<&str, usize>) -> Vec<usize> {
+fn depths(tasks: &[SwarmTask], ids: &HashMap<String, usize>) -> Vec<usize> {
     let mut depth = vec![1; tasks.len()];
     let mut successors = vec![0; tasks.len()];
     for t in tasks.iter().filter(|t| !t.state.is_terminal()) {
@@ -134,16 +136,32 @@ struct Worker {
     idle: bool,
     spare: bool,
     reserved: bool,
-    checking: HashSet<usize>,
 }
 
-// A summary or handoff between an author and a check does not make the
-// author independent. Follow only this task's own inputs, once per wave.
-fn check_inputs(tasks: &[SwarmTask], ids: &HashMap<&str, usize>) -> HashMap<usize, HashSet<usize>> {
-    let mut inputs = HashMap::new();
+// Ready checks need past authors. Future checks need the reverse mapping:
+// which ready inputs must each worker avoid? Walk once per future checker
+// and stop at the completed part of the plan.
+#[derive(Default)]
+struct Independence {
+    authors: HashMap<usize, Rc<Exclusions>>,
+    checking: HashMap<usize, HashSet<usize>>,
+}
+
+fn check_inputs(
+    state: Option<&AppState>,
+    run: &SwarmRun,
+    ids: &HashMap<String, usize>,
+    roster: &HashSet<&str>,
+    slots: &HashMap<&str, usize>,
+) -> Independence {
+    let mut by_deps = HashMap::new();
+    let tasks = &run.tasks;
+    let mut inputs = Independence::default();
+    let mut future = HashMap::<usize, Vec<usize>>::new();
+    let mut seen = vec![usize::MAX; tasks.len()];
     let mut stack = Vec::new();
     for (index, task) in tasks.iter().enumerate() {
-        if task.state.is_terminal()
+        if !matches!(task.state, State::Ready | State::Pending)
             || !matches!(
                 task.role
                     .as_deref()
@@ -154,18 +172,60 @@ fn check_inputs(tasks: &[SwarmTask], ids: &HashMap<&str, usize>) -> HashMap<usiz
         {
             continue;
         }
-        let mut seen = HashSet::new();
+        if task.state == State::Pending {
+            if ownership(state, run, task, roster) != Ownership::RoleConflict {
+                if let Some(&slot) = slots.get(task.agent_id.as_str()) {
+                    future.entry(slot).or_default().push(index);
+                }
+            }
+            continue;
+        }
+        let group = (task.role.as_deref(), task.deps.as_slice());
+        if let Some(shared) = by_deps.get(&group) {
+            inputs.authors.insert(index, Rc::clone(shared));
+            continue;
+        }
+        seen[index] = index;
         stack.push(index);
+        let mut authors = HashSet::new();
         while let Some(i) = stack.pop() {
             for dep in &tasks[i].deps {
-                if let Some(&upstream) = ids.get(dep.as_str()) {
-                    if upstream != index && seen.insert(upstream) {
-                        stack.push(upstream);
+                if let Some(&j) = ids.get(dep.as_str()) {
+                    if seen[j] != index {
+                        seen[j] = index;
+                        if let Some(&slot) = slots.get(tasks[j].agent_id.as_str()) {
+                            authors.insert(slot);
+                        }
+                        stack.push(j);
                     }
                 }
             }
         }
-        inputs.insert(index, seen);
+        let authors = Rc::new(Exclusions {
+            slots: authors,
+            ..Exclusions::default()
+        });
+        by_deps.insert(group, Rc::clone(&authors));
+        inputs.authors.insert(index, authors);
+    }
+    seen.fill(usize::MAX);
+    for (stamp, (worker, mut pending)) in future.into_iter().enumerate() {
+        while let Some(i) = pending.pop() {
+            if seen[i] == stamp {
+                continue;
+            }
+            seen[i] = stamp;
+            if tasks[i].state == State::Ready {
+                inputs.checking.entry(i).or_default().insert(worker);
+            } else if tasks[i].state == State::Pending {
+                pending.extend(
+                    tasks[i]
+                        .deps
+                        .iter()
+                        .filter_map(|dep| ids.get(dep.as_str()).copied()),
+                );
+            }
+        }
     }
     inputs
 }
@@ -218,7 +278,6 @@ fn workers(
     ready: &[usize],
     occupied: &HashSet<&str>,
     roster: &HashSet<&str>,
-    inputs: &HashMap<usize, HashSet<usize>>,
 ) -> Vec<Worker> {
     let lanes: HashMap<_, _> = state
         .into_iter()
@@ -262,20 +321,6 @@ fn workers(
         .chain(run.verifier_agent_id.as_deref())
         .chain(std::iter::once(run.planner_agent_id.as_str()))
         .collect();
-    // A future checker can still help with unrelated work. Keep it from
-    // taking exactly the inputs that it is supposed to check.
-    let mut checks = HashMap::<&str, HashSet<usize>>::new();
-    for (&index, sources) in inputs {
-        // If the checker must move, its planned owner can draft the input.
-        // The actual checker will be chosen against the updated authors.
-        if ownership(state, run, &run.tasks[index], roster) == Ownership::RoleConflict {
-            continue;
-        }
-        checks
-            .entry(run.tasks[index].agent_id.as_str())
-            .or_default()
-            .extend(sources);
-    }
     let mut seen = HashSet::new();
     // Existing owners can still use nit's normal per-worker queue. Only
     // roster members idle in the same workspace may take *someone else's* work.
@@ -300,8 +345,7 @@ fn workers(
                 role,
                 idle,
                 spare: !planned.contains(id),
-                reserved: reserved.contains(id),
-                checking: checks.remove(id).unwrap_or_default(),
+                reserved: reserved.contains(id) || !roster.contains(id),
             }
         })
         .collect()
@@ -311,95 +355,237 @@ struct Job {
     index: usize,
     urgency: u8,
     pinned: bool,
-    choices: Vec<usize>,
+    choices: Choices,
     offers: HashSet<usize>,
     owner_is_author: bool,
     role_conflict: bool,
 }
 
-fn rank(
-    worker: &Worker,
-    task: &SwarmTask,
-    role: &str,
-    offered: bool,
-    schedule: &Schedule,
-) -> impl Ord {
-    Reverse((
-        worker.idle,
-        worker.id == task.agent_id,
-        worker.spare,
-        offered,
-        worker.role.as_deref() == Some(role),
-        schedule.reliability(role, &worker.id),
-    ))
+// Rank idle workers once per role. Store only differences for each task:
+// copying a full worker list per owner makes even disjoint jobs quadratic.
+#[derive(Default)]
+struct Ranking {
+    order: Vec<usize>,
+    positions: Vec<usize>,
+    spare_count: usize,
+    // A match can move, but an occupied worker never becomes free during
+    // one wave. Alternating paths still search the entire ranking.
+    occupied_prefix: Cell<usize>,
+}
+
+// Checks of the same inputs share their authors and a cursor past the
+// workers that are either excluded or already assigned in this wave.
+#[derive(Default)]
+struct Exclusions {
+    slots: HashSet<usize>,
+    count: OnceCell<usize>,
+    prefix: Cell<usize>,
+}
+
+#[derive(Default)]
+struct Choices {
+    first: Option<usize>,
+    last: Option<usize>,
+    ranked: Rc<Ranking>,
+    promoted: Vec<usize>,
+    excluded: Rc<Exclusions>,
+    len: usize,
+}
+
+impl Choices {
+    fn only(first: Option<usize>) -> Self {
+        Self {
+            first,
+            len: first.is_some() as usize,
+            ..Self::default()
+        }
+    }
+
+    fn candidates_from(&self, start: usize) -> impl Iterator<Item = usize> + '_ {
+        // Offers can move a worker ahead of peers with the same workload.
+        // Only the offered positions need to be stored per task.
+        let group = move |lo: usize, hi: usize| {
+            let lo = lo.max(start).min(hi);
+            let promoted = &self.promoted[self.promoted.partition_point(|&p| p < lo)
+                ..self.promoted.partition_point(|&p| p < hi)];
+            promoted
+                .iter()
+                .copied()
+                .chain((lo..hi).filter(move |p| promoted.binary_search(p).is_err()))
+        };
+        let split = self.ranked.spare_count;
+        let peers = group(0, split)
+            .chain(group(split, self.ranked.order.len()))
+            .map(|p| self.ranked.order[p])
+            .filter(|&w| {
+                self.first != Some(w) && self.last != Some(w) && !self.excluded.slots.contains(&w)
+            });
+        self.first.into_iter().chain(peers).chain(self.last)
+    }
+}
+
+impl matching::Row for Choices {
+    fn candidates(&self) -> impl Iterator<Item = usize> {
+        self.candidates_from(0)
+    }
+
+    fn first_free(&self, owner: &[Option<usize>]) -> Option<usize> {
+        let mut start = self.ranked.occupied_prefix.get();
+        while start < self.ranked.order.len() && owner[self.ranked.order[start]].is_some() {
+            start += 1;
+        }
+        self.ranked.occupied_prefix.set(start);
+        start = start.max(self.excluded.prefix.get());
+        while let Some(&w) = self.ranked.order.get(start) {
+            if owner[w].is_none() && !self.excluded.slots.contains(&w) {
+                break;
+            }
+            start += 1;
+        }
+        self.excluded.prefix.set(start);
+        self.candidates_from(start).find(|&w| owner[w].is_none())
+    }
+}
+
+struct Candidates<'a> {
+    workers: &'a [Worker],
+    slots: HashMap<&'a str, usize>,
+    by_role: HashMap<String, Rc<Ranking>>,
+}
+
+impl<'a> Candidates<'a> {
+    fn new(workers: &'a [Worker]) -> Self {
+        Self {
+            workers,
+            slots: workers
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (w.id.as_str(), i))
+                .collect(),
+            by_role: HashMap::new(),
+        }
+    }
+
+    fn choices(
+        &mut self,
+        role: String,
+        slot: Option<usize>,
+        excluded: Rc<Exclusions>,
+        offers: &HashSet<usize>,
+        schedule: &Schedule,
+    ) -> Choices {
+        let workers = self.workers;
+        let ranked = self.by_role.entry(role.clone()).or_insert_with(|| {
+            let mut order: Vec<_> = workers
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| {
+                    w.idle && !w.reserved && w.role.as_ref().is_none_or(|r| *r == role)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            order.sort_by_cached_key(|&slot| {
+                let w = &workers[slot];
+                Reverse((
+                    w.spare,
+                    w.role.is_some(),
+                    schedule.reliability(&role, &w.id),
+                ))
+            });
+            let mut positions = vec![usize::MAX; workers.len()];
+            for (pos, &worker) in order.iter().enumerate() {
+                positions[worker] = pos;
+            }
+            Rc::new(Ranking {
+                spare_count: order.partition_point(|&worker| workers[worker].spare),
+                order,
+                positions,
+                ..Ranking::default()
+            })
+        });
+        let mut len = ranked.order.len()
+            - *excluded.count.get_or_init(|| {
+                excluded
+                    .slots
+                    .iter()
+                    .filter(|&&w| ranked.positions[w] != usize::MAX)
+                    .count()
+            });
+        // Keep a future reviewer independent where another worker can
+        // take the draft. A lone owner may still do a labelled self-check.
+        let owner = slot.filter(|s| len == 0 || !excluded.slots.contains(s));
+        if owner.is_some_and(|s| ranked.positions[s] == usize::MAX || excluded.slots.contains(&s)) {
+            len += 1;
+        }
+        let mut promoted: Vec<_> = offers
+            .iter()
+            .map(|&w| ranked.positions[w])
+            .filter(|&pos| pos != usize::MAX)
+            .collect();
+        promoted.sort_unstable();
+        Choices {
+            first: owner.filter(|&s| workers[s].idle),
+            last: owner.filter(|&s| !workers[s].idle),
+            ranked: Rc::clone(ranked),
+            promoted,
+            excluded,
+            len,
+        }
+    }
 }
 
 fn job(
     state: Option<&AppState>,
     run: &SwarmRun,
     index: usize,
-    workers: &[Worker],
-    ids: &HashMap<&str, usize>,
+    pool: &mut Candidates<'_>,
+    ids: &HashMap<String, usize>,
     roster: &HashSet<&str>,
-    sources: Option<&HashSet<usize>>,
+    inputs: &mut Independence,
 ) -> Job {
     let task = &run.tasks[index];
-    let role = task
-        .role
-        .as_deref()
-        .and_then(normalize_role_label)
-        .unwrap_or_default();
     let owner = ownership(state, run, task, roster);
     let pinned = owner == Ownership::Pinned;
     let role_conflict = owner == Ownership::RoleConflict;
-    let inputs: HashSet<_> = sources
-        .into_iter()
-        .flatten()
-        .map(|&i| run.tasks[i].agent_id.as_str())
-        .collect();
-    let offered_by: HashSet<_> = task
-        .deps
-        .iter()
-        .filter(|dep| run.mail.offered(dep, &task.id))
-        .filter_map(|dep| ids.get(dep.as_str()))
-        .map(|&i| run.tasks[i].agent_id.as_str())
-        .collect();
-    let mut choices = Vec::new();
+    let slot = pool
+        .slots
+        .get(task.agent_id.as_str())
+        .copied()
+        .filter(|_| !role_conflict);
+    let mut excluded = inputs.authors.remove(&index).unwrap_or_default();
+    let owner_is_author = slot.is_some_and(|s| excluded.slots.contains(&s));
     let mut offers = HashSet::new();
-    for (slot, worker) in workers.iter().enumerate() {
-        if task.agent_id == worker.id {
-            if !role_conflict {
-                choices.push(slot);
-            }
-        } else if !pinned
-            && !worker.reserved
-            && !worker.checking.contains(&index)
-            && !inputs.contains(worker.id.as_str())
-            && worker.idle
-            && roster.contains(worker.id.as_str())
-            && worker.role.as_ref().is_none_or(|r| r == &role)
-        {
-            choices.push(slot);
-            if offered_by.contains(worker.id.as_str()) {
-                offers.insert(slot);
+    let choices = if pinned {
+        Choices::only(slot)
+    } else {
+        for dep in &task.deps {
+            if run.mail.offered(dep, &task.id) {
+                if let Some(&worker) = ids
+                    .get(dep.as_str())
+                    .and_then(|&i| pool.slots.get(run.tasks[i].agent_id.as_str()))
+                {
+                    offers.insert(worker);
+                }
             }
         }
-    }
-    let owner_is_author = inputs.contains(task.agent_id.as_str());
-    // Don't count a self-check as independent. If no other eligible worker
-    // is available (e.g. a one-worker run), keep the task and label it.
-    if owner_is_author && choices.len() > 1 {
-        choices.retain(|&slot| workers[slot].id != task.agent_id);
-    }
-    choices.sort_by_cached_key(|&slot| {
-        rank(
-            &workers[slot],
-            task,
-            &role,
-            offers.contains(&slot),
-            &run.schedule,
-        )
-    });
+        let checkers = inputs.checking.remove(&index);
+        if let Some(extra) = checkers {
+            // Additional exclusions need a fresh cursor.
+            let mut slots = Rc::try_unwrap(excluded)
+                .map_or_else(|shared| shared.slots.clone(), |set| set.slots);
+            slots.extend(extra);
+            excluded = Rc::new(Exclusions {
+                slots,
+                ..Exclusions::default()
+            });
+        }
+        let role = task
+            .role
+            .as_deref()
+            .and_then(normalize_role_label)
+            .unwrap_or_default();
+        pool.choices(role, slot, excluded, &offers, &run.schedule)
+    };
     Job {
         index,
         urgency: 0,
@@ -493,24 +679,21 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
         }
         return vec![];
     }
-    let ids: HashMap<_, _> = run
-        .tasks
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (t.id.as_str(), i))
-        .collect();
-    let inputs = check_inputs(&run.tasks, &ids);
+    run.mail.index_tasks(&run.tasks);
+    let ids = &run.mail.task_ids;
     let roster = run.agent_ids.iter().map(String::as_str).collect();
-    let workers = workers(state, run, &ready, &occupied, &roster, &inputs);
-    let depth = depths(&run.tasks, &ids);
+    let workers = workers(state, run, &ready, &occupied, &roster);
+    let mut pool = Candidates::new(&workers);
+    let mut inputs = check_inputs(state, run, ids, &roster, &pool.slots);
+    let depth = depths(&run.tasks, ids);
     let mut jobs: Vec<_> = ready
         .into_iter()
-        .map(|i| job(state, run, i, &workers, &ids, &roster, inputs.get(&i)))
+        .map(|i| job(state, run, i, &mut pool, ids, &roster, &mut inputs))
         .collect();
     // A legacy or exhausted plan can disagree with an explicit roster
     // role. Wait for another wave while peers are working. If nothing can
     // advance, surface the conflict instead of sending it to the wrong lane.
-    if occupied.is_empty() && jobs.iter().all(|j| j.choices.is_empty()) {
+    if occupied.is_empty() && jobs.iter().all(|j| j.choices.len == 0) {
         let mut failed = Vec::new();
         for job in jobs.iter().filter(|j| j.role_conflict) {
             let task = &mut run.tasks[job.index];
@@ -529,7 +712,7 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
             super::delivery::skip_dependents_of(run, failed.iter().map(String::as_str));
         }
     }
-    jobs.retain(|j| !j.choices.is_empty());
+    jobs.retain(|j| j.choices.len != 0);
     // A ready task waiting for its owner is not a dispatch. Only read
     // the evidence files once we know there is actual work to send.
     if jobs.is_empty() && !run.mail.writer_finished {
@@ -551,7 +734,7 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
             Reverse(j.urgency),
             Reverse(j.pinned),
             Reverse(depth[j.index]),
-            j.choices.len(),
+            j.choices.len,
         )
     });
     let choices: Vec<_> = jobs
@@ -584,4 +767,59 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
         indices.push(index);
     }
     indices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use matching::Row;
+
+    #[test]
+    fn sparse_offers_match_eager_ranking_and_reassignment() {
+        let workers: Vec<_> = (0..6)
+            .map(|i| Worker {
+                id: format!("w{i}"),
+                role: None,
+                idle: true,
+                spare: i % 2 == 1,
+                reserved: false,
+            })
+            .collect();
+        let mut pool = Candidates::new(&workers);
+        let schedule = Schedule::default();
+        for mask in 0u32..64 {
+            let mut choices = vec![];
+            let mut expected = vec![];
+            for id in 0..8 {
+                let offered: HashSet<_> = (0..6)
+                    .filter(|&w| mask & (1 << ((w + id) % 6)) != 0)
+                    .collect();
+                let owner = id % 3;
+                let mut excluded = Exclusions::default();
+                excluded.slots.insert((owner + 1) % 6);
+                let mut order: Vec<_> = (0..6)
+                    .filter(|&i| i != owner && !excluded.slots.contains(&i))
+                    .collect();
+                order.sort_by_key(|&i| Reverse((workers[i].spare, offered.contains(&i))));
+                order.insert(0, owner);
+                let row = pool.choices(
+                    "draft".into(),
+                    Some(owner),
+                    Rc::new(excluded),
+                    &offered,
+                    &schedule,
+                );
+                assert_eq!(row.candidates().collect::<Vec<_>>(), order);
+                assert_eq!(row.len, order.len());
+                choices.push(row);
+                expected.push(order);
+            }
+            assert_eq!(
+                matching::assign(&choices, 6),
+                matching::assign(&expected, 6)
+            );
+            // Each matching pass starts with a fresh set of worker vacancies.
+            pool = Candidates::new(&workers);
+        }
+    }
 }

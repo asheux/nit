@@ -473,3 +473,53 @@ fn failed_repair_after_parallel_writer_block_finishes_without_retrying() {
     assert_eq!(run.report_status.as_deref(), Some("FAILED"));
     assert!(run.tasks[3].state.is_terminal());
 }
+
+#[test]
+fn later_writer_failure_cancels_reserved_repair_outside_its_dependencies() {
+    let (mut state, mut runtime) = reviewing(2);
+    let peer = "gpt-6.3-astra";
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.template = SwarmTemplate::Parallel;
+    run.agent_ids.push(peer.into());
+    state
+        .agents
+        .agents
+        .push(make_lane_for_intended_size(peer, AgentLaneKind::Codex));
+    // r0 reserves a repair waiting on r1. It also releases a writer
+    // that was still pending when the repair's inputs were collected.
+    let mut docs = make_writer_task("docs", peer, Some("integrate"), true);
+    docs.deps.push("r0".into());
+    run.tasks.push(docs);
+    let signed = review(
+        0,
+        json!([{"file":"engine.c","issue":"missing escort"}]),
+        false,
+    );
+    let wave = runtime.handle_event(&mut state, &signed);
+    assert_eq!(wave.len(), 1);
+    assert_eq!(wave[0].agent_id, peer);
+    let repair = &runtime.runs[MID].tasks[4];
+    assert_eq!(repair.state, SwarmTaskState::Pending);
+    assert!(!repair.deps.iter().any(|dep| dep == "docs"));
+
+    let failure = AgentBusEvent::TurnFailed {
+        agent_id: peer.into(),
+        mission_id: Some(MID.into()),
+        message: "provider offline".into(),
+        thread_id: None,
+        token_count: None,
+    };
+    let retry = runtime.handle_event(&mut state, &failure);
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].agent_id, peer);
+    assert_eq!(runtime.runs[MID].tasks[4].state, SwarmTaskState::Pending);
+    assert!(runtime.handle_event(&mut state, &failure).is_empty());
+    let run = &runtime.runs[MID];
+    assert_eq!(run.tasks[3].state, SwarmTaskState::Failed);
+    assert_eq!(run.tasks[4].state, SwarmTaskState::Skipped);
+    assert!(!run.handoffs.contains_key(&run.tasks[4].id));
+    let wave = runtime.handle_event(&mut state, &review(1, json!([]), false));
+    assert_eq!(wave.len(), 1);
+    assert!(wave[0].read_only);
+    assert_eq!(wave[0].agent_id, runtime.runs[MID].planner_agent_id);
+}

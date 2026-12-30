@@ -7,11 +7,13 @@ use super::{Signal, SignalId, SignalKind, SignalTarget, SubstrateState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Component, Path};
+use std::sync::Arc;
 
-pub const MAX_HISTORY: usize = 2048;
-pub const MAX_INBOX: usize = 64;
-pub const MAX_MEMBERS: usize = 512;
-pub const MAX_MENTIONS: usize = 16;
+// Keep small boards bounded. Large missions need space for a round of
+// requests, replies, acknowledgements and results, and one mailbox must be
+// able to accept a response from each worker. Allocate only on delivery.
+const BASE_HISTORY: usize = 2048;
+const BASE_INBOX: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,7 +93,7 @@ pub enum BoardError {
 }
 
 struct Entry {
-    message: Message,
+    message: Arc<Message>,
     // One reference per undelivered copy of this message or a direct reply.
     // No chain of ancestors can be pinned by a single unread delivery.
     pending: usize,
@@ -125,7 +127,6 @@ impl Board {
             if !field(agent, 128)
                 || agent.starts_with('@')
                 || agent.chars().any(char::is_whitespace)
-                || inboxes.len() == MAX_MEMBERS
                 || inboxes.insert(agent.to_owned(), VecDeque::new()).is_some()
             {
                 return Err(BoardError::Invalid);
@@ -150,12 +151,32 @@ impl Board {
     }
 
     pub fn history(&self) -> impl DoubleEndedIterator<Item = &Message> {
-        self.history.values().map(|entry| &entry.message)
+        self.history.values().map(|entry| entry.message.as_ref())
     }
 
     /// Drain only the selected mailbox. Downloading a message and sending a
     /// semantic acknowledgement are separate operations.
     pub fn drain(&mut self, agent: &str) -> Result<Vec<Message>, BoardError> {
+        self.drain_with(agent, |message| message.as_ref().clone())
+    }
+
+    /// Drain in delivery order, sharing each post and its recipient list
+    /// across readers. Held messages remain valid after history eviction.
+    pub fn drain_shared(&mut self, agent: &str) -> Result<Vec<Arc<Message>>, BoardError> {
+        self.drain_with(agent, Arc::clone)
+    }
+
+    /// Transfer references to a task queue without cloning the message bodies,
+    /// evidence or recipient lists for every delivery.
+    pub fn drain_keys(&mut self, agent: &str) -> Result<Vec<String>, BoardError> {
+        self.drain_with(agent, |message| message.key.clone())
+    }
+
+    fn drain_with<T>(
+        &mut self,
+        agent: &str,
+        read: impl Fn(&Arc<Message>) -> T,
+    ) -> Result<Vec<T>, BoardError> {
         let inbox = self
             .inboxes
             .get_mut(agent)
@@ -163,8 +184,9 @@ impl Board {
         Ok(inbox
             .drain(..)
             .map(|seq| {
-                let message = self.history[&seq].message.clone();
+                let message = &self.history[&seq].message;
                 let parent = message.post.reply_to.as_ref().map(|id| self.ids[id]);
+                let item = read(message);
                 for index in std::iter::once(seq).chain(parent) {
                     let entry = self.history.get_mut(&index).unwrap();
                     entry.pending -= 1;
@@ -172,7 +194,7 @@ impl Board {
                         self.evictable.insert(index);
                     }
                 }
-                message
+                item
             })
             .collect())
     }
@@ -186,11 +208,15 @@ impl Board {
         // with the same sender and request key but a different observation.
         if state.signals.get(&message.id).is_some_and(|signal| {
             signal.kind == message.post.kind.signal()
-                && signal.payload == serde_json::json!({"board": message})
+                && signal.payload == serde_json::json!({"board": message.as_ref()})
         }) {
             state.signals.remove(&message.id);
         }
-        self.keys.remove(&(message.from, message.key));
+        let identity = match Arc::try_unwrap(message) {
+            Ok(message) => (message.from, message.key),
+            Err(shared) => (shared.from.clone(), shared.key.clone()),
+        };
+        self.keys.remove(&identity);
     }
 
     /// A retry of an accepted post returns its original signal id without
@@ -208,7 +234,6 @@ impl Board {
         if !field(key, 128)
             || post.text.trim().is_empty()
             || post.text.len() > 4096
-            || post.mentions.len() > MAX_MENTIONS
             || (post.kind == Kind::Evidence && post.evidence.is_none())
         {
             return Err(BoardError::Invalid);
@@ -248,25 +273,34 @@ impl Board {
         }
         if let Some(parent_id) = &post.reply_to {
             let parent = self.get(parent_id).ok_or(BoardError::InvalidParent)?;
-            if parent.from != from && !parent.post.mentions.iter().any(|m| m == from) {
+            if parent.from != from
+                && parent
+                    .post
+                    .mentions
+                    .binary_search_by(|id| id.as_str().cmp(from))
+                    .is_err()
+            {
                 return Err(BoardError::InvalidParent);
             }
-            if matches!(post.kind, Kind::Ack | Kind::Reply) && !post.mentions.contains(&parent.from)
+            if matches!(post.kind, Kind::Ack | Kind::Reply)
+                && post.mentions.binary_search(&parent.from).is_err()
             {
                 return Err(BoardError::InvalidParent);
             }
         } else if matches!(post.kind, Kind::Ack | Kind::Reply) {
             return Err(BoardError::InvalidParent);
         }
+        let inbox_limit = BASE_INBOX.max(self.inboxes.len());
         if post
             .mentions
             .iter()
-            .any(|id| self.inboxes[id].len() >= MAX_INBOX)
+            .any(|id| self.inboxes[id].len() >= inbox_limit)
         {
             return Err(BoardError::Full);
         }
         let parent = post.reply_to.as_ref().map(|id| self.ids[id]);
-        let retire = if self.history.len() == MAX_HISTORY {
+        let history_limit = BASE_HISTORY.max(self.inboxes.len().saturating_mul(4));
+        let retire = if self.history.len() == history_limit {
             // Never orphan a reply as part of publishing it. At most the
             // first two evictable entries need inspection.
             Some(
@@ -334,7 +368,13 @@ impl Board {
         }
         self.keys.insert(identity, seq);
         self.ids.insert(id.clone(), seq);
-        self.history.insert(seq, Entry { message, pending });
+        self.history.insert(
+            seq,
+            Entry {
+                message: Arc::new(message),
+                pending,
+            },
+        );
         Ok(Receipt {
             id,
             duplicate: false,

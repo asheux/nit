@@ -529,3 +529,137 @@ test = ["integrate"]
         assert_eq!(run.tasks[4].state, SwarmTaskState::Skipped);
     }
 }
+
+#[test]
+fn provider_failure_never_supplies_missing_research_to_a_writer() {
+    let (mut state, mut run) = team(&["reader", "writer", "peer"]);
+    let mut source = ready("sources", "reader");
+    source.state = SwarmTaskState::Running;
+    source.role = Some("research".into());
+    let summary = make_task("brief", "peer", Some("draft"), vec!["sources"]);
+    let mut writer = make_task("save", "writer", Some("integrate"), vec!["brief"]);
+    writer.writes = true;
+    run.tasks = vec![source, summary, writer, ready("independent", "peer")];
+    let mut runtime = SwarmRuntime::default();
+    runtime.runs.insert("wave".into(), run);
+    let wave = runtime.handle_event(
+        &mut state,
+        &AgentBusEvent::TurnFailed {
+            agent_id: "reader".into(),
+            mission_id: Some("wave".into()),
+            thread_id: None,
+            token_count: None,
+            message: "provider unavailable".into(),
+        },
+    );
+    let run = &runtime.runs["wave"];
+    assert_eq!(run.tasks[1].state, SwarmTaskState::Skipped);
+    assert_eq!(run.tasks[2].state, SwarmTaskState::Skipped);
+    assert_eq!(run.tasks[3].state, SwarmTaskState::Dispatched);
+    assert_eq!(wave.len(), 1);
+    assert!(!wave[0].prompt.contains("provider unavailable"));
+    assert!(run.handoff_failed());
+    assert!(run.report_output.as_ref().unwrap().contains("sources"));
+}
+
+#[test]
+fn broad_joins_share_inputs_and_followups_can_add_new_ones() {
+    let workers: Vec<_> = (0..=1024).map(|i| format!("w{i}")).collect();
+    let (state, mut run) = team(&workers.iter().map(String::as_str).collect::<Vec<_>>());
+    let sources = ["alpha", "beta", "gamma", "delta", "epsilon"];
+    for id in sources {
+        let mut source = ready(id, "w0");
+        source.state = SwarmTaskState::Done;
+        source.output = Some(format!("observed-{id}"));
+        run.tasks.push(source);
+    }
+    for worker in &workers[1..] {
+        let mut task = make_task(
+            &format!("check-{worker}"),
+            worker,
+            Some("check"),
+            sources.to_vec(),
+        );
+        task.state = SwarmTaskState::Ready;
+        run.tasks.push(task);
+    }
+    let wave = dispatch_ready_tasks_in(&state, &mut run);
+    assert_eq!(wave.len(), workers.len() - 1);
+    assert!(wave.iter().all(|d| sources
+        .iter()
+        .all(|id| d.prompt.contains(&format!("observed-{id}")))));
+    for task in &mut run.tasks {
+        task.state = SwarmTaskState::Done;
+    }
+    let mut update = ready("update", "w0");
+    update.state = SwarmTaskState::Done;
+    update.output = Some("new-observation".into());
+    let mut followup = ready("followup", "w1");
+    followup.deps = vec!["update".into(), "beta".into()];
+    run.tasks.extend([update, followup]);
+    let next = dispatch_ready_tasks_in(&state, &mut run);
+    assert_eq!(next.len(), 1);
+    assert!(next[0].prompt.contains("new-observation"));
+    assert!(next[0].prompt.contains("observed-beta"));
+}
+
+#[test]
+fn thousands_of_checks_use_distinct_workers_and_exclude_the_author() {
+    let n = 2048;
+    let workers: Vec<_> = (0..=n).map(|i| format!("w{i}")).collect();
+    let (state, mut run) = team(&workers.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut source = ready("paper", "w0");
+    source.state = SwarmTaskState::Done;
+    run.tasks.push(source);
+    for i in 0..n {
+        let mut task = make_task(&format!("c{i}"), "w1", Some("check"), vec!["paper"]);
+        task.state = SwarmTaskState::Ready;
+        run.tasks.push(task);
+    }
+    let now = std::time::Instant::now();
+    let wave = scheduler::select(Some(&state), &mut run);
+    eprintln!("Schedule {n} independent checks: {:?}", now.elapsed());
+    assert_eq!(wave.len(), n);
+    let assigned: std::collections::HashSet<_> = wave
+        .iter()
+        .map(|&i| run.tasks[i].agent_id.as_str())
+        .collect();
+    assert_eq!(assigned.len(), n);
+    assert!(!assigned.contains("w0"));
+    for i in wave {
+        assert_eq!(run.tasks[i].agent_id, workers[i]);
+    }
+}
+
+#[test]
+fn draft_moves_off_its_future_reviewer_if_a_peer_is_idle() {
+    let (state, mut run) = team(&["a", "b"]);
+    let mut draft = ready("story", "a");
+    draft.role = Some("draft".into());
+    run.tasks = vec![
+        draft,
+        make_task("review", "a", Some("review"), vec!["story"]),
+    ];
+    assert_eq!(scheduler::select(Some(&state), &mut run), [0]);
+    assert_eq!(run.tasks[0].agent_id, "b");
+    assert_eq!(run.tasks[1].agent_id, "a");
+}
+
+#[test]
+fn ten_thousand_distinct_owners_keep_their_tasks() {
+    let workers: Vec<_> = (0..10000).map(|i| format!("w{i}")).collect();
+    let (state, mut run) = team(&workers.iter().map(String::as_str).collect::<Vec<_>>());
+    run.tasks = workers
+        .iter()
+        .map(|id| ready(&format!("job-{id}"), id))
+        .collect();
+    let now = std::time::Instant::now();
+    let wave = scheduler::select(Some(&state), &mut run);
+    eprintln!(
+        "Assigned {} distinct owners in {:?}",
+        wave.len(),
+        now.elapsed()
+    );
+    assert_eq!(wave.len(), workers.len());
+    assert!(wave.iter().all(|&i| run.tasks[i].agent_id == workers[i]));
+}

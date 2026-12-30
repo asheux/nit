@@ -89,7 +89,7 @@ pub(super) fn structural_compliance_missing_files(
     integrator_task_id: &str,
     state: &AppState,
 ) -> Vec<String> {
-    let Some(task) = run.tasks.iter().find(|t| t.id == integrator_task_id) else {
+    let Some(task) = run.task_by_id(integrator_task_id) else {
         return Vec::new();
     };
     if !task.writes {
@@ -145,7 +145,7 @@ pub(super) fn structural_split_gaps(
     const HUGE_FILE_THRESHOLD: usize = 1500;
     const SHRINK_RATIO_REQUIRED: f64 = 0.30;
 
-    let Some(task) = run.tasks.iter().find(|t| t.id == integrator_task_id) else {
+    let Some(task) = run.task_by_id(integrator_task_id) else {
         return Vec::new();
     };
     if !task.writes {
@@ -330,6 +330,18 @@ fn compute_integrator_scope(
     Some(declared)
 }
 
+impl SwarmRun {
+    fn task_by_id(&self, id: &str) -> Option<&SwarmTask> {
+        // Preflight and prompt previews can precede the first dispatch.
+        self.mail
+            .task_ids
+            .get(id)
+            .and_then(|&i| self.tasks.get(i))
+            .filter(|t| t.id == id)
+            .or_else(|| self.tasks.iter().find(|t| t.id == id))
+    }
+}
+
 // Judge-authoritative file aggregation. When a judge dep has published a
 // non-empty `swarm_artifacts.files` array, that array is the integrator's
 // canonical scope — proposer file arrays become advisory inputs to the
@@ -362,7 +374,7 @@ fn aggregate_judge_or_proposer_files(run: &SwarmRun, task: &SwarmTask) -> Vec<St
     let mut judge_files: Vec<String> = Vec::new();
     let mut proposer_files: Vec<String> = Vec::new();
     for dep_id in task.deps.iter() {
-        let Some(dep) = run.tasks.iter().find(|t| &t.id == dep_id) else {
+        let Some(dep) = run.task_by_id(dep_id) else {
             continue;
         };
         let role = dep.role.as_deref().and_then(normalize_role_label);
@@ -432,7 +444,7 @@ pub(super) fn mark_task_finished(
     };
     // Only a signed response can claim files. The explicit write-blocked
     // marker is still checked below, independently of the artifacts.
-    let parsed_artifacts = if incomplete_signoff.is_none() {
+    let parsed_artifacts = if !failed && incomplete_signoff.is_none() {
         parse_task_artifacts(&task.id, &message)
     } else {
         None
@@ -538,42 +550,33 @@ fn finalize_task(
 }
 
 pub(super) fn refresh_task_readiness(run: &mut SwarmRun) {
-    if run.handoff_failed() {
-        if let Some(mail) = &run.review_mail {
-            if let Some(repair) = run.tasks.iter_mut().find(|t| {
-                t.id == mail.repair_id
-                    && matches!(t.state, SwarmTaskState::Pending | SwarmTaskState::Ready)
-            }) {
-                repair.state = SwarmTaskState::Skipped;
-                repair.failed = true;
-                let id = repair.id.clone();
-                super::delivery::skip_dependents(run, &id);
-            }
+    // A writer that started after the repair was reserved is absent from
+    // its dependencies. Recheck delivery before releasing or retrying it.
+    if let Some(mail) = run.review_mail.as_ref().filter(|_| run.repair_blocked()) {
+        if let Some(repair) = run.tasks.iter_mut().find(|t| {
+            t.id == mail.repair_id
+                && matches!(t.state, SwarmTaskState::Pending | SwarmTaskState::Ready)
+        }) {
+            repair.state = SwarmTaskState::Skipped;
+            repair.failed = true;
+            let id = repair.id.clone();
+            super::delivery::skip_dependents(run, &id);
         }
     }
-    let all_ids = run
+    // Collect indices first so the set can borrow the IDs.
+    let unfinished = run.unfinished_ids();
+    let ready: Vec<_> = run
         .tasks
         .iter()
-        .map(|task| task.id.clone())
-        .collect::<HashSet<_>>();
-    let terminal_ids = run
-        .tasks
-        .iter()
-        .filter(|task| task.state.is_terminal())
-        .map(|task| task.id.clone())
-        .collect::<HashSet<_>>();
-    for task in run.tasks.iter_mut() {
-        if !matches!(task.state, SwarmTaskState::Pending) {
-            continue;
-        }
-        let ready = task.deps.iter().all(|dep| {
-            // Unknown deps shouldn't survive sanitize; treat as satisfied so
-            // a stale id doesn't deadlock the run.
-            terminal_ids.contains(dep) || !all_ids.contains(dep)
-        });
-        if ready {
-            task.state = SwarmTaskState::Ready;
-        }
+        .enumerate()
+        .filter(|(_, t)| {
+            t.state == SwarmTaskState::Pending
+                && !t.deps.iter().any(|dep| unfinished.contains(dep.as_str()))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    for i in ready {
+        run.tasks[i].state = SwarmTaskState::Ready;
     }
 }
 
@@ -672,9 +675,10 @@ pub(super) fn dispatch_ready_tasks_in(state: &AppState, run: &mut SwarmRun) -> V
 
 fn dispatch_wave(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<SwarmDispatch> {
     let indices = super::scheduler::select(state, run);
-    let mut dispatches = Vec::new();
-    for idx in indices {
-        let prompt = dispatch_task_prompt(run, idx);
+    let hints = super::task_mail::wave_hints(run, &indices);
+    let mut dispatches = Vec::with_capacity(indices.len());
+    for (idx, hint) in indices.into_iter().zip(hints) {
+        let prompt = dispatch_with_hint(run, idx, &hint);
         let task = &run.tasks[idx];
         let agent_id = task.agent_id.clone();
         let task_role = task.role.clone();
@@ -709,7 +713,7 @@ fn capture_pre_dispatch_file_state(
 ) -> HashMap<String, FilePreState> {
     let mut out = HashMap::new();
     for dep_id in task.deps.iter() {
-        let Some(dep) = run.tasks.iter().find(|t| &t.id == dep_id) else {
+        let Some(dep) = run.task_by_id(dep_id) else {
             continue;
         };
         let role = dep.role.as_deref().and_then(normalize_role_label);
@@ -748,11 +752,17 @@ pub(super) fn build_task_prompt_for_test(run: &SwarmRun, task: &SwarmTask) -> St
 
 #[cfg(test)]
 pub(super) fn build_task_prompt(run: &SwarmRun, task: &SwarmTask) -> String {
-    render_task_prompt(run, task, 1).0
+    render_task_prompt(run, task, 1, &super::task_mail::hint(run, task)).0
 }
 
 /// Record only local dispatches. Previewing a prompt must not mint a receipt.
 pub(super) fn dispatch_task_prompt(run: &mut SwarmRun, index: usize) -> String {
+    run.mail.index_tasks(&run.tasks);
+    let hint = super::task_mail::hint(run, &run.tasks[index]);
+    dispatch_with_hint(run, index, &hint)
+}
+
+fn dispatch_with_hint(run: &mut SwarmRun, index: usize, hint: &str) -> String {
     super::evidence::start(run, index);
     let task = &run.tasks[index];
     let dispatch = run
@@ -760,7 +770,7 @@ pub(super) fn dispatch_task_prompt(run: &mut SwarmRun, index: usize) -> String {
         .get(&task.id)
         .and_then(|h| h.last())
         .map_or(1, |h| h.dispatch + 1);
-    let (prompt, receipts) = render_task_prompt(run, task, dispatch);
+    let (prompt, receipts) = render_task_prompt(run, task, dispatch, hint);
     if !receipts.is_empty() {
         run.handoffs
             .entry(task.id.clone())
@@ -774,6 +784,7 @@ fn render_task_prompt(
     run: &SwarmRun,
     task: &SwarmTask,
     dispatch: usize,
+    hint: &str,
 ) -> (String, Vec<SwarmHandoff>) {
     if let Some(mail) = run
         .review_mail
@@ -784,7 +795,9 @@ fn render_task_prompt(
     }
     let mut handoffs = Vec::with_capacity(task.deps.len());
     let (entries, judges) = collect_dependency_payload(run, task, dispatch, &mut handoffs);
-    let hint = super::task_mail::hint(run, task);
+    let proposers_skipped = handoffs
+        .iter()
+        .any(|h| h.mode == HandoffMode::SummarizedViaJudge);
     let payload = (!entries.is_empty() || handoffs.iter().any(|h| !h.mail.is_empty())).then(|| {
         DependencyContext {
             claims: run
@@ -818,7 +831,6 @@ fn render_task_prompt(
         Some("judge") => collect_proposer_scope(run, task).unwrap_or_default(),
         _ => run.scope_files.clone(),
     };
-    let proposers_skipped = integrate_proposers_skipped(run, task);
     let mut prompt = wrap_task_prompt(
         &run.root_prompt,
         run.mission_kind,
@@ -830,7 +842,7 @@ fn render_task_prompt(
         proposers_skipped,
     );
     if !hint.is_empty() {
-        prompt.push_str(&hint);
+        prompt.push_str(hint);
     }
     if proposers_skipped {
         confirm_judge_handoffs(run, &judges, &mut handoffs);
@@ -873,28 +885,62 @@ fn confirm_judge_handoffs(run: &SwarmRun, judges: &[usize], handoffs: &mut [Swar
     }
 }
 
-pub(super) fn effective_dep_count_for_payload(run: &SwarmRun, task: &SwarmTask) -> usize {
-    let needs_full_output = task_uses_full_output_budget(task.role.as_deref(), task.writes);
-    let skip_proposers = needs_full_output && judge_with_artifacts_in_deps(run, task);
-    if !skip_proposers {
-        return task.deps.len();
+// A judge can only consolidate its own inputs. Keep any unrelated
+// proposal or operator update as a direct handoff to the writer.
+fn summarized_proposals<'a>(
+    run: &'a SwarmRun,
+    task: &SwarmTask,
+    deps: &[Option<&'a SwarmTask>],
+) -> HashSet<&'a str> {
+    if !task_uses_full_output_budget(task.role.as_deref(), task.writes) {
+        return HashSet::new();
     }
-    task.deps
-        .iter()
-        .filter(|dep_id| {
-            run.tasks
-                .iter()
-                .find(|t| &t.id == *dep_id)
-                .map(|dep| {
-                    dep.role
-                        .as_deref()
-                        .and_then(normalize_role_label)
-                        .as_deref()
-                        != Some("propose")
-                })
-                .unwrap_or(true)
+    let mut covered = HashSet::new();
+    for judge in deps.iter().flatten().filter(|t| {
+        t.parsed_artifacts.is_some()
+            && t.role.as_deref().and_then(normalize_role_label).as_deref() == Some("judge")
+    }) {
+        if let Some((history, latest)) = run
+            .handoffs
+            .get(&judge.id)
+            .and_then(|h| h.last().map(|last| (h, last)))
+        {
+            covered.extend(
+                history
+                    .iter()
+                    .rev()
+                    .take_while(|h| h.dispatch == latest.dispatch)
+                    .filter(|h| h.bytes > 0)
+                    .map(|h| h.from_task.as_str()),
+            );
+        } else {
+            // Previews can precede dispatch. Receipts still require both legs.
+            covered.extend(judge.deps.iter().map(String::as_str));
+        }
+    }
+    if covered.is_empty() {
+        return covered;
+    }
+    deps.iter()
+        .flatten()
+        .filter(|dep| {
+            covered.contains(dep.id.as_str())
+                && !run.mail.updated_by_operator.contains(&dep.id)
+                && dep
+                    .role
+                    .as_deref()
+                    .and_then(normalize_role_label)
+                    .as_deref()
+                    == Some("propose")
         })
-        .count()
+        .map(|t| t.id.as_str())
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) fn effective_dep_count_for_payload(run: &SwarmRun, task: &SwarmTask) -> usize {
+    let deps: Vec<_> = task.deps.iter().map(|id| run.task_by_id(id)).collect();
+    task.deps.len() - summarized_proposals(run, task, &deps).len()
 }
 
 // Returns the propose/judge-declared files for an integrate task's FILE
@@ -922,7 +968,7 @@ pub(super) fn collect_integrate_scope(run: &SwarmRun, task: &SwarmTask) -> Optio
 fn collect_proposer_scope(run: &SwarmRun, task: &SwarmTask) -> Option<Vec<String>> {
     let mut declared: Vec<String> = Vec::new();
     for dep_id in task.deps.iter() {
-        let Some(dep) = run.tasks.iter().find(|t| &t.id == dep_id) else {
+        let Some(dep) = run.task_by_id(dep_id) else {
             continue;
         };
         let role = dep.role.as_deref().and_then(normalize_role_label);
@@ -1002,14 +1048,15 @@ fn collect_dependency_payload(
     handoffs: &mut Vec<SwarmHandoff>,
 ) -> (Vec<Dependency>, Vec<usize>) {
     let needs_full_output = task_uses_full_output_budget(task.role.as_deref(), task.writes);
-    let skip_proposers = needs_full_output && judge_with_artifacts_in_deps(run, task);
+    let deps: Vec<_> = task.deps.iter().map(|id| run.task_by_id(id)).collect();
+    let summarized = summarized_proposals(run, task, &deps);
     // A checker needs the actual text regardless of who produced it. Keep
     // this independent of judge compaction and the user's prompt limits.
     let checking = task
         .role
         .as_deref()
         .is_some_and(|r| r.trim().eq_ignore_ascii_case("check"));
-    let effective_dep_count = effective_dep_count_for_payload(run, task);
+    let effective_dep_count = task.deps.len() - summarized.len();
     let per_dep_cap = (run.prompt_budget_defaults.effective_budget(
         task.role.as_deref(),
         task.writes,
@@ -1028,15 +1075,18 @@ fn collect_dependency_payload(
             bytes: 0,
         });
         let receipt = &mut handoffs[index];
-        let Some(dep) = run.tasks.iter().find(|t| t.id == *dep_id) else {
+        let Some(dep) = deps[index] else {
             continue;
         };
         let role = dep.role.as_deref().and_then(normalize_role_label);
-        if skip_proposers && role.as_deref() == Some("propose") {
+        if summarized.contains(dep_id.as_str()) {
             receipt.mode = HandoffMode::SummarizedViaJudge;
             continue;
         }
-        if skip_proposers && role.as_deref() == Some("judge") && dep.parsed_artifacts.is_some() {
+        if !summarized.is_empty()
+            && role.as_deref() == Some("judge")
+            && dep.parsed_artifacts.is_some()
+        {
             judges.push(index);
         }
         let status = match dep.state {
@@ -1073,31 +1123,4 @@ fn collect_dependency_payload(
         });
     }
     (out, judges)
-}
-
-// True when at least one judge dep has parsed_artifacts populated. Used by
-// `collect_dependency_payload` to decide whether to skip proposer deps for
-// context-budget compaction. Requires the judge to actually have output
-// (not just a judge id with no artifacts) so we never strip proposers when
-// the consolidation hasn't actually happened.
-fn judge_with_artifacts_in_deps(run: &SwarmRun, task: &SwarmTask) -> bool {
-    task.deps.iter().any(|dep_id| {
-        run.tasks
-            .iter()
-            .find(|t| &t.id == dep_id)
-            .map(|dep| {
-                let role = dep.role.as_deref().and_then(normalize_role_label);
-                role.as_deref() == Some("judge") && dep.parsed_artifacts.is_some()
-            })
-            .unwrap_or(false)
-    })
-}
-
-// True when this integrate task should expose the proposers-skipped
-// breadcrumb in the dependency-outputs section. Mirrors the predicate used
-// in `collect_dependency_payload` so prompt rendering and dep filtering
-// agree on the same condition.
-pub(super) fn integrate_proposers_skipped(run: &SwarmRun, task: &SwarmTask) -> bool {
-    task_uses_full_output_budget(task.role.as_deref(), task.writes)
-        && judge_with_artifacts_in_deps(run, task)
 }

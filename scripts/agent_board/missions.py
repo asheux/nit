@@ -14,8 +14,9 @@ selection mode and UTF-8 payload bytes. For addressed notes only the type and
 inclusion metadata are public by default. Claim summaries include counts and
 source task IDs. Only --include-outputs can expose filtered claim names, file
 basenames and methods. Commands and raw prompts are omitted.
-Missing, invalid or oversized runs are omitted
-until a later read succeeds. No directory discovery. When a verdict is recorded,
+Missing, invalid or oversized runs are omitted until a later read succeeds.
+Oversized runs also appear by label in the optional errors list.
+No directory discovery. When a verdict is recorded,
 a matching gates/proof.json supplies proof.{verdict,checker,unwind,check_count,
 checks}. Only up to 32 property IDs, statuses and harness flags are shown.
 Proof details are null if the file is unavailable or inconsistent.
@@ -39,10 +40,11 @@ from pathlib import Path
 
 RUN = Path(".nit/swarm/mis-001/run.json")  # Example for --help and tests
 MAX_MISSIONS = 16
-MAX_BYTES = 8 * 1024 * 1024
+MIB = 1024 * 1024
+DEFAULT_RUN_MIB = 8
+MAX_BYTES = DEFAULT_RUN_MIB * MIB
 MAX_LOG_BYTES = MAX_BYTES
 MAX_GATE_BYTES = 1024 * 1024
-MAX_TASKS = 512
 JS_SAFE_INT = 2**53 - 1
 VERDICTS = ("verified", "counterexample", "inconclusive")
 PRIVATE = re.compile(r"[/\\]|(?i:password|api[_-]?key|secret|token|bearer\s|\bsk-\w{12})")
@@ -62,6 +64,10 @@ def source(spec):
         raise argparse.ArgumentTypeError("invalid workspace") from error
 
 
+class RunTooLarge(ValueError):
+    """The mission metadata exceeds the operator's read limit."""
+
+
 def read_file(run, limit, *parts, agent_log=False):
     # Reopen for every poll so atomic replacements show up. Refuse symlinks
     # inside the workspace and avoid blocking on a pipe in place of run.json.
@@ -74,8 +80,14 @@ def read_file(run, limit, *parts, agent_log=False):
             stack.callback(os.close, parent)
         fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=parent)
         stack.callback(os.close, fd)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError
+        if not agent_log and parts == (run.name,):
+            # The JSON reader asks for one extra byte to detect growth while reading.
+            if info.st_size >= limit:
+                raise RunTooLarge
+            limit = info.st_size + 1
         with os.fdopen(fd, "rb", closefd=False) as stream:
             return stream.read(limit)
 
@@ -179,7 +191,7 @@ def evidence_summaries(records, ids, include_outputs):
         sources, methods = record["sources"], record["methods"]
         if (not key.fullmatch(claim) or not re.fullmatch(r"[A-Za-z0-9_./-]{1,200}", path)
                 or any(p in ("", ".", "..") for p in path.split("/")) or (path, claim) in seen
-                or not isinstance(sources, list) or not 1 <= len(sources) <= MAX_TASKS
+                or not isinstance(sources, list) or not 1 <= len(sources) <= len(ids)
                 or not set(sources) <= ids or len(set(sources)) != len(sources)
                 or not isinstance(methods, list) or not methods
                 or not all(key.fullmatch(m) for m in methods)):
@@ -246,14 +258,14 @@ SCHEDULE_REASONS = {
 }
 
 
-def schedule_view(records, owner):
+def schedule_view(records, owner, task_count):
     if not isinstance(records, list):
         raise ValueError
     history = []
     for row in records:
         before, after = field(row["from_agent"]), field(row["to_agent"])
         reason, depth = row.get("reason", "Assignment"), row["depth"]
-        if (not isinstance(reason, str) or type(depth) is not int or not 1 <= depth <= MAX_TASKS
+        if (not isinstance(reason, str) or type(depth) is not int or not 1 <= depth <= task_count
                 or not all(re.fullmatch(r"[\w@#.:+-]+", agent) for agent in (before, after))):
             raise ValueError
         history.append(dict(from_agent=before, to_agent=after, depth=depth,
@@ -263,9 +275,9 @@ def schedule_view(records, owner):
     return history
 
 
-def task_view(task):
+def task_view(task, task_count):
     title, deps = task["title"], task["deps"]
-    if not isinstance(title, str) or not isinstance(deps, list) or len(deps) > MAX_TASKS:
+    if not isinstance(title, str) or not isinstance(deps, list) or len(deps) > task_count:
         raise ValueError
     if not isinstance(task["writes"], bool) or not isinstance(task["output_present"], bool):
         raise ValueError
@@ -277,7 +289,7 @@ def task_view(task):
                writes=task["writes"])
     if "schedule" in task:
         try:
-            row["schedule"] = schedule_view(task["schedule"], row["agent_id"])
+            row["schedule"] = schedule_view(task["schedule"], row["agent_id"], task_count)
         except (KeyError, TypeError, ValueError):
             # Never show a partial or inconsistent reassignment history.
             pass
@@ -364,10 +376,12 @@ def excerpt(text):
     return "\n".join(lines)[:600]
 
 
-def read_json(path, *parts, agent_log=False):
-    limit = MAX_LOG_BYTES if agent_log else (MAX_GATE_BYTES if parts[0] == "gates" else MAX_BYTES)
+def read_json(path, *parts, agent_log=False, max_run_mib=DEFAULT_RUN_MIB):
+    limit = MAX_LOG_BYTES if agent_log else (MAX_GATE_BYTES if parts[0] == "gates" else max_run_mib * MIB)
     data = read_file(path, limit + 1, *parts, agent_log=agent_log)
     if len(data) > limit:
+        if not agent_log and parts == (path.name,):
+            raise RunTooLarge
         raise ValueError
     return json.loads(data.decode("utf-8"))
 
@@ -468,15 +482,17 @@ def proof_details(path, verdict):
         return None
 
 
-def snapshot(label, path, include_outputs):
-    run = read_json(path, path.name)
+def snapshot(label, path, include_outputs, max_run_mib=DEFAULT_RUN_MIB):
+    run = read_json(path, path.name, max_run_mib=max_run_mib)
     verdict = run["proof_verdict"]
     if not isinstance(run["proof_required"], bool) or verdict not in (*VERDICTS, None):
         raise ValueError
     tasks = run["tasks"]
-    if run["id"] != path.parent.name or not isinstance(tasks, list) or len(tasks) > MAX_TASKS:
+    if run["id"] != path.parent.name or not isinstance(tasks, list):
         raise ValueError
-    rows = [task_view(task) for task in tasks]
+    # The file read is byte-bounded. A valid large fan-in or a long chain
+    # must not disappear just because the run passed a fixed task count.
+    rows = [task_view(task, len(tasks)) for task in tasks]
     ids = {task["id"] for task in rows}
     if len(ids) != len(rows) or any(dep not in ids for task in rows for dep in task["deps"]):
         raise ValueError
@@ -515,12 +531,16 @@ def snapshot(label, path, include_outputs):
                 report_status=field(run["report_status"], nullable=True), tasks=rows)
 
 
-def collect(sources, include_outputs=False):
+def collect(sources, include_outputs=False, max_run_mib=DEFAULT_RUN_MIB):
     views = []
+    errors = []
     for label, path in sources:
         try:
-            views.append(snapshot(label, path, include_outputs))
+            views.append(snapshot(label, path, include_outputs, max_run_mib))
+        except RunTooLarge:
+            errors.append(f"{label} exceeds the {max_run_mib} MiB limit for run.json. "
+                          "For trusted runs, restart the board with a larger --max-run-mib value.")
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             # No stale state or filesystem errors in the browser.
             continue
-    return {"missions": views}
+    return {"missions": views, "errors": errors} if errors else {"missions": views}

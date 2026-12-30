@@ -88,120 +88,62 @@ enum Color {
     Black,
 }
 
-#[derive(Clone, Copy)]
-enum CycleWant {
-    Path,
-    BackEdge,
-}
-
-enum CycleReport {
-    Path(Vec<String>),
-    BackEdge(usize, String),
-}
-
 pub(super) fn find_swarm_cycle_path(tasks: &[SwarmTask]) -> Option<Vec<String>> {
-    match walk_for_cycle(tasks, CycleWant::Path)? {
-        CycleReport::Path(path) => Some(path),
-        CycleReport::BackEdge(..) => None,
-    }
+    let mut cycle = None;
+    walk_back_edges(tasks, |path, _, neighbor| {
+        let start = path.iter().position(|&(i, _)| i == neighbor).unwrap_or(0);
+        let mut ids: Vec<_> = path[start..]
+            .iter()
+            .map(|&(i, _)| tasks[i].id.clone())
+            .collect();
+        ids.push(tasks[neighbor].id.clone());
+        cycle = Some(ids);
+        true
+    });
+    cycle
 }
 
-fn find_swarm_cycle_back_edge(tasks: &[SwarmTask]) -> Option<(usize, String)> {
-    match walk_for_cycle(tasks, CycleWant::BackEdge)? {
-        CycleReport::BackEdge(idx, dep) => Some((idx, dep)),
-        CycleReport::Path(..) => None,
-    }
-}
-
-fn walk_for_cycle(tasks: &[SwarmTask], want: CycleWant) -> Option<CycleReport> {
-    if tasks.is_empty() {
-        return None;
-    }
-    let idx_by_id = build_idx_by_id(tasks);
+// The stack stores the vertex and the next dependency to inspect. Keeping
+// frames on the heap lets a long plan arrive in reverse dependency order.
+// A visitor can stop on the first cycle or collect every back edge for repair.
+fn walk_back_edges(
+    tasks: &[SwarmTask],
+    mut visit: impl FnMut(&[(usize, usize)], usize, usize) -> bool,
+) {
+    let ids: HashMap<_, _> = tasks
+        .iter()
+        .enumerate()
+        .map(|(i, task)| (task.id.as_str(), i))
+        .collect();
     let mut color = vec![Color::White; tasks.len()];
-    let mut stack: Vec<usize> = Vec::new();
-
+    let mut stack = Vec::new();
     for root in 0..tasks.len() {
         if color[root] != Color::White {
             continue;
         }
-        if let Some(report) = dfs_walk(root, tasks, &idx_by_id, &mut color, &mut stack, want) {
-            return Some(report);
-        }
-    }
-    None
-}
-
-fn dfs_walk(
-    vertex: usize,
-    tasks: &[SwarmTask],
-    idx_by_id: &HashMap<&str, usize>,
-    color: &mut [Color],
-    stack: &mut Vec<usize>,
-    want: CycleWant,
-) -> Option<CycleReport> {
-    color[vertex] = Color::Gray;
-    stack.push(vertex);
-
-    for dep in tasks[vertex].deps.iter() {
-        let Some(&neighbor) = idx_by_id.get(dep.as_str()) else {
-            continue;
-        };
-        match color[neighbor] {
-            Color::White => {
-                if let Some(report) = dfs_walk(neighbor, tasks, idx_by_id, color, stack, want) {
-                    return Some(report);
+        color[root] = Color::Gray;
+        stack.push((root, 0));
+        while let Some(&mut (vertex, ref mut next)) = stack.last_mut() {
+            let edge = *next;
+            let Some(dep) = tasks[vertex].deps.get(edge) else {
+                color[vertex] = Color::Black;
+                stack.pop();
+                continue;
+            };
+            *next += 1;
+            let Some(&neighbor) = ids.get(dep.as_str()) else {
+                continue;
+            };
+            match color[neighbor] {
+                Color::White => {
+                    color[neighbor] = Color::Gray;
+                    stack.push((neighbor, 0));
                 }
+                Color::Gray if visit(&stack, edge, neighbor) => return,
+                _ => {}
             }
-            Color::Gray => {
-                return Some(build_cycle_report(
-                    want, vertex, neighbor, dep, tasks, stack,
-                ));
-            }
-            Color::Black => {}
         }
     }
-
-    stack.pop();
-    color[vertex] = Color::Black;
-    None
-}
-
-fn build_cycle_report(
-    want: CycleWant,
-    from_vertex: usize,
-    gray_vertex: usize,
-    dep_id: &str,
-    tasks: &[SwarmTask],
-    path_stack: &[usize],
-) -> CycleReport {
-    match want {
-        CycleWant::BackEdge => CycleReport::BackEdge(from_vertex, dep_id.to_string()),
-        CycleWant::Path => {
-            // Closed-path invariant: the start vertex is repeated at the end so
-            // callers can render `a -> b -> a`. Gray ↔ on-stack is enforced by
-            // the walker, so the position lookup always succeeds; the fallback
-            // is purely defensive against future regressions of that invariant.
-            let start = path_stack
-                .iter()
-                .position(|&i| i == gray_vertex)
-                .unwrap_or(0);
-            let mut path: Vec<String> = path_stack[start..]
-                .iter()
-                .map(|&i| tasks[i].id.clone())
-                .collect();
-            path.push(tasks[gray_vertex].id.clone());
-            CycleReport::Path(path)
-        }
-    }
-}
-
-fn build_idx_by_id(tasks: &[SwarmTask]) -> HashMap<&str, usize> {
-    tasks
-        .iter()
-        .enumerate()
-        .map(|(idx, task)| (task.id.as_str(), idx))
-        .collect()
 }
 
 #[derive(Default)]
@@ -240,17 +182,28 @@ fn dedupe_and_drop_unknown_deps(
 }
 
 fn break_dependency_cycles(tasks: &mut [SwarmTask]) -> (usize, Vec<(String, String)>) {
-    let mut total = 0usize;
-    let mut examples: Vec<(String, String)> = Vec::new();
-    while let Some((task_idx, dep_id)) = find_swarm_cycle_back_edge(tasks) {
-        let Some(pos) = tasks[task_idx].deps.iter().position(|dep| dep == &dep_id) else {
-            break;
-        };
-        tasks[task_idx].deps.remove(pos);
-        total = total.saturating_add(1);
+    // Removing a back edge does not change the DFS tree. Record them all
+    // in discovery order, then compact each affected dependency list once.
+    let mut remove = HashMap::<usize, Vec<usize>>::new();
+    let mut examples = Vec::new();
+    let mut total = 0;
+    walk_back_edges(tasks, |path, edge, neighbor| {
+        let vertex = path.last().expect("active DFS vertex").0;
+        remove.entry(vertex).or_default().push(edge);
         if examples.len() < 6 {
-            examples.push((tasks[task_idx].id.clone(), dep_id));
+            examples.push((tasks[vertex].id.clone(), tasks[neighbor].id.clone()));
         }
+        total += 1;
+        false
+    });
+    for (vertex, edges) in remove {
+        let mut edges = edges.into_iter().peekable();
+        let mut index = 0;
+        tasks[vertex].deps.retain(|_| {
+            let keep = edges.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
     }
     (total, examples)
 }

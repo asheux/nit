@@ -2,9 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use nit_core::{AgentStatus, AppState};
 
-use super::{
-    effective_max_swarm_size, SwarmSize, SwarmTemplate, DEFAULT_SWARM_SIZE, MAX_SWARM_SIZE,
-};
+use super::{SwarmSize, SwarmTemplate, DEFAULT_SWARM_SIZE};
 
 /// Infix in a swarm clone's agent_id: `<base>#swarm-<mission_id>-clone-NN`.
 /// Single source of truth — every site that splits or matches the swarm
@@ -514,17 +512,14 @@ pub fn create_chat_clone(state: &mut AppState, base_id: &str) -> Option<String> 
         .find(|lane| lane.id == effective_base)
         .cloned()?;
 
-    let mut clone_num: usize = 0;
-    loop {
-        clone_num = clone_num.saturating_add(1);
-        let candidate = format!("{effective_base}#chat-clone-{clone_num:02}");
-        if state.agents.agents.iter().all(|lane| lane.id != candidate) {
-            break;
-        }
-        if clone_num >= 99 {
-            return None;
-        }
-    }
+    let prefix = format!("{effective_base}#chat-clone-");
+    let used: HashSet<_> = state
+        .agents
+        .agents
+        .iter()
+        .filter_map(|lane| lane.id.strip_prefix(&prefix)?.parse::<usize>().ok())
+        .collect();
+    let clone_num = (1..).find(|n| !used.contains(n))?;
 
     let clone_id = format!("{effective_base}#chat-clone-{clone_num:02}");
     let base_role = base_lane.role.trim();
@@ -556,25 +551,22 @@ pub(super) fn ensure_size_clones(
     size: SwarmSize,
     planner_agent_id: &str,
     agents: &mut Vec<String>,
-) {
+) -> bool {
     if !matches!(
         template,
         SwarmTemplate::Lab | SwarmTemplate::Parallel | SwarmTemplate::Bulk
     ) {
-        return;
-    }
-    if matches!(size, SwarmSize::All) {
-        return;
+        return true;
     }
 
     let target = match size {
         SwarmSize::Default => DEFAULT_SWARM_SIZE,
-        SwarmSize::All => MAX_SWARM_SIZE,
+        SwarmSize::All => return true,
         SwarmSize::Count(n) => n,
     }
-    .clamp(1, effective_max_swarm_size());
+    .max(1);
     if agents.len() >= target {
-        return;
+        return true;
     }
 
     // Additional clones always come from the planner (the original
@@ -588,7 +580,7 @@ pub(super) fn ensure_size_clones(
         .filter(|lane| lane.is_codex() || lane.is_claude())
         .cloned()
     else {
-        return;
+        return true;
     };
 
     // Expand a whole team with one roster insertion and index rebuild.
@@ -607,8 +599,14 @@ pub(super) fn ensure_size_clones(
         .map(|lane| lane.id.as_str())
         .collect();
     let needed = target - agents.len();
-    let mut new_ids = Vec::with_capacity(needed);
-    let mut new_lanes = Vec::with_capacity(needed);
+    let mut new_ids = Vec::new();
+    let mut new_lanes = Vec::new();
+    // Explicit counts are unbounded by policy. Handle arithmetic overflow
+    // or a rejected allocation before changing the roster.
+    if new_lanes.try_reserve_exact(needed).is_err() || new_ids.try_reserve_exact(needed).is_err() {
+        state.status = Some(format!("Cannot allocate a roster for {target} agents."));
+        return false;
+    }
     for clone_num in 1.. {
         let clone_id = format!("{planner_agent_id}#swarm-{mission_id}-clone-{clone_num:02}");
         if assigned.contains(clone_id.as_str()) {
@@ -639,4 +637,5 @@ pub(super) fn ensure_size_clones(
         copy_claude_runtime_metadata(state, planner_agent_id, id);
     }
     agents.extend(new_ids);
+    true
 }

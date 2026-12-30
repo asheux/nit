@@ -1249,8 +1249,8 @@ fn roster_backend_group_label(kind: AgentLaneKind) -> &'static str {
     }
 }
 
-/// Cap on how many agent rows we render per backend group. With swarms of
-/// up to `MAX_SWARM_SIZE` (256) clones, the roster would otherwise grow to
+/// Cap on how many agent rows we render per backend group. With many
+/// clones, the roster would otherwise grow to
 /// hundreds of rows in a single backend. The selected agent is always kept
 /// visible (replacing the last shown slot when needed) so keyboard
 /// navigation never lands on a hidden lane. Total count is surfaced in the

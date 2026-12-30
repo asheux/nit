@@ -174,10 +174,10 @@ impl ReviewMail {
                 .publish(&mut state.substrate, author, source, post)
                 .is_ok()
             {
-                // Drain into the writer's ordered work set immediately. A
-                // 160-reviewer fan-in must fit even with a 64-message inbox.
-                if let Ok(messages) = board.drain(writer) {
-                    self.sources.extend(messages.into_iter().map(|m| m.key));
+                // Preserve the references without cloning each finding's
+                // message and recipient list into a temporary inbox.
+                if let Ok(keys) = board.drain_keys(writer) {
+                    self.sources.extend(keys);
                     return;
                 }
             }

@@ -57,8 +57,18 @@ const selfChecked = (task) =>
 const assignment = (d) =>
     (moved(d) ? short(d.from_agent) + " → " : "") + short(d.to_agent);
 
+const working = (state) => state === "Approval" || state === "Running";
+const taskPriority = new Map([
+    ["Approval", 1],
+    ["Failed", 2],
+    ["Running", 3],
+    ["Queued", 4],
+]);
+
 function matchesTask(t, state, filter, query) {
-    if (filter === "reassigned") {
+    if (filter === "working") {
+        if (!working(state)) return false;
+    } else if (filter === "reassigned") {
         if (!reassigned(t)) return false;
     } else if (filter === "self-checked") {
         if (!selfChecked(t)) return false;
@@ -79,6 +89,22 @@ function matchesTask(t, state, filter, query) {
             matches(d.from_agent, d.to_agent, d.reason, assignment(d)),
         )
     );
+}
+
+function taskPage(tasks, display, active, focused, filter, query, limit) {
+    // Pin the selected task and surface approvals/failures first. Search the
+    // entire run before paging so the last worker stays directly accessible.
+    const groups = Array.from({ length: 6 }, () => []);
+    let count = 0;
+    for (const task of tasks) {
+        if (active && !focused.has(task.id)) continue;
+        const state = display(task);
+        if (!matchesTask(task, state, filter, query)) continue;
+        const rank = active === task.id ? 0 : (taskPriority.get(state) ?? 5);
+        if (groups[rank].length < limit) groups[rank].push(task);
+        count++;
+    }
+    return { items: groups.flat().slice(0, limit), count };
 }
 
 const claimActions = {
@@ -125,7 +151,11 @@ function teamLabel({ tasks, roster_count, spare_workers }) {
 function stageLabel(column, index, hasDrafts) {
     const roles = [...new Set(column.map((t) => t.role || "task"))];
     if (roles.length === 1) {
-        if (hasDrafts && roles[0] === "integrate" && column.every((t) => t.writes))
+        if (
+            hasDrafts &&
+            roles[0] === "integrate" &&
+            column.every((t) => t.writes)
+        )
             return "Write";
         return roles[0];
     }
@@ -136,45 +166,60 @@ function stageLabel(column, index, hasDrafts) {
 }
 
 function layoutTasks(tasks, w, h) {
-    const depths = new Map(),
-        seen = new Set(),
-        byId = new Map(tasks.map((t) => [t.id, t]));
-    function depth(t) {
-        if (!t || seen.has(t.id)) return 0;
-        if (depths.has(t.id)) return depths.get(t.id);
-        seen.add(t.id);
-        const level = t.deps.length
-            ? 1 + Math.max(...t.deps.map((id) => depth(byId.get(id))))
-            : 0;
-        seen.delete(t.id);
-        depths.set(t.id, level);
-        return level;
+    // Mission order need not be topological. Walk a queue of ready tasks
+    // so a deep chain never consumes the browser's call stack.
+    const graph = new Map(),
+        ready = [];
+    for (const task of tasks) {
+        const node = { pending: task.deps.length, depth: 0, next: [] };
+        graph.set(task.id, node);
+        if (!node.pending) ready.push(node);
     }
+    for (const task of tasks) {
+        const node = graph.get(task.id);
+        for (const id of task.deps) graph.get(id)?.next.push(node);
+    }
+    for (let i = 0; i < ready.length; i++) {
+        const node = ready[i];
+        for (const next of node.next) {
+            next.depth = Math.max(next.depth, node.depth + 1);
+            if (!--next.pending) ready.push(next);
+        }
+    }
+    // Keep the original within-stage order stable as workers finish.
     const stages = [];
-    for (const t of tasks) (stages[depth(t)] ??= []).push(t);
+    for (const t of tasks) (stages[graph.get(t.id).depth] ??= []).push(t);
     // A wide fan-out (e.g. 160 proposals) in a single column shrinks
     // every label to a few pixels. Wrap the stage into balanced lanes
     // when that gives the whole graph a larger scale on this screen.
     const columns = stages.filter(Boolean);
-    const tallest = Math.max(...columns.map((c) => c.length));
-    let rows = tallest,
+    const tallest = columns.reduce((n, col) => Math.max(n, col.length), 1);
+    let low = 1,
+        high = tallest,
+        rows,
         lanes,
         width,
         height,
         scale = 0;
-    for (let n = tallest; n >= 1; n--) {
+    // More rows always make the graph narrower or leave its width alone.
+    // Search for the crossover instead of measuring every possible height.
+    while (low <= high) {
+        const n = Math.floor((low + high) / 2);
         const count = columns.reduce((s, c) => s + Math.ceil(c.length / n), 0);
         const W = Math.max(670, w, count * 148 + 90);
         const H = Math.max(320, h, n * 22 + 68);
-        const fit = Math.min((w || 670) / W, (h || 320) / H);
-        if (fit > scale) {
+        const fitX = (w || 670) / W,
+            fitY = (h || 320) / H;
+        const fit = Math.min(fitX, fitY);
+        if (fit > scale || (fit === scale && n > rows)) {
             scale = fit;
             rows = n;
             lanes = count;
             width = W;
             height = H;
         }
-        if (count > columns.length && W > (w || 670) / scale) break;
+        if (fitX <= fitY) low = n + 1;
+        else high = n - 1;
     }
     const points = new Map();
     const step = (width - 236) / Math.max(1, lanes - 1);
@@ -209,6 +254,7 @@ function layoutTasks(tasks, w, h) {
 if (typeof module !== "undefined")
     module.exports = {
         taskRoutes,
+        taskPage,
         matchesMail,
         matchesTask,
         selfChecked,
@@ -221,11 +267,14 @@ if (typeof module !== "undefined")
     };
 
 function startBoard() {
+    const taskBatch = 128;
     let current,
         previous,
         simulation,
         chooseFirst = true,
         active = "",
+        taskLimit = taskBatch,
+        handoffLimit = taskBatch,
         detail = "messages",
         runs = [];
     const selector = $("source"),
@@ -243,6 +292,7 @@ function startBoard() {
         );
     function openTask(id, filter = "") {
         active = id;
+        taskLimit = handoffLimit = taskBatch;
         if (id || filter) detail = "tasks";
         $("look").value = $("mailFilter").value = "";
         $("phase").value = filter;
@@ -261,6 +311,7 @@ function startBoard() {
         if (live) return live.waiting ? "Approval" : "Running";
         return t.state;
     }
+    let activityKey;
     function activity() {
         const ts = tasks(),
             term = current.terminal;
@@ -268,22 +319,23 @@ function startBoard() {
         const failed = ts.filter((t) => t.state === "Failed").length;
         const skipped = ts.filter((t) => t.state === "Skipped").length;
         const finished = done + failed + skipped;
-        const working = ts.filter(
-            (t) => display(t) === "Running" || display(t) === "Approval",
-        );
-        const count = term?.active ?? working.length;
+        const busy = ts.filter((t) => working(display(t)));
+        // nit's top bar covers all active agents, even in other missions.
+        // Attribute work to this run only from the matching task rows.
+        const count = busy.length;
         const queued = ts.filter((t) => display(t) === "Queued").length;
         const phase = term?.approval
             ? "Waiting for approval"
             : count
               ? term?.action || "Working now"
               : queued
-                ? "Dispatched"
+                ? "Queued"
                 : current.status === "PLAN"
                   ? "Planning"
                   : current.status;
         $("progress").title = Number.isInteger(current.spare_workers)
-            ? current.roster_count + " agents total. Spare workers have no tasks in this plan."
+            ? current.roster_count +
+              " agents total. Spare workers have no tasks in this plan."
             : "";
         $("progress").textContent = [
             teamLabel(current),
@@ -307,6 +359,8 @@ function startBoard() {
             phase + (count > 1 ? " · " + count + " active" : "");
         const first = term?.workers[0];
         const metrics = [];
+        if (term && term.active !== count)
+            metrics.push(term.active + " active in nit");
         if (first?.elapsed && count === 1)
             metrics.push(first.elapsed + " elapsed");
         if (Number.isInteger(term?.edits))
@@ -320,28 +374,43 @@ function startBoard() {
             metrics.push("Output " + first.output_age + " ago");
         if (term?.heartbeat) metrics.push("Heartbeat " + term.heartbeat);
         $("timing").textContent = metrics.join("   ·   ");
-        const visible = working.length
-            ? working
+        const visible = busy.length
+            ? busy
             : ts.filter((t) => t.state === "Queued");
-        const lines = visible.slice(0, 3).map((t) => {
+        const firstTasks = term?.approval
+            ? visible
+                  .filter((t) => display(t) === "Approval")
+                  .concat(visible.filter((t) => display(t) !== "Approval"))
+            : visible;
+        const firstThree = firstTasks.slice(0, 3);
+        const filter = busy.length ? "working" : "Queued";
+        const key = JSON.stringify([
+            firstThree.map((t) => [t.id, t.agent_id, t.title]),
+            filter,
+            visible.length,
+            current.status,
+            term?.approval,
+        ]);
+        if (key === activityKey) return;
+        activityKey = key;
+        const lines = firstThree.map(({ id, agent_id, title }) => {
             const link = action(
-                t.id + " · " + short(t.agent_id),
-                () => focus(t.id),
+                id + " · " + short(agent_id),
+                () => focus(id),
                 "runningTask",
             );
-            link.title = t.title;
-            link.setAttribute("aria-label", link.textContent + " · " + t.title);
+            link.title = title;
+            link.setAttribute("aria-label", link.textContent + " · " + title);
             return link;
         });
         if (visible.length > 3)
             lines.push(
-                action("Show " + (visible.length - 3) + " more", () => {
-                    detail = "tasks";
-                    active = "";
-                    $("look").value = "";
-                    $("phase").value = "";
-                    render();
-                }),
+                action(
+                    "Show " +
+                        visible.length +
+                        (busy.length ? " active" : " queued"),
+                    () => openTask("", filter),
+                ),
             );
         if (!lines.length)
             lines.push(
@@ -354,11 +423,7 @@ function startBoard() {
                           : "Waiting for the next task update",
                 ),
             );
-        if (
-            $("working").textContent !==
-            lines.map((l) => l.textContent).join("")
-        )
-            $("working").replaceChildren(...lines);
+        $("working").replaceChildren(...lines);
     }
     const modes = new Map([
         ["full", "Full"],
@@ -445,34 +510,11 @@ function startBoard() {
         view();
     };
     graph.onlostpointercapture = () => (drag = null);
-    let lastDrawing;
+    let lastDrawing, lastEdges, edges, marks;
+    const nodes = new Map();
     function draw() {
         if (!current) return;
         const ts = tasks();
-        // Heartbeats, message events and saved output updates can arrive
-        // several times a second. Keep the SVG and keyboard focus in place.
-        const drawing = JSON.stringify([
-            current.label,
-            !ts.length && current.status === "PLAN",
-            graph.clientWidth,
-            graph.clientHeight,
-            active,
-            ts.map((t) => [
-                t.id,
-                t.deps,
-                t.role,
-                t.writes,
-                t.title,
-                t.agent_id,
-                display(t),
-                t.handoffs,
-                t.schedule?.at(-1),
-            ]),
-        ]);
-        if (lastDrawing === drawing) return;
-        lastDrawing = drawing;
-        const previousFocus = document.activeElement?.dataset?.task;
-        graph.replaceChildren();
         const dense = links.length > 1500;
         $("dense").hidden = !dense;
         if (dense)
@@ -486,37 +528,69 @@ function startBoard() {
             : current.status === "PLAN"
               ? "Planning the mission. Waiting for nit to publish task assignments."
               : "No task assignments recorded.";
-        if (!ts.length) return;
-        const { points, width, height, columns, centers, step } = (frame =
-            layoutTasks(ts, graph.clientWidth, graph.clientHeight));
-        view();
-        const related = neighbors(active);
-        const edges = svg("g", {}, graph);
-        const marks = svg("g", {}, graph);
-        const hasDrafts = ts.some((t) => t.role === "draft");
-        columns.forEach((col, i) => {
-            const label = stageLabel(col, i, hasDrafts);
-            svg(
-                "text",
-                {
-                    x: centers[i],
-                    y: 22,
-                    class: "small",
-                    "text-anchor": "middle",
-                },
-                marks,
-                label.toUpperCase() + " · " + col.length,
-            );
-        });
+        // Updating one worker should not rebuild thousands of SVG groups.
+        // Keep geometry until the graph, its stage headings or its size change.
+        const drawing = JSON.stringify([
+            current.label,
+            graph.clientWidth,
+            graph.clientHeight,
+            ts.map((t) => [t.id, t.deps, t.role, t.writes]),
+        ]);
+        const previousFocus = document.activeElement?.dataset?.task;
+        if (drawing !== lastDrawing) {
+            lastDrawing = drawing;
+            lastEdges = undefined;
+            nodes.clear();
+            graph.replaceChildren();
+            frame = layoutTasks(ts, graph.clientWidth, graph.clientHeight);
+            view();
+            edges = svg("g", {}, graph);
+            marks = svg("g", {}, graph);
+            const hasDrafts = ts.some((t) => t.role === "draft");
+            frame.columns.forEach((col, i) => {
+                const label = stageLabel(col, i, hasDrafts);
+                svg(
+                    "text",
+                    {
+                        x: frame.centers[i],
+                        y: 22,
+                        class: "small",
+                        "text-anchor": "middle",
+                    },
+                    marks,
+                    label.toUpperCase() + " · " + col.length,
+                );
+            });
+        }
+        // Omit hidden connections before comparing histories. Dense graphs
+        // draw only the selected task's links, regardless of run size.
+        const visible = dense
+            ? links.filter((l) => active === l.from || active === l.to)
+            : links;
         const running = new Set(
             ts.filter((t) => display(t) === "Running").map((t) => t.id),
         );
-        for (const { from, to, history, included } of links) {
+        const edgeKey = JSON.stringify([
+            active,
+            recorded,
+            visible,
+            dense ? null : [...running],
+        ]);
+        if (edgeKey !== lastEdges) {
+            lastEdges = edgeKey;
+            edges.replaceChildren();
+            drawEdges(visible, running);
+        }
+        drawTasks(ts, previousFocus);
+    }
+
+    function drawEdges(visible, running) {
+        const { points, height, step } = frame;
+        for (const { from, to, history, included } of visible) {
             const a = points.get(from),
                 b = points.get(to);
             if (!a || !b) continue;
             const hot = active === from || active === to;
-            if (dense && !hot) continue;
             const color = hot
                 ? included || !recorded
                     ? "#66ebe0"
@@ -586,9 +660,26 @@ function startBoard() {
                 edges,
             );
         }
+    }
+
+    function drawTasks(ts, previousFocus) {
+        const { points, step } = frame;
+        const related = neighbors(active);
         for (const t of ts) {
             const b = points.get(t.id);
             const decision = t.schedule?.at(-1);
+            const opacity = !active || related.has(t.id) ? 1 : 0.21;
+            const state = display(t);
+            const key = JSON.stringify([
+                t.title,
+                t.agent_id,
+                state,
+                decision,
+                opacity,
+                t.id === active,
+            ]);
+            const previousNode = nodes.get(t.id);
+            if (previousNode?.key === key) continue;
             const agent = decision
                 ? assignment(decision) + " · " + decision.reason
                 : short(t.agent_id);
@@ -599,21 +690,21 @@ function startBoard() {
                     "data-task": t.id,
                     tabindex: 0,
                     transform: "translate(" + b.x + " " + b.y + ")",
-                    opacity: !active || related.has(t.id) ? 1 : 0.21,
+                    opacity,
                     "aria-label": [t.id, t.title, display(t), agent].join(" "),
                 },
                 marks,
             );
-            svg("title", {}, group, [t.title, agent, display(t)].join(" · "));
+            previousNode?.group.replaceWith(group);
+            nodes.set(t.id, { key, group });
+            svg("title", {}, group, [t.title, agent, state].join(" · "));
             const color =
-                display(t) === "Approval"
-                    ? "#ffc16f"
-                    : colors[display(t)] || "#8192a7";
-            if (["Running", "Approval"].includes(display(t)) || t.id === active)
+                state === "Approval" ? "#ffc16f" : colors[state] || "#8192a7";
+            if (working(state) || t.id === active)
                 svg(
                     "circle",
                     {
-                        class: display(t) === "Running" ? "pulse" : "",
+                        class: state === "Running" ? "pulse" : "",
                         r: 10,
                         fill: color,
                         "fill-opacity": 0.14,
@@ -685,14 +776,15 @@ function startBoard() {
                     clipped,
                 );
             }
-            group.onclick = () => focus(t.id);
+            const taskId = t.id;
+            group.onclick = () => focus(taskId);
             group.onkeydown = (e) => {
                 if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
-                    focus(t.id);
+                    focus(taskId);
                 }
             };
-            if (t.id === previousFocus) group.focus({ preventScroll: true });
+            if (taskId === previousFocus) group.focus({ preventScroll: true });
         }
     }
     const mailSummary = (m) =>
@@ -730,51 +822,56 @@ function startBoard() {
         const total = history.reduce((sum, h) => sum + selectedBytes(h), 0);
         if (history.length) heading.append(el("span", bytes(total)));
         section.append(heading);
-        for (const incoming of [true, false]) {
-            for (const l of adjacent) {
-                if ((l.to === task.id) !== incoming) continue;
-                const other = incoming ? l.from : l.to,
-                    peer = byId.get(other);
-                const line = el("div", null, "handoff");
-                const link = peer
-                    ? action(other, goToTask(other))
-                    : el("span", other);
-                if (peer)
-                    link.title = peer.title + " · " + short(peer.agent_id);
-                line.append(el("span", incoming ? "From" : "To"), link);
-                const attempts = el("div");
-                if (!l.history.length)
-                    attempts.append(
-                        el("span", l.known ? "Planned" : "Dependency"),
-                    );
-                for (const h of l.history) {
-                    const entry = el("span", null, h.bytes ? "included" : "");
-                    entry.title = selection(h);
-                    const dispatch = el("small", "#" + h.dispatch);
-                    dispatch.setAttribute(
-                        "aria-label",
-                        "Dispatch " + h.dispatch,
-                    );
-                    entry.append(
-                        dispatch,
-                        el(
-                            "span",
-                            (h.mail?.length ? "Output · " : "") +
-                                modes.get(h.mode),
-                        ),
-                        el("span", bytes(h.bytes)),
-                    );
-                    attempts.append(entry);
-                    for (const m of h.mail || []) {
-                        const note = el("div", null, "dispatchNote");
-                        mailContent(note, m);
-                        attempts.append(note);
-                    }
+        const ordered = adjacent
+            .filter((l) => l.to === task.id)
+            .concat(adjacent.filter((l) => l.to !== task.id));
+        for (const l of ordered.slice(0, handoffLimit)) {
+            const incoming = l.to === task.id;
+            const other = incoming ? l.from : l.to,
+                peer = byId.get(other);
+            const line = el("div", null, "handoff");
+            const link = peer
+                ? action(other, goToTask(other))
+                : el("span", other);
+            if (peer) link.title = peer.title + " · " + short(peer.agent_id);
+            line.append(el("span", incoming ? "From" : "To"), link);
+            const attempts = el("div");
+            if (!l.history.length)
+                attempts.append(el("span", l.known ? "Planned" : "Dependency"));
+            for (const h of l.history) {
+                const entry = el("span", null, h.bytes ? "included" : "");
+                entry.title = selection(h);
+                const dispatch = el("small", "#" + h.dispatch);
+                dispatch.setAttribute("aria-label", "Dispatch " + h.dispatch);
+                entry.append(
+                    dispatch,
+                    el(
+                        "span",
+                        (h.mail?.length ? "Output · " : "") + modes.get(h.mode),
+                    ),
+                    el("span", bytes(h.bytes)),
+                );
+                attempts.append(entry);
+                for (const m of h.mail || []) {
+                    const note = el("div", null, "dispatchNote");
+                    mailContent(note, m);
+                    attempts.append(note);
                 }
-                line.append(attempts);
-                section.append(line);
             }
+            line.append(attempts);
+            section.append(line);
         }
+        if (ordered.length > handoffLimit)
+            section.append(
+                action(
+                    "Show more connections",
+                    () => {
+                        handoffLimit += taskBatch;
+                        renderList();
+                    },
+                    "showMore",
+                ),
+            );
         section.append(
             el(
                 "small",
@@ -1053,16 +1150,41 @@ function startBoard() {
                 );
             const sources = el("div", null, "line");
             sources.append(el("em", "Sources"));
-            for (const id of c.sources)
-                sources.append(action(id, goToTask(id)));
+            // A claim can reference the entire roster. Create its task
+            // buttons only when the operator opens that claim's sources.
+            let shown = 0;
+            function showSources() {
+                const end = Math.min(shown + taskBatch, c.sources.length);
+                for (; shown < end; shown++) {
+                    const id = c.sources[shown];
+                    sources.append(action(id, goToTask(id)));
+                }
+                if (shown < c.sources.length) {
+                    const next = action(
+                        "Show more sources",
+                        () => {
+                            next.remove();
+                            showSources();
+                        },
+                        "showMore",
+                    );
+                    sources.append(next);
+                }
+            }
             if (c.sources.length > 6) {
                 const more = el("details");
+                more.ontoggle = () => {
+                    if (more.open && !shown) showSources();
+                };
                 more.append(
                     el("summary", c.sources.length + " source tasks"),
                     sources,
                 );
                 row.append(more);
-            } else row.append(sources);
+            } else {
+                showSources();
+                row.append(sources);
+            }
             rows.push(row);
         }
         if (claims.length > claimLimit)
@@ -1111,17 +1233,16 @@ function startBoard() {
         if (detail === "claims") return renderClaims(stream, q);
         if (detail === "messages") return renderMessages(stream, q, focused);
         const rows = [];
-        const priority = (t) =>
-            ["Running", "Approval"].includes(display(t))
-                ? 0
-                : display(t) === "Queued"
-                  ? 1
-                  : 2;
-        for (const t of [...tasks()].sort(
-            (a, b) => priority(a) - priority(b),
-        )) {
-            if (active && !focused.has(t.id)) continue;
-            if (!matchesTask(t, display(t), $("phase").value, q)) continue;
+        const page = taskPage(
+            tasks(),
+            display,
+            active,
+            focused,
+            $("phase").value,
+            q,
+            taskLimit,
+        );
+        for (const t of page.items) {
             const row = el("article", null, t.id === active ? "selected" : "");
             const info = el("div", null, "line");
             info.append(
@@ -1176,9 +1297,19 @@ function startBoard() {
                     row.append(deps);
                 }
             }
-            if (active === t.id) rows.unshift(row);
-            else rows.push(row);
+            rows.push(row);
         }
+        if (page.count > taskLimit)
+            rows.push(
+                action(
+                    "Show more tasks · " + taskLimit + " of " + page.count,
+                    () => {
+                        taskLimit += taskBatch;
+                        renderList();
+                    },
+                    "showMore",
+                ),
+            );
         stream.replaceChildren(
             ...(rows.length
                 ? rows
@@ -1393,6 +1524,11 @@ function startBoard() {
         $("selfChecks").textContent =
             selfChecks + (selfChecks === 1 ? " self-check" : " self-checks");
         for (const [key, label, count] of [
+            [
+                "working",
+                "Working",
+                ts.filter((t) => working(display(t))).length,
+            ],
             ["reassigned", "Reassigned", ts.filter(reassigned).length],
             ["self-checked", "Self-checks", selfChecks],
         ]) {
@@ -1439,7 +1575,8 @@ function startBoard() {
             messageRows.clear();
             previousClaims = undefined;
             $("claims").hidden = $("claimFilter").hidden = true;
-            lastDrawing = undefined;
+            lastDrawing = lastEdges = frame = edges = marks = undefined;
+            nodes.clear();
             $("dense").hidden = $("newPosts").hidden = true;
             $("now").hidden = $("selfChecks").hidden = true;
             $("sim").textContent = "Disconnected";
@@ -1460,6 +1597,7 @@ function startBoard() {
     }
     selector.onchange = () => {
         chooseFirst = false;
+        taskLimit = handoffLimit = taskBatch;
         messageLimit = messagePage;
         previous = null;
         messageRows.clear();
@@ -1486,6 +1624,7 @@ function startBoard() {
         $("claimFilter").onchange =
         $("mailFilter").onchange =
             () => {
+                taskLimit = handoffLimit = taskBatch;
                 claimLimit = 64;
                 messageLimit = messagePage;
                 $("newPosts").hidden = true;
@@ -1563,7 +1702,16 @@ function startBoard() {
         watchdog = setTimeout(lost, 11500);
         stream = new EventSource("/events");
         stream.onerror = lost;
-        stream.onmessage = (e) => load(JSON.parse(e.data).missions);
+        stream.onmessage = (e) => {
+            const { missions, errors = [] } = JSON.parse(e.data);
+            const warning = $("missionErrors");
+            const message = errors.join(" ");
+            if (warning.textContent !== message) {
+                warning.hidden = !message;
+                warning.textContent = message;
+            }
+            load(missions);
+        };
         stream.addEventListener("pulse", touch);
         stream.addEventListener("terminal", (e) => {
             const { label, terminal } = JSON.parse(e.data);

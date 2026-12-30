@@ -96,11 +96,11 @@ fn build_pool(cap: usize) -> (Arc<ClaudePool>, StubSpawner) {
 
 #[test]
 fn default_pool_size_clamps_across_ulimit_corners() {
-    // macOS default ulimit -n 256 → effective swarm 56 → pool min(56/4, 8) = 8.
+    // 256 open files leave room for 56 active turns.
     assert_eq!(compute_default_claude_pool_size(56), 8);
-    // Linux 1024-fd default → effective swarm saturates at 256 → pool 64 → ceiling 8.
+    // 256 active turns still need only eight warm processes by default.
     assert_eq!(compute_default_claude_pool_size(256), 8);
-    // Tight ulimit -n 64 → effective swarm 8 → pool 8/4 = 2.
+    // 64 open files leave room for eight active turns, so keep two warm.
     assert_eq!(compute_default_claude_pool_size(8), 2);
     // Degenerate (effective ceiling 1) → floor of 2.
     assert_eq!(compute_default_claude_pool_size(1), 2);

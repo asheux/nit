@@ -4,6 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
     taskRoutes,
+    taskPage,
     assignment,
     matchesTask,
     selfChecked,
@@ -14,6 +15,79 @@ const {
     layoutTasks,
     selectClaims,
 } = require("./live.js");
+
+test("thousands of tasks keep failures, approvals and focused peers accessible", () => {
+    const tasks = Array.from({ length: 5000 }, (_, i) => ({
+        id: "t" + i,
+        agent_id: "agent-" + i,
+        state: "Running",
+    }));
+    tasks[4999].state = "Failed";
+    tasks[4998].state = "Approval";
+    tasks[4997].state = "Queued";
+    const page = (focus = "", filter = "", q = "") =>
+        taskPage(
+            tasks,
+            (t) => t.state,
+            focus,
+            new Set([focus, "t4999"]),
+            filter,
+            q,
+            4,
+        );
+    const ids = (result) => result.items.map((t) => t.id);
+    assert.deepEqual(ids(page()), ["t4998", "t4999", "t0", "t1"]);
+    assert.equal(page().count, tasks.length);
+    assert.deepEqual(ids(page("t4997")), ["t4997", "t4999"]);
+    assert.deepEqual(ids(page("", "", "agent-4996")), ["t4996"]);
+    assert.equal(page("", "working").count, tasks.length - 2);
+    assert.deepEqual(ids(page("", "Queued")), ["t4997"]);
+});
+
+test("deep reverse-ordered work and fan-in fit without using the call stack", () => {
+    const chain = Array.from({ length: 5000 }, (_, i) => ({
+        id: "t" + i,
+        deps: i ? ["t" + (i - 1)] : [],
+    }));
+    const review = { id: "check", deps: chain.map((t) => t.id) };
+    const input = [review, ...chain.slice().reverse()];
+    const { points, columns } = layoutTasks(input, 980, 540);
+    assert.equal(columns.length, input.length);
+    assert.equal(points.size, input.length);
+    let x = 0;
+    for (const task of [...chain, review]) {
+        assert.ok(points.get(task.id).x > x);
+        x = points.get(task.id).x;
+    }
+});
+
+test("balanced lanes preserve the best fit for mixed stage sizes", () => {
+    const sizes = [2500, 2, 140, 1];
+    const tasks = sizes.flatMap((count, i) =>
+        Array.from({ length: count }, (_, j) => ({
+            id: i + "-" + j,
+            deps: i ? [i - 1 + "-0"] : [],
+        })),
+    );
+    for (const [w, h] of [
+        [360, 370],
+        [1270, 768],
+        [1680, 920],
+    ]) {
+        let best = 0;
+        for (let rows = 1; rows <= Math.max(...sizes); rows++) {
+            const lanes = sizes.reduce((s, n) => s + Math.ceil(n / rows), 0);
+            best = Math.max(
+                best,
+                Math.min(
+                    w / Math.max(w, 670, lanes * 148 + 90),
+                    h / Math.max(h, 320, rows * 22 + 68),
+                ),
+            );
+        }
+        assert.equal(layoutTasks(tasks, w, h).scale, best);
+    }
+});
 
 test("self-check warnings survive retries without requiring a transfer", () => {
     const task = { id: "proof", agent_id: "a", role: "review" };
@@ -55,7 +129,11 @@ test("spare workers are separate from the planner and distinct task owners", () 
 });
 
 test("drafts lead to a writing stage and mixed checks stay together", () => {
-    const label = (...roles) => stageLabel(roles.map((role) => ({ role })), 1);
+    const label = (...roles) =>
+        stageLabel(
+            roles.map((role) => ({ role })),
+            1,
+        );
     const writer = [{ role: "integrate", writes: true }];
     assert.equal(stageLabel(writer, 3, true), "Write");
     assert.equal(stageLabel(writer, 3, false), "integrate");

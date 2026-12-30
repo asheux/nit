@@ -97,15 +97,10 @@ pub fn validate_plan(ctx: &ValidationContext<'_>) -> Vec<Violation> {
     violations
 }
 
-/// Upper bound on the number of parallel writers the planner must assign.
-/// When operator intent exceeds this, the planner is told to GROUP
-/// related tickets into fewer integrators (each handling a bundle).
-const PARALLEL_INTEGRATE_HARD_CAP: usize = 12;
-
 /// Team size is capacity. Only explicit work can justify additional writers.
 pub fn parallel_integrate_floor(intent: &OperatorIntent, available_writer_count: usize) -> usize {
     let raw = intent.ticket_count.unwrap_or(1).max(1);
-    let ceiling = available_writer_count.clamp(1, PARALLEL_INTEGRATE_HARD_CAP);
+    let ceiling = available_writer_count.max(1);
     raw.min(ceiling)
 }
 
@@ -120,7 +115,7 @@ pub fn parallel_intent_exceeds_capacity(
     let Some(n) = intent.ticket_count else {
         return false;
     };
-    let ceiling = available_writer_count.clamp(1, PARALLEL_INTEGRATE_HARD_CAP);
+    let ceiling = available_writer_count.max(1);
     n > ceiling
 }
 

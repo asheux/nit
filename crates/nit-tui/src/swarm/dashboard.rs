@@ -77,14 +77,28 @@ pub(super) fn derive_cargo_packages(scope_files: &[String], spawn_cwd: &Path) ->
     packages
 }
 
-pub(super) fn blocked_on(run: &SwarmRun, task: &SwarmTask) -> Vec<String> {
-    task.deps
-        .iter()
-        .filter_map(|dep_id| {
-            let dep = run.tasks.iter().find(|candidate| candidate.id == *dep_id)?;
-            (!dep.state.is_terminal()).then(|| dep.id.clone())
-        })
-        .collect()
+impl SwarmRun {
+    pub(super) fn unfinished_ids(&self) -> std::collections::HashSet<&str> {
+        self.tasks
+            .iter()
+            .filter(|t| !t.state.is_terminal())
+            .map(|t| t.id.as_str())
+            .collect()
+    }
+}
+
+pub(super) fn blocked_on(run: &SwarmRun) -> impl Fn(&SwarmTask) -> Vec<String> + '_ {
+    let unfinished = run.unfinished_ids();
+    move |task| {
+        if task.state.is_terminal() {
+            return Vec::new();
+        }
+        task.deps
+            .iter()
+            .filter(|dep| unfinished.contains(dep.as_str()))
+            .cloned()
+            .collect()
+    }
 }
 
 pub(super) fn task_state_dashboard_label(state: SwarmTaskState) -> &'static str {

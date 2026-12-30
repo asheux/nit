@@ -357,21 +357,29 @@ fn count_bullets(prompt: &str) -> usize {
 }
 
 fn count_numbered_items(prompt: &str) -> usize {
-    prompt
-        .lines()
-        .filter(|line| {
-            // `1.` or `1)` followed by whitespace, with the number
-            // bounded to 1..=99 so a year ("2026.") doesn't false-match.
-            let trimmed = line.trim_start();
-            let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if digits.is_empty() || digits.len() > 2 {
-                return false;
-            }
-            let rest = &trimmed[digits.len()..];
-            rest.strip_prefix(['.', ')'])
-                .is_some_and(|tail| tail.starts_with(char::is_whitespace))
-        })
-        .count()
+    // A list may run through four-digit numbers. Avoid interpreting an
+    // isolated timeline of years as a request to launch a team.
+    let mut count = 0;
+    let mut only_years = true;
+    for line in prompt.lines() {
+        let line = line.trim_start();
+        let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() == line.len()
+            || !rest
+                .strip_prefix(['.', ')'])
+                .is_some_and(|s| s.starts_with(char::is_whitespace))
+        {
+            continue;
+        }
+        let digits = &line[..line.len() - rest.len()];
+        only_years &= digits.len() == 4 && ("1900"..="2099").contains(&digits);
+        count += 1;
+    }
+    if only_years {
+        0
+    } else {
+        count
+    }
 }
 
 fn count_ticket_headers(prompt: &str) -> usize {
@@ -383,11 +391,8 @@ fn count_ticket_headers(prompt: &str) -> usize {
                 return false;
             };
             // `T13.` `T1.` `t22.` — digits then period.
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if digits.is_empty() || digits.len() > 3 {
-                return false;
-            }
-            rest[digits.len()..].starts_with('.')
+            let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            tail.len() < rest.len() && tail.starts_with('.')
         })
         .count()
 }
@@ -636,9 +641,18 @@ Files:
     }
 
     #[test]
+    fn all_tickets_count_across_digit_boundaries() {
+        for prefix in ["", "T"] {
+            let list = (1..=4096)
+                .map(|i| format!("{prefix}{i}. Fix task {i}\n"))
+                .collect::<String>();
+            assert_eq!(detect_intent(&list).ticket_count, Some(4096));
+        }
+    }
+
+    #[test]
     fn year_like_numbers_not_counted_as_list() {
-        // `2026.` shouldn't false-match a numbered list. Three-digit+
-        // numbers are rejected (max two digits for list items).
+        // A list of years alone shouldn't start a swarm.
         let prompt = "2026. some date\n2027. another\n2028. last";
         let intent = detect_intent(prompt);
         // All three rejected → falls below threshold → ambiguous.

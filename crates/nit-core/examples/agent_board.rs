@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
+use std::sync::Arc;
 
 #[path = "agent_board/proofs.rs"]
 mod proofs;
@@ -102,7 +103,7 @@ struct Agent {
     #[serde(skip)]
     done: bool,
     #[serde(skip)]
-    evidence: Option<Message>,
+    evidence: Option<Arc<Message>>,
     #[serde(skip)]
     neighbor_ready: bool,
     #[serde(skip)]
@@ -256,7 +257,7 @@ impl Simulation {
         })
     }
 
-    fn on_message(&mut self, who: usize, msg: Message) {
+    fn on_message(&mut self, who: usize, msg: Arc<Message>) {
         let team = who / ROLES.len();
         let (_, action, frames) = TEAMS[team];
         let sender = self.by_id[&msg.from];
@@ -436,7 +437,7 @@ impl Simulation {
         let incoming: Vec<_> = self
             .agents
             .iter()
-            .map(|a| self.board.drain(&a.id).unwrap())
+            .map(|a| self.board.drain_shared(&a.id).unwrap())
             .collect();
         for (who, mailbox) in incoming.into_iter().enumerate() {
             let team = who / ROLES.len();
@@ -447,7 +448,7 @@ impl Simulation {
             }
             for msg in mailbox {
                 let recipient = &self.agents[who];
-                if !msg.post.mentions.contains(&recipient.id) {
+                if msg.post.mentions.binary_search(&recipient.id).is_err() {
                     self.misdirected += 1;
                     continue;
                 }

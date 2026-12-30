@@ -12,12 +12,12 @@ const HARNESS: &str = "examples/verification/swarm_size.rs";
 const SOURCE: &str = "crates/nit-tui/src/swarm/capacity.rs";
 // LF and CRLF respectively. Pin the exact variant found at discovery.
 const HARNESS_DIGESTS: [&str; 2] = [
-    "b0541c150fa20731af77d6b523810aac0239bd4f3ea51cc4a2d1a571de4adb77",
-    "5189658bac7b0a3c86a0e611f377cb94e4eded19b77d8ea0cf7ea1285a8e10d5",
+    "c2daad7649e37b738e6c46cab581ca22a4250aa738887a3fbe08279f31601bd1",
+    "72da8d8309c1f64c368c8789e598fff0c49f22ad152a5b49c2071faf3a3b75a6",
 ];
 const SOURCE_DIGESTS: [&str; 2] = [
-    "f08d8654735513fb558dabd99caaf6e2ffef088a5fc04cc807853dc0e4792012",
-    "fd06dc541a9bb5b52d8aa38f48d48a69a5ba4c01acfdfce1ed3c78fbcbd84ef5",
+    "b82d26727aa0851da98e40a9f86a8bda9a97f4effe2c42ded2e5403b33d006c8",
+    "b38b295020d3b32baf1fe9cbfdc35bee64daff154547d09b48f1a11f32a077c6",
 ];
 
 /// Recognize this property by both reviewed inputs, never by filename alone.

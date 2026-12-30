@@ -2,9 +2,9 @@ use nit_core::{AgentMessage, AgentStatus, AppState, MissionPhase};
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    chat_clone_base_id, effective_max_swarm_size, is_chat_clone_agent_id, is_swarm_clone_agent_id,
-    swarm_clone_base_id, tasks_terminal_count, ParsedSwarmPlan, SwarmMissionKind, SwarmRun,
-    SwarmSize, SwarmStage, SwarmTemplate, DEFAULT_SWARM_SIZE,
+    chat_clone_base_id, is_chat_clone_agent_id, is_swarm_clone_agent_id, swarm_clone_base_id,
+    tasks_terminal_count, ParsedSwarmPlan, SwarmMissionKind, SwarmRun, SwarmSize, SwarmStage,
+    SwarmTemplate, DEFAULT_SWARM_SIZE,
 };
 
 pub(crate) fn next_mission_id(
@@ -154,7 +154,7 @@ pub(crate) fn select_runnable_swarm_agents(
         SwarmSize::All => usize::MAX,
         SwarmSize::Count(n) => n,
     }
-    .clamp(1, effective_max_swarm_size());
+    .max(1);
     let take = target.saturating_sub(1);
     if take == 0 || state.agents.swarm_priority_agent_ids.is_empty() {
         return agents;
@@ -185,8 +185,7 @@ fn is_any_clone_lane(id: &str) -> bool {
     is_swarm_clone_agent_id(id) || is_chat_clone_agent_id(id)
 }
 
-// What the operator would have gotten if the FD ceiling and roster pool were
-// both unbounded — the literal numeric request behind the `SwarmSize` enum.
+// The operator's requested team size before filtering unavailable models.
 // Used by `chat_input` to detect when an explicit `@swarm N` got silently
 // clamped, so the operator gets a "requested X, started Y" message instead
 // of a confusing reduced swarm.

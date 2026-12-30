@@ -72,7 +72,8 @@ impl Signal {
     /// the multiplier shrinks. The clamp `(0.01, 0.999)` keeps decay
     /// well-defined regardless of how extreme the modulation becomes.
     pub fn effective_strength_with_multiplier(&self, current_gen: u64, multiplier: f32) -> f32 {
-        let delta = current_gen.saturating_sub(self.posted_at_gen) as i32;
+        let age = current_gen.saturating_sub(self.posted_at_gen);
+        let delta = i32::try_from(age).unwrap_or(i32::MAX);
         let safe_multiplier = if multiplier.abs() < f32::EPSILON {
             1.0
         } else {
@@ -109,10 +110,10 @@ impl SubstrateState {
     /// Exploration forgets faster.
     pub fn signals_sorted_by_strength(&self) -> Vec<(&Signal, f32)> {
         let mut v: Vec<_> = self.signals_iter().collect();
-        v.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
+        v.sort_unstable_by(|a, b| {
+            b.1.total_cmp(&a.1)
                 .then(b.0.posted_at_gen.cmp(&a.0.posted_at_gen))
+                .then_with(|| a.0.id.cmp(&b.0.id))
         });
         v
     }

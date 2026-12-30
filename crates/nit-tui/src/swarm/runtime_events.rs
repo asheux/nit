@@ -1284,6 +1284,8 @@ fn handle_failed_executing(
                 completed.task_id
             );
             fail_signoff(state, run, &completed.task_id, report);
+        } else if !lost && message != nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
+            block_missing_inputs(state, run, &completed.task_id, completed.writes_expected);
         }
         if completed.expected_artifacts_missing {
             push_system_message_to_mission(
@@ -1321,6 +1323,48 @@ fn handle_failed_executing(
     let done = tasks_terminal_count(&run.tasks);
     update_mission_status(state, run, Some(done));
     transition_after_tasks(state, outcome, run, done)
+}
+
+// A read-only reviewer can inspect partial edits. The findings repair
+// joins reviewers without consuming failed reports. Neither exception
+// supplies a missing input to an ordinary task.
+fn block_missing_inputs(state: &mut AppState, run: &mut SwarmRun, id: &str, writer: bool) {
+    let mut blocked = Vec::new();
+    for task in &mut run.tasks {
+        if !matches!(task.state, SwarmTaskState::Pending | SwarmTaskState::Ready)
+            || !task.deps.iter().any(|dep| dep == id)
+            || run
+                .review_mail
+                .as_ref()
+                .is_some_and(|mail| mail.repair_id == task.id && !writer)
+        {
+            continue;
+        }
+        if writer
+            && !task.writes
+            && matches!(
+                task.role
+                    .as_deref()
+                    .and_then(super::normalize_role_label)
+                    .as_deref(),
+                Some("test" | "review")
+            )
+        {
+            continue;
+        }
+        task.state = SwarmTaskState::Skipped;
+        task.failed = true;
+        task.output = Some(format!(
+            "Skipped because task '{id}' did not deliver its result."
+        ));
+        blocked.push(task.id.clone());
+    }
+    if !blocked.is_empty() {
+        super::delivery::skip_dependents_of(run, blocked.iter().map(String::as_str));
+        let report = format!("Task '{id}' did not deliver a result. Skipped dependent work. Inspect the failed task in Artifacts.");
+        super::push_system_alert_to_mission(state, &run.mission_id, report.clone());
+        run.report_output.get_or_insert(report);
+    }
 }
 
 // Returns `true` when the failed task was reset to Ready for retry.

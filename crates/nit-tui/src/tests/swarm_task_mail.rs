@@ -721,3 +721,145 @@ fn synthesis_receives_public_checks_but_respects_a_task_named_board() {
         assert!(!synthesis.contains("private-case") && !synthesis.contains("@board evidence:"));
     }
 }
+
+#[test]
+fn repeated_capture_preserves_the_original_mail_without_reposting_and_retries_replace_it() {
+    let (mut state, mut runtime) = fan_in(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    let _dir = dispatch_sources(run, 1);
+    run.tasks[0].state = SwarmTaskState::Done;
+    run.tasks[0].output = Some(
+        "@check note: first\n@check evidence: check relay.py score fail test zero\n<SWARM_TASK_COMPLETE>".into(),
+    );
+    task_mail::capture(run, &mut state.substrate, "part0");
+    let count = state.substrate.signals.len();
+    assert_eq!(run.mail.addressed("part0", "check").len(), 2);
+    task_mail::capture(run, &mut state.substrate, "part0");
+    assert_eq!(state.substrate.signals.len(), count);
+    assert_eq!(run.mail.addressed("part0", "check").len(), 2);
+    assert_eq!(run.mail.summaries()[0].against, 1);
+
+    // Follow-ups can append a new task on the same worker mid-mission.
+    run.tasks
+        .push(make_task("late", RECEIVER, Some("review"), vec!["part0"]));
+    run.tasks[0].retries += 1;
+    run.tasks[0].output =
+        Some("@check note: revised\n@late note: added\n<SWARM_TASK_COMPLETE>".into());
+    task_mail::capture(run, &mut state.substrate, "part0");
+    assert_eq!(run.mail.addressed("part0", "check").len(), 1);
+    assert!(run.mail.summaries().is_empty());
+    let prompt = dispatch_task_prompt(run, 1);
+    assert!(prompt.contains("@part0 note: revised"));
+    assert!(!prompt.contains("@part0 note: first"));
+    assert!(!prompt.contains("@part0 note: added"));
+    assert!(dispatch_task_prompt(run, 2).contains("@part0 note: added"));
+}
+
+#[test]
+fn overloaded_claim_keeps_the_counterexample_and_never_forwards_unseen_cases() {
+    let (mut state, mut runtime) = fan_in(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks.push(make_task(
+        "audit",
+        "gpt-fixture-0",
+        Some("judge"),
+        vec!["check"],
+    ));
+    run.prompt_budgets.insert("review".into(), 8192);
+    let _dir = dispatch_sources(run, 1);
+    let output = format!(
+        "@check evidence: check relay.py score pass test {}\n\
+         @check evidence: check relay.py score fail test zero\n\
+         <SWARM_TASK_COMPLETE>",
+        "unseen".repeat(2000)
+    );
+    let turns = runtime.handle_event(&mut state, &finish(0, &output));
+    assert_eq!(turns.len(), 1);
+    let prompt = &turns[0].prompt;
+    assert!(prompt.len() <= 8192);
+    assert!(prompt.contains("score Contested pass=1 fail=1") && prompt.contains("fail test/zero"));
+    assert!(prompt.contains("omitted") && !prompt.contains("unseen"));
+    let notes = &runtime.runs[MID].handoffs["check"][0].mail;
+    assert!(!notes[0].aggregated && notes[1].aggregated);
+    let reply = "@audit evidence: forward relay.py score\n<SWARM_TASK_COMPLETE>";
+    let turns = runtime.handle_event(&mut state, &complete(RECEIVER, reply));
+    assert_eq!(turns.len(), 1);
+    let audit = &turns[0].prompt;
+    assert!(audit.contains("fail test/zero"));
+    assert!(!audit.contains("unseen"));
+}
+
+#[test]
+fn a_forwarded_check_relay_does_not_reveal_cases_omitted_from_its_own_prompt() {
+    let (mut state, mut runtime) = fan_in(1);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks.push(make_task(
+        "audit",
+        "gpt-fixture-0",
+        Some("judge"),
+        vec!["check"],
+    ));
+    run.tasks
+        .push(make_task("final", RECEIVER, Some("review"), vec!["audit"]));
+    run.prompt_budgets.insert("judge".into(), 8192);
+    let _dir = dispatch_sources(run, 1);
+    let output = format!(
+        "@check evidence: check relay.py timer pass trace {}\n\
+         @check evidence: check relay.py timer fail trace reset\n\
+         <SWARM_TASK_COMPLETE>",
+        "bound".repeat(2000)
+    );
+    let start = runtime.handle_event(&mut state, &finish(0, &output));
+    assert!(start[0].prompt.contains("boundbound"));
+    let relay = "@audit evidence: forward relay.py timer\n<SWARM_TASK_COMPLETE>";
+    let audit = runtime.handle_event(&mut state, &complete(RECEIVER, relay));
+    assert!(audit[0].prompt.contains("fail trace/reset"));
+    assert!(!audit[0].prompt.contains("boundbound"));
+    let last = "@final evidence: forward relay.py timer\n<SWARM_TASK_COMPLETE>";
+    let review = runtime.handle_event(&mut state, &finish(0, last));
+    assert!(review[0].prompt.contains("fail trace/reset"));
+    assert!(!review[0].prompt.contains("boundbound"));
+}
+
+#[test]
+fn thousands_of_signed_sources_deliver_to_one_reviewer_once_each() {
+    const N: usize = 2048;
+    let (mut state, mut runtime) = fan_in(N);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    for i in (0..N).rev() {
+        let id = format!("part{i}");
+        run.tasks[i].state = SwarmTaskState::Done;
+        run.tasks[i].output = Some(format!(
+            "Checked.\n@check note: route {i}\n<SWARM_TASK_COMPLETE>"
+        ));
+        task_mail::capture(run, &mut state.substrate, &id);
+        task_mail::capture(run, &mut state.substrate, &id);
+    }
+    let prompt = dispatch_task_prompt(run, N);
+    let lines = prompt
+        .lines()
+        .filter(|line| line.starts_with("@part"))
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), N);
+    for (i, line) in lines.into_iter().enumerate() {
+        assert_eq!(line, format!("@part{i} note: route {i}"));
+    }
+    assert_eq!(run.handoffs["check"].len(), N);
+    assert_eq!(state.substrate.signal_counter, N as u64);
+}
+
+#[test]
+fn batched_recipient_hints_match_single_dispatch_in_any_wave_order() {
+    let (_, mut runtime) = fan_in(1000);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks.push(make_task(
+        "other",
+        "peer",
+        Some("draft"),
+        vec!["part0", "part8"],
+    ));
+    let wave = [999, 8, 77, 0, 1000];
+    for (index, hint) in wave.into_iter().zip(task_mail::wave_hints(run, &wave)) {
+        assert_eq!(hint, task_mail::hint(run, &run.tasks[index]));
+    }
+}

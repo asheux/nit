@@ -411,14 +411,8 @@ fn runner_loop(
                     mission_id: mission_id.clone(),
                     resume_thread_id: resume_session_id.clone(),
                 });
-                crate::swarm::report_provider_followup_input(
-                    event_tx.unobserved(),
-                    &model,
-                    mission_id.as_deref(),
-                    &prompt,
-                );
                 seq = seq.wrapping_add(1);
-                active.push(spawn_turn_worker(
+                let Some(turn) = spawn_turn_worker(
                     &event_tx,
                     seq,
                     model,
@@ -433,7 +427,11 @@ fn runner_loop(
                     turn_config,
                     if use_pool { pool.clone() } else { None },
                     live.clone(),
-                ));
+                ) else {
+                    // Reap finished workers before attempting the next queued turn.
+                    break;
+                };
+                active.push(turn);
             }
         }
 
@@ -554,17 +552,25 @@ fn spawn_turn_worker(
     config: ClaudeRunnerConfig,
     pool: Option<Arc<ClaudePool>>,
     live: live::Registry,
-) -> ActiveTurn {
+) -> Option<ActiveTurn> {
     let agent_id = model.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = mpsc::channel();
-    let event_tx = event_tx.clone();
+    let events = event_tx.clone();
+    let mission = mission_id.clone();
+    let session = resume_session_id.clone();
     let cancel_worker = Arc::clone(&cancel);
     let handle = thread::Builder::new()
         .name(format!("nit-claude-turn-{seq}"))
         .spawn(move || {
+            crate::swarm::report_provider_followup_input(
+                events.unobserved(),
+                &model,
+                mission_id.as_deref(),
+                &prompt,
+            );
             dispatch_turn(
-                &event_tx,
+                &events,
                 seq,
                 model,
                 cwd,
@@ -581,14 +587,35 @@ fn spawn_turn_worker(
                 cancel_worker,
             );
             let _ = done_tx.send(());
-        })
-        .expect("spawn claude turn worker");
-    ActiveTurn {
+        });
+    let handle = match handle {
+        Ok(handle) => handle,
+        Err(err) => {
+            let message = format!("Failed to start Claude turn worker: {err}");
+            let _ = event_tx.send(AgentBusEvent::McpStatus {
+                status: McpStatus {
+                    state: McpConnectionState::Error,
+                    endpoint: claude_endpoint_label(&agent_id, session.as_deref()),
+                    latency_ms: None,
+                    last_error: Some(message.clone()),
+                },
+            });
+            let _ = event_tx.send(AgentBusEvent::TurnFailed {
+                agent_id,
+                mission_id: mission,
+                thread_id: session,
+                token_count: None,
+                message,
+            });
+            return None;
+        }
+    };
+    Some(ActiveTurn {
         agent_id,
         cancel,
         done_rx,
         handle,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

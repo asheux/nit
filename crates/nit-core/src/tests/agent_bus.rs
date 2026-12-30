@@ -852,8 +852,8 @@ fn file_write_auto_claim_conflict_emits_violation_and_queues_retry() {
 }
 
 #[test]
-fn turn_completed_expires_stale_claims() {
-    let (_workspace, mut state) = persistent_test_state();
+fn turn_completed_expires_stale_claims_and_assumptions_before_persisting() {
+    let (workspace, mut state) = persistent_test_state();
     add_codex_agent(&mut state, "gpt-test");
     // Claim with TTL=1 at gen=0. After TurnCompleted advances gen to 1,
     // expire_claims drops it.
@@ -870,6 +870,19 @@ fn turn_completed_expires_stale_claims() {
     };
     state.substrate.assert_claim(claim).unwrap();
     assert_eq!(state.substrate.claims.len(), 1);
+    for ttl_gens in [1, 2] {
+        state
+            .substrate
+            .assert_assumption(crate::substrate::Assumption {
+                id: ttl_gens.to_string(),
+                target: crate::substrate::AssumptionTarget::Global,
+                posted_by: "seed".into(),
+                posted_at_gen: 0,
+                ttl_gens,
+                fact: serde_json::Value::Null,
+                rationale: "temporary".into(),
+            });
+    }
 
     AgentBusEvent::TurnCompleted {
         agent_id: "gpt-test".into(),
@@ -882,6 +895,10 @@ fn turn_completed_expires_stale_claims() {
 
     assert_eq!(state.substrate.current_generation(), 1);
     assert!(state.substrate.claims.is_empty());
+    assert_eq!(state.substrate.assumptions.len(), 1);
+    let saved = crate::substrate::SubstrateState::load(workspace.path());
+    assert_eq!(saved.assumptions.len(), 1);
+    assert!(saved.assumptions.contains_key("2"));
 }
 
 #[test]

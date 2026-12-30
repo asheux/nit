@@ -167,14 +167,16 @@ pub fn ensure_swarm_agents_for_followup(
     if agents.is_empty() {
         agents.push(config.planner_agent_id.clone());
     }
-    runtime::scale_clones_preserving_roster(
+    if !runtime::scale_clones_preserving_roster(
         state,
         mission_id,
         template,
         size,
         &config.planner_agent_id,
         &mut agents,
-    );
+    ) {
+        return Vec::new();
+    }
     if let Some(mission) = state
         .agents
         .missions
@@ -221,13 +223,13 @@ use config::{
     read_workspace_custom_gates, read_workspace_dag_validation_mode, read_workspace_gate_default,
 };
 use constants::{
-    COMPUTATIONAL_RESEARCH_ROLE, COMPUTATIONAL_RESEARCH_ROLE_LEGACY, MAX_SWARM_SIZE,
-    REPAIR_RETRY_LIMIT, SWARM_DEP_OUTPUT_MAX_CHARS, SWARM_DEP_OUTPUT_MAX_CHARS_FULL,
+    COMPUTATIONAL_RESEARCH_ROLE, COMPUTATIONAL_RESEARCH_ROLE_LEGACY, REPAIR_RETRY_LIMIT,
+    SWARM_DEP_OUTPUT_MAX_CHARS, SWARM_DEP_OUTPUT_MAX_CHARS_FULL,
     SWARM_DEP_OUTPUT_TOTAL_MAX_CHARS_FULL, SWARM_VERIFY_MAX_CHARS,
 };
 pub(crate) use constants::{
-    DEFAULT_SWARM_SIZE, FINDINGS_RETRY_CLAUSE, LARGE_SWARM_WARN_THRESHOLD, NO_PADDING_CLAUSE,
-    NO_REVERT_CLAUSE, TEST_DISCIPLINE_CLAUSE,
+    DEFAULT_SWARM_SIZE, FINDINGS_RETRY_CLAUSE, NO_PADDING_CLAUSE, NO_REVERT_CLAUSE,
+    TEST_DISCIPLINE_CLAUSE,
 };
 use dag::{analyze_swarm_dag, ensure_deps_resolve, find_swarm_cycle_path, repair_swarm_dag};
 use dashboard::{
@@ -246,8 +248,7 @@ use graph_exec::{
 };
 use json::{extract_json_code_block, extract_json_code_blocks};
 pub(crate) use limits::{
-    current_fd_soft_limit, is_light_planner, large_swarm_warn_threshold,
-    LIGHT_PLANNER_SWARM_THRESHOLD,
+    is_light_planner, large_swarm_warn_threshold, LIGHT_PLANNER_SWARM_THRESHOLD,
 };
 pub(crate) use mission::next_mission_id;
 use mission::{

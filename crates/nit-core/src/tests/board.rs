@@ -113,7 +113,7 @@ fn evidence_requires_a_relative_path_revision_and_record() {
 fn full_inbox_or_bad_recipient_does_not_partially_deliver() {
     let mut state = SubstrateState::new();
     let mut board = Board::new("a", ["dev", "test", "other"]).unwrap();
-    for i in 0..MAX_INBOX {
+    for i in 0..BASE_INBOX {
         board
             .publish(
                 &mut state,
@@ -138,8 +138,8 @@ fn full_inbox_or_bad_recipient_does_not_partially_deliver() {
         );
     }
     assert!(board.drain("other").unwrap().is_empty());
-    assert_eq!(board.drain("test").unwrap().len(), MAX_INBOX);
-    assert_eq!(state.signals.len(), MAX_INBOX);
+    assert_eq!(board.drain("test").unwrap().len(), BASE_INBOX);
+    assert_eq!(state.signals.len(), BASE_INBOX);
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn history_eviction_respects_unread_mail_and_does_not_prune_other_missions() {
     let first = board
         .publish(&mut state, "dev", "0", post(Kind::Request, &["test"]))
         .unwrap();
-    for i in 1..MAX_HISTORY {
+    for i in 1..BASE_HISTORY {
         board
             .publish(&mut state, "dev", &i.to_string(), post(Kind::Done, &[]))
             .unwrap();
@@ -178,8 +178,8 @@ fn history_eviction_respects_unread_mail_and_does_not_prune_other_missions() {
     board
         .publish(&mut state, "dev", "after-read", post(Kind::Done, &[]))
         .unwrap();
-    assert_eq!(board.history().count(), MAX_HISTORY);
-    assert_eq!(state.signals.len(), MAX_HISTORY + 1);
+    assert_eq!(board.history().count(), BASE_HISTORY);
+    assert_eq!(state.signals.len(), BASE_HISTORY + 1);
     assert!(state.signals.contains_key(&keep.id));
     assert!(!state.signals.contains_key(&first.id));
     assert!(board.get(&first.id).is_none());
@@ -202,15 +202,17 @@ fn history_eviction_respects_unread_mail_and_does_not_prune_other_missions() {
 
 #[test]
 fn full_history_needs_every_recipient_of_one_post_to_read_before_reuse() {
-    let roster: Vec<_> = (0..MAX_MEMBERS).map(|n| format!("worker-{n}")).collect();
+    const MEMBERS: usize = 512;
+    const TEAM_SIZE: usize = 16;
+    let roster: Vec<_> = (0..MEMBERS).map(|n| format!("worker-{n}")).collect();
     let mut board = Board::new("mission", roster.iter().map(String::as_str)).unwrap();
     let mut state = SubstrateState::new();
-    assert_eq!(MAX_MEMBERS * MAX_INBOX, MAX_HISTORY * MAX_MENTIONS);
+    assert_eq!(MEMBERS * BASE_INBOX, BASE_HISTORY * TEAM_SIZE);
     // 512 mailboxes, 32,768 pending deliveries. Free the second team's
     // mailboxes out of order while every other team is offline.
-    for (team, members) in roster.chunks(MAX_MENTIONS).enumerate() {
+    for (team, members) in roster.chunks(TEAM_SIZE).enumerate() {
         let to: Vec<_> = members.iter().map(String::as_str).collect();
-        for seq in 0..MAX_INBOX {
+        for seq in 0..BASE_INBOX {
             board
                 .publish(
                     &mut state,
@@ -221,11 +223,11 @@ fn full_history_needs_every_recipient_of_one_post_to_read_before_reuse() {
                 .unwrap();
         }
     }
-    let second = &roster[MAX_MENTIONS..2 * MAX_MENTIONS];
+    let second = &roster[TEAM_SIZE..2 * TEAM_SIZE];
     let next = post(Kind::Done, &[&second[0]]);
-    let oldest = board.history().nth(MAX_INBOX).unwrap().id.clone();
+    let oldest = board.history().nth(BASE_INBOX).unwrap().id.clone();
     let check_delivery = |team, agent: &String, messages: Vec<Message>| {
-        assert_eq!(messages.len(), MAX_INBOX);
+        assert_eq!(messages.len(), BASE_INBOX);
         for (seq, message) in messages.into_iter().enumerate() {
             assert_eq!(message.key, format!("{team}-{seq}"));
             assert!(message.post.mentions.contains(agent));
@@ -238,18 +240,18 @@ fn full_history_needs_every_recipient_of_one_post_to_read_before_reuse() {
                 board.publish(&mut state, &roster[0], "new", next.clone()),
                 Err(BoardError::Full)
             );
-            assert_eq!(state.signal_counter, MAX_HISTORY as u64);
+            assert_eq!(state.signal_counter, BASE_HISTORY as u64);
             assert!(board.drain(&second[0]).unwrap().is_empty());
         }
     }
     let new = board.publish(&mut state, &roster[0], "new", next).unwrap();
     assert!(!new.duplicate);
     assert_eq!(board.drain(&second[0]).unwrap()[0].id, new.id);
-    assert_eq!(board.history().count(), MAX_HISTORY);
+    assert_eq!(board.history().count(), BASE_HISTORY);
     assert_eq!(board.history().next().unwrap().key, "0-0");
     assert_eq!(board.history().next_back().unwrap().key, "new");
     assert!(board.get(&oldest).is_none());
-    for (team, members) in roster.chunks(MAX_MENTIONS).enumerate() {
+    for (team, members) in roster.chunks(TEAM_SIZE).enumerate() {
         if team != 1 {
             for agent in members {
                 check_delivery(team, agent, board.drain(agent).unwrap());
@@ -267,7 +269,7 @@ fn reply_at_capacity_does_not_evict_its_parent_or_alias_a_new_request_after_rest
         .publish(&mut state, "dev", "first", request.clone())
         .unwrap();
     board.drain("test").unwrap();
-    for i in 1..MAX_HISTORY {
+    for i in 1..BASE_HISTORY {
         board
             .publish(&mut state, "dev", &i.to_string(), post(Kind::Done, &[]))
             .unwrap();
@@ -310,7 +312,7 @@ fn reply_at_capacity_does_not_evict_its_parent_or_alias_a_new_request_after_rest
 fn eviction_preserves_a_reconciled_signal_even_for_the_same_mission_key() {
     let mut state = SubstrateState::new();
     let mut board = Board::new("m", ["dev"]).unwrap();
-    for i in 0..MAX_HISTORY {
+    for i in 0..BASE_HISTORY {
         board
             .publish(&mut state, "dev", &i.to_string(), post(Kind::Done, &[]))
             .unwrap();
@@ -367,7 +369,7 @@ fn restored_counter_cannot_redirect_unread_mail_or_overwrite_another_mission() {
 fn exhausted_ids_leave_existing_history_and_retries_intact() {
     let mut state = SubstrateState::new();
     let mut board = Board::new("a", ["dev", "review"]).unwrap();
-    for i in 0..MAX_HISTORY {
+    for i in 0..BASE_HISTORY {
         board
             .publish(&mut state, "dev", &i.to_string(), post(Kind::Done, &[]))
             .unwrap();
@@ -379,7 +381,7 @@ fn exhausted_ids_leave_existing_history_and_retries_intact() {
         Err(BoardError::IdExhausted)
     );
     assert!(board.drain("review").unwrap().is_empty());
-    assert_eq!(state.signals.len(), MAX_HISTORY);
+    assert_eq!(state.signals.len(), BASE_HISTORY);
     assert!(state.signals.contains_key(&oldest));
     assert!(
         board
@@ -436,4 +438,142 @@ fn mixed_roster_delivers_every_handoff_after_signal_decay() {
     }
     assert!(board.drain(planner).unwrap().is_empty());
     assert!(board.drain(writer).unwrap().is_empty());
+}
+
+#[test]
+fn draining_keys_releases_only_the_selected_recipients_references_in_order() {
+    let mut state = SubstrateState::new();
+    let mut board = Board::new("m", ["lead", "reader", "peer"]).unwrap();
+    assert_eq!(board.drain_keys("absent"), Err(BoardError::UnknownAgent));
+    let parent = board
+        .publish(
+            &mut state,
+            "lead",
+            "inspect",
+            post(Kind::Request, &["reader"]),
+        )
+        .unwrap();
+    assert_eq!(board.drain_keys("reader").unwrap(), ["inspect"]);
+    for key in ["urgent", "late"] {
+        let mut reply = post(Kind::Reply, &["lead", "peer"]);
+        reply.reply_to = Some(parent.id.clone());
+        board.publish(&mut state, "reader", key, reply).unwrap();
+    }
+    assert_eq!(board.drain_keys("lead").unwrap(), ["urgent", "late"]);
+    assert!(board.drain("lead").unwrap().is_empty());
+    assert!(board.evictable.is_empty());
+    assert_eq!(board.drain("peer").unwrap().len(), 2);
+    assert_eq!(board.evictable.len(), 3);
+}
+
+#[test]
+fn thousands_of_workers_can_reply_before_the_lead_reads_the_first_result() {
+    let workers: Vec<_> = (0..4096).map(|i| format!("worker-{i}")).collect();
+    let roster = std::iter::once("lead").chain(workers.iter().map(String::as_str));
+    let mut board = Board::new("large", roster).unwrap();
+    let mut state = SubstrateState::new();
+    for worker in &workers {
+        board
+            .publish(&mut state, "lead", worker, post(Kind::Request, &[worker]))
+            .unwrap();
+    }
+    for worker in workers.iter().rev() {
+        let request = board.drain(worker).unwrap().pop().unwrap();
+        assert_eq!(&request.key, worker);
+        let mut reply = post(Kind::Reply, &["lead"]);
+        reply.reply_to = Some(request.id);
+        board
+            .publish(&mut state, worker, "result", reply.clone())
+            .unwrap();
+        assert!(
+            board
+                .publish(&mut state, worker, "result", reply)
+                .unwrap()
+                .duplicate
+        );
+    }
+    let results = board.drain("lead").unwrap();
+    assert_eq!(results.len(), workers.len());
+    for (result, worker) in results.iter().zip(workers.iter().rev()) {
+        assert_eq!(&result.from, worker);
+        let parent = board.get(result.post.reply_to.as_deref().unwrap()).unwrap();
+        assert_eq!(&parent.key, worker);
+    }
+    assert!(board.drain("lead").unwrap().is_empty());
+}
+
+#[test]
+fn one_post_can_reach_the_whole_roster_once() {
+    let workers: Vec<_> = (0..4096).map(|i| format!("worker-{i}")).collect();
+    let mut targets: Vec<_> = workers.iter().map(String::as_str).collect();
+    let mut board = Board::new(
+        "broad",
+        std::iter::once("lead").chain(targets.iter().copied()),
+    )
+    .unwrap();
+    let mut state = SubstrateState::new();
+    targets.push("@worker-0");
+    let request = board
+        .publish(&mut state, "lead", "ready", post(Kind::Request, &targets))
+        .unwrap();
+    for worker in workers.iter().rev() {
+        assert_eq!(board.drain_keys(worker).unwrap(), ["ready"]);
+        let mut reply = post(Kind::Reply, &["lead"]);
+        reply.reply_to = Some(request.id.clone());
+        board.publish(&mut state, worker, "ok", reply).unwrap();
+    }
+    assert_eq!(board.drain_keys("lead").unwrap().len(), workers.len());
+    assert_eq!(board.evictable.len(), workers.len() + 1);
+}
+
+#[test]
+fn broad_delivery_shares_one_message_with_history_and_every_reader() {
+    let workers: Vec<_> = (0..4096).map(|i| format!("worker-{i}")).collect();
+    let targets: Vec<_> = workers.iter().map(String::as_str).collect();
+    let mut board = Board::new("shared", targets.iter().copied()).unwrap();
+    let mut state = SubstrateState::new();
+    let receipt = board
+        .publish(
+            &mut state,
+            targets[0],
+            "ready",
+            post(Kind::Request, &targets),
+        )
+        .unwrap();
+    let shared = board.drain_shared(targets[0]).unwrap().pop().unwrap();
+    assert!(std::ptr::eq(
+        shared.as_ref(),
+        board.get(&receipt.id).unwrap()
+    ));
+    for worker in &targets[1..] {
+        let messages = board.drain_shared(worker).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(Arc::ptr_eq(&shared, &messages[0]));
+    }
+    assert_eq!(board.evictable.len(), 1);
+}
+
+#[test]
+fn shared_readers_keep_the_post_without_pinning_its_key_or_history() {
+    let mut board = Board::new("m", ["dev", "reader"]).unwrap();
+    let mut state = SubstrateState::new();
+    let post_to_reader = post(Kind::Request, &["reader"]);
+    let first = board
+        .publish(&mut state, "dev", "ask", post_to_reader.clone())
+        .unwrap();
+    let shared = board.drain_shared("reader").unwrap().pop().unwrap();
+    for i in 0..BASE_HISTORY {
+        board
+            .publish(&mut state, "dev", &i.to_string(), post(Kind::Done, &[]))
+            .unwrap();
+    }
+    assert_eq!(shared.id, first.id);
+    assert_eq!(shared.post, post_to_reader);
+    assert!(board.get(&first.id).is_none());
+    assert!(!state.signals.contains_key(&first.id));
+    let again = board
+        .publish(&mut state, "dev", "ask", post_to_reader)
+        .unwrap();
+    assert!(!again.duplicate);
+    assert_ne!(again.id, shared.id);
 }

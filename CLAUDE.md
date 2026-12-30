@@ -70,7 +70,7 @@ the quick version; keep the two in sync.
 | `NIT_ASCII_FALLBACK` | unset | ASCII glyphs instead of Unicode in the agent ops UI. |
 | `NIT_ROSTER_NO_TRUNCATE` | unset | `1` shows every clone in the roster, missions, and chat breather. |
 | `NIT_CLAUDE_POOL` | `0` | `1` enables the warm pool of long-lived `claude -p --input-format stream-json` workers. Only plain turns use it; integrators, resumed sessions, and custom `--effort` turns cold-spawn. The `0` path stays as the rollback. |
-| `NIT_CLAUDE_POOL_SIZE` | `clamp(effective_max_swarm_size / 4, 2..=8)` | Pool worker cap. Each parked worker holds 4 fds, so the swarm ceiling drops by this much. Multipane users with N panes should set at least N. |
+| `NIT_CLAUDE_POOL_SIZE` | `clamp(effective_max_swarm_size / 4, 2..=8)` | Pool worker cap. Allow four open files per parked worker. Multipane users with N panes should set at least N. |
 | `NIT_CLAUDE_TURN_IDLE_TIMEOUT_SECS` | `900` | Kills a Claude turn that has produced no stream-json for N seconds and recovers the last message. Only fires on turns that have not used a write tool. `0` disables. |
 | `NIT_SCOPE_WALK_TIMEOUT_MS` | `200` | How long chat dispatch waits for the background scope walk before sending empty `scope_files`. `0` skips the walk. |
 | `NIT_PLANNER_LEGACY` | unset | Truthy disables the plan validator and repair loop (`swarm/validator.rs`, `repair.rs`). Read once when `SwarmRuntime` is built. |
@@ -85,17 +85,23 @@ the quick version; keep the two in sync.
 | `NIT_AUTO_SWARM` | enabled | Set to `0`, `false`, `no` or `off` to disable task-based team selection in single-pane chat. Explicit commands and roster choices still apply. |
 | `NIT_INTAKE_DISABLED` | unset | `1` disables local directory hints for direct Claude chats. |
 
-## Swarm size limits
+## Swarm size and active turns
 
-The user-facing ceiling table is in `docs/SWARM.md` under "Static and effective ceilings".
+The [swarm roster](docs/SWARM.md) has no fixed agent count. Agents waiting for
+work do not each need an open subprocess. Schedule more turns as slots free up.
 
-- Static cap: `MAX_SWARM_SIZE = 256` (`crates/nit-tui/src/swarm/capacity.rs`).
-- Effective cap: `min(MAX_SWARM_SIZE, max(1, (fd_limit - 32) / 4))`, from
-  `compute_effective_max_swarm_size` in `crates/nit-tui/src/swarm/capacity.rs`. Each
-  in-flight turn opens 4 fds. The macOS default `ulimit -n 256` gives 56 agents; run
-  `ulimit -n 4096` and restart to lift it.
-- `NIT_CLAUDE_POOL=1` parks `default_claude_pool_size()` workers at 4 fds each, so the
-  ceiling drops by the pool size (56 to 48 on the macOS default).
+`compute_effective_max_swarm_size` in `crates/nit-tui/src/swarm/capacity.rs`
+estimates how many turns can run at once. It reserves 32 open files for nit and
+allows four per active turn. With `ulimit -n` at 256, the estimate is 56 active
+turns. A limit of 4,096 gives 1,016. Below 36, nit attempts one turn even though
+the operating system may refuse to start it. Without a finite open-file limit,
+nit estimates one turn per available CPU.
+
+Allow for other open files, including four per parked Claude worker when
+`NIT_CLAUDE_POOL=1`. The [Kani proof](docs/VERIFICATION.md#verify-swarm-size-with-kani)
+checks the arithmetic for every `usize` input. After changing the calculation,
+review and verify both files before updating their LF and CRLF fingerprints in
+`crates/nit-verify/src/builtin.rs`.
 
 ## Agent chat commands
 

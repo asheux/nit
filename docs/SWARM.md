@@ -28,7 +28,7 @@ To stop the mission, enter `/abort` in chat. Changes already made stay on disk.
 
 In a new chat with the default **lab** setting, try the same request without `@swarm 4`. nit can start a team for English requests that begin with “Fix” or “Implement” and include several tasks, checks or parts of a project. If you ask it to compare two approaches and implement one, it may choose [the bulk workflow](#choose-the-team-and-workflow).
 
-nit makes this choice locally and shows its reason in chat. It usually starts three to six copies of the selected model, including the planner. One agent makes the edits. Available resources can reduce the team size.
+nit makes this choice locally and explains it in chat. It uses the selected model and sizes the team from the work you describe. For example, a list of ten independent fixes can start ten workers and one planner. One agent makes the edits.
 
 **Automatic teams skip the project’s required commands and the background Rust check**, even on follow-ups. Agent permissions still apply. A [required local proof](VERIFICATION.md#put-a-proof-on-a-swarm) still runs.
 
@@ -103,8 +103,9 @@ The `@swarm` command defaults to four agents including the planner. Add a count 
 
 - In parallel or bulk, use **Space** to mark workers. When the team has fewer places than available workers, nit chooses idle workers first, then shorter queues. Ties keep roster order.
 - Expand a worker to suggest a role. nit uses the role and workload to suggest who should combine edits. It gives no model or provider priority. In bulk, you can pick the writer yourself. Follow-ups and broadcasts stay with the original team when you change the roster.
-- nit can use multiple copies of a model. `@swarm all` uses the planner and available marked agents. Without marks, it uses the planner’s model up to the default team size and available roster.
-- The chosen workflow, available models and your system’s limit on open files can reduce the team size. Chat reports any reduction. `--codex-max-parallel-turns` limits simultaneous Codex requests. Others wait.
+- nit can use multiple copies of a model. `@swarm all` uses the planner and available marked agents. Without marks, it counts the available models and uses that many copies of the selected model.
+- A mission can have more tasks than agents. nit queues extra work and reuses workers as they finish. There is no fixed maximum number of agents or tasks in a standard swarm. Large teams still need enough memory, disk space and model context for their plans.
+- Use `--codex-max-parallel-turns` to choose how many turns each provider can run at once. The default is eight. nit estimates how many turns your computer can support and queues the rest. For example, `nit --codex-max-parallel-turns 2 .` lets a large team work through its queue two turns at a time per provider.
 - A `Template:` line in your message or a parallel or bulk roster choice with at least two Codex agents can also start a team. These choices take priority over automatic selection and use configured project checks.
 
 ## Research missions

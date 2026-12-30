@@ -722,16 +722,8 @@ fn runner_loop_process(
                     mission_id: mission_id.clone(),
                     resume_thread_id: resume_thread_id.clone(),
                 });
-                if live.is_none() {
-                    crate::swarm::report_provider_followup_input(
-                        event_tx.unobserved(),
-                        &model,
-                        mission_id.as_deref(),
-                        &prompt,
-                    );
-                }
                 seq = seq.wrapping_add(1);
-                active.push(spawn_turn_worker(
+                let Some(turn) = spawn_turn_worker(
                     &event_tx,
                     seq,
                     model,
@@ -744,7 +736,11 @@ fn runner_loop_process(
                     config.sandbox.is_none().then(|| default_tx.clone()),
                     config,
                     live.clone(),
-                ));
+                ) else {
+                    // Reap finished workers before attempting the next queued turn.
+                    break;
+                };
+                active.push(turn);
             }
         }
 
@@ -2188,8 +2184,8 @@ struct StdoutCapture {
 /// turn ends, and those terminal events live at the tail of the stream — so on
 /// overflow we drop from the FRONT (at a newline boundary, to keep JSONL
 /// parseable). 100 MB is roughly 10× a worst-case legitimate Codex turn (large
-/// reasoning + many tool calls); anything larger is a runaway and would OOM at
-/// `MAX_SWARM_SIZE` concurrency without this cap.
+/// reasoning + many tool calls); retaining more per turn risks exhausting
+/// memory when many providers run concurrently.
 const STDOUT_TAIL_CAP_BYTES: usize = 100 * 1024 * 1024;
 /// Max retained JSON error messages per turn. Bounded because a malformed
 /// stream can spam errors line-after-line. We keep the latest by dropping the
@@ -2266,7 +2262,7 @@ fn spawn_turn_worker(
     default_thread: Option<Sender<(String, PathBuf)>>,
     config: CodexRunnerConfig,
     live: Option<app_server::LiveRoutes>,
-) -> ActiveTurn {
+) -> Option<ActiveTurn> {
     let agent_id = model.clone();
     let session = resume_thread_id.clone();
     let cancel = Arc::new(ExecStop {
@@ -2274,14 +2270,16 @@ fn spawn_turn_worker(
         ..Default::default()
     });
     let (done_tx, done_rx) = mpsc::channel();
-    let event_tx = event_tx.clone();
+    let events = event_tx.clone();
+    let mission = mission_id.clone();
+    let app_server = live.is_some();
     let cancel_worker = Arc::clone(&cancel);
     let handle = thread::Builder::new()
         .name(format!("nit-codex-turn-{seq}"))
         .spawn(move || {
             if let Some(live) = live {
                 app_server::run(
-                    &event_tx,
+                    &events,
                     model,
                     cwd,
                     mission_id,
@@ -2294,8 +2292,14 @@ fn spawn_turn_worker(
                     live,
                 );
             } else {
+                crate::swarm::report_provider_followup_input(
+                    events.unobserved(),
+                    &model,
+                    mission_id.as_deref(),
+                    &prompt,
+                );
                 run_turn(
-                    &event_tx,
+                    &events,
                     seq,
                     model,
                     cwd,
@@ -2309,15 +2313,29 @@ fn spawn_turn_worker(
                 );
             }
             let _ = done_tx.send(());
-        })
-        .expect("spawn codex turn worker");
-    ActiveTurn {
+        });
+    let handle = match handle {
+        Ok(handle) => handle,
+        Err(err) => {
+            codex_launch_failed(
+                event_tx,
+                agent_id,
+                mission,
+                session,
+                app_server,
+                None,
+                format!("Failed to start Codex turn worker: {err}"),
+            );
+            return None;
+        }
+    };
+    Some(ActiveTurn {
         agent_id,
         resume_thread_id: session,
         cancel,
         done_rx,
         handle,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2434,6 +2452,75 @@ impl ExecChanges {
     }
 }
 
+fn codex_launch_failed(
+    events: &ProviderEvents,
+    agent_id: String,
+    mission_id: Option<String>,
+    thread_id: Option<String>,
+    app_server: bool,
+    child: Option<(&mut std::process::Child, &std::path::Path)>,
+    message: String,
+) {
+    if let Some((child, out_file)) = child {
+        // The CLI already owns its input. Stop and reap it before another
+        // turn can resume this session or write to the same workspace.
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(out_file);
+    }
+    let _ = events.send(AgentBusEvent::McpStatus {
+        status: McpStatus {
+            state: McpConnectionState::Error,
+            endpoint: if app_server {
+                "codex app-server (stdio)".into()
+            } else {
+                codex_exec_endpoint_label(&agent_id, thread_id.as_deref())
+            },
+            latency_ms: None,
+            last_error: Some(message.clone()),
+        },
+    });
+    let _ = events.send(AgentBusEvent::TurnFailed {
+        agent_id,
+        mission_id,
+        thread_id,
+        token_count: None,
+        message,
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn reader_launch_failure_reaps_cli_and_finishes_only_its_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("reply");
+    std::fs::write(&out, "partial").unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("10")
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    codex_launch_failed(
+        &TurnProof::default().events(tx),
+        "agent".into(),
+        Some("mission".into()),
+        Some("session".into()),
+        false,
+        Some((&mut child, &out)),
+        "Failed to start Codex output reader".into(),
+    );
+    assert!(child.try_wait().unwrap().is_some());
+    assert!(!out.exists());
+    assert!(
+        matches!(rx.recv().unwrap(), AgentBusEvent::McpStatus { status }
+        if status.state == McpConnectionState::Error)
+    );
+    assert!(matches!(rx.recv().unwrap(), AgentBusEvent::TurnFailed {
+        agent_id, mission_id: Some(mission), thread_id: Some(session), ..
+    } if agent_id == "agent" && mission == "mission" && session == "session"));
+    assert!(rx.recv().is_err());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_exec_command(
     mut cmd: std::process::Command,
@@ -2460,21 +2547,15 @@ fn run_exec_command(
     let (mut child, stdout, stderr) = match spawned {
         Ok(streams) => streams,
         Err(err) => {
-            let _ = event_tx.send(AgentBusEvent::McpStatus {
-                status: McpStatus {
-                    state: McpConnectionState::Error,
-                    endpoint: codex_exec_endpoint_label(&model, resume_thread_id.as_deref()),
-                    latency_ms: None,
-                    last_error: Some(format!("Failed to spawn codex: {err}")),
-                },
-            });
-            let _ = event_tx.send(AgentBusEvent::TurnFailed {
-                agent_id: model,
+            codex_launch_failed(
+                event_tx,
+                model,
                 mission_id,
-                thread_id: resume_thread_id.clone(),
-                token_count: None,
-                message: format!("Failed to spawn codex: {err}"),
-            });
+                resume_thread_id,
+                false,
+                None,
+                format!("Failed to spawn codex: {err}"),
+            );
             return;
         }
     };
@@ -2623,7 +2704,21 @@ fn run_exec_command(
                     failed,
                 }
             })
-            .expect("spawn codex stdout reader")
+    };
+    let stdout_handle = match stdout_handle {
+        Ok(handle) => handle,
+        Err(err) => {
+            codex_launch_failed(
+                event_tx,
+                model,
+                mission_id,
+                resume_thread_id,
+                false,
+                Some((&mut child, &out_file)),
+                format!("Failed to start Codex output reader: {err}"),
+            );
+            return;
+        }
     };
 
     let publish = |thread_id: Option<String>, message, token_count| {

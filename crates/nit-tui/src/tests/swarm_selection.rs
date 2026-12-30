@@ -209,11 +209,11 @@ fn expanding_then_removing_a_team_reuses_lanes_and_reindexes_the_roster() {
         &mut state,
         "mis-001",
         SwarmTemplate::Parallel,
-        SwarmSize::Count(160),
+        SwarmSize::Count(2048),
         "planner",
         &mut agents,
     );
-    assert_eq!(agents.len(), 160.min(effective_max_swarm_size()));
+    assert_eq!(agents.len(), 2048);
     assert_eq!(agents[3], reused);
     assert_eq!(
         state.agents.agents_get(&reused).unwrap().last_message,

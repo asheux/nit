@@ -1,23 +1,37 @@
 //! One dispatch wave. Rows are in task priority order and contain distinct,
 //! eligible worker indices in preference order.
 
+pub(super) trait Row {
+    fn candidates(&self) -> impl Iterator<Item = usize>;
+    fn first_free(&self, owner: &[Option<usize>]) -> Option<usize> {
+        self.candidates().find(|&w| owner[w].is_none())
+    }
+}
+
+#[cfg(test)]
+impl Row for Vec<usize> {
+    fn candidates(&self) -> impl Iterator<Item = usize> {
+        self.iter().copied()
+    }
+}
+
 /// Maximize the number of assignments. An earlier task can change workers
 /// to make room for a later one, but it never loses its slot.
-pub(super) fn assign(choices: &[Vec<usize>], workers: usize) -> Vec<Option<usize>> {
+pub(super) fn assign(choices: &[impl Row], workers: usize) -> Vec<Option<usize>> {
     let mut assigned = vec![None; choices.len()];
     let mut owner = vec![None; workers];
     let mut free = workers;
     // The root doubles as a search stamp. No full clear between collisions.
     let mut via = vec![(usize::MAX, 0); workers];
     let mut queue = Vec::new();
+    // A failed search found a set of occupied slots whose owners cannot
+    // reach any free worker. Later jobs add no options for these owners.
+    let mut closed = vec![false; workers];
     for (root, row) in choices.iter().enumerate() {
         if free == 0 {
             break;
         }
-        if row.is_empty() {
-            continue;
-        }
-        if let Some(&worker) = row.iter().find(|&&w| owner[w].is_none()) {
+        if let Some(worker) = row.first_free(&owner) {
             assigned[root] = Some(worker);
             owner[worker] = Some(root);
             free -= 1;
@@ -31,8 +45,8 @@ pub(super) fn assign(choices: &[Vec<usize>], workers: usize) -> Vec<Option<usize
         let mut head = 0;
         'search: while let Some(&job) = queue.get(head) {
             head += 1;
-            for &worker in &choices[job] {
-                if via[worker].0 == root {
+            for worker in choices[job].candidates() {
+                if closed[worker] || via[worker].0 == root {
                     continue;
                 }
                 via[worker] = (root, job);
@@ -51,6 +65,13 @@ pub(super) fn assign(choices: &[Vec<usize>], workers: usize) -> Vec<Option<usize
                 }
                 free -= 1;
                 break 'search;
+            }
+        }
+        if assigned[root].is_none() {
+            for &job in queue.iter().skip(1) {
+                if let Some(slot) = assigned[job] {
+                    closed[slot] = true;
+                }
             }
         }
     }

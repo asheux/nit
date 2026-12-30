@@ -106,7 +106,9 @@ impl SubstrateState {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let bytes = serde_json::to_vec_pretty(self)?;
+        // Every completed turn checkpoints the board. Avoid serializing
+        // indentation for thousands of nested observations on every write.
+        let bytes = serde_json::to_vec(self)?;
         nit_utils::fs::write_atomic(&path, |w| w.write_all(&bytes))?;
         Ok(())
     }

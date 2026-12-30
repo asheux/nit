@@ -18,9 +18,14 @@ def terminals(server, views):
             for m in views["missions"] if m["label"] in server.terminals}
 
 
+def collect(server):
+    return missions.collect(server.missions, server.include_outputs,
+                            getattr(server, "max_run_mib", missions.DEFAULT_RUN_MIB))
+
+
 def combined(views, screens):
-    return {"missions": [dict(m, terminal=screens[m["label"]]) if m["label"] in screens else m
-                         for m in views["missions"]]}
+    return {**views, "missions": [dict(m, terminal=screens[m["label"]]) if m["label"] in screens else m
+                                  for m in views["missions"]]}
 
 
 def stamp(path):
@@ -56,7 +61,7 @@ class Publisher:
                 now = time.monotonic()
                 stamps = [stamp(p) for p in paths]
                 if previous != stamps or now >= refresh_at:
-                    updated = missions.collect(self.server.missions, self.server.include_outputs)
+                    updated = collect(self.server)
                     if updated != views:
                         views = updated
                     previous, refresh_at = stamps, now + self.refresh

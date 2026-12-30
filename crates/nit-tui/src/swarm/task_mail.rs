@@ -25,7 +25,15 @@ pub(super) struct TaskMail {
     pub(super) writer_finished: bool,
     // Index both ends by task ID. A worker can own several tasks, and a
     // sender can address hundreds of recipients in one output.
-    by_source: HashMap<String, HashMap<String, EdgeMail>>,
+    by_source: HashMap<String, SentMail>,
+    // Validated task IDs are unique and the live graph is append-only.
+    // Agent assignments can change, so look them up at the time of use.
+    pub(super) task_ids: HashMap<String, usize>,
+}
+
+struct SentMail {
+    attempt: u8,
+    edges: HashMap<String, EdgeMail>,
 }
 
 struct EdgeMail {
@@ -193,12 +201,14 @@ pub(super) fn ordinary(text: &str) -> Cow<'_, str> {
 }
 
 fn successor(run: &SwarmRun, task: &SwarmTask, from: &str) -> bool {
+    receives_mail(run, task) && task.id != from && task.deps.iter().any(|d| d == from)
+}
+
+fn receives_mail(run: &SwarmRun, task: &SwarmTask) -> bool {
     matches!(task.state, SwarmTaskState::Pending | SwarmTaskState::Ready)
         && address(&task.id)
-        && task.id != from
         // Repairs have their own input format and accept only signed findings.
         && run.review_mail.as_ref().is_none_or(|m| m.repair_id != task.id)
-        && task.deps.iter().any(|d| d == from)
 }
 
 fn accepts_offer(run: &SwarmRun, target: &SwarmTask) -> bool {
@@ -209,14 +219,61 @@ fn accepts_offer(run: &SwarmRun, target: &SwarmTask) -> bool {
         && super::scheduler::can_offer(target)
 }
 
-/// Only advertise real recipients, including those late in a wide plan.
+/// Route the entire wave in plan order with one walk of the edges. This
+/// is local to a wave because repairs and follow-ups can change the graph.
+pub(super) fn wave_hints(run: &SwarmRun, indices: &[usize]) -> Vec<String> {
+    if indices.len() <= 1 {
+        return indices.iter().map(|&i| hint(run, &run.tasks[i])).collect();
+    }
+    let senders: HashMap<_, _> = indices
+        .iter()
+        .enumerate()
+        .map(|(slot, &i)| (run.tasks[i].id.as_str(), slot))
+        .collect();
+    let mut recipients = vec![Vec::new(); indices.len()];
+    let mut local_board = true;
+    for target in &run.tasks {
+        local_board &= target.id != "board";
+        if !receives_mail(run, target) {
+            continue;
+        }
+        for dep in &target.deps {
+            if let Some(&slot) = senders.get(dep.as_str()) {
+                if *dep != target.id {
+                    recipients[slot].push(target);
+                }
+            }
+        }
+    }
+    indices
+        .iter()
+        .zip(recipients)
+        .map(|(&i, targets)| render_hint(run, &run.tasks[i], targets.into_iter(), local_board))
+        .collect()
+}
+
 pub(super) fn hint(run: &SwarmRun, task: &SwarmTask) -> String {
+    let targets = run.tasks.iter().filter(|t| successor(run, t, &task.id));
+    render_hint(
+        run,
+        task,
+        targets,
+        !run.tasks.iter().any(|t| t.id == "board"),
+    )
+}
+
+fn render_hint<'a>(
+    run: &SwarmRun,
+    task: &SwarmTask,
+    targets: impl Iterator<Item = &'a SwarmTask>,
+    local_board: bool,
+) -> String {
     let mut names = String::new();
     let mut volunteer = false;
     if !address(&task.id) {
         return names;
     }
-    for target in run.tasks.iter().filter(|t| successor(run, t, &task.id)) {
+    for target in targets {
         let _ = write!(names, " @{}", target.id);
         if !volunteer && target.agent_id != task.agent_id && accepts_offer(run, target) {
             volunteer = true;
@@ -225,7 +282,7 @@ pub(super) fn hint(run: &SwarmRun, task: &SwarmTask) -> String {
     let leaf = names.is_empty();
     let scoped = run.mail.evidence.scoped() || !run.scope_files.is_empty();
     if leaf {
-        if !scoped || run.tasks.iter().any(|t| t.id == "board") {
+        if !scoped || !local_board {
             return String::new();
         }
         return "\nAfter the artifacts JSON and before sign-off, send each fresh check to @board with one line: @board evidence: check FILE CLAIM pass|fail METHOD CASE. Use the scoped path and the original claim and case labels. Report anything else in your main reply.\n".into();
@@ -244,51 +301,79 @@ pub(super) fn hint(run: &SwarmRun, task: &SwarmTask) -> String {
 }
 
 pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str) {
-    let Some((from_index, source)) = run.tasks.iter().enumerate().find(|(_, t)| t.id == from)
+    let Some(from_index) = run
+        .mail
+        .task_ids
+        .get(from)
+        .copied()
+        .or_else(|| run.tasks.iter().position(|t| t.id == from))
     else {
         return;
     };
-    run.mail.by_source.remove(from);
-    if !address(from) || source.state != SwarmTaskState::Done || source.failed {
-        return;
-    }
-    let Some(output) = source.output.as_deref() else {
+    let source = &run.tasks[from_index];
+    let Some(output) = source.output.as_deref().filter(|output| {
+        address(from)
+            && source.state == SwarmTaskState::Done
+            && !source.failed
+            && output.contains('@')
+            && super::runtime_events::has_final_signoff(output)
+    }) else {
+        run.mail.by_source.remove(from);
         return;
     };
-    if !output.contains('@') || !super::runtime_events::has_final_signoff(output) {
+    // A signed attempt is immutable. Publishing again would either drain
+    // an empty inbox (duplicate key) or repost after board history expires.
+    // Preserve its original file revisions and delivery decisions too.
+    if run
+        .mail
+        .by_source
+        .get(from)
+        .is_some_and(|sent| sent.attempt == source.retries)
+    {
         return;
     }
-    let lines = mail_lines(output);
+    run.mail.by_source.remove(from);
+    let mut seen = HashSet::new();
+    let lines: Vec<_> = mail_lines(output)
+        .into_iter()
+        .filter_map(|(offset, line)| {
+            let (to, kind, text) = directive(line)?;
+            (!text.is_empty()
+                && !text.chars().any(char::is_control)
+                && seen.insert((to, kind, text)))
+            .then_some((offset, to, kind, text))
+        })
+        .collect();
     if lines.is_empty() {
         return;
     }
     run.mail.evidence.observe(
         &run.spawn_cwd,
         from,
-        lines.iter().filter_map(|(_, line)| {
-            let (_, kind, body) = directive(line)?;
-            (kind == "evidence").then_some(body)
-        }),
+        lines
+            .iter()
+            .filter_map(|&(_, _, kind, body)| (kind == "evidence").then_some(body)),
     );
-    let mut targets = HashMap::with_capacity(run.tasks.len());
-    for task in &run.tasks {
-        targets.entry(task.id.as_str()).or_insert(task);
+    // Each dependency check is shared by all notes on the same edge.
+    run.mail.index_tasks(&run.tasks);
+    let local_board = !run.mail.task_ids.contains_key("board");
+    let mut targets = HashMap::new();
+    for &(_, to, _, _) in &lines {
+        targets.entry(to).or_insert_with(|| {
+            run.mail
+                .task_ids
+                .get(to)
+                .copied()
+                .filter(|&i| successor(run, &run.tasks[i], from))
+        });
     }
     let mut edges = HashMap::<String, EdgeMail>::new();
-    let mut seen = HashSet::new();
     // A single judge may relay the same set of observations to many
     // reviewers. Resolve the inbox once and share the immutable roots.
     let mut relays = HashMap::new();
-    for (offset, line) in lines {
-        let Some((to, kind, text)) = directive(line) else {
-            continue;
-        };
-        if text.is_empty() || text.chars().any(char::is_control) || !seen.insert((to, kind, text)) {
-            continue;
-        }
-        let target = targets.get(to).copied();
-        let local = to == "board" && target.is_none();
-        if !local && !target.is_some_and(|t| successor(run, t, from)) {
+    for (offset, to, kind, text) in lines {
+        let target = targets[to].map(|i| &run.tasks[i]);
+        if target.is_none() && (!local_board || to != "board") {
             continue;
         }
         if kind == "offer" && (text != "context" || !target.is_some_and(|t| accepts_offer(run, t)))
@@ -340,11 +425,11 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
         };
         let key = format!("task-{from_index}-{}-{offset}", source.retries);
         if board.publish(state, &source.agent_id, &key, post).is_ok() {
-            // Resolve references into per-task queues immediately so a
-            // 160-way fan-in does not fill the agent's shared mailbox.
+            // Resolve references immediately so every task can use its
+            // own queue even when many tasks share the same worker.
             if board
-                .drain(&target.agent_id)
-                .is_ok_and(|batch| batch.iter().any(|m| m.key == key))
+                .drain_keys(&target.agent_id)
+                .is_ok_and(|batch| batch.contains(&key))
             {
                 let edge = edges.entry(to.to_owned()).or_default();
                 edge.offered |= kind == "offer";
@@ -353,13 +438,32 @@ pub(super) fn capture(run: &mut SwarmRun, state: &mut SubstrateState, from: &str
         }
     }
     if !edges.is_empty() {
-        run.mail.by_source.insert(from.to_owned(), edges);
+        run.mail.by_source.insert(
+            from.to_owned(),
+            SentMail {
+                attempt: source.retries,
+                edges,
+            },
+        );
     }
 }
 
 impl TaskMail {
+    // Scheduling, delivery and prompt construction share a single index.
+    // Follow-ups and repairs append tasks. Replanning resets the mailbox.
+    pub(super) fn index_tasks(&mut self, tasks: &[SwarmTask]) {
+        let indexed = self.task_ids.len();
+        if indexed == tasks.len() {
+            return;
+        }
+        self.task_ids.reserve(tasks.len().saturating_sub(indexed));
+        for (i, task) in tasks.iter().enumerate().skip(indexed) {
+            self.task_ids.insert(task.id.clone(), i);
+        }
+    }
+
     fn edge(&self, from: &str, to: &str) -> Option<&EdgeMail> {
-        self.by_source.get(from)?.get(to)
+        self.by_source.get(from)?.edges.get(to)
     }
 
     /// A signed, delivered offer applies only to this dependency edge.
@@ -372,7 +476,7 @@ impl TaskMail {
         self.evidence.summaries(
             self.by_source
                 .values()
-                .filter_map(|edges| edges.get("board"))
+                .filter_map(|sent| sent.edges.get("board"))
                 .flat_map(|edge| &edge.notes),
             None,
         )
@@ -403,7 +507,7 @@ impl TaskMail {
         let notes = self
             .by_source
             .values()
-            .flat_map(|edges| edges.values())
+            .flat_map(|sent| sent.edges.values())
             .flat_map(|edge| &edge.notes);
         self.evidence.summaries(notes, None)
     }

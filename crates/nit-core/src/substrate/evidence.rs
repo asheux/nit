@@ -2,7 +2,7 @@
 //! never a proof verdict, a permission, or a reason to skip a required gate.
 //! Merge on the identity of a check rather than counting delivery paths.
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub type Revisions = BTreeMap<String, String>;
@@ -44,22 +44,57 @@ impl Report {
     /// Call with only the reports included in the sender's latest prompt.
     /// An arbitrary source ID supplied by an agent cannot mint a reference.
     pub fn forward<'a>(topic: Topic, inbox: impl Iterator<Item = &'a Self>) -> Option<Self> {
-        let roots = inbox
+        let mut batches = inbox
             .filter(|report| report.topic == topic)
-            .flat_map(|r| r.roots.iter().cloned())
-            .collect::<BTreeSet<_>>();
-        if roots.is_empty() {
-            return None;
-        }
+            .map(|report| &report.roots);
+        let first = batches.next()?;
+        // A wide fan-out often converges on precisely the same set. Preserve
+        // its Arc across each hop. Visit each other shared batch at most once.
+        let mut seen = HashSet::new();
+        let mut others = batches.filter(|roots| {
+            !Arc::ptr_eq(first, roots) && (roots.len() == 1 || seen.insert(roots.as_ptr()))
+        });
+        let roots = if let Some(second) = others.next() {
+            [first, second]
+                .into_iter()
+                .chain(others)
+                .flat_map(|roots| roots.iter().cloned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        } else {
+            Arc::clone(first)
+        };
         Some(Self {
             topic,
-            roots: roots.into_iter().collect(),
+            roots,
             forwarded: true,
         })
     }
 
     pub fn original(&self) -> Option<&Observation> {
         (!self.forwarded).then(|| self.roots[0].as_ref())
+    }
+
+    /// Limit a recipient's copy to the checks included in its prompt.
+    /// When none fit, return false and leave the report unchanged. Such a
+    /// receipt must not participate in forwarding. Keep complete sets shared.
+    pub fn retain_checks(&mut self, mut keep: impl FnMut(&Observation) -> bool) -> bool {
+        let Some(first_omitted) = self.roots.iter().position(|obs| !keep(obs)) else {
+            return true;
+        };
+        let mut retained = self.roots[..first_omitted].to_vec();
+        retained.extend(
+            self.roots[first_omitted + 1..]
+                .iter()
+                .filter(|obs| keep(obs))
+                .cloned(),
+        );
+        if retained.is_empty() {
+            return false;
+        }
+        self.roots = retained.into();
+        true
     }
 }
 
@@ -123,6 +158,9 @@ type CheckKey<'a> = (&'a str, &'a str, bool, Option<&'a str>);
 
 #[derive(Default)]
 struct Group<'a> {
+    // A shared, immutable batch always excludes the same recipient. Count
+    // every forwarding path, but visit the batch's observations just once.
+    forwarded_batches: HashMap<*const Arc<Observation>, usize>,
     // Arc clones keep the same observation alive for this pass. Skip
     // repeated paths cheaply before comparing the contents of each check.
     seen: HashSet<*const Observation>,
@@ -143,6 +181,14 @@ pub fn summarize<'a>(
     let mut groups = BTreeMap::<&Topic, Group>::new();
     for report in reports {
         let group = groups.entry(&report.topic).or_default();
+        let shared = report.forwarded && report.roots.len() > 1;
+        if shared {
+            if let Some(count) = group.forwarded_batches.get(&report.roots.as_ptr()) {
+                group.forwards += count;
+                continue;
+            }
+        }
+        let before = group.forwards;
         for obs in report.roots.iter() {
             if Some(obs.source.as_str()) == recipient {
                 continue;
@@ -158,6 +204,11 @@ pub fn summarize<'a>(
                 .entry((&obs.method, &obs.case, obs.pass, obs.revision.as_deref()))
                 .or_default()
                 .insert(obs.source.clone());
+        }
+        if shared {
+            group
+                .forwarded_batches
+                .insert(report.roots.as_ptr(), group.forwards - before);
         }
     }
     let mut results = Vec::with_capacity(groups.len());

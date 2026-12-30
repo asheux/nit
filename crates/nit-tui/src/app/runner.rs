@@ -1591,19 +1591,22 @@ fn drive_multiway(
     claude_config: &ClaudeRunnerConfig,
 ) -> bool {
     let mut changed = false;
-    if let Some(pending) = state.agents.pending_multiway.take() {
-        start_multiway(state, multiway, active_mission, claude_config, &pending);
-        changed = true;
-    }
-    if std::mem::take(&mut state.agents.pending_multiway_abort) {
+    let abort = std::mem::take(&mut state.agents.pending_multiway_abort);
+    if abort {
         multiway.abort_all();
+        state.agents.pending_multiway = None;
+        state.agents.pending_multiway_mood = None;
     }
     if std::mem::take(&mut state.agents.pending_multiway_graph) {
         render_multiway_graph(state);
         changed = true;
     }
-    if let Some(mission) = active_mission.clone() {
-        for event in multiway.poll(&mission) {
+    if let Some(mission) = active_mission.as_deref() {
+        // The worker sends its final event before marking itself finished.
+        // Sample first so a concurrent completion cannot lose the final
+        // message between poll and cleanup.
+        let finished = !multiway.is_active(mission);
+        for event in multiway.poll(mission) {
             match event {
                 crate::multiway::MultiwayEvent::View(view) => {
                     // Live "watch the agents think" feed: swap in the latest
@@ -1617,11 +1620,15 @@ fn drive_multiway(
             }
             changed = true;
         }
-        if !multiway.is_active(&mission) {
+        if finished {
+            multiway.cleanup_finished();
             *active_mission = None;
         }
     }
-    multiway.cleanup_finished();
+    if let Some(pending) = state.agents.pending_multiway.take() {
+        start_multiway(state, multiway, active_mission, claude_config, &pending);
+        changed = true;
+    }
     changed
 }
 
@@ -1680,13 +1687,36 @@ pub(super) fn next_multiway_mission_id() -> String {
 /// dispatch, mapping its source to a `(SearchPolicy, Task)` first. v1 runs one
 /// search at a time; the mission id keys both the persisted DAG file and the
 /// throwaway `refs/nit-multiway/<mission>/*` namespace.
-fn start_multiway(
+pub(super) fn start_multiway(
     state: &mut AppState,
     multiway: &mut crate::multiway::MultiwayRuntime,
     active_mission: &mut Option<String>,
     claude_config: &ClaudeRunnerConfig,
     pending: &nit_core::PendingMultiway,
 ) {
+    // Each request gets a fresh mission ID. A per-ID runtime check cannot
+    // protect the UI's single live search from being replaced.
+    if let Some(mission) = active_mission.as_deref() {
+        let draft = if pending.source == nit_core::MultiwaySource::Explicit
+            || state.agents.pending_multiway_mood.is_some()
+        {
+            pending.command.clone()
+        } else {
+            format!("mode=multiway {}", pending.command)
+        };
+        let saved = if state.agents.chat_input.is_empty() {
+            state.agents.chat_input_cursor = draft.chars().count();
+            state.agents.chat_input = draft;
+            "Draft kept."
+        } else {
+            super::chat_input::chat_history_remember(state, &draft);
+            "Request saved in chat history."
+        };
+        state.status = Some(format!(
+            "Multiway search `{mission}` is running. {saved} Wait for it to finish or use /abort."
+        ));
+        return;
+    }
     if !state.agents.claude_cli_available {
         state.status = Some("Multiway requires an enabled Claude runner.".into());
         return;

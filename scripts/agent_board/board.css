@@ -31,6 +31,17 @@ body {
     height: 100dvh;
     min-height: 520px;
 }
+body:has(#missionErrors:not([hidden])) {
+    grid-template-rows: 60px auto 1fr 64px;
+}
+#missionErrors {
+    padding: 8px 16px;
+    max-height: 20vh;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    background: var(--raised);
+    color: var(--amber);
+}
 button,
 input,
 select {

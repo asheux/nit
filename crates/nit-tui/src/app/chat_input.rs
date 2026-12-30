@@ -14,17 +14,16 @@ pub(crate) use recipient::{
 };
 
 use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
-use crate::codex_runner::{CodexCommand, CodexRunner, CodexRunnerConfig};
+use crate::codex_runner::{CodexCommand, CodexRunner};
 use crate::multiway::dispatch as multiway_dispatch;
 use crate::shadow::{parse_shadow_command, should_auto_enable_shadows, ShadowRuntime};
 use crate::swarm::{
-    create_chat_clone, current_fd_soft_limit, detect_swarm_mission_kind_from_prompt,
-    drain_queued_turns_for_agent_pub, effective_max_swarm_size,
-    explicit_swarm_mission_kind_from_prompt, is_agent_busy, is_agent_family_busy,
-    is_chat_clone_agent_id, is_light_planner, large_swarm_warn_threshold, parse_swarm_command,
-    parse_swarm_mission_kind, push_system_alert_to_mission, select_runnable_swarm_agents,
-    swarm_intended_size, SwarmCommand, SwarmLaunch, SwarmMissionKind, SwarmRuntime, SwarmSize,
-    DEFAULT_SWARM_SIZE, LARGE_SWARM_WARN_THRESHOLD, LIGHT_PLANNER_SWARM_THRESHOLD,
+    create_chat_clone, detect_swarm_mission_kind_from_prompt, drain_queued_turns_for_agent_pub,
+    effective_max_swarm_size, explicit_swarm_mission_kind_from_prompt, is_agent_busy,
+    is_agent_family_busy, is_chat_clone_agent_id, is_light_planner, large_swarm_warn_threshold,
+    parse_swarm_command, parse_swarm_mission_kind, push_system_alert_to_mission,
+    select_runnable_swarm_agents, swarm_intended_size, SwarmCommand, SwarmLaunch, SwarmMissionKind,
+    SwarmRuntime, SwarmSize, LIGHT_PLANNER_SWARM_THRESHOLD,
 };
 use crate::vitals::VitalsState;
 
@@ -77,7 +76,7 @@ fn try_dispatch_swarm_command(
             }
         };
         // "all" normally joins the marked roster. Without marks, use only
-        // the selected model, keeping the ordinary unmarked team-size bound.
+        // the selected model. Count each runnable base lane once.
         let unmarked_all = cmd.size == SwarmSize::All
             && agents.len() == 1
             && state.agents.swarm_priority_agent_ids.is_empty();
@@ -89,12 +88,12 @@ fn try_dispatch_swarm_command(
                 .filter(|lane| !crate::swarm::is_any_clone_agent_id(&lane.id))
                 .filter(|lane| !crate::multipane::agent_id::is_multipane_pane_id(&lane.id))
                 .filter(|lane| recipient::runner_available(state, &lane.id, codex, claude))
-                .take(DEFAULT_SWARM_SIZE)
-                .count();
+                .filter(|lane| !lane.shadow)
+                .map(|lane| &lane.id)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
             cmd.size = SwarmSize::Count(count);
         }
-        let agent_count = agents.len();
-        let size = cmd.size;
         let prompt = cmd.prompt.clone();
         if let Some((mission_id, dispatches)) =
             swarm.start_command(state, planner.clone(), agents, cmd, launch)
@@ -105,54 +104,35 @@ fn try_dispatch_swarm_command(
             let _ = push_chat_message(state);
             let warn_threshold = large_swarm_warn_threshold();
             let ceiling = effective_max_swarm_size();
-            let fd_limit = current_fd_soft_limit();
-            let final_size = match size {
-                SwarmSize::Default => DEFAULT_SWARM_SIZE.min(ceiling).max(1),
-                SwarmSize::All => agent_count,
-                SwarmSize::Count(n) => n.clamp(1, ceiling),
-            };
-            let was_clamped = intended_count > final_size;
+            let final_size = state
+                .agents
+                .missions
+                .iter()
+                .find(|mission| mission.id == mission_id)
+                .map_or(0, |mission| mission.assigned_agents.len());
             if unmarked_all {
                 push_system_alert_to_mission(
                     state,
                     &mission_id,
                     format!("No models marked. Started {final_size} agents using {planner} only."),
                 );
-            } else if was_clamped && final_size == ceiling {
+            } else if intended_count > final_size {
                 push_system_alert_to_mission(
                     state,
                     &mission_id,
-                    format!(
-                        "Requested {intended_count} agents, started {final_size} \
-                         (effective ceiling {ceiling}; `ulimit -n` is {fd_limit}). \
-                         Bump `ulimit -n 4096` and restart nit for more headroom."
-                    ),
+                    format!("Requested {intended_count} agents, started {final_size} (only {final_size} eligible agents in the roster)."),
                 );
-            } else if was_clamped {
-                push_system_alert_to_mission(
-                    state,
-                    &mission_id,
-                    format!(
-                        "Requested {intended_count} agents, started {final_size} \
-                         (only {final_size} eligible agents in the roster)."
-                    ),
+            }
+            if final_size >= warn_threshold {
+                let mut message = format!(
+                    "Large swarm ({final_size} agents). Extra turns wait in the provider queues. Check running and queued tasks in Agent Ops."
                 );
-            } else if final_size >= warn_threshold {
-                let msg = if ceiling < LARGE_SWARM_WARN_THRESHOLD {
-                    format!(
-                        "Large swarm ({final_size} agents). Process FD limit \
-                         is {fd_limit} (`ulimit -n`); effective swarm ceiling \
-                         ~{ceiling}. Run `ulimit -n 4096` and restart nit for \
-                         more headroom."
-                    )
-                } else {
-                    format!(
-                        "Large swarm ({final_size} agents). Each agent spawns a \
-                         Codex/Claude subprocess (~4 fds, ~50–200 MB each). \
-                         Verify the host has spare RAM/CPU before continuing."
-                    )
-                };
-                push_system_alert_to_mission(state, &mission_id, msg);
+                if final_size > ceiling {
+                    message.push_str(&format!(
+                        " Estimated host capacity is {ceiling} active turns."
+                    ));
+                }
+                push_system_alert_to_mission(state, &mission_id, message);
             }
             if final_size > LIGHT_PLANNER_SWARM_THRESHOLD && is_light_planner(&planner) {
                 push_system_alert_to_mission(
@@ -1293,7 +1273,6 @@ fn dispatch_swarm_followup(
     prompt: &str,
     prompt_msg_idx: usize,
 ) {
-    crate::swarm::ensure_swarm_agents_for_followup(state, mid, &config);
     swarm.reactivate_for_followup(state, mid, Some(prompt));
     if let Some(mission) = state.agents.missions.iter_mut().find(|m| m.id == mid) {
         mission.status = "PLAN".into();
@@ -1747,6 +1726,10 @@ pub(crate) fn submit_chat_input_and_dispatch(
         let prompt = text;
         let prompt_msg_idx = state.agents.messages.len();
         if let Some((mid, config)) = team {
+            if crate::swarm::ensure_swarm_agents_for_followup(state, mid, &config).is_empty() {
+                state.status = Some("Cannot restore the swarm roster. Draft kept.".into());
+                return false;
+            }
             record_chat_message(state, channel, &prompt, &raw);
             dispatch_swarm_followup(
                 state,
@@ -1879,8 +1862,9 @@ pub(crate) fn broadcast_target_agents(state: &AppState, mission_id: Option<&str>
     if let Some(mission_id) = mission_id {
         if let Some(mission) = state.agents.missions.iter().find(|m| m.id == mission_id) {
             let mut targets = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for agent_id in mission.assigned_agents.iter() {
-                if targets.iter().any(|id| id == agent_id) {
+                if !seen.insert(agent_id) {
                     continue;
                 }
                 // Skip @new chat clones — they should not receive @all broadcasts.
@@ -1889,10 +1873,8 @@ pub(crate) fn broadcast_target_agents(state: &AppState, mission_id: Option<&str>
                 }
                 let is_dispatchable = state
                     .agents
-                    .agents
-                    .iter()
-                    .find(|agent| agent.id == *agent_id)
-                    .is_some_and(|agent| agent.is_codex() || agent.is_claude());
+                    .agents_get(agent_id)
+                    .is_some_and(|agent| !agent.shadow && (agent.is_codex() || agent.is_claude()));
                 if is_dispatchable {
                     targets.push(agent_id.clone());
                 }
@@ -1912,7 +1894,10 @@ pub(crate) fn broadcast_target_agents(state: &AppState, mission_id: Option<&str>
         .agents
         .iter()
         .filter(|agent| {
-            if !(agent.is_codex() || agent.is_claude()) || is_chat_clone_agent_id(&agent.id) {
+            if !(agent.is_codex() || agent.is_claude())
+                || agent.shadow
+                || crate::swarm::is_any_clone_agent_id(&agent.id)
+            {
                 return false;
             }
             match focused_pane {
@@ -2106,15 +2091,9 @@ fn detect_implicit_swarm_command(state: &AppState, raw: &str) -> Option<SwarmCom
             }
         })?;
 
-    let size = if state.agents.codex_max_parallel_turns
-        != CodexRunnerConfig::default().max_parallel_turns
-    {
-        SwarmSize::Count(state.agents.codex_max_parallel_turns)
-    } else {
-        SwarmSize::Default
-    };
+    // Provider queues pace turns independently of the requested team.
     Some(SwarmCommand {
-        size,
+        size: SwarmSize::Default,
         template: Some(template),
         mission_kind: effective_swarm_mission_kind(state, raw, None),
         prompt: raw.to_string(),

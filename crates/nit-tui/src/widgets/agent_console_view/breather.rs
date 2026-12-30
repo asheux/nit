@@ -590,8 +590,8 @@ pub(super) fn breather_rows_for_user_prompt(
         }];
     }
 
-    // Cap the breather agent table to a manageable height. With swarms of
-    // up to `MAX_SWARM_SIZE` clones, this view would otherwise dominate the
+    // Cap the breather agent table to a manageable height. With many
+    // clones, this view would otherwise dominate the
     // chat pane. `NIT_ROSTER_NO_TRUNCATE=1` opts out of the cap.
     const BREATHER_VISIBLE_AGENTS: usize = 6;
     ordered_ids.sort_by_key(|id| breather_running_priority(state, id.as_str()));

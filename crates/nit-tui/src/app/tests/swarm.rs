@@ -219,11 +219,11 @@ fn swarm_auto_detects_plain_prompt_when_bulk_template_selected() {
 }
 
 #[test]
-fn swarm_autostart_uses_codex_max_parallel_turns_as_size_hint() {
+fn swarm_autostart_keeps_the_team_with_one_active_turn() {
     let (_workspace, mut state) = isolated_test_state();
     state.focus = PaneId::Notes;
     state.agents.swarm_default_template = "bulk".into();
-    state.agents.codex_max_parallel_turns = 6;
+    state.agents.codex_max_parallel_turns = 1;
     for idx in 0..6 {
         let id = if idx == 0 {
             "planner".to_string()
@@ -265,7 +265,7 @@ fn swarm_autostart_uses_codex_max_parallel_turns_as_size_hint() {
         .first()
         .map(|mission| mission.assigned_agents.len())
         .unwrap_or(0);
-    assert_eq!(assigned, 6);
+    assert_eq!(assigned, 4);
 }
 
 #[test]
@@ -875,20 +875,25 @@ fn swarm_all_without_marks_uses_only_the_selected_provider_and_excludes_helpers(
     assert_eq!(mission.assigned_agents.len(), 2);
     assert_eq!(mission.assigned_agents[0], "planner");
     assert!(mission.assigned_agents[1].starts_with("planner#swarm-"));
+    assert_eq!(
+        crate::app::chat_input::broadcast_target_agents(&state, Some(&mission.id)),
+        mission.assigned_agents
+    );
+    let global = crate::app::chat_input::broadcast_target_agents(&state, None);
+    assert_eq!(global, ["planner", "unmarked", "missing-runner"]);
 }
 
 #[test]
-fn swarm_bulk_honors_explicit_sizes_and_marks_and_bounds_unmarked_fanout() {
-    use crate::swarm::{effective_max_swarm_size, DEFAULT_SWARM_SIZE};
+fn swarm_bulk_honors_explicit_sizes_and_marks_and_counts_all_runnable_lanes() {
+    use crate::swarm::DEFAULT_SWARM_SIZE;
     use nit_core::AgentLaneKind::{Claude, Codex};
-    let ceiling = effective_max_swarm_size();
     for (request, marked, expected) in [
         ("template=bulk", 0, DEFAULT_SWARM_SIZE),
-        ("all template=bulk", 0, DEFAULT_SWARM_SIZE),
+        ("all template=bulk", 0, 21),
         ("all template=bulk", 1, 2),
         ("all template=bulk", 16, 17),
         ("24 template=bulk", 0, 24),
-        ("999 template=bo", 0, ceiling),
+        ("1025 template=bo", 0, 1025),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state_for_test();
@@ -925,7 +930,7 @@ fn swarm_bulk_honors_explicit_sizes_and_marks_and_bounds_unmarked_fanout() {
             &mut crate::shadow::ShadowRuntime::default(),
         );
         let agents = &state.agents.missions.first().unwrap().assigned_agents;
-        assert_eq!(agents.len(), expected.min(ceiling), "{request}");
+        assert_eq!(agents.len(), expected, "{request}");
         assert_eq!(agents[0], "planner");
         if marked > 0 {
             for (index, id) in agents[1..].iter().enumerate() {

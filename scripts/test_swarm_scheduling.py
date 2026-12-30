@@ -59,7 +59,7 @@ def plan(prompt, scenario):
         return dict(version=2, template="lab", integrator_agent_id=writer, tasks=tasks)
 
     # Deliberately overload one reader, leaving other roster members idle.
-    count = len(workers) - 3
+    count = int(scenario.split(":", 1)[1]) if ":" in scenario else len(workers) - 3
     checks = [f"p{i}" for i in range(count)]
     role = "propose" if scenario == "baseline" else "check"
     tasks = [task("seed", seed, "producer", f"Distribute {count} boost timers")]
@@ -239,8 +239,8 @@ def verify(base, path, agents, scenario):
     planned = {task["id"]: task for task in plan(calls["plan"]["prompt"], scenario)["tasks"]}
     allowed = set(roster(calls["plan"]["prompt"]))
     actual = {task["id"]: task for task in data["tasks"]}
-    assert len(allowed) == agents - 1, "Check the machine's swarm capacity"
-    assert len(data["tasks"]) == len(actual) == (6 if museum else agents - 1), list(actual)
+    assert len(allowed) == agents - 1, "Roster differs from the requested size"
+    assert len(data["tasks"]) == len(actual) == len(planned), (len(actual), len(planned))
     assert actual.keys() == planned.keys() and calls.keys() == {*actual, "plan", "summary"}
     assert [key for key, task in actual.items() if task["writes"]] == ["integrate"]
     moved = 0
@@ -316,14 +316,20 @@ def main():
     parser.add_argument("--scenario", choices=("timers", "museum"), default="timers")
     parser.add_argument("--baseline", action="store_true", help="expect static scheduling on the original timers plan")
     parser.add_argument("--agents", type=int, default=7)
+    parser.add_argument("--checks", type=int, help="schedule this many timer checks across the roster")
     parser.add_argument("--save", type=Path, help="copy workspace and board data to a new directory")
     args = parser.parse_args()
-    if not 7 <= args.agents <= 256:
-        parser.error("choose 7 to 256 agents")
+    if args.agents < 7:
+        parser.error("choose at least 7 agents")
     if args.baseline and args.scenario != "timers":
         parser.error("--baseline only supports the timers scenario")
     scenario = "baseline" if args.baseline else args.scenario
-    exercise_case = exercise_museum if args.scenario == "museum" else exercise
+    exercise_case = exercise_museum if args.scenario == "museum" else partial(exercise, timeout=max(90, args.agents * 0.35))
+    if args.checks is not None:
+        if scenario != "timers" or args.checks < 2:
+            parser.error("--checks requires at least two checks and the adaptive timers scenario")
+        scenario = f"timers:{args.checks}"
+        exercise_case = partial(exercise, timeout=max(90, max(args.agents, args.checks) * 0.35))
     cmd = shlex.join([sys.executable, "-IB", str(Path(__file__).resolve()), "--fixture", scenario])
     with tempfile.TemporaryDirectory(prefix="nit-schedule-") as temp:
         base = Path(temp).resolve()

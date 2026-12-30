@@ -131,41 +131,54 @@ impl Rpc {
             position: 0,
             end: None,
         };
-        let mut child = command
+        let child = command
             .stdin(Stdio::piped())
             .stdout(writer)
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Codex app-server failed to start: {e}"))?;
-        let mut stdin = child.stdin.take().expect("piped input");
         let (write, queue) = mpsc::sync_channel::<Value>(32);
-        thread::spawn(move || {
-            for message in queue {
-                if serde_json::to_writer(&mut stdin, &message).is_err()
-                    || stdin.write_all(b"\n").and_then(|_| stdin.flush()).is_err()
-                {
-                    break;
-                }
-            }
-        });
         let (output, input) = mpsc::sync_channel(64);
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Ok(msg) = serde_json::from_str(&line) {
-                    if output.send(msg).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        Ok(Self {
+        // Own the child before either thread starts. On partial startup,
+        // Drop closes the writer queue and reaps the server before returning.
+        let mut rpc = Self {
             exited,
             early: Default::default(),
             child,
             writer: Some(write),
             input,
             last_heartbeat: Instant::now(),
-        })
+        };
+        let mut stdin = rpc
+            .child
+            .stdin
+            .take()
+            .ok_or("Codex app-server input unavailable")?;
+        thread::Builder::new()
+            .name("nit-codex-rpc-writer".into())
+            .spawn(move || {
+                for message in queue {
+                    if serde_json::to_writer(&mut stdin, &message).is_err()
+                        || stdin.write_all(b"\n").and_then(|_| stdin.flush()).is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to start Codex app-server writer: {e}"))?;
+        thread::Builder::new()
+            .name("nit-codex-rpc-reader".into())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Ok(msg) = serde_json::from_str(&line) {
+                        if output.send(msg).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to start Codex app-server reader: {e}"))?;
+        Ok(rpc)
     }
     fn receive(&mut self, timeout: Duration) -> Result<Value, mpsc::RecvTimeoutError> {
         if self.child.try_wait().ok().flatten().is_some() {

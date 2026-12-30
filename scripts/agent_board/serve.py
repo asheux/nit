@@ -3,6 +3,7 @@ import argparse
 import json
 import select
 import subprocess
+import sys
 import tempfile
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -95,7 +96,7 @@ class Board(BaseHTTPRequestHandler):
         if path == "/run.json":
             payload, mime = self.server.replay, "application/json"
         elif path == "/missions.json":
-            views = missions.collect(self.server.missions, self.server.include_outputs)
+            views = stream.collect(self.server)
             screens = stream.terminals(self.server, views)
             payload = json.dumps(stream.combined(views, screens)).encode()
             mime = "application/json"
@@ -125,9 +126,13 @@ def parse_args(args=None):
                      metavar="LABEL=PATH", help="read /workspace/.nit/swarm/mis-<digits>/run.json (repeatable)")
     cli.add_argument("--include-outputs", action="store_true",
                      help="show filtered excerpts of completed tasks in trusted local missions")
+    cli.add_argument("--max-run-mib", type=int, default=missions.DEFAULT_RUN_MIB, metavar="MIB",
+                     help="maximum MiB per mission run.json (default %(default)s). Raise only for trusted runs")
     cli.add_argument("--terminal", action="append", default=[], metavar="LABEL=PATH",
                      help="optional status from a fresh plain-text single-pane nit screen")
     flags = cli.parse_args(args)
+    if not 1 <= flags.max_run_mib <= (sys.maxsize - 1) // missions.MIB:
+        cli.error("--max-run-mib must be a positive integer within the system file size range")
     labels = {label for label, _ in flags.mission}
     if len(labels) != len(flags.mission):
         cli.error("each --mission needs a unique label")
@@ -151,6 +156,7 @@ if __name__ == "__main__":
         server.terminals = terminals
         server.missions = flags.mission
         server.include_outputs = flags.include_outputs
+        server.max_run_mib = flags.max_run_mib
         server.publisher = stream.Publisher(server)
         server.replay = json.dumps(run).encode()
         print(run["summary"], flush=True)

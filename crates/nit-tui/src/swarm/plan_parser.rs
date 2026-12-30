@@ -593,13 +593,10 @@ fn apply_role_deps(
 // out-of-scope, so the formula trends toward that bucket size.
 pub(super) fn recommended_writer_count(scope_file_count: usize) -> usize {
     const TARGET_FILES_PER_WRITER: usize = 12;
-    const MIN_WRITERS: usize = 2;
-    const MAX_WRITERS: usize = 8;
     if scope_file_count <= 15 {
         return 1;
     }
-    let raw = scope_file_count.div_ceil(TARGET_FILES_PER_WRITER);
-    raw.clamp(MIN_WRITERS, MAX_WRITERS)
+    scope_file_count.div_ceil(TARGET_FILES_PER_WRITER)
 }
 
 // Stable partition: sort the file list, then chunk contiguously, distributing
@@ -608,8 +605,8 @@ pub(super) fn recommended_writer_count(scope_file_count: usize) -> usize {
 // the shard) so both views agree on which files a shard owns.
 pub(super) fn partition_files_for_shard(
     files: &[String],
-    shard_index: u8,
-    shard_total: u8,
+    shard_index: usize,
+    shard_total: usize,
 ) -> Vec<String> {
     if shard_total == 0 || shard_index == 0 || shard_index > shard_total {
         return Vec::new();
@@ -624,8 +621,8 @@ pub(super) fn partition_files_for_shard(
     if sorted.is_empty() {
         return Vec::new();
     }
-    let n = shard_total as usize;
-    let i = (shard_index - 1) as usize;
+    let n = shard_total;
+    let i = shard_index - 1;
     let total = sorted.len();
     let base = total / n;
     let rem = total % n;
@@ -678,8 +675,14 @@ pub(super) fn shard_integrate_for_large_scope(
     let original_title = tasks[original_idx].title.clone();
     let original_clone = tasks[original_idx].clone();
 
-    let shard_ids: Vec<String> = (0..writer_count)
-        .map(|i| format!("{original_id}-shard-{}", i + 1))
+    let original_count = tasks.len();
+    // A planner can already have emitted e.g. "edit-shard-9". Keep
+    // every handoff address unique across generated tasks.
+    let existing: HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
+    let shard_ids: Vec<String> = (1usize..)
+        .map(|i| format!("{original_id}-shard-{i}"))
+        .filter(|id| !existing.contains(id.as_str()))
+        .take(writer_count)
         .collect();
 
     for shard_i in 0..writer_count {
@@ -691,7 +694,7 @@ pub(super) fn shard_integrate_for_large_scope(
             shard_i + 1,
             writer_count
         );
-        shard.shard_index = Some(((shard_i + 1) as u8, writer_count as u8));
+        shard.shard_index = Some((shard_i + 1, writer_count));
         if shard_i > 0 {
             shard.deps.push(shard_ids[shard_i - 1].clone());
         }
@@ -707,8 +710,8 @@ pub(super) fn shard_integrate_for_large_scope(
         .last()
         .cloned()
         .expect("writer_count > 1 guarantees a final shard");
-    for task in tasks.iter_mut() {
-        if shard_ids.iter().any(|sid| sid == &task.id) {
+    for (index, task) in tasks[..original_count].iter_mut().enumerate() {
+        if index == original_idx {
             continue;
         }
         // Replace ALL occurrences (a defensive task could in theory dep on
@@ -1009,8 +1012,6 @@ pub(super) fn parse_plan_from_planner(
             integrator_hint,
         );
     }
-    let mut tasks = tasks;
-    tasks.truncate(available_agents.len());
 
     ParsedSwarmPlan {
         tasks,
@@ -1026,17 +1027,13 @@ fn parse_v1_tasks(
 ) -> Vec<SwarmTask> {
     let mut tasks = Vec::new();
     let mut idx = 0usize;
-    let mut seen_agents = HashSet::new();
+    let available: HashSet<_> = available_agents.iter().map(String::as_str).collect();
     for task in plan_tasks.into_iter() {
         let agent_id = task.agent_id.trim().to_string();
         if agent_id.is_empty() {
             continue;
         }
-        if available_agents.iter().all(|id| id != &agent_id) {
-            continue;
-        }
-        // Keep v1 deterministic: at most one task per agent id.
-        if !seen_agents.insert(agent_id.clone()) {
+        if !available.contains(agent_id.as_str()) {
             continue;
         }
         let title = task.title.trim().to_string();
@@ -1099,11 +1096,12 @@ fn parse_v2_plan(
 
     let mut tasks = Vec::new();
     let mut seen_ids = HashSet::new();
+    let available: HashSet<_> = available_agents.iter().map(String::as_str).collect();
     for (idx, task) in plan.tasks.into_iter().enumerate() {
         if let Some(parsed) = parse_v2_task(
             task,
             idx,
-            available_agents,
+            &available,
             integrator.as_deref(),
             multi_integrator,
             &mut seen_ids,
@@ -1193,14 +1191,14 @@ fn note_template_mismatch(
 fn parse_v2_task(
     task: SwarmPlanTaskV2,
     idx: usize,
-    available_agents: &[String],
+    available_agents: &HashSet<&str>,
     integrator: Option<&str>,
     multi_integrator: bool,
     seen_ids: &mut HashSet<String>,
     warnings: &mut Vec<String>,
 ) -> Option<SwarmTask> {
     let agent_id = task.agent_id.trim().to_string();
-    if agent_id.is_empty() || available_agents.iter().all(|id| id != &agent_id) {
+    if agent_id.is_empty() || !available_agents.contains(agent_id.as_str()) {
         return None;
     }
 

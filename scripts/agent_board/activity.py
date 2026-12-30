@@ -7,6 +7,15 @@ import os
 import re
 import stat
 import time
+from collections import Counter
+
+
+# Match nit's elapsed, heartbeat age and output age columns on a single
+# terminal row. A queued worker has "--" in the elapsed column.
+PROFILE = re.compile(
+    r"(?:^|[│┃])[ \t]*(?:[\w@#.:+-]+/)?([\w@#.:+-]+)[ \t]+"
+    r"([0-9]+(?:s|m[0-9]{2}s|h[0-9]{2}m))[ \t]+"
+    r"(?:[0-9]+s|--)[ \t]+([0-9]+s|--)(?=[ \t│┃]|$)", re.M)
 
 
 def read_status(path, mission):
@@ -52,7 +61,7 @@ def parse(screen, mission):
     elif lines[2].strip() != mission["id"]:
         return None
     header = lines[1]
-    count = re.search(r"(\d+) agents? active", header)
+    count = re.search(r"\b([0-9]{1,8}) agents? active", header)
     heartbeat = re.search(r"Heartbeat (\d+(?:\.\d+)?s)", header)
     approval, pending_agent = approval_status(screen, mission["id"])
     if not count and "Agents idle" not in header:
@@ -60,7 +69,7 @@ def parse(screen, mission):
     result = dict(active=int(count[1]) if count else 0,
                   heartbeat=heartbeat[1] if heartbeat else None,
                   approval=approval, workers=[])
-    edits = re.search(r"Mission edits reported in (\d+) files?", screen)
+    edits = re.search(r"Mission edits reported in ([0-9]{1,8}) files?", screen)
     if edits:
         result["edits"] = int(edits[1])
     for action in ("Running a command", "Writing", "Editing", "Planning", "Verifying"):
@@ -69,22 +78,32 @@ def parse(screen, mission):
             break
     if not result["active"]:
         return result
+    # Scan the screen once, even when thousands of tasks are queued. Avoid
+    # attributing stale or ambiguous timings to two rows with the same badge.
+    profiles = {}
+    for match in PROFILE.finditer(screen):
+        badge = match[1].casefold()
+        profiles[badge] = None if badge in profiles else match
+    if not profiles and not pending_agent:
+        return result
     # Terminal rows identify a worker. Several ready tasks can share that
     # worker, so only attribute the row to a uniquely identifiable turn.
     by_agent = {}
     for task in mission["tasks"]:
         if task["state"] in ("Queued", "Running", "Dispatched"):
             by_agent.setdefault(task["agent_id"], []).append(task)
+    badges = {agent: agent.replace("#swarm-" + mission["id"] + "-clone-", "#clone-").casefold()
+              for agent in by_agent}
+    counts = Counter(badges.values())
     for agent, tasks in by_agent.items():
         candidates = [t for t in tasks if t["state"] == "Running"] or tasks
         if len(candidates) != 1:
             continue
         task = candidates[0]
-        short = agent.replace("#swarm-" + mission["id"] + "-clone-", "#clone-")
-        profile = r"[│┃]" + re.escape(short) + r"\s+([0-9hms]+)\s+([0-9hms]+|--)\s+([0-9hms]+|--)"
-        timings = re.search(profile, screen, re.I)
+        badge = badges[agent]
+        timings = profiles.get(badge) if counts[badge] == 1 else None
         waiting = agent == pending_agent
         if timings or waiting:
-            result["workers"].append(dict(id=task["id"], elapsed=timings[1] if timings else None,
+            result["workers"].append(dict(id=task["id"], elapsed=timings[2] if timings else None,
                                           waiting=waiting, output_age=timings[3] if timings else None))
     return result

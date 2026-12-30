@@ -81,6 +81,23 @@ class StreamTests(unittest.TestCase):
             return data
         self.fail(f"no {expected} event")
 
+    def test_oversized_mission_notice_and_recovery(self):
+        self.server.max_run_mib = 9
+        allowed = json.dumps(self.run).encode().ljust(9 * missions.MIB)
+        self.path.write_bytes(allowed + b" ")
+        expected = json.load(self.connect("/missions.json"))
+        self.assertEqual(expected["missions"], [])
+        self.assertIn("9 MiB", expected["errors"][0])
+        events = self.connect()
+        self.assertEqual(self.receive(events), expected)
+        tmp = self.path.with_suffix(".new")
+        tmp.write_bytes(allowed)
+        tmp.replace(self.path)
+        restored = self.receive(events)
+        self.assertNotIn("errors", restored)
+        self.assertEqual(restored["missions"][0]["label"], "Harbor")
+        self.assertEqual(restored, json.load(self.connect("/missions.json")))
+
     def test_one_shared_reader_terminal_deltas_and_reconnect(self):
         self.screen.write_text("private\n2 agents active Heartbeat 1.5s\nmis-001")
         expected = json.load(self.connect("/missions.json"))

@@ -1,20 +1,9 @@
-//! Runtime file-descriptor budget for the swarm.
-//!
-//! `MAX_SWARM_SIZE` is a static upper bound, but the practical ceiling is
-//! whatever `RLIMIT_NOFILE` returns minus the headroom nit needs for itself.
-//! macOS defaults to `ulimit -n 256`, which means the static 256-agent cap is
-//! unreachable: each in-flight Codex/Claude exec turn opens 4 fds (stdin +
-//! stdout + stderr + tmp out_file), so 64 concurrent agents alone would
-//! exhaust the limit before the swarm even spins up.
-//!
-//! These helpers translate the runtime FD budget into a usable swarm size and
-//! a corresponding "large swarm" warning threshold, surfaced to the operator
-//! via the chat console when they request a roster size approaching the
-//! ceiling.
+//! Estimate how many turns can run at once. Extra agents can wait for
+//! a free slot. The roster and task graph have no fixed size ceiling here.
 
 pub(crate) use super::capacity::compute_effective_max_swarm_size;
 use super::capacity::{FDS_PER_AGENT, NIT_BASELINE_FDS};
-use super::constants::{LARGE_SWARM_WARN_THRESHOLD, MAX_SWARM_SIZE};
+use super::constants::LARGE_SWARM_WARN_THRESHOLD;
 
 // Past this swarm size, lightweight planner models start producing shallow /
 // repetitive role assignments because nit doesn't do hierarchical planning —
@@ -35,42 +24,30 @@ pub(crate) fn is_light_planner(agent_id: &str) -> bool {
         .any(|tok| matches!(tok, "haiku" | "mini" | "nano" | "flash"))
 }
 
-// Pool sizing: a fraction of the effective swarm ceiling, so a tight
+// Pool sizing: a fraction of the active slots, so a tight
 // `ulimit -n` drops pool size in lock-step.
 const CLAUDE_POOL_DEFAULT_FLOOR: usize = 2;
 const CLAUDE_POOL_DEFAULT_CEILING: usize = 8;
 const CLAUDE_POOL_FRACTION_DIVISOR: usize = 4;
 
-// On unix this is `RLIMIT_NOFILE.rlim_cur`; on other platforms there's no
-// FD-based limit so we report a value high enough that the budget formula
-// saturates at `MAX_SWARM_SIZE`.
+// Use the host's open-file limit where a finite one exists. Otherwise
+// estimate one active turn per available CPU. Never interpret a platform's
+// infinity sentinel as a request to spawn that many processes.
 pub(crate) fn current_fd_soft_limit() -> usize {
-    // Tuned so `compute_effective_max_swarm_size` saturates at
-    // `MAX_SWARM_SIZE` even after the baseline subtraction.
-    const PERMISSIVE_FALLBACK: usize = MAX_SWARM_SIZE * FDS_PER_AGENT + NIT_BASELINE_FDS + 1;
     #[cfg(unix)]
-    {
-        // rlimit crate wraps getrlimit(RLIMIT_NOFILE); a direct call requires
-        // unsafe, which is forbidden by `#![forbid(unsafe_code)]`.
-        match rlimit::Resource::NOFILE.get() {
-            Ok((soft, _hard)) => usize::try_from(soft).unwrap_or(usize::MAX),
-            // Failure is exceedingly rare; fall back to a value that makes
-            // `effective_max_swarm_size` saturate at `MAX_SWARM_SIZE` so the
-            // user isn't artificially throttled by a kernel quirk.
-            Err(_) => PERMISSIVE_FALLBACK,
+    if let Ok((soft, _)) = rlimit::Resource::NOFILE.get() {
+        if soft != rlimit::INFINITY {
+            return usize::try_from(soft).unwrap_or(usize::MAX);
         }
     }
-    #[cfg(not(unix))]
-    {
-        PERMISSIVE_FALLBACK
-    }
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .saturating_mul(FDS_PER_AGENT)
+        .saturating_add(NIT_BASELINE_FDS)
 }
 
-// Effective swarm-size ceiling clamped to whatever the host's FD budget can
-// actually support. Always at least 1, never above `MAX_SWARM_SIZE`. `pub`
-// because the `nit` binary calls this directly to scale multipane. When the
-// Claude warm pool is enabled, `pool_size` slots also consume ~4 fds each;
-// see CLAUDE.md "Swarm size limits".
+/// File-descriptor estimate for active turns before any warm pool adjustment.
+/// Callers should schedule excess work as slots become available.
 pub fn effective_max_swarm_size() -> usize {
     compute_effective_max_swarm_size(current_fd_soft_limit())
 }

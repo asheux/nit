@@ -112,23 +112,19 @@ pub(super) fn lines(run: &VerificationRecord, width: usize, theme: &Theme) -> Ve
     }
     if capacity {
         view.gap();
-        view.field(
-            "Swarm size",
-            "1–256 agents for every open-file limit",
-            heading,
-        );
+        view.field("Swarm size", "Active turns by open-file limit", heading);
         view.field(
             "36+ slots",
-            "Reserve 32 and fit as many agents as possible at 4 slots each.",
+            "Reserve 32 and fit as many turns as possible at 4 slots each.",
             body,
         );
         view.field(
             "Below 36",
-            "One agent, even when the budget falls short.",
+            "Try one turn even if it may fail to start.",
             body,
         );
         view.push(
-            "Covers the calculation only. Actual resource use can vary.",
+            "The roster can be larger. Actual resource use can vary.",
             muted,
         );
     } else if !guards && run.verdict == VerificationVerdict::Verified {
@@ -274,10 +270,10 @@ mod tests {
             harness: plan.harness().into(),
             unwind: plan.unwind(),
             inputs_blake3: plan.input_fingerprint().unwrap(),
-            reason: "67 Kani checks passed".into(),
+            reason: "21 Kani checks passed".into(),
             checks: vec![Check {
                 property: "respects_fd_budget".into(),
-                description: "67 Kani checks passed".into(),
+                description: "21 Kani checks passed".into(),
                 harness_assertion: false,
                 location: "swarm_size.rs:5".into(),
                 status: "SUCCESS".into(),
@@ -288,7 +284,7 @@ mod tests {
             crate::verification::summarize(&report, None, Duration::ZERO, plan.timeout_secs());
         let details = text(&run);
         for phrase in [
-            "1–256 agents",
+            "Active turns",
             "Reserve 32",
             "4 slots each",
             "Below 36",
@@ -298,7 +294,7 @@ mod tests {
         ] {
             assert!(details.contains(phrase), "{details}");
         }
-        assert_eq!(details.matches("67 Kani checks passed").count(), 1);
+        assert_eq!(details.matches("21 Kani checks passed").count(), 1);
         assert_eq!(details.matches("swarm_size.rs").count(), 1);
         for (path, digest) in &run.inputs {
             assert!(details.contains(path) && !details.contains(digest));
@@ -314,13 +310,13 @@ mod tests {
             VerificationVerdict::Counterexample,
         ] {
             run.verdict = verdict;
-            assert!(!text(&run).contains("1–256"));
+            assert!(!text(&run).contains("Active turns"));
         }
         run.verdict = VerificationVerdict::Verified;
         run.inputs[0].1 = "0".repeat(64);
         let other = text(&run);
-        assert!(!other.contains("1–256"));
-        assert!(other.contains("67 Kani checks passed"));
+        assert!(!other.contains("Active turns"));
+        assert!(other.contains("21 Kani checks passed"));
     }
 
     #[test]

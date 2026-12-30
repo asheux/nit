@@ -137,9 +137,10 @@ impl SubstrateState {
                 (a, remaining)
             })
             .collect();
-        v.sort_by(|a, b| {
+        v.sort_unstable_by(|a, b| {
             b.1.cmp(&a.1)
                 .then(b.0.posted_at_gen.cmp(&a.0.posted_at_gen))
+                .then_with(|| a.0.id.cmp(&b.0.id))
         });
         v
     }

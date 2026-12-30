@@ -794,7 +794,7 @@ pub struct SwarmTask {
     /// large-scope integrate task into N sequential pieces. None for normal
     /// non-sharded tasks. Used by dispatch to inject the shard's file slice
     /// and by the structural-compliance check to scope coverage per shard.
-    pub(super) shard_index: Option<(u8, u8)>,
+    pub(super) shard_index: Option<(usize, usize)>,
     /// Snapshot of (existed, line_count) for each declared file at the
     /// moment this write-role task is first dispatched. Empty for read-only
     /// tasks. Populated by `dispatch_ready_tasks`. Compared post-turn to
@@ -1095,10 +1095,17 @@ impl SwarmRun {
         self.stage == SwarmStage::Executing && self.report_output.is_some()
     }
 
+    pub(super) fn repair_blocked(&self) -> bool {
+        self.handoff_failed()
+            || self.tasks.iter().any(|t| {
+                matches!(t.state, SwarmTaskState::Failed | SwarmTaskState::Skipped)
+                    && t.is_implementation_writer()
+            })
+    }
+
     /// A diagnostic cannot turn a read-only worker or a topic writer into an integrator.
     pub(super) fn retry_writer(&self) -> Option<String> {
-        // An independent reviewer can finish after delivery has failed.
-        if self.handoff_failed() {
+        if self.repair_blocked() {
             return None;
         }
         let id = self.integrator_agent_id.as_ref()?;

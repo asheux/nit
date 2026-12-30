@@ -658,3 +658,27 @@ fn handoffs_measure_final_utf8_payload_after_both_limits() {
     assert_eq!(receipt.bytes, summary.len());
     assert!(sent[0].prompt.contains(&summary));
 }
+
+#[test]
+fn a_judge_cannot_suppress_an_unseen_proposal_or_an_operator_update() {
+    let mut run = empty_run();
+    let mut judge = completed("j", "judge", "decision");
+    judge.deps = vec!["known".into()];
+    judge.parsed_artifacts = Some(Default::default());
+    let mut receiver = integrate_task();
+    receiver.deps = vec!["known".into(), "extra".into(), "j".into()];
+    run.tasks = vec![
+        completed("known", "propose", "original suggestion"),
+        completed("extra", "propose", "unseen suggestion"),
+        judge,
+        receiver,
+    ];
+    super::graph_exec::dispatch_task_prompt(&mut run, 2);
+    let prompt = super::graph_exec::dispatch_task_prompt(&mut run, 3);
+    assert!(prompt.contains("unseen suggestion"));
+    assert!(!prompt.contains("original suggestion"));
+    run.mail.updated_by_operator.insert("known".into());
+    let updated = super::graph_exec::dispatch_task_prompt(&mut run, 3);
+    assert!(updated.contains("original suggestion"));
+    assert!(updated.contains("unseen suggestion"));
+}

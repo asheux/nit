@@ -30,6 +30,23 @@ class MissionTests(unittest.TestCase):
                         gate_selection="auto:none", proof_verdict=None, proof_required=False,
                         report_status=None, tasks=[self.task])
 
+    def test_large_mission_preserves_chain_depth_fan_in_and_claim_sources(self):
+        workers = [dict(self.task, id=f"r{i}", agent_id=f"worker-{i}",
+                        deps=[f"r{i-1}"] if i else []) for i in range(3000)]
+        ids = [t["id"] for t in workers]
+        judge = dict(self.task, id="judge", deps=ids)
+        workers[0]["schedule"] = [dict(from_agent="worker-0", to_agent="worker-0",
+                                       reason="Critical path", depth=len(ids) + 1)]
+        report = dict(claim="timer", file="game.py", state="supported", sources=ids,
+                      support=1, against=0, stale=0, forwards=2999, methods=["unit"])
+        self.run.update(tasks=[*workers, judge], evidence=[report])
+        self.path.write_text(json.dumps(self.run))
+        view, = missions.collect(self.sources)["missions"]
+        self.assertEqual(len(view["tasks"]), len(ids) + 1)
+        self.assertEqual(view["tasks"][0]["schedule"], workers[0]["schedule"])
+        self.assertEqual(view["tasks"][-1]["deps"], ids)
+        self.assertEqual(view["evidence"][0]["sources"], ids)
+
     def test_board_labels_identify_one_mission_and_one_terminal(self):
         args = ["--mission", f"North={self.path}", "--terminal", "North=screen"]
         _, terminals = serve.parse_args(args)
@@ -358,13 +375,41 @@ class MissionTests(unittest.TestCase):
         self.path.symlink_to(other)
         self.assertEqual(missions.collect(self.sources), expected)
         self.path.unlink()
-        for body in (b"{", b"[]", b"\xff", b"{}",
-                     json.dumps(self.run).encode() + b" " * missions.MAX_BYTES):
+        for body in (b"{", b"[]", b"\xff", b"{}"):
             self.path.write_bytes(body)
             self.assertEqual(missions.collect(self.sources), expected)
+        self.path.write_bytes(json.dumps(self.run).encode().ljust(missions.MAX_BYTES + 1))
+        result = missions.collect(self.sources)
+        self.assertEqual(result["missions"], expected["missions"])
+        self.assertIn("Polar Window", result["errors"][0])
+        self.assertIn("--max-run-mib", result["errors"][0])
         for bad in (dict(deps=["unrecorded"]), dict(writes="false"), dict(agent_id={})):
             self.path.write_text(json.dumps(dict(self.run, tasks=[dict(self.task, **bad)])))
             self.assertEqual(missions.collect(self.sources), expected)
+
+    def test_raising_run_limit_preserves_validation_and_separate_log_limits(self):
+        self.assertEqual(serve.parse_args([])[0].max_run_mib, 8)
+        for value in ("0", "-1", "1.5", "9" * 24):
+            with self.subTest(value=value), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                serve.parse_args(["--max-run-mib", value])
+        flags, _ = serve.parse_args(["--max-run-mib", "9"])
+        def padded(obj, size=missions.MAX_BYTES + 1):
+            return json.dumps(obj).encode().ljust(size)
+        self.path.write_bytes(padded(dict(self.run, tasks=[dict(self.task, writes="no")])))
+        self.assertEqual(missions.collect(self.sources, True, flags.max_run_mib), {"missions": []})
+        self.path.write_bytes(padded(self.run))
+        log = self.path.parents[2] / "agents/runs/mis-001/run.json"
+        log.parent.mkdir(parents=True)
+        log.write_bytes(padded(dict(id="mis-001", assigned_agents=["agent"], messages=[])))
+        gate = self.path.parent / "gates/report.json"
+        gate.parent.mkdir()
+        gate.write_bytes(padded({}, missions.MAX_GATE_BYTES + 1))
+        with self.assertRaises(ValueError):
+            missions.read_json(self.path, "gates", "report.json", max_run_mib=flags.max_run_mib)
+        result = missions.collect(self.sources, True, flags.max_run_mib)
+        self.assertNotIn("errors", result)
+        self.assertIsNone(result["missions"][0]["roster_count"])
+        self.assertEqual(result["missions"][0]["tasks"], [dict(self.task, excerpt="")])
 
     def test_active_mission_progress(self):
         path = self.path.parent.parent / "mis-2048" / "run.json"

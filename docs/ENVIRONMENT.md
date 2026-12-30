@@ -101,7 +101,7 @@ An agent's **turn** starts when it takes a request and ends when it finishes or 
 | Variable | Default | What you can change |
 | --- | --- | --- |
 | `NIT_CLAUDE_POOL` | Off | Set to `1` to keep Claude programs running between turns and reuse them for compatible requests. |
-| `NIT_CLAUDE_POOL_SIZE` | One quarter of the team's effective size limit, with a minimum of 2 and a maximum of 8 | Choose how many Claude programs to keep available. Use a positive number. |
+| `NIT_CLAUDE_POOL_SIZE` | One quarter of the estimated number of simultaneous turns, with a minimum of 2 and a maximum of 8 | Choose how many Claude programs to keep available. Use a positive number. |
 | `NIT_CLAUDE_TURN_IDLE_TIMEOUT_SECS` | 900 seconds | Stop a turn after this long without new output. Once nit sees a recognized file-writing tool, the limit no longer applies to that turn. Use `0` to disable it. |
 
 Reuse depends on the agent, project, session, effort, permissions, and turn limit. A compatible chat can accept follow-ups while Claude works. Each idle program keeps some files and connections open, which can reduce how many other agents can run at once.
