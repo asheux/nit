@@ -23,7 +23,7 @@ pub(super) struct ReviewMail {
     routes: HashMap<String, Vec<Report>>,
     pub(super) recheck_id: Option<String>,
     reviewed_files: Vec<String>,
-    revisions: nit_core::substrate::evidence::Revisions,
+    revisions: Result<nit_core::substrate::evidence::Revisions, String>,
 }
 
 struct Report {
@@ -131,7 +131,7 @@ pub(super) fn queue_findings(
             routes: HashMap::new(),
             recheck_id: None,
             reviewed_files: vec![],
-            revisions: Default::default(),
+            revisions: Ok(Default::default()),
         }));
         run.verifier_retry_budget -= 1;
         push_system_message_to_mission(
@@ -434,18 +434,17 @@ pub(super) fn invalidate_stale_recheck(run: &mut SwarmRun, state: &mut AppState)
         .mail
         .evidence
         .review_snapshot(&run.spawn_cwd, &mail.reviewed_files);
-    if current == mail.revisions {
-        return false;
-    }
-    let path = mail
-        .revisions
-        .keys()
-        .chain(current.keys())
-        .find(|key| current.get(*key) != mail.revisions.get(*key))
-        .expect("different revisions have a changed file");
-    let warning = format!(
-        "The independent recheck is stale. '{path}' changed after the review started. Check the current files before continuing."
-    );
+    let warning = match (&mail.revisions, &current) {
+        (Err(path), _) | (_, Err(path)) => format!(
+            "The independent recheck could not verify '{path}'. Check that the finding names a readable file in the workspace."
+        ),
+        (Ok(before), Ok(after)) => {
+            let Some(path) = before.keys().chain(after.keys()).find(|key| before.get(*key) != after.get(*key)) else {
+                return false;
+            };
+            format!("The independent recheck is stale. '{path}' changed after the review started. Check the current files before continuing.")
+        }
+    };
     super::mission::push_system_alert_to_mission(state, &run.mission_id, warning.clone());
     run.report_output = Some(warning);
     if let Some(&index) = run.mail.task_ids.get(id) {

@@ -1144,14 +1144,19 @@ fn malformed_review_metadata_cannot_start_a_writer() {
 }
 
 fn rechecking_local_file() -> (tempfile::TempDir, AppState, SwarmRuntime) {
+    rechecking_path("./engine.c")
+}
+
+fn rechecking_path(reported: &str) -> (tempfile::TempDir, AppState, SwarmRuntime) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
     let file = root.join("engine.c");
     std::fs::write(&file, "int frame = 8;").unwrap();
     let (mut state, mut rt) = reviewing(1);
     state.workspace_root = root.clone();
     rt.runs.get_mut(MID).unwrap().spawn_cwd = root;
-    let issue = json!([{"file":"./engine.c","line":1,"issue":"broken timer"}]);
+    let issue = json!([{"file":reported,"line":1,"issue":"broken timer"}]);
     let work = rt.handle_event(&mut state, &review(0, issue, false));
     assert_eq!(work[0].agent_id, WRITER);
     std::fs::write(file, "int frame = 7;").unwrap();
@@ -1241,10 +1246,24 @@ fn dropping_a_reviewed_alias_is_visible_even_if_its_target_remains() {
     std::os::unix::fs::symlink("engine.c", root.join("alias.c")).unwrap();
     let paths = vec!["engine.c".into(), "alias.c".into()];
     let mut tracker = super::super::evidence::Tracker::default();
-    let before = tracker.review_snapshot(root, &paths);
+    let before = tracker.review_snapshot(root, &paths).unwrap();
     assert_eq!(before.len(), 2);
     std::fs::remove_file(root.join("alias.c")).unwrap();
-    let after = tracker.review_snapshot(root, &paths);
+    let after = tracker.review_snapshot(root, &paths).unwrap();
     assert!(!after.contains_key("alias.c"));
     assert_eq!(before["engine.c"], after["engine.c"]);
+}
+
+#[test]
+fn untracked_review_targets_cannot_pass_as_unchanged() {
+    for name in ["src/../engine.c", "src"] {
+        let (dir, mut state, mut rt) = rechecking_path(name);
+        std::fs::write(dir.path().join("engine.c"), "int frame = 9;").unwrap();
+        let reply = writer_reply(&reviewer(0), &signed_check("review-repairs"));
+        let work = rt.handle_event(&mut state, &reply);
+        assert!(work.is_empty(), "accepted an unverifiable target {name}");
+        let run = &rt.completed_runs[MID];
+        assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+        assert!(run.report_output.as_deref().unwrap().contains(name));
+    }
 }

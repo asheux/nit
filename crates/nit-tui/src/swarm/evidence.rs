@@ -178,30 +178,37 @@ impl Tracker {
         &mut self,
         root: &std::path::Path,
         paths: &[String],
-    ) -> Revisions {
-        let Ok(physical) = root.canonicalize() else {
-            return Revisions::new();
+    ) -> Result<Revisions, String> {
+        let Some(first) = paths.first() else {
+            return Ok(Revisions::new());
         };
+        let physical = root.canonicalize().map_err(|_| first.clone())?;
         // Preserve the original names even when two findings point to
         // the same file. One alias can disappear while the other survives.
-        let mut names = Vec::with_capacity(paths.len());
         let mut relative = Vec::with_capacity(paths.len());
         for path in paths {
-            if let Some(file) = super::finished_followup::workspace_path(root, path.as_ref())
+            let file = super::finished_followup::workspace_path(root, path.as_ref())
                 .and_then(|p| p.into_os_string().into_string().ok())
-            {
-                names.push(path);
-                #[cfg(windows)]
-                let file = file.replace('\\', "/");
-                relative.push(file);
-            }
+                .ok_or_else(|| path.clone())?;
+            #[cfg(windows)]
+            let file = file.replace('\\', "/");
+            relative.push(file);
         }
         let revisions = self.files.snapshot(&physical, &relative);
-        names
-            .into_iter()
-            .zip(relative)
-            .filter_map(|(name, path)| Some((name.clone(), revisions.get(&path)?.clone())))
-            .collect()
+        let mut reviewed = Revisions::new();
+        for (name, path) in paths.iter().zip(relative) {
+            if let Some(digest) = revisions.get(&path) {
+                reviewed.insert(name.clone(), digest.clone());
+            } else if !matches!(
+                physical.join(path).symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                // Only a confirmed deletion can be represented by an absent
+                // key. Two unreadable files cannot establish equality.
+                return Err(name.clone());
+            }
+        }
+        Ok(reviewed)
     }
 
     /// Re-read only files actually named by this task's checks. Restrict

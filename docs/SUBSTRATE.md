@@ -75,6 +75,8 @@ nit waits for the checks already running or ready on that version, groups duplic
 
 One independent reviewer checks the repairs together. The reviewer must identify the task in a version 1 report, describe what they checked in `artifacts.notes` and return an empty `artifacts.findings` list in that same report. If the reviewer stops, leaves issues open or skips the evidence, nit cannot mark the recheck as passed. Project tests and formal proofs have separate results.
 
+nit compares the files named in the findings with the versions the reviewer started with. It checks again before accepting the final summary or a successful local proof. If a file changed or nit could not read it, inspect the reported path and ask the team to review the current version. Edits to unrelated files leave the review intact.
+
 If a later task edits the files, nit asks for a fresh check. Each plan gets one automatic round of repairs. When you send a new request to the same team after it finishes, the new plan gets its own repair round.
 
 Agents can also [send short notes to dependent tasks](SWARM.md#send-a-note-to-the-next-task). The [local agent board](SUBSTRATE_TESTING.md#watch-a-swarm-on-the-local-board) shows the sender, recipient and which messages fit in the request. The replay separately demonstrates simulated teams replying and acknowledging messages.
