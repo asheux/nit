@@ -176,6 +176,12 @@ fn turn_completed_stores_mission_scoped_thread_id() {
     let (_workspace, mut state) = persistent_test_state();
     add_codex_agent(&mut state, "gpt-test");
 
+    AgentBusEvent::TurnStarted {
+        agent_id: "gpt-test".into(),
+        mission_id: Some("mis-001".into()),
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
     AgentBusEvent::TurnCompleted {
         agent_id: "gpt-test".into(),
         mission_id: Some("mis-001".into()),
@@ -611,6 +617,12 @@ fn only_explicitly_addressed_turns_are_broadcast_replies() {
         .claude_turn_prompt_idx
         .insert("claude-opus".into(), 0);
     for kind in [Some("broadcast-reply"), None] {
+        AgentBusEvent::TurnStarted {
+            agent_id: "claude-opus".into(),
+            mission_id: Some("team".into()),
+            resume_thread_id: None,
+        }
+        .apply(&mut state);
         AgentBusEvent::TurnCompleted {
             agent_id: "claude-opus".into(),
             mission_id: Some("team".into()),
@@ -779,6 +791,12 @@ fn turn_completed_emits_done_marker_signal() {
     add_codex_agent(&mut state, "gpt-test");
     assert_eq!(state.substrate.signals.len(), 0);
 
+    AgentBusEvent::TurnStarted {
+        agent_id: "gpt-test".into(),
+        mission_id: Some("mis-001".into()),
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
     AgentBusEvent::TurnCompleted {
         agent_id: "gpt-test".into(),
         mission_id: Some("mis-001".into()),
@@ -1609,4 +1627,79 @@ fn mcp_relative_targets_match_legacy_relative_writes_in_the_same_workspace() {
     write(None).apply(&mut state);
     assert!(state.substrate.assumptions.is_empty());
     assert!(state.genome_turn_modified["writer"].contains(&path));
+}
+
+#[test]
+fn late_terminal_cannot_consume_another_missions_active_turn_or_prompt() {
+    let (_dir, mut state) = persistent_test_state();
+    let agent = "shared";
+    add_codex_agent(&mut state, agent);
+    AgentBusEvent::TurnStarted {
+        agent_id: agent.into(),
+        mission_id: Some("active".into()),
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
+    state.agents.codex_turn_prompt_idx.insert(agent.into(), 7);
+    for event in [
+        AgentBusEvent::TurnCompleted {
+            agent_id: agent.into(),
+            mission_id: Some("previous".into()),
+            thread_id: None,
+            token_count: None,
+            message: "late reply".into(),
+        },
+        AgentBusEvent::TurnFailed {
+            agent_id: agent.into(),
+            mission_id: None,
+            thread_id: None,
+            token_count: None,
+            message: crate::OPERATOR_CANCEL_TURN_MESSAGE.into(),
+        },
+    ] {
+        event.apply(&mut state);
+        assert!(state.agents.active_turns.contains_key(agent));
+        assert_eq!(state.agents.codex_turn_prompt_idx[agent], 7);
+        let lane = state.agents.agents_get(agent).unwrap();
+        assert_eq!(lane.current_mission.as_deref(), Some("active"));
+        assert_eq!(lane.status, AgentStatus::Running);
+        assert_eq!(lane.queue_len, 1);
+    }
+}
+
+#[test]
+fn late_telemetry_is_retained_for_its_mission_without_changing_the_current_turn() {
+    let (_dir, mut state) = persistent_test_state();
+    let agent = "shared";
+    add_codex_agent(&mut state, agent);
+    AgentBusEvent::TurnStarted {
+        agent_id: agent.into(),
+        mission_id: None,
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
+    let last = state.agents.active_turns[agent].last_output_at;
+    AgentBusEvent::TokenCount {
+        agent_id: agent.into(),
+        mission_id: Some("previous".into()),
+        token_count: AgentTokenCount {
+            total_tokens: 53,
+            context_window: 8000,
+        },
+    }
+    .apply(&mut state);
+    assert_eq!(
+        state.agents.codex_mission_used_tokens["previous"][agent],
+        53
+    );
+    assert_eq!(state.agents.active_turns[agent].last_output_at, last);
+    let path = PathBuf::from("old.rs");
+    AgentBusEvent::FileWrite {
+        agent_id: agent.into(),
+        mission_id: Some("previous".into()),
+        path: path.clone(),
+    }
+    .apply(&mut state);
+    assert!(state.genome_mission_modified["previous"].contains(&path));
+    assert!(!state.genome_turn_modified[agent].contains(&path));
 }

@@ -1579,3 +1579,83 @@ fn earlier_main_failures_do_not_drop_the_shadow_writer() {
         assert!(commands.try_recv().is_err());
     }
 }
+
+#[test]
+fn shared_lane_dispatch_recognizes_legacy_claude_rosters() {
+    let mut state = state_for_test();
+    let (codex, commands) = select_test_recipient(&mut state);
+    let (claude, replies) = ClaudeRunner::test_channel();
+    let lane = &mut state.agents.agents[0];
+    lane.kind = nit_core::AgentLaneKind::Unknown;
+    lane.lane = "cLAUDE".into();
+    state.agents.claude_cli_available = true;
+    dispatch_swarm_prompt(
+        &mut state,
+        &mut VitalsState::default(),
+        Some(&codex),
+        Some(&claude),
+        crate::swarm::SwarmDispatch {
+            read_only: true,
+            agent_id: "codex-test".into(),
+            mission_id: "review".into(),
+            task_role: Some("review".into()),
+            prompt: "Review the report".into(),
+        },
+    );
+    assert!(commands.try_recv().is_err());
+    assert!(
+        matches!(replies.try_recv(), Ok(crate::claude_runner::ClaudeCommand::RunTurn {
+        mission_id: Some(mid), read_only: true, ..
+    }) if mid == "review")
+    );
+}
+
+#[test]
+fn shared_lane_late_terminal_does_not_displace_active_provider_or_trigger_verification() {
+    for is_claude in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for_test();
+        state.workspace_root = dir.path().to_owned();
+        let (codex, _commands) = select_test_recipient(&mut state);
+        let (claude, _replies) = ClaudeRunner::test_channel();
+        let drain = if is_claude {
+            state.agents.agents[0].kind = nit_core::AgentLaneKind::Claude;
+            event_drain::drain_claude_event
+        } else {
+            event_drain::drain_codex_event
+        };
+        let agent = "codex-test";
+        nit_core::AgentBusEvent::TurnStarted {
+            agent_id: agent.into(),
+            mission_id: Some("active".into()),
+            resume_thread_id: None,
+        }
+        .apply(&mut state);
+        state.verification.enabled = true;
+        state
+            .genome_turn_modified
+            .get_mut(agent)
+            .unwrap()
+            .insert("module.rs".into());
+        drain(
+            &mut state,
+            &mut VitalsState::default(),
+            &codex,
+            &claude,
+            &mut SwarmRuntime::default(),
+            &mut crate::shadow::ShadowRuntime::default(),
+            None,
+            None,
+            nit_core::AgentBusEvent::TurnCompleted {
+                agent_id: agent.into(),
+                mission_id: Some("old".into()),
+                thread_id: Some("old-thread".into()),
+                token_count: None,
+                message: "duplicate reply".into(),
+            },
+        );
+        assert!(state.verification.pending_turns.is_empty());
+        assert!(state.agents.active_turns.contains_key(agent));
+        assert!(!state.agents.claude_mission_session_ids.contains_key("old"));
+    }
+}

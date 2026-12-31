@@ -250,8 +250,38 @@ pub enum BackendKind {
     Gemini,
 }
 
+fn active_in_other_mission(state: &AppState, agent: &str, mission: Option<&str>) -> bool {
+    state.agents.active_turns.contains_key(agent)
+        && state
+            .agents
+            .agents_get(agent)
+            .is_some_and(|lane| lane.current_mission.as_deref() != mission)
+}
+
 impl AgentBusEvent {
+    /// A worker can already be serving a different conversation when a
+    /// previous provider sends a late completion or cancellation. Check this
+    /// before consuming prompt links, scheduling verification or draining queues.
+    pub fn is_stale_terminal(&self, state: &AppState) -> bool {
+        match self {
+            Self::TurnCompleted {
+                agent_id,
+                mission_id,
+                ..
+            }
+            | Self::TurnFailed {
+                agent_id,
+                mission_id,
+                ..
+            } => active_in_other_mission(state, agent_id, mission_id.as_deref()),
+            _ => false,
+        }
+    }
+
     pub fn apply(&self, state: &mut AppState) {
+        if self.is_stale_terminal(state) {
+            return;
+        }
         match self {
             AgentBusEvent::AgentUpsert { agent } => {
                 upsert::upsert_agent(state, agent.clone());

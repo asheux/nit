@@ -115,6 +115,11 @@ fn drain_event_inner(
     apply_fn: impl FnOnce(&mut AppState, &AgentBusEvent),
     do_clear: impl FnOnce(&mut AppState, &str, Option<&str>),
 ) -> EventDrainOutcome {
+    // The bus protects its own state. Skip UI and runner side effects as
+    // well, including verification of a different conversation's edits.
+    if event.is_stale_terminal(state) {
+        return EventDrainOutcome::default();
+    }
     swarm.chat_steers.event(state, &event);
     record_agent_bus_vitals(vitals, &event);
     let terminal_agent = match &event {

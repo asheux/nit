@@ -295,9 +295,7 @@ pub(super) fn enqueue_codex_turn(
     // This queue is only used for Codex lanes; if the selected agent isn't Codex, ignore.
     let is_codex = state
         .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id.as_str() == model.as_str())
+        .agents_get(&model)
         .is_some_and(|lane| lane.is_codex());
     if !is_codex {
         return;
@@ -392,9 +390,7 @@ pub(super) fn maybe_dispatch_next_queued_codex_turn(
 
         let is_codex = state
             .agents
-            .agents
-            .iter()
-            .find(|lane| lane.id.as_str() == model.as_str())
+            .agents_get(&model)
             .is_some_and(|lane| lane.is_codex());
         if !is_codex {
             release_queued_slot(state, &model);
@@ -453,9 +449,7 @@ pub(super) fn maybe_dispatch_codex_turn(
     };
     let is_codex = state
         .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id.as_str() == model.as_str())
+        .agents_get(&model)
         .is_some_and(|lane| lane.is_codex());
     if !is_codex {
         return;
@@ -724,9 +718,7 @@ pub(super) fn enqueue_claude_turn(
     };
     let is_claude = state
         .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id.as_str() == model.as_str())
+        .agents_get(&model)
         .is_some_and(|lane| lane.is_claude());
     if !is_claude {
         return;
@@ -818,9 +810,7 @@ pub(super) fn maybe_dispatch_next_queued_claude_turn(
 
         let is_claude = state
             .agents
-            .agents
-            .iter()
-            .find(|lane| lane.id.as_str() == model.as_str())
+            .agents_get(&model)
             .is_some_and(|lane| lane.is_claude());
         if !is_claude {
             release_queued_slot(state, &model);
@@ -902,9 +892,7 @@ pub(super) fn maybe_dispatch_claude_turn(
     };
     let is_claude = state
         .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id.as_str() == model.as_str())
+        .agents_get(&model)
         .is_some_and(|lane| lane.is_claude());
     if !is_claude {
         return;
@@ -1059,31 +1047,26 @@ pub(super) fn maybe_dispatch_claude_turn(
     // swarm-clone agent with a non-empty role as at least support-tier so
     // novel planner-generated roles (recon, design, plan, genome-reviewer,
     // etc.) also get the larger envelope without having to enumerate them.
-    let max_turns = state
-        .agents
-        .agents
-        .iter()
-        .find(|a| a.id == model)
-        .and_then(|a| {
-            let role = a.role.to_ascii_lowercase();
-            match role.as_str() {
-                "integrate" | "integrator" | "integration" | "code" | "coding" | "implement"
-                | "refactor" | "refactoring" | "fix" | "fixer" | "bugfix" => {
-                    Some(crate::claude_runner::INTEGRATOR_MAX_TURNS)
-                }
-                _ => {
-                    // Fallback: any other non-empty role on a swarm clone is
-                    // a support/research role that deserves the bigger budget.
-                    let is_clone = crate::swarm::is_any_clone_agent_id(&a.id);
-                    let has_role = !a.role.trim().is_empty();
-                    if is_clone && has_role {
-                        Some(crate::claude_runner::SWARM_SUPPORT_MAX_TURNS)
-                    } else {
-                        None
-                    }
+    let max_turns = state.agents.agents_get(&model).and_then(|a| {
+        let role = a.role.to_ascii_lowercase();
+        match role.as_str() {
+            "integrate" | "integrator" | "integration" | "code" | "coding" | "implement"
+            | "refactor" | "refactoring" | "fix" | "fixer" | "bugfix" => {
+                Some(crate::claude_runner::INTEGRATOR_MAX_TURNS)
+            }
+            _ => {
+                // Fallback: any other non-empty role on a swarm clone is
+                // a support/research role that deserves the bigger budget.
+                let is_clone = crate::swarm::is_any_clone_agent_id(&a.id);
+                let has_role = !a.role.trim().is_empty();
+                if is_clone && has_role {
+                    Some(crate::claude_runner::SWARM_SUPPORT_MAX_TURNS)
+                } else {
+                    None
                 }
             }
-        });
+        }
+    });
     let cwd = turn_workspace(state, &model, mission_id.as_deref());
     // The dispatch call site stays unchanged regardless of whether
     // `NIT_CLAUDE_POOL` is enabled — see `claude_pool.rs`. The pool sits
@@ -1211,12 +1194,7 @@ fn apply_swarm_task_role(state: &mut AppState, dispatch: &SwarmDispatch) {
     if !crate::swarm::is_any_clone_agent_id(&dispatch.agent_id) {
         return;
     }
-    let Some(agent) = state
-        .agents
-        .agents
-        .iter_mut()
-        .find(|a| a.id == dispatch.agent_id)
-    else {
+    let Some(agent) = state.agents.agents_get_mut(&dispatch.agent_id) else {
         return;
     };
     // Capitalise the role for display (e.g. "review" → "Review").
@@ -1364,23 +1342,14 @@ fn dispatch_turn(
     // code path that actually sends a prompt gets it exactly once.  Do NOT add
     // it here — that would duplicate the context.
 
-    let lane_kind = state
-        .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id.as_str() == agent_id.as_str())
-        .map(|lane| lane.kind);
-    match lane_kind {
-        Some(nit_core::AgentLaneKind::Claude) => {
-            dispatch_claude_prompt(state, vitals, claude, agent_id, mission_id, prompt);
-        }
-        Some(nit_core::AgentLaneKind::Codex) => {
-            dispatch_codex_prompt(state, vitals, codex, agent_id, mission_id, prompt);
-        }
-        _ => {
-            // Unknown or unsupported backend -- try Codex as fallback.
-            dispatch_codex_prompt(state, vitals, codex, agent_id, mission_id, prompt);
-        }
+    // The scheduler also accepts older rosters that only carry a lane name.
+    let Some(lane) = state.agents.agents_get(&agent_id) else {
+        return;
+    };
+    if lane.is_claude() {
+        dispatch_claude_prompt(state, vitals, claude, agent_id, mission_id, prompt);
+    } else if lane.is_codex() {
+        dispatch_codex_prompt(state, vitals, codex, agent_id, mission_id, prompt);
     }
 }
 
@@ -1401,9 +1370,7 @@ pub(super) fn apply_claude_event(state: &mut AppState, event: &AgentBusEvent) {
     {
         let is_claude = state
             .agents
-            .agents
-            .iter()
-            .find(|lane| lane.id.as_str() == agent_id.as_str())
+            .agents_get(agent_id)
             .is_some_and(|lane| lane.is_claude());
         if is_claude {
             if let Some(mission_id) = mission_id.as_deref() {

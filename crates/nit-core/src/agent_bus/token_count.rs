@@ -10,8 +10,10 @@ pub(super) fn handle_token_count_event(
     mission_id: Option<&str>,
     token_count: &AgentTokenCount,
 ) {
-    if let Some(turn) = state.agents.active_turns.get_mut(agent_id) {
-        turn.last_output_at = Instant::now();
+    if !super::active_in_other_mission(state, agent_id, mission_id) {
+        if let Some(turn) = state.agents.active_turns.get_mut(agent_id) {
+            turn.last_output_at = Instant::now();
+        }
     }
     apply_codex_token_count(state, agent_id, mission_id, token_count);
 }
@@ -24,9 +26,7 @@ pub(crate) fn apply_codex_token_count(
 ) {
     let is_claude = state
         .agents
-        .agents
-        .iter()
-        .find(|a| a.id == agent_id)
+        .agents_get(agent_id)
         .is_some_and(|a| a.is_claude());
 
     if is_claude {
