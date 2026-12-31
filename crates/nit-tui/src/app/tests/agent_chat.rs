@@ -1659,3 +1659,130 @@ fn shared_lane_late_terminal_does_not_displace_active_provider_or_trigger_verifi
         assert!(!state.agents.claude_mission_session_ids.contains_key("old"));
     }
 }
+
+#[test]
+fn shared_planner_reopen_keeps_prompt_links_on_their_turns() {
+    for is_claude in [false, true] {
+        let (_workspace, mut state) = isolated_test_state();
+        let (codex, _commands) = select_test_recipient(&mut state);
+        let (claude, _replies) = ClaudeRunner::test_channel();
+        let drain = if is_claude {
+            state.agents.agents[0].kind = nit_core::AgentLaneKind::Claude;
+            state.agents.claude_cli_available = true;
+            event_drain::drain_claude_event
+        } else {
+            event_drain::drain_codex_event
+        };
+        let mut vitals = VitalsState::default();
+        let mut swarm = SwarmRuntime::default();
+        let mut shadow = crate::shadow::ShadowRuntime::default();
+        let agent = "codex-test";
+        let active_prompt = |state: &AppState| {
+            if is_claude {
+                state.agents.claude_turn_prompt_idx[agent]
+            } else {
+                state.agents.codex_turn_prompt_idx[agent]
+            }
+        };
+
+        let (mid, _) = swarm
+            .start(
+                &mut state,
+                agent.into(),
+                vec![agent.into()],
+                crate::swarm::SwarmSize::Count(2),
+                Some("lab".into()),
+                None,
+                "Compare departures.".into(),
+            )
+            .unwrap();
+        swarm.abort_mission(&mut state, &mid);
+        assert!(swarm.mission_is_complete(&mid));
+        state.agents.selected_mission = Some("chat-a".into());
+        state.agents.selected_agent = Some(agent.into());
+        state.agents.chat_input = "Direct question".into();
+        assert!(submit_chat_input_and_dispatch(
+            &mut state,
+            &mut vitals,
+            Some(&codex),
+            Some(&claude),
+            &mut swarm,
+            &mut shadow,
+        ));
+        let first = active_prompt(&state);
+
+        state.agents.selected_mission = Some(mid.clone());
+        state.agents.chat_input = "Check the totals again".into();
+        let second = state.agents.messages.len();
+        assert!(
+            submit_chat_input_and_dispatch(
+                &mut state,
+                &mut vitals,
+                Some(&codex),
+                Some(&claude),
+                &mut swarm,
+                &mut shadow,
+            ),
+            "{:?}",
+            state.status
+        );
+        assert!(swarm.is_active_mission(&mid));
+        assert_eq!(active_prompt(&state), first);
+        let (link, session, auto, workspace) = if is_claude {
+            let turn = &state.agents.queued_claude_turns[0];
+            (
+                turn.prompt_msg_idx,
+                turn.session,
+                &turn.auto,
+                turn.operator_workspace.as_ref(),
+            )
+        } else {
+            let turn = &state.agents.queued_codex_turns[0];
+            (
+                turn.prompt_msg_idx,
+                turn.session,
+                &turn.auto,
+                turn.operator_workspace.as_ref(),
+            )
+        };
+        assert_eq!(link, Some(second));
+        assert_eq!(session, nit_core::state::TurnSession::FreshReadOnly);
+        assert!(auto.is_none());
+        assert_eq!(workspace, Some(&state.workspace_root));
+
+        drain(
+            &mut state,
+            &mut vitals,
+            &codex,
+            &claude,
+            &mut swarm,
+            &mut shadow,
+            None,
+            None,
+            nit_core::AgentBusEvent::TurnCompleted {
+                agent_id: agent.into(),
+                mission_id: Some("chat-a".into()),
+                thread_id: None,
+                token_count: None,
+                message: "Direct answer".into(),
+            },
+        );
+        let answer = state
+            .agents
+            .messages
+            .iter()
+            .find(|m| m.text == "Direct answer")
+            .unwrap();
+        assert_eq!(answer.prompt_msg_idx, Some(first));
+        assert_eq!(active_prompt(&state), second);
+        assert_eq!(
+            state
+                .agents
+                .agents_get(agent)
+                .unwrap()
+                .current_mission
+                .as_ref(),
+            Some(&mid)
+        );
+    }
+}

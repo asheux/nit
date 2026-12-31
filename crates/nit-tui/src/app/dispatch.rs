@@ -123,6 +123,13 @@ pub(super) struct TurnPrompt {
 }
 
 impl TurnPrompt {
+    pub(super) fn fresh_read_only(text: String) -> Self {
+        Self {
+            text,
+            session: TurnSession::FreshReadOnly,
+        }
+    }
+
     pub(super) fn fresh(text: String) -> Self {
         Self {
             text,

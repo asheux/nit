@@ -1297,36 +1297,47 @@ fn dispatch_swarm_followup(
     let plan_prompt = swarm
         .build_followup_planner_prompt(state, mid, prompt)
         .unwrap_or_else(|| prompt.to_string());
-    let planner_is_claude = state
+    let is_claude = state
         .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id == planner)
+        .agents_get(&planner)
         .is_some_and(|lane| lane.is_claude());
-    if planner_is_claude {
-        state
-            .agents
-            .claude_turn_prompt_idx
-            .insert(planner.clone(), prompt_msg_idx);
+    if is_agent_busy(state, &planner) {
+        // A busy planner can still be answering another conversation. Keep
+        // this operator prompt with its queued turn until the lane is free.
+        let enqueue = if is_claude {
+            enqueue_claude_turn
+        } else {
+            enqueue_codex_turn
+        };
+        enqueue(
+            state,
+            vitals,
+            Some(planner),
+            Some(mid.to_owned()),
+            TurnPrompt::fresh_read_only(plan_prompt),
+            Some(prompt_msg_idx),
+        );
     } else {
-        state
-            .agents
-            .codex_turn_prompt_idx
-            .insert(planner.clone(), prompt_msg_idx);
+        let active = if is_claude {
+            &mut state.agents.claude_turn_prompt_idx
+        } else {
+            &mut state.agents.codex_turn_prompt_idx
+        };
+        active.insert(planner.clone(), prompt_msg_idx);
+        dispatch_swarm_prompt(
+            state,
+            vitals,
+            codex,
+            claude,
+            crate::swarm::SwarmDispatch {
+                read_only: true,
+                agent_id: planner,
+                mission_id: mid.to_string(),
+                task_role: None,
+                prompt: plan_prompt,
+            },
+        );
     }
-    dispatch_swarm_prompt(
-        state,
-        vitals,
-        codex,
-        claude,
-        crate::swarm::SwarmDispatch {
-            read_only: true,
-            agent_id: planner,
-            mission_id: mid.to_string(),
-            task_role: None,
-            prompt: plan_prompt,
-        },
-    );
     maybe_dispatch_next_queued_codex_turn(state, vitals, codex);
     maybe_dispatch_next_queued_claude_turn(state, vitals, claude);
 }
