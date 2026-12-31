@@ -39,6 +39,11 @@ impl ApprovalUi {
         self.shown.is_some()
     }
 
+    /// Extend the provider's double-click guard across the workspace card.
+    pub(crate) fn workspace_clicked(&mut self) {
+        self.last_click = Some(std::time::Instant::now());
+    }
+
     pub(crate) fn changed(&self) -> bool {
         let key = |item: &PendingApproval| (item.id, item.count);
         self.transitioning || self.queue.pending().as_ref().map(key) != self.shown.as_ref().map(key)
@@ -164,8 +169,10 @@ impl Drop for ApprovalUi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyEvent;
+    use crate::app::provider_approval_ready;
+    use crossterm::event::{KeyEvent, MouseEvent};
     use nit_core::approval::{ApprovalRequest, ApprovalTicket};
+    use nit_core::{state::WorkspaceAccess, AppState, Buffer, PaneId};
     use ratatui::{backend::TestBackend, Terminal};
 
     fn ask(ui: &ApprovalUi, details: String) -> ApprovalTicket {
@@ -190,6 +197,76 @@ mod tests {
 
     fn answer() -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL))
+    }
+
+    fn confirming_auto() -> AppState {
+        let mut state = AppState::new(
+            "/project".into(),
+            Buffer::empty("editor", None),
+            Buffer::empty("notes", None),
+        );
+        state.focus = PaneId::Notes;
+        state.agents.chat_input = "Unsent draft".into();
+        state.workspace_access = WorkspaceAccess::ConfirmAuto {
+            root: state.workspace_root.clone(),
+            draft: state.agents.chat_input.clone(),
+            from_command: false,
+            previous: Box::new(WorkspaceAccess::Ask),
+        };
+        state
+    }
+
+    #[test]
+    fn provider_waits_for_auto_and_requires_a_separate_confirmation() {
+        let mut state = confirming_auto();
+        let mut ui = ApprovalUi::default();
+        let ticket = ask(&ui, "one".into());
+        assert!(!provider_approval_ready(&mut state, &ui));
+        // The first key reaches Auto. Only a fresh press may answer the ticket.
+        assert!(!ui.consumes(&answer()));
+        state.workspace_access = WorkspaceAccess::enable_auto(state.workspace_root.clone());
+        assert!(provider_approval_ready(&mut state, &ui) && ui.changed());
+        draw(&mut ui, 80, 24);
+        assert!(ui.consumes(&answer()));
+        assert_eq!(ticket.decision(), None);
+        ui.consumes(&Event::Key(KeyCode::Tab.into()));
+        draw(&mut ui, 80, 24);
+        assert!(ui.consumes(&answer()));
+        assert_eq!(ticket.decision(), Some(true));
+    }
+
+    #[test]
+    fn double_click_on_auto_cannot_allow_a_waiting_provider_request() {
+        let mut state = confirming_auto();
+        let mut ui = ApprovalUi::default();
+        let ticket = ask(&ui, "one".into());
+        assert!(!provider_approval_ready(&mut state, &ui));
+        ui.workspace_clicked();
+        state.workspace_access = WorkspaceAccess::Ask;
+        assert!(provider_approval_ready(&mut state, &ui));
+        draw(&mut ui, 80, 24);
+        let allow = ui.layout.unwrap().allow.unwrap();
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: allow.x,
+            row: allow.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(ui.consumes(&click));
+        assert_eq!(ticket.decision(), None);
+    }
+
+    #[test]
+    fn hidden_auto_card_yields_to_provider_without_granting_either_request() {
+        let mut state = confirming_auto();
+        let ui = ApprovalUi::default();
+        state.focus = PaneId::Editor;
+        assert!(!provider_approval_ready(&mut state, &ui));
+        let ticket = ask(&ui, "one".into());
+        assert!(provider_approval_ready(&mut state, &ui));
+        assert_eq!(state.agents.chat_input, "Unsent draft");
+        assert_eq!(state.workspace_access, WorkspaceAccess::Ask);
+        assert_eq!(ticket.decision(), None);
     }
 
     #[test]

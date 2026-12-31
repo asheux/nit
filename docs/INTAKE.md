@@ -1,23 +1,21 @@
-# File checklists for agent requests
+# Local file hints for agent requests
 
-nit can ask Claude to identify files before it starts work. This step, called **intake**, is on by default. For a request that includes edits, the checklist can instruct Claude to change every listed file. Name the paths and checks you care about.
+For a direct Claude edit request such as `Update crates/foo to extract the iterator helper`, nit can append a short list of source paths under the named directory. It resolves the directory relative to the active pane and sends the request straight to the selected agent. Intake makes no model call, sends no system prompt and reads no file contents.
 
-Intake receives your request, the working directory and up to 50 top-level entries. It skips hidden names, `target` and `node_modules`. This list can miss nested files. For this step, Claude can read files and search by name or content using **Read**, **Glob** and **Grep**. nit leaves out any [external tool servers](SUBSTRATE.md#mcp-tools) you configured.
+The list supplies context only. It gives the agent no additional permissions or requirement to edit every file. Your original message stays intact in the transcript and history.
 
-## Control the extra turn
+## When hints appear
 
-- For one direct request, send `@single` followed by your message.
-- For one launch in Bash or Zsh, run `NIT_INTAKE_DISABLED=1 nit .`.
-- For a workspace, add this setting **before the first section** in `.nit/config.toml`.
+The request must begin with an edit verb followed by one explicit relative directory, such as `crates/foo`, `./src` or `src/`. Questions, read-only requests, unclear instructions and paths that cannot be resolved pass through unchanged. Intake skips symlinks, hidden paths, `target` and `node_modules`. It never adds unrelated files from Git.
 
-  ```toml
-  intake_enabled = false
-  ```
+The lookup visits at most 256 directory entries and waits at most 40 ms. A shorter `NIT_SCOPE_WALK_TIMEOUT_MS` setting takes precedence. The hint is omitted when the lookup times out, exhausts its entry budget, finds more than 12 source paths or needs more than 1 KiB of path data.
 
-[Automatic team selection](SWARM.md#start-from-one-prompt) runs first and has its own switch, `NIT_AUTO_SWARM=0`. Use `/abort` to cancel a waiting request. If work has started, [stop the active task](SWARM.md#control-cost-and-cancel-work).
+## Controls
 
-## When the checklist is missing
+Local intake is enabled by default. To disable it for one launch, use `NIT_INTAKE_DISABLED=1 nit`. To disable it for the workspace, add this top-level setting to `.nit/config.toml`.
 
-Questions and requests to read files usually pass through unchanged. nit skips intake for ordinary Codex chats, messages shorter than three characters, team tasks and [shadow reviews](SHADOWS.md). It also skips messages sent to everyone, queued explicitly or sent to a new copy of an agent.
+```toml
+intake_enabled = false
+```
 
-Check **Agent Ops → Diag**. nit sends the original request if intake times out after 30 seconds, fails, changes your text or omits the required checklist heading. Look for `intake.skipped`, `intake.timeout`, `intake.turn_failed`, `intake.parse_failed` or `intake.prefix_violation`.
+[Task-based team selection](SWARM.md#start-from-one-prompt) runs first and has its own control, `NIT_AUTO_SWARM=0`. Codex chats, swarms, shadow reviews, broadcasts, explicit single-agent requests, queue commands and new conversations started with `@new` use their own dispatch paths.

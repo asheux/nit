@@ -74,6 +74,57 @@ fn finish(state: &mut AppState, agent: &str, failure: Option<&str>) {
 }
 
 #[test]
+fn status_updates_skip_artifact_resolution_but_terminal_events_keep_the_pin() {
+    let (_dir, mut state) = workspace();
+    let swarm = SwarmRuntime::default();
+    state.agents.artifacts_popup_open = true;
+    state.agents.artifacts_popup_reply_idx = Some(3);
+    for event in [
+        AgentBusEvent::TurnHeartbeat {
+            agent_id: "writer".into(),
+            mission_id: None,
+        },
+        AgentBusEvent::TurnStage {
+            agent_id: "writer".into(),
+            mission_id: None,
+            stage: "Working".into(),
+        },
+        AgentBusEvent::TurnProgress {
+            agent_id: "writer".into(),
+            mission_id: None,
+            message: "Checking the result".into(),
+        },
+    ] {
+        assert!(snapshot_pinned_popup_ref(&state, &swarm, &event).is_none());
+    }
+    let finished = AgentBusEvent::TurnCompleted {
+        agent_id: "writer".into(),
+        mission_id: None,
+        thread_id: None,
+        token_count: None,
+        message: "Done".into(),
+    };
+    assert!(matches!(
+        snapshot_pinned_popup_ref(&state, &swarm, &finished),
+        Some(agent_ops_view::ArtifactsPopupRef::Message { idx: 3 })
+    ));
+    state
+        .pending_claim_retries
+        .push(nit_core::state::ClaimRetryRequest {
+            agent_id: "writer".into(),
+            path: "report.md".into(),
+            conflicting_holder: "other".into(),
+            conflicting_kind: "ExclusiveWrite".into(),
+            conflicting_rationale: "Pending work".into(),
+        });
+    let heartbeat = AgentBusEvent::TurnHeartbeat {
+        agent_id: "writer".into(),
+        mission_id: None,
+    };
+    assert!(snapshot_pinned_popup_ref(&state, &swarm, &heartbeat).is_some());
+}
+
+#[test]
 fn proof_observations_only_survive_the_corresponding_terminal() {
     let (_dir, mut state) = workspace();
     state.verification.harness = Some("proof.c".into());

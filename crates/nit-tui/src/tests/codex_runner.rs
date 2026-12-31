@@ -30,6 +30,36 @@ fn custom_config() -> CodexRunnerConfig {
     }
 }
 
+#[test]
+fn send_preserves_fresh_and_resumed_prompts_verbatim() {
+    use super::{CodexCommand, CodexRunner};
+    let (runner, commands) = CodexRunner::test_channel();
+    for (text, resume) in [
+        ("Review this diff", None),
+        (
+            "Follow up\nRead NitSkill swarm-review with `nit skills swarm-review`.\n",
+            Some("thread"),
+        ),
+    ] {
+        assert!(runner.send(CodexCommand::RunTurn {
+            model: "codex".into(),
+            cwd: ".".into(),
+            mission_id: None,
+            resume_thread_id: resume.map(str::to_owned),
+            persist_session: true,
+            reasoning_effort: None,
+            prompt: text.into(),
+            read_only: true,
+            workspace_edits: false,
+            auto: None,
+        }));
+        let CodexCommand::RunTurn { prompt, .. } = commands.try_recv().unwrap() else {
+            panic!("expected a turn");
+        };
+        assert_eq!(prompt, text);
+    }
+}
+
 // Every Codex turn must spawn with current_dir bound to the per-pane cwd.
 #[test]
 fn prepare_codex_command_binds_current_dir_with_empty_args() {
@@ -344,7 +374,7 @@ fn mcp_read_and_output_paths_never_trigger_agent_verification() {
     for name in ["target.rs", "other.rs"] {
         std::fs::write(root.join(name), "fn f() {}").unwrap();
     }
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let notify = |item| {
         let message = json!({"method":"codex/event", "params":{"msg":{
             "type":"item_completed", "item":item
@@ -370,6 +400,7 @@ fn mcp_read_and_output_paths_never_trigger_agent_verification() {
     for item in [
         json!({"type":"tool_use","name":"Read","input":{"file_path":"target.rs"}}),
         json!({"type":"tool_use","name":"Edit","status":"failed","input":{"path":"target.rs"}}),
+        json!({"type":"tool_call","name":"Edit","input":{"path":"target.rs"},"result":{"isError":true}}),
         json!({"type":"tool_use","name":"str_replace_editor","input":{"command":"view", "path":"target.rs"}}),
         json!({"type":"command_execution","output":{"path":"target.rs"}}),
         json!({"type":"file_change","status":"failed","changes":[{"path":"target.rs"}]}),
@@ -385,8 +416,34 @@ fn mcp_read_and_output_paths_never_trigger_agent_verification() {
 }
 
 #[test]
+fn mcp_explicit_foreign_request_ids_never_reach_the_only_active_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    for foreign in [json!(12), json!("12"), json!("previous-turn")] {
+        let message = json!({"method":"codex/event", "params":{
+            "_meta":{"requestId":foreign},
+            "msg":{"type":"item_completed","item":{
+                "type":"file_change","status":"completed","changes":[{"path":"previous.rs"}]
+            }}
+        }});
+        assert!(handle_codex_mcp_notification(
+            &tx,
+            "writer",
+            Some("mission"),
+            13,
+            dir.path(),
+            &message,
+            &mut None,
+            &mut Instant::now(),
+            &mut None
+        ));
+        assert!(rx.is_empty(), "received another turn's event for {foreign}");
+    }
+}
+
+#[test]
 fn mcp_token_count_notifications_emit_agent_bus_token_count() {
-    let (tx, rx) = mpsc::channel::<AgentBusEvent>();
+    let (tx, rx) = crossbeam_channel::unbounded::<AgentBusEvent>();
     let value = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "codex/event",
@@ -610,7 +667,7 @@ fn queue_len_returns_to_zero_after_cancel_all_with_queued_turns() {
         pending("other", "unrelated"),
         pending("gpt-test", "second"),
     ]);
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     super::cancel_queued_turns(
         &mut queue,
         &tx,
@@ -761,7 +818,7 @@ fn exec_verification_accepts_only_completed_local_file_changes() {
         "type": "item.completed",
         "item": {"type":"file_change", "status":"completed", "changes":[{"path":"escape/out.rs"}]}
     }));
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     seen.publish(&tx, "writer");
     seen.publish(&tx, "writer");
     let AgentBusEvent::VerificationHints { turn } = rx.try_recv().unwrap() else {
@@ -771,6 +828,58 @@ fn exec_verification_accepts_only_completed_local_file_changes() {
     assert_eq!(turn.paths, [root.join("src/ok.rs")]);
     assert!(!turn.truncated);
     assert!(rx.try_recv().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_scopes_confirmed_patch_paths_to_the_mission_before_the_reply() {
+    use std::{process::Command, sync::Arc};
+    let root = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.current_dir(root.path()).args(["-c", r#"
+echo '{"type":"thread.started","thread_id":"session"}'
+echo '{"type":"item.completed","item":{"type":"file_change","status":"failed","changes":[{"path":"failed.rs"}]}}'
+echo '{"type":"item.completed","item":{"type":"file_change","status":"completed","success":false,"changes":[{"path":"bad.rs"}]}}'
+echo '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"old.md","kind":{"move_path":"new.md"}},{"path":"old.md"},{"path":"not-written.rs","status":"failed"},{"path":"../outside.rs"}]}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Moved the docs"}}'
+echo '{"type":"turn.completed"}'
+"#]);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    super::run_exec_command(
+        cmd,
+        &crate::verification::TurnProof::default().events(tx),
+        1,
+        "codex".into(),
+        Some("mission".into()),
+        None,
+        "move docs".into(),
+        root.path().join("last-message"),
+        Arc::new(super::ExecStop::default()),
+        Instant::now(),
+    );
+    let mut writes = Vec::new();
+    let mut complete = false;
+    for event in rx.try_iter() {
+        match event {
+            AgentBusEvent::FileWrite {
+                agent_id,
+                mission_id,
+                path,
+            } => {
+                assert!(!complete);
+                assert_eq!(agent_id, "codex");
+                assert_eq!(mission_id.as_deref(), Some("mission"));
+                writes.push(path);
+            }
+            AgentBusEvent::TurnCompleted { .. } => complete = true,
+            AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    assert!(complete);
+    writes.sort();
+    let root = root.path().canonicalize().unwrap();
+    assert_eq!(writes, [root.join("new.md"), root.join("old.md")]);
 }
 
 #[cfg(unix)]
@@ -807,7 +916,7 @@ exit "$1"
             "shim",
             &exit.to_string(),
         ]);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let worker = thread::spawn(move || {
             super::run_exec_command(
                 cmd,
@@ -876,6 +985,58 @@ exit "$1"
 
 #[cfg(unix)]
 #[test]
+fn exec_rejects_unrelated_and_late_replies_including_the_last_message_file() {
+    use std::{process::Command, sync::Arc};
+    for prefix in [
+        r#"{"type":"thread.started","thread_id":"wrong"}"#,
+        r#"{"type":"thread.started","thread_id":"original"}
+{"type":"event_msg","payload":{"type":"turn.failed","message":"provider failed"}}"#,
+        r#"{"type":"thread.started","thread_id":"original"}
+{"type":"turn.cancelled"}"#,
+        r#"{"type":"thread.started","thread_id":"original"}
+{"type":"turn.completed","status":"interrupted"}"#,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(root.path()).args(["-c", r#"
+printf '%s\n' "$1"
+echo '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"late.rs"}]}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Unrelated answer"}}'
+echo '{"type":"turn.completed"}'
+echo 'Stale answer' > last-message
+"#, "fixture", prefix]);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        super::run_exec_command(
+            cmd,
+            &crate::verification::TurnProof::default().events(tx),
+            1,
+            "codex".into(),
+            Some("mission".into()),
+            Some("original".into()),
+            "resume".into(),
+            root.path().join("last-message"),
+            Arc::new(super::ExecStop::default()),
+            Instant::now(),
+        );
+        let mut failures = 0;
+        for event in rx.try_iter() {
+            match event {
+                AgentBusEvent::FileWrite { .. } | AgentBusEvent::TurnCompleted { .. } => {
+                    panic!("late event accepted after {prefix}")
+                }
+                AgentBusEvent::TurnFailed { thread_id, .. } => {
+                    failures += 1;
+                    assert_eq!(thread_id.as_deref(), Some("original"));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(failures, 1, "{prefix}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn exec_falls_back_to_last_message_and_honors_failures_and_cancellation() {
     use std::{process::Command, sync::Arc};
     for (case, script, expected_success) in [
@@ -887,6 +1048,11 @@ fn exec_falls_back_to_last_message_and_honors_failures_and_cancellation() {
         (
             "protocol-failure",
             r#"cat >/dev/null; echo 'Partial' > last-message; echo '{"type":"turn.failed","error":{"message":"provider failed"}}'"#,
+            false,
+        ),
+        (
+            "terminal-error",
+            r#"cat >/dev/null; echo 'Partial' > last-message; echo '{"type":"turn.completed","error":{"message":"provider failed"}}'"#,
             false,
         ),
         (
@@ -902,7 +1068,7 @@ fn exec_falls_back_to_last_message_and_honors_failures_and_cancellation() {
         let stop = Arc::new(super::ExecStop::default());
         stop.cancelled
             .store(case == "cancel", std::sync::atomic::Ordering::Release);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         super::run_exec_command(
             command,
             &crate::verification::TurnProof::default().events(tx.clone()),
@@ -969,7 +1135,7 @@ fi
     )
     .unwrap();
     let (request, cmds) = mpsc::channel();
-    let (events, rx) = mpsc::channel();
+    let (events, rx) = crossbeam_channel::unbounded();
     let runner = thread::spawn(move || {
         super::runner_loop_exec(
             cmds,
@@ -1058,7 +1224,7 @@ exit "$1"
             "shim",
             &status.to_string(),
         ]);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let (done, finished) = mpsc::channel();
         let file = root.path().join("last");
         let worker = thread::spawn(move || {
@@ -1104,7 +1270,7 @@ fn cancellation_does_not_wait_for_exec_prompt_reader() {
         time::Duration,
     };
     let root = tempfile::tempdir().unwrap();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let stop = Arc::new(super::ExecStop::default());
     let cancel = stop.clone();
     let cwd = root.path().to_owned();
@@ -1185,6 +1351,11 @@ record
 record
 record
 echo '{"id":7,"result":{"threadId":"fresh","content":"ready"}}'
+# A delayed reply with the current RPC ID still belongs to the wrong thread.
+record
+echo '{"id":8,"result":{"structuredContent":{"threadId":"old","content":"unrelated"}}}'
+record
+echo '{"id":9,"result":{"threadId":"fresh","content":"resumed"}}'
 read -r next
 "#,
     )
@@ -1208,12 +1379,12 @@ read -r next
             _ => {}
         }
     };
-    let start = |agent: &str| {
+    let submit = |agent: &str, resume: Option<&str>| {
         assert!(runner.send(CodexCommand::RunTurn {
             model: agent.into(),
             cwd: dir.path().to_owned(),
             mission_id: Some(format!("mission-{agent}")),
-            resume_thread_id: None,
+            resume_thread_id: resume.map(str::to_owned),
             persist_session: true,
             reasoning_effort: None,
             prompt: agent.into(),
@@ -1225,6 +1396,7 @@ read -r next
             matches!(next_turn_event(), AgentBusEvent::TurnStarted { agent_id, .. } if agent_id == agent)
         );
     };
+    let start = |agent: &str| submit(agent, None);
     let cancelled = || match next_turn_event() {
         AgentBusEvent::TurnFailed {
             agent_id,
@@ -1261,6 +1433,16 @@ read -r next
         matches!(next_turn_event(), AgentBusEvent::TurnCompleted { agent_id, message, .. }
         if agent_id == "fresh" && message == "ready")
     );
+    submit("fresh", Some("fresh"));
+    assert!(
+        matches!(next_turn_event(), AgentBusEvent::TurnFailed { thread_id, message, .. }
+        if thread_id.as_deref() == Some("fresh") && message.contains("thread"))
+    );
+    submit("fresh", Some("fresh"));
+    assert!(
+        matches!(next_turn_event(), AgentBusEvent::TurnCompleted { thread_id, message, .. }
+        if thread_id.as_deref() == Some("fresh") && message == "resumed")
+    );
 
     let wire: Vec<serde_json::Value> = fs::read_to_string(dir.path().join("codex.wire"))
         .unwrap()
@@ -1284,6 +1466,10 @@ read -r next
     ids.sort();
     assert_eq!(ids, [call_id(3, "target"), call_id(4, "sibling")]);
     call_id(7, "fresh");
+    for request in &wire[8..10] {
+        assert_eq!(request["params"]["name"], "codex-reply");
+        assert_eq!(request["params"]["arguments"]["threadId"], "fresh");
+    }
 }
 
 #[cfg(unix)]
@@ -1380,15 +1566,15 @@ exec sleep 30
         }));
     };
     let deadline = Instant::now() + Duration::from_secs(10);
-    let next = || {
+    let next = |phase: &str| {
         runner
             .events
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("MCP stranded a turn")
+            .unwrap_or_else(|err| panic!("MCP stalled waiting for {phase}: {err}"))
     };
     send("writer", "seed");
     loop {
-        match next() {
+        match next("the seed reply") {
             AgentBusEvent::TurnCompleted { message, .. } => {
                 assert_eq!(message, "seeded");
                 break;
@@ -1406,7 +1592,7 @@ exec sleep 30
     send("writer", "resumed");
     send(reviewer, "sibling");
     loop {
-        match next() {
+        match next("the closed-pipe notification") {
             AgentBusEvent::TokenCount { agent_id, .. } if agent_id == "writer" => break,
             AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
             _ => {}
@@ -1435,7 +1621,7 @@ exec sleep 30
     let mut warnings = Vec::new();
     let mut errors = 0;
     loop {
-        match next() {
+        match next("the replacement server reply") {
             AgentBusEvent::TurnFailed {
                 agent_id,
                 mission_id,
@@ -1532,15 +1718,7 @@ exec sleep 30
     }
     let call: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(dir.path().join("codex.fresh")).unwrap()).unwrap();
-    // send() appends the local skills hint after the prompt.
-    assert_eq!(
-        call["params"]["arguments"]["prompt"]
-            .as_str()
-            .unwrap()
-            .lines()
-            .next(),
-        Some("fresh")
-    );
+    assert_eq!(call["params"]["arguments"]["prompt"], "fresh");
 }
 
 #[cfg(unix)]
@@ -1703,7 +1881,7 @@ read -r next
 
 #[test]
 fn provider_progress_is_bounded_and_never_copies_tool_fields() {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     for item in [
         json!({"type":"agent_message","phase":"commentary","text":"   "}),
         json!({"type":"agent_message","phase":null,"text":"unknown"}),
@@ -1773,9 +1951,7 @@ fn exec_tool_completions_do_not_clear_newer_work_or_update_a_closed_turn() {
 #[cfg(unix)]
 #[test]
 fn a_failed_help_probe_is_never_mcp_support() {
-    use std::{
-        fs, os::unix::fs::PermissionsExt, process::Stdio, sync::atomic::AtomicBool, time::Duration,
-    };
+    use std::{fs, process::Stdio, sync::atomic::AtomicBool, time::Duration};
 
     let dir = tempfile::tempdir().unwrap();
     let executable = dir.path().join("codex");
@@ -1787,13 +1963,18 @@ fn a_failed_help_probe_is_never_mcp_support() {
     assert!(super::mcp_unavailable_reason(&config, &stopping)
         .unwrap()
         .contains("could not start"));
+    // Keep the executable stable while changing the fixture between probes.
+    let config = CodexRunnerConfig {
+        executable: Some("/bin/sh".into()),
+        fixture_script: Some(executable.clone()),
+        ..config
+    };
     for (script, reason) in [
         ("exit 2", Some("no mcp-server")),
         ("echo private >&2; exit 1", Some("failed")),
         ("exit 0", None),
     ] {
-        fs::write(&executable, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&executable, script).unwrap();
         let actual = super::mcp_unavailable_reason(&config, &stopping);
         if let Some(reason) = reason {
             let message = actual.unwrap();
@@ -1805,7 +1986,7 @@ fn a_failed_help_probe_is_never_mcp_support() {
             assert!(actual.is_none());
         }
     }
-    fs::write(&executable, "#!/bin/sh\nexec /bin/sleep 10\n").unwrap();
+    fs::write(&executable, "exec /bin/sleep 10").unwrap();
     let result = super::probe_help(
         &config,
         "mcp-server",
@@ -1833,7 +2014,7 @@ fn abort_during_discovery_prevents_dispatch_on_the_process_transport() {
         ..custom_config()
     };
     let (tx, commands) = mpsc::channel();
-    let (events, rx) = mpsc::channel();
+    let (events, rx) = crossbeam_channel::unbounded();
     // Simulate the commands already waiting when the help probe returns.
     tx.send(CodexCommand::RunTurn {
         model: "writer".into(),
@@ -1859,4 +2040,84 @@ fn abort_during_discovery_prevents_dispatch_on_the_process_transport() {
         if agent_id == "writer" && message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE)
     );
     assert!(rx.try_recv().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_bursts_do_not_delay_queued_calls_between_batches() {
+    use super::{CodexCommand, CodexRunner, CodexRuntimeMode};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mcp.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, sys
+if 'help' in sys.argv:
+    sys.exit()
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req['method']
+    if method == 'initialized':
+        continue
+    if method == 'initialize':
+        result = {}
+    elif method == 'tools/list':
+        result = dict(tools=[dict(name='codex'),dict(name='codex-reply')])
+    else:
+        if req['id'] == 3:
+            # A burst spanning 200 drain batches. No more output after the
+            # response until the client sends its next queued call.
+            sys.stdout.write('{"method":"notice"}\n' * 10000)
+        result = dict(threadId='session',content='answer-' + str(req['id']))
+    print(json.dumps(dict(id=req['id'],result=result)), flush=True)
+"#,
+    )
+    .unwrap();
+    let config = CodexRunnerConfig {
+        executable: Some("python3".into()),
+        fixture_script: Some(script),
+        max_parallel_turns: 1,
+        ..custom_config()
+    };
+    let runner = CodexRunner::spawn(CodexRuntimeMode::Mcp, config, None);
+    for prompt in ["first", "second"] {
+        assert!(runner.send(CodexCommand::RunTurn {
+            model: "writer".into(),
+            cwd: dir.path().to_owned(),
+            mission_id: Some(prompt.into()),
+            resume_thread_id: None,
+            persist_session: false,
+            reasoning_effort: None,
+            prompt: prompt.into(),
+            read_only: true,
+            workspace_edits: false,
+            auto: None,
+        }));
+    }
+    let started = Instant::now();
+    let mut deadline = started + Duration::from_secs(10);
+    let mut first = true;
+    for expected in ["answer-3", "answer-4"] {
+        loop {
+            match runner
+                .events
+                .recv_deadline(deadline)
+                .expect("MCP burst stalled")
+            {
+                AgentBusEvent::TurnStarted { .. } if first => {
+                    first = false;
+                    // Exclude startup. A 30 ms command wait between output
+                    // batches alone would add six seconds.
+                    deadline = Instant::now() + Duration::from_secs(3);
+                }
+                AgentBusEvent::TurnCompleted { message, .. } => {
+                    assert_eq!(message, expected);
+                    break;
+                }
+                AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
 }

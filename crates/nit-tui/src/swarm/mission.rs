@@ -1,11 +1,10 @@
-use std::collections::HashMap;
-
 use nit_core::{AgentMessage, AgentStatus, AppState, MissionPhase};
+use std::collections::{HashMap, HashSet};
 
 use super::{
-    chat_clone_base_id, effective_max_swarm_size, is_chat_clone_agent_id, is_swarm_clone_agent_id,
-    parse_swarm_template, swarm_clone_base_id, tasks_terminal_count, ParsedSwarmPlan,
-    SwarmMissionKind, SwarmRun, SwarmSize, SwarmStage, SwarmTemplate, DEFAULT_SWARM_SIZE,
+    chat_clone_base_id, is_chat_clone_agent_id, is_swarm_clone_agent_id, swarm_clone_base_id,
+    tasks_terminal_count, ParsedSwarmPlan, SwarmMissionKind, SwarmRun, SwarmSize, SwarmStage,
+    SwarmTemplate, DEFAULT_SWARM_SIZE,
 };
 
 pub(crate) fn next_mission_id(
@@ -137,9 +136,17 @@ pub fn select_swarm_agents(
     state: &AppState,
     planner: &str,
     size: SwarmSize,
-    template: Option<&str>,
+    _template: Option<&str>,
 ) -> Vec<String> {
-    let _template_kind = parse_swarm_template(template);
+    select_runnable_swarm_agents(state, planner, size, |_| true)
+}
+
+pub(crate) fn select_runnable_swarm_agents(
+    state: &AppState,
+    planner: &str,
+    size: SwarmSize,
+    runnable: impl Fn(&str) -> bool,
+) -> Vec<String> {
     let mut agents = vec![planner.to_string()];
 
     let target = match size {
@@ -147,22 +154,17 @@ pub fn select_swarm_agents(
         SwarmSize::All => usize::MAX,
         SwarmSize::Count(n) => n,
     }
-    .clamp(1, effective_max_swarm_size());
+    .max(1);
     let take = target.saturating_sub(1);
-    if take == 0 {
+    if take == 0 || state.agents.swarm_priority_agent_ids.is_empty() {
         return agents;
     }
 
-    let roster_index = state
-        .agents
-        .agents
-        .iter()
-        .filter(|lane| !is_any_clone_lane(lane.id.as_str()))
-        .enumerate()
-        .map(|(idx, lane)| (lane.id.clone(), idx))
-        .collect::<HashMap<_, _>>();
-
-    let mut priority: Vec<(u8, usize, String)> = state
+    // The roster marks belong to the operator. Only rank the eligible
+    // lanes, and preserve their order when their workloads are equal.
+    let workload = agent_workloads(state);
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<_> = state
         .agents
         .agents
         .iter()
@@ -171,20 +173,11 @@ pub fn select_swarm_agents(
         .filter(|lane| !is_any_clone_lane(lane.id.as_str()))
         .filter(|lane| !crate::multipane::agent_id::is_multipane_pane_id(&lane.id))
         .filter(|lane| is_priority_agent(state, lane.id.as_str()))
-        .map(|lane| {
-            let id = lane.id.clone();
-            let busy = is_agent_busy(state, id.as_str()) as u8;
-            let roster_idx = *roster_index.get(&id).unwrap_or(&usize::MAX);
-            (busy, roster_idx, id)
-        })
+        .filter(|lane| runnable(&lane.id) && seen.insert(lane.id.as_str()))
+        .map(|lane| (workload(&lane.id), &lane.id))
         .collect();
-    if priority.is_empty() {
-        return agents;
-    }
-
-    priority.sort();
-    priority.truncate(take);
-    agents.extend(priority.into_iter().map(|(_, _, id)| id));
+    candidates.sort_by_key(|&(workload, _)| workload);
+    agents.extend(candidates.into_iter().take(take).map(|(_, id)| id.clone()));
     agents
 }
 
@@ -192,8 +185,7 @@ fn is_any_clone_lane(id: &str) -> bool {
     is_swarm_clone_agent_id(id) || is_chat_clone_agent_id(id)
 }
 
-// What the operator would have gotten if the FD ceiling and roster pool were
-// both unbounded — the literal numeric request behind the `SwarmSize` enum.
+// The operator's requested team size before filtering unavailable models.
 // Used by `chat_input` to detect when an explicit `@swarm N` got silently
 // clamped, so the operator gets a "requested X, started Y" message instead
 // of a confusing reduced swarm.
@@ -212,7 +204,9 @@ pub fn swarm_intended_size(state: &AppState, size: SwarmSize) -> usize {
                     || state.agents.selected_agent.as_deref() == Some(lane.id.as_str())
                     || is_priority_agent(state, &lane.id)
             })
-            .count()
+            .map(|lane| lane.id.as_str())
+            .collect::<HashSet<_>>()
+            .len()
             .max(1),
         SwarmSize::Count(n) => n.max(1),
     }
@@ -221,33 +215,66 @@ pub fn swarm_intended_size(state: &AppState, size: SwarmSize) -> usize {
 // While propose-a / propose-b / judge / review run for `agent_id`, the main
 // lane itself is idle, but the operator's previous prompt is still in
 // flight — a new prompt must queue rather than race ahead of review and
-// dispatch on top of half-finished context. The shadow-prefix probe avoids
-// plumbing the ShadowRuntime through every busy-check site.
-pub(crate) fn is_agent_in_flight(state: &AppState, agent_id: &str) -> bool {
-    let is_shadow = |id: &str| {
-        id.strip_prefix(agent_id)
-            .is_some_and(|suffix| suffix.starts_with("#shadow-"))
-    };
-    state.agents.active_turns.contains_key(agent_id)
-        || state.agents.active_turns.keys().any(|id| is_shadow(id))
-        || state.agents.agents.iter().any(|lane| {
-            (lane.id.as_str() == agent_id || is_shadow(&lane.id))
-                && matches!(lane.status, AgentStatus::Running)
+// dispatch on top of half-finished context.
+fn in_flight_ids(state: &AppState) -> impl Iterator<Item = &str> {
+    let running = state
+        .agents
+        .agents
+        .iter()
+        .filter(|lane| lane.status == AgentStatus::Running)
+        .map(|lane| lane.id.as_str());
+    state
+        .agents
+        .active_turns
+        .keys()
+        .map(String::as_str)
+        .chain(running)
+        .flat_map(|id| {
+            std::iter::once(id).chain(id.split_once("#shadow-").map(|(parent, _)| parent))
         })
 }
 
+fn queued_ids(state: &AppState) -> impl Iterator<Item = &str> {
+    state
+        .agents
+        .queued_codex_turns
+        .iter()
+        .map(|turn| turn.agent_id.as_str())
+        .chain(
+            state
+                .agents
+                .queued_claude_turns
+                .iter()
+                .map(|turn| turn.agent_id.as_str()),
+        )
+}
+
+pub(crate) fn is_agent_in_flight(state: &AppState, agent_id: &str) -> bool {
+    state.agents.active_turns.contains_key(agent_id)
+        || in_flight_ids(state).any(|id| id == agent_id)
+}
+
 pub fn is_agent_busy(state: &AppState, agent_id: &str) -> bool {
-    is_agent_in_flight(state, agent_id)
-        || state
-            .agents
-            .queued_codex_turns
-            .iter()
-            .any(|turn| turn.agent_id == agent_id)
-        || state
-            .agents
-            .queued_claude_turns
-            .iter()
-            .any(|turn| turn.agent_id == agent_id)
+    is_agent_in_flight(state, agent_id) || queued_ids(state).any(|id| id == agent_id)
+}
+
+/// Index busy lanes once per selection, even when
+/// hundreds of workers are eligible. Lane counters include queued turns.
+pub(super) fn agent_workloads(state: &AppState) -> impl Fn(&str) -> (bool, usize) + '_ {
+    let mut loads: HashMap<&str, usize> = HashMap::new();
+    for id in in_flight_ids(state) {
+        loads.entry(id).or_default();
+    }
+    for id in queued_ids(state) {
+        *loads.entry(id).or_default() += 1;
+    }
+    for lane in &state.agents.agents {
+        if lane.queue_len > 0 {
+            let count = loads.entry(&lane.id).or_default();
+            *count = (*count).max(lane.queue_len);
+        }
+    }
+    move |id| loads.get(id).map_or((false, 0), |&count| (true, count))
 }
 
 // Understands chat clones (`#chat-clone-`), swarm clones (`#swarm-`), shadow
@@ -264,21 +291,9 @@ pub fn resolve_base_agent_id(agent_id: &str) -> &str {
 
 pub fn is_agent_family_busy(state: &AppState, agent_id: &str) -> bool {
     let base = resolve_base_agent_id(agent_id);
-    let lane_busy = state
-        .agents
-        .agents
-        .iter()
-        .filter(|lane| resolve_base_agent_id(&lane.id) == base)
-        .any(|lane| {
-            state.agents.active_turns.contains_key(&lane.id)
-                || matches!(lane.status, AgentStatus::Running)
-        });
-    lane_busy
-        || state
-            .agents
-            .queued_codex_turns
-            .iter()
-            .any(|turn| resolve_base_agent_id(&turn.agent_id) == base)
+    in_flight_ids(state)
+        .chain(queued_ids(state))
+        .any(|id| resolve_base_agent_id(id) == base)
 }
 
 pub(super) fn is_priority_agent(state: &AppState, agent_id: &str) -> bool {

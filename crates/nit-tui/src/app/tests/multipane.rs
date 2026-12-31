@@ -122,6 +122,7 @@ fn multipane_runtime_drains_queued_codex_turn_on_finish() {
         .queued_codex_turns
         .push_back(nit_core::QueuedCodexTurn {
             session: Default::default(),
+            auto: None,
             operator_workspace: None,
             agent_id: "gpt-test".into(),
             mission_id: None,

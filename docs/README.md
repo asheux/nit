@@ -23,7 +23,7 @@ Start by [asking an agent about a file](ARCHITECTURE.md). Before you allow edits
 
 | If you want to… | Read about… |
 | --- | --- |
-| See which files Claude might need | [File checklists](INTAKE.md) |
+| See which files Claude might need | [Local file hints](INTAKE.md) |
 | Compare two approaches before editing | [Getting a second opinion](SHADOWS.md) |
 | Split a task among agents | [Running a team](SWARM.md) and [automatic retries](LIVING_SYSTEM.md) |
 | See who is working on a file | [Shared notes and file claims](SUBSTRATE.md) and [how to inspect them](SUBSTRATE_TESTING.md) |

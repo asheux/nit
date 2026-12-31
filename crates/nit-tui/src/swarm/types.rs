@@ -657,8 +657,42 @@ pub struct SwarmDashboardView {
     pub gates: Vec<SwarmGateDashboardRow>,
 }
 
+/// Measures only the upstream payload inserted into a local worker prompt.
+/// No provider acknowledgement or claim about what the agent read.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SwarmHandoff {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) mail: Vec<super::task_mail::Note>,
+    pub from_task: String,
+    pub dispatch: usize,
+    pub mode: HandoffMode,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HandoffMode {
+    Full,
+    Summary,
+    Truncated,
+    SummarizedViaJudge,
+    Findings,
+    Duplicate,
+    Omitted,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ScheduleDecision {
+    pub from_agent: String,
+    pub to_agent: String,
+    pub reason: &'static str,
+    pub depth: usize,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SwarmTaskPersistenceView {
+    pub schedule: Vec<ScheduleDecision>,
+    pub handoffs: Vec<SwarmHandoff>,
     pub id: String,
     pub title: String,
     pub role: Option<String>,
@@ -687,6 +721,7 @@ impl SwarmTaskPersistenceView {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SwarmPersistenceView {
+    pub evidence: Vec<nit_core::substrate::evidence::Summary>,
     pub proof: Option<SwarmGateDashboardRow>,
     pub workspace: std::path::PathBuf,
     pub mission_id: String,
@@ -759,7 +794,7 @@ pub struct SwarmTask {
     /// large-scope integrate task into N sequential pieces. None for normal
     /// non-sharded tasks. Used by dispatch to inject the shard's file slice
     /// and by the structural-compliance check to scope coverage per shard.
-    pub(super) shard_index: Option<(u8, u8)>,
+    pub(super) shard_index: Option<(usize, usize)>,
     /// Snapshot of (existed, line_count) for each declared file at the
     /// moment this write-role task is first dispatched. Empty for read-only
     /// tasks. Populated by `dispatch_ready_tasks`. Compared post-turn to
@@ -771,6 +806,30 @@ pub struct SwarmTask {
 }
 
 impl SwarmTask {
+    pub(super) fn reply_plan(tasks: &[SwarmTask]) -> bool {
+        !tasks.is_empty()
+            && tasks.iter().all(|t| {
+                !t.writes
+                    && matches!(
+                        t.role
+                            .as_deref()
+                            .and_then(super::normalize_role_label)
+                            .as_deref(),
+                        Some("analyze" | "draft" | "check")
+                    )
+            })
+    }
+
+    pub(super) fn is_implementation_writer(&self) -> bool {
+        self.writes
+            && self
+                .role
+                .as_deref()
+                .and_then(normalize_role_label)
+                .as_deref()
+                == Some("integrate")
+    }
+
     #[doc(hidden)]
     pub fn set_parsed_artifacts_for_test(&mut self, artifacts: SwarmTaskArtifacts) {
         self.parsed_artifacts = Some(artifacts);
@@ -890,7 +949,8 @@ impl FollowupTaskSnapshot {
             }
         }
         if let Some(output) = task.output.as_deref() {
-            let trimmed = output.trim();
+            let ordinary = super::task_mail::ordinary(output);
+            let trimmed = ordinary.trim();
             if !trimmed.is_empty() {
                 return super::truncate_chars(trimmed, FOLLOWUP_TASK_HEADLINE_CHARS);
             }
@@ -907,6 +967,11 @@ pub(super) struct FollowupMessage {
 }
 
 pub(super) struct SwarmRun {
+    pub(super) schedule: super::scheduler::Schedule,
+    pub(super) mail: super::task_mail::TaskMail,
+    pub(super) review_mail: Option<Box<super::verifier_retry::ReviewMail>>,
+    /// Per-receiver dispatch history, scoped to this task graph.
+    pub(super) handoffs: HashMap<String, Vec<SwarmHandoff>>,
     pub(super) launch: super::SwarmLaunch,
     pub(super) mission_id: String,
     pub(super) root_prompt: String,
@@ -944,16 +1009,8 @@ pub(super) struct SwarmRun {
     /// (default 3). Each increment dispatches a fix task to the integrator
     /// and re-enters `Verifying`.
     pub(super) gate_retry_count: u8,
-    /// Remaining auto-retries left for the verifier-findings loop.
-    /// Starts at `VERIFIER_RETRY_BUDGET_DEFAULT` (= 1). When a
-    /// test/review task completes with `parsed_artifacts.findings`
-    /// non-empty AND this is still positive, the runtime synthesises an
-    /// integrator turn scoped to those findings and decrements this
-    /// budget. Once it reaches zero, findings flow into synthesis as
-    /// advisory only and the operator dispatches any further fix.
-    /// Distinct from `gate_retry_count` (which counts post-verify
-    /// gate-bundle failures, a structural retry path, not an
-    /// agent-finding-driven one).
+    /// One automatic repair wave per plan. Later findings go to the
+    /// independent recheck. Local gate retries use a separate counter.
     pub(super) verifier_retry_budget: u8,
     /// Repair rounds attempted on the planner output (validator → repair
     /// prompt → planner). Capped by `REPAIR_RETRY_LIMIT`. Once the validator
@@ -986,22 +1043,76 @@ pub(super) struct SwarmRun {
 }
 
 impl SwarmRun {
-    pub(super) fn delivery_failed(&self) -> bool {
-        self.tasks
-            .iter()
-            .any(|task| task.writes && task.failed && task.expected_artifacts_missing)
+    pub(super) fn has_fixed_integrator(&self) -> bool {
+        self.integrator_locked || matches!(self.launch, super::SwarmLaunch::Inferred(_))
     }
 
-    /// A diagnostic cannot grant write access to a read-only lane.
+    // A repository marker alone is not a reason to run project commands for
+    // an answer in chat. Recompute for each plan so a follow-up edit gets
+    // the original project checks. The scope may contain unrelated git
+    // changes even when the operator never mentioned a file.
+    pub(super) fn skip_detected_gates(&self, tasks: &[SwarmTask]) -> bool {
+        if self.gate_custom.is_some()
+            || self.gate_bundle.is_none()
+            || !self.gate_selection.starts_with("auto:")
+        {
+            return false;
+        }
+        let mut draft = false;
+        let mut analysis = false;
+        let mut review = false;
+        let mut proposal = false;
+        for task in tasks {
+            if task.writes {
+                return false;
+            }
+            match task.role.as_deref() {
+                Some("draft") => draft = true,
+                Some("analyze" | "check") => analysis = true,
+                Some("review") => review = true,
+                Some("propose") => proposal = true,
+                Some("judge" | "integrate") => {}
+                _ => return false,
+            }
+        }
+        (draft
+            || ((analysis || proposal)
+                && !review
+                && super::intent::read_only_request(&self.root_prompt)))
+            && super::intent::can_skip_project_checks(&self.root_prompt, proposal && !draft)
+    }
+
+    pub(super) fn effective_gate_selection(&self) -> &str {
+        if self.skip_detected_gates(&self.tasks) {
+            "auto:skipped(read-only reply)"
+        } else {
+            &self.gate_selection
+        }
+    }
+
+    pub(super) fn handoff_failed(&self) -> bool {
+        // Only a delivery or sign-off failure records a report during
+        // execution. Keep it until independent tasks finish.
+        self.stage == SwarmStage::Executing && self.report_output.is_some()
+    }
+
+    pub(super) fn repair_blocked(&self) -> bool {
+        self.handoff_failed()
+            || self.tasks.iter().any(|t| {
+                matches!(t.state, SwarmTaskState::Failed | SwarmTaskState::Skipped)
+                    && t.is_implementation_writer()
+            })
+    }
+
+    /// A diagnostic cannot turn a read-only worker or a topic writer into an integrator.
     pub(super) fn retry_writer(&self) -> Option<String> {
-        // An independent reviewer can finish after delivery has failed.
-        if self.delivery_failed() {
+        if self.repair_blocked() {
             return None;
         }
         let id = self.integrator_agent_id.as_ref()?;
         self.tasks
             .iter()
-            .any(|task| task.writes && &task.agent_id == id)
+            .any(|task| &task.agent_id == id && task.is_implementation_writer())
             .then(|| id.clone())
     }
 }

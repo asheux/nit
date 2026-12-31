@@ -335,8 +335,12 @@ pub struct AgentAlert {
 }
 
 /// Facts captured when the provider finished a single turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentTurnReceipt {
+    /// Latest public note for the expanded team view in this session.
+    /// Keep it out of saved history, artifacts and downstream prompts.
+    #[serde(skip)]
+    pub team_update: Option<std::sync::Arc<str>>,
     pub outcome: TurnOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
@@ -438,9 +442,29 @@ pub enum AgentConsoleRowKind {
     /// Live public text. Keep the speaker available when the roster scrolls away.
     Progress {
         speaker: std::sync::Arc<str>,
-        panel_width: usize,
+        /// Byte offset after the connector, including the left margin.
+        body_start: usize,
+        frame_width: Option<u16>,
+    },
+    /// Activity between the agent and its update shares the same connector.
+    ProgressDetail {
+        body_start: usize,
+        frame_width: Option<u16>,
+    },
+    ProgressBottom {
+        width: u16,
     },
     Breather,
+    /// Display-only activity strip. Indices are UTF-8 boundaries in the row.
+    LiveTurn {
+        marker_end: usize,
+        title_end: usize,
+        warning: bool,
+        /// Byte offset of the clock when the agent heads a framed update.
+        frame_clock: Option<std::num::NonZeroUsize>,
+    },
+    /// Secondary activity on the normal chat background.
+    LiveDetail,
     StatusHeader,
     StatusRow,
     StatusSubRow,
@@ -545,7 +569,7 @@ pub struct AgentTurnState {
     pub last_heartbeat_at: Instant,
     pub last_output_at: Instant,
     pub stage: Option<String>,
-    /// Latest public update, dropped with the turn. Never a transcript entry.
+    /// Latest public update. Never a separate transcript entry.
     pub progress: Option<AgentTurnProgress>,
 }
 
@@ -586,6 +610,8 @@ pub enum TurnSession {
 /// preserved so the eventual reply can be linked back in the chat log.
 #[derive(Clone, Debug)]
 pub struct QueuedCodexTurn {
+    /// Only this grant can authorize Auto when the runner becomes available.
+    pub auto: Option<AutoGrant>,
     pub session: TurnSession,
     pub agent_id: String,
     pub mission_id: Option<String>,
@@ -598,6 +624,8 @@ pub struct QueuedCodexTurn {
 /// Claude analogue of [`QueuedCodexTurn`] — see that struct for semantics.
 #[derive(Clone, Debug)]
 pub struct QueuedClaudeTurn {
+    /// Only this grant can authorize Auto when the runner becomes available.
+    pub auto: Option<AutoGrant>,
     pub session: TurnSession,
     pub agent_id: String,
     pub mission_id: Option<String>,
@@ -605,23 +633,6 @@ pub struct QueuedClaudeTurn {
     pub prompt_msg_idx: Option<usize>,
     /// Workspace shown to the operator when this follow-up was queued.
     pub operator_workspace: Option<PathBuf>,
-}
-
-/// Operator chat-state stashed while an intake turn is in flight. The
-/// bus-event handler resumes the deferred dispatch using this snapshot
-/// once the intake decision lands (or on parse-fail / timeout / abort).
-/// Runtime-only — `started_at` is an `Instant`, so this is never persisted.
-#[derive(Clone, Debug)]
-pub struct PendingIntake {
-    pub mission_id: Option<String>,
-    pub prompt_msg_idx: usize,
-    pub channel: AgentChannel,
-    pub force_new: bool,
-    pub raw_prompt: String,
-    pub target_cwd: PathBuf,
-    pub target_agent_id: String,
-    pub intake_agent_id: String,
-    pub started_at: std::time::Instant,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

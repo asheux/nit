@@ -8,11 +8,17 @@ pub(super) fn handle_file_write(
     mission_id: &Option<String>,
     path: &Path,
 ) {
-    state
-        .genome_turn_modified
-        .entry(agent_id.to_string())
-        .or_default()
-        .insert(path.to_path_buf());
+    // Keep late writes in their mission's history, without scheduling
+    // verification of those paths on the replacement worker turn.
+    if mission_id.is_none()
+        || !super::active_in_other_mission(state, agent_id, mission_id.as_deref())
+    {
+        state
+            .genome_turn_modified
+            .entry(agent_id.to_string())
+            .or_default()
+            .insert(path.to_path_buf());
+    }
     // Mission-scoped accumulator so a reviewer running at swarm end can see
     // every file touched during the mission, even when the same agent's
     // per-turn set was cleared between sequential tasks. Prefer the
@@ -22,9 +28,7 @@ pub(super) fn handle_file_write(
     let mission = mission_id.clone().or_else(|| {
         state
             .agents
-            .agents
-            .iter()
-            .find(|a| a.id == agent_id)
+            .agents_get(agent_id)
             .and_then(|a| a.current_mission.clone())
     });
     // Legacy events can be relative. Anchor only the coordination target,

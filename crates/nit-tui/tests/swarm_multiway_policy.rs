@@ -37,8 +37,10 @@ fn size_sets_clamped_fork_width() {
     let counted = policy_for("@swarm 5 ship it").0;
     assert_eq!(counted.k, clamp_fork_width(5, ceiling));
 
-    let saturated = policy_for("@swarm all ship it").0;
-    assert_eq!(saturated.k, ceiling.max(1));
+    // A direct mapper call has no roster. A high file limit alone cannot
+    // justify allocating a large number of worktrees.
+    let without_roster = policy_for("@swarm all ship it").0;
+    assert_eq!(without_roster.k, defaulted.k);
 
     // A request past the ceiling is clamped down rather than left to exhaust fds.
     let over_request = policy_for(&format!("@swarm {} ship it", ceiling + 1000)).0;

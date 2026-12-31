@@ -6,6 +6,37 @@ use super::{SwarmMissionKind, SwarmTemplate};
 const MISSION: &str = "test-mission-001";
 
 #[test]
+fn followup_keeps_operator_text_and_excludes_task_mail() {
+    let report = "Measured the run.\n@writer risk: Worker only.\n<SWARM_TASK_COMPLETE>";
+    let (_workspace, mut runtime, mut state) = completed_run_with_synthesis(
+        MISSION,
+        SwarmMissionKind::General,
+        SwarmTemplate::Lab,
+        &[("agent-a", "review", "")],
+        "All checks finished.",
+        &[],
+    );
+    // Store a raw reply, distinct from notes supplied inside an artifact.
+    let task = &mut runtime.completed_runs.get_mut(MISSION).unwrap().tasks[0];
+    task.parsed_artifacts = None;
+    task.output = Some(report.into());
+    push_mission_message(&mut state, MISSION, Some("agent-a"), report);
+    push_mission_message(
+        &mut state,
+        MISSION,
+        None,
+        "@writer note: Keep my instruction.",
+    );
+    runtime.reactivate_for_followup(&mut state, MISSION, Some("continue"));
+    let prompt = runtime
+        .build_followup_planner_prompt(&state, MISSION, "continue")
+        .unwrap();
+    assert!(prompt.contains("Measured the run."));
+    assert!(prompt.contains("@writer note: Keep my instruction."));
+    assert!(!prompt.contains("Worker only."));
+}
+
+#[test]
 fn followup_after_research_threads_synthesis_into_planner_prompt() {
     let synthesis =
         "Strategy 1 (hybrid artifact replay) is the strongest fit for swarm follow-ups.";

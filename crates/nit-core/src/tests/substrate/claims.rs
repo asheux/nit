@@ -263,6 +263,30 @@ fn reused_id_cannot_evict_an_unrelated_claim_or_refresh_on_failure() {
 }
 
 #[test]
+fn same_owner_cannot_repurpose_a_live_claim_id() {
+    let mut state = SubstrateState::new();
+    let held = mk_claim(
+        "writer",
+        ClaimKind::ExclusiveWrite,
+        ClaimTarget::Global,
+        0,
+        2,
+    );
+    state.assert_claim(held.clone()).unwrap();
+    let file = claim_on("writer", ClaimKind::ExclusiveWrite, "a.rs", 0, 5);
+    let mut weaker = held.clone();
+    weaker.kind = ClaimKind::Soft;
+    for attempt in [file.clone(), weaker] {
+        let err = state.assert_claim(attempt).unwrap_err();
+        assert_eq!(err.conflicts[0].id, held.id);
+        assert_eq!(state.claims["writer"].target, ClaimTarget::Global);
+        assert_eq!(state.claims["writer"].kind, ClaimKind::ExclusiveWrite);
+    }
+    state.generation = 2;
+    state.assert_claim(file).unwrap();
+}
+
+#[test]
 fn same_owner_refresh_extends_the_deadline_and_releases_the_id_at_expiry() {
     let mut state = SubstrateState::new();
     let mut writer = claim_on("owner", ClaimKind::ExclusiveWrite, "a.rs", 0, 2);
@@ -292,6 +316,34 @@ fn same_owner_refresh_extends_the_deadline_and_releases_the_id_at_expiry() {
     state.assert_claim(next).unwrap();
     assert_eq!(state.claims.len(), 1);
     assert_eq!(state.claims[&writer.id].claimed_by, "other");
+}
+
+#[test]
+fn a_narrower_claim_does_not_release_other_parts_of_the_same_owners_claim() {
+    let file = |path: &str| ClaimTarget::File { path: path.into() };
+    let region = |start_line, end_line| ClaimTarget::Region {
+        path: "a.rs".into(),
+        start_line,
+        end_line,
+    };
+    for (held, next, other) in [
+        (ClaimTarget::Global, file("a.rs"), file("b.rs")),
+        (file("a.rs"), region(5, 15), region(1, 4)),
+        (region(1, 10), region(5, 15), region(1, 4)),
+    ] {
+        let mut state = SubstrateState::new();
+        let first = mk_claim("writer", ClaimKind::ExclusiveWrite, held, 0, 2);
+        let mut second = mk_claim("next", ClaimKind::ExclusiveWrite, next, 0, 5);
+        second.claimed_by.clone_from(&first.claimed_by);
+        state.assert_claim(first).unwrap();
+        state.assert_claim(second).unwrap();
+        let reader = mk_claim("reader", ClaimKind::SharedRead, other, 0, 5);
+        let conflict = state.assert_claim(reader.clone()).unwrap_err();
+        assert_eq!(conflict.conflicts.len(), 1);
+        assert_eq!(conflict.conflicts[0].id, "writer");
+        state.generation = 2;
+        state.assert_claim(reader).unwrap();
+    }
 }
 
 #[test]

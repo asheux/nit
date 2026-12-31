@@ -417,7 +417,7 @@ pub(super) fn draw(
             None
         };
 
-        if approvals.render(f, popup_theme) {
+        if provider_approval_ready(state, approvals) && approvals.render(f, popup_theme) {
             return;
         }
         // Cursor: only set it when we actually want a visible caret. If we don't set a cursor,

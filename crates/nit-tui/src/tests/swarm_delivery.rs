@@ -76,6 +76,47 @@ fn symlink_must_resolve_inside_the_mission_workspace() {
 }
 
 #[test]
+fn stopping_many_tasks_skips_one_shared_chain_and_preserves_finished_work() {
+    let mut runtime = test_runtime_with_running_tasks(MID, &[("worker", "draft")]);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    let stopped: Vec<_> = (0..128).map(|i| format!("draft-{i}")).collect();
+    let task = |id: String, deps: Vec<String>, state| {
+        let mut task = SwarmTask::pending(id, "worker".into(), Some("check".into()), deps, false);
+        task.state = state;
+        task
+    };
+    use SwarmTaskState::{Done, Pending, Ready, Running, Skipped};
+    run.tasks = stopped
+        .iter()
+        .map(|id| task(id.clone(), vec![], Skipped))
+        .collect();
+    // One check needs every draft. Store the rest in reverse dependency order.
+    for i in (0..128).rev() {
+        let deps = if i == 0 {
+            stopped.clone()
+        } else {
+            vec![format!("check-{}", i - 1)]
+        };
+        run.tasks.push(task(format!("check-{i}"), deps, Pending));
+    }
+    run.tasks.extend([
+        task("finished".into(), vec!["draft-0".into()], Done),
+        task("separate".into(), vec!["finished".into()], Ready),
+        task("busy".into(), vec!["draft-1".into()], Running),
+        task("queued".into(), vec!["busy".into()], Pending),
+    ]);
+    skip_dependents_of(run, stopped.iter().map(String::as_str));
+    assert!(run.tasks[..128].iter().all(|t| t.output.is_none()));
+    assert!(run.tasks[128..256]
+        .iter()
+        .all(|t| t.state == Skipped && t.failed));
+    assert_eq!(
+        run.tasks[256..].iter().map(|t| t.state).collect::<Vec<_>>(),
+        [Done, Ready, Running, Pending]
+    );
+}
+
+#[test]
 fn blocked_writer_stops_dependents_and_retains_failure_after_an_independent_turn() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = AppState::new(
@@ -146,6 +187,10 @@ fn reviewer_finishing_first_defers_repair_until_the_writer_delivers() {
             MID,
             &[("writer", "integrate"), ("independent", "review")],
         );
+        state.agents.agents = vec![
+            crate::swarm::tests::make_lane("writer", "integrate"),
+            crate::swarm::tests::make_lane("independent", "review"),
+        ];
         let run = rt.runs.get_mut(MID).unwrap();
         run.spawn_cwd = dir.path().into();
         run.tasks[0].writes = true;
@@ -160,7 +205,7 @@ fn reviewer_finishing_first_defers_repair_until_the_writer_delivers() {
         let repair = &rt.runs[MID].tasks[2];
         assert_eq!(repair.id, "verifier-retry-task-01");
         assert_eq!(repair.state, SwarmTaskState::Pending);
-        assert_eq!(repair.deps, ["task-00"]);
+        assert_eq!(repair.deps, ["task-00", "task-01"]);
 
         if blocked {
             assert!(rt

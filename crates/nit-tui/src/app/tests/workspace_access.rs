@@ -200,7 +200,7 @@ fn cancelled_or_stale_prompts_never_send_or_grant_access() {
 }
 
 #[test]
-fn full_auto_is_a_separate_local_choice_and_can_be_disabled_while_busy() {
+fn full_auto_can_be_switched_off_and_back_on_while_busy() {
     let mut chat = Chat::new("/auto");
     let previous = WorkspaceAccess::Auto(chat.state.workspace_root.clone());
     chat.state.workspace_access = previous.clone();
@@ -240,7 +240,47 @@ fn full_auto_is_a_separate_local_choice_and_can_be_disabled_while_busy() {
     assert!(chat.commands.try_recv().is_err());
     chat.state.agents.chat_input = "/auto on".into();
     chat.enter();
-    assert_eq!(chat.state.workspace_access, WorkspaceAccess::Ask);
+    assert!(chat.render(84).contains("Enable Auto?"));
+    chat.ctrl('y');
+    assert!(chat
+        .render(80)
+        .contains("Running and queued turns keep their access"));
+    assert!(chat.render(42).contains("New turns only"));
+    assert!(chat.render(60).contains("Auto  ON   /auto"));
+    assert!(chat.state.agents.chat_input.is_empty());
+    assert_eq!(chat.state.agents.active_turns.len(), 1);
+    assert!(chat.commands.try_recv().is_err());
+}
+
+#[test]
+fn switching_auto_during_work_keeps_the_agent_and_unsent_draft() {
+    use crate::app::chat_input::workspace_access::toggle;
+    let mut chat = Chat::new("@agent codex-test Count the crossings");
+    chat.enter();
+    assert!(matches!(
+        chat.commands.try_recv(),
+        Ok(CodexCommand::RunTurn { auto: None, .. })
+    ));
+    let draft = "Follow up later";
+    chat.state.agents.chat_input = draft.into();
+    let started = chat.state.agents.active_turns["codex-test"].started_at;
+    for key in ['c', 'y'] {
+        assert!(toggle(&mut chat.state, &chat.swarm));
+        assert!(chat.render(84).contains("New turns"));
+        chat.ctrl(key);
+        assert_eq!(
+            chat.state
+                .workspace_access
+                .unattended(&chat.state.workspace_root),
+            key == 'y'
+        );
+        assert_eq!(chat.state.agents.chat_input, draft);
+        assert_eq!(
+            chat.state.agents.active_turns["codex-test"].started_at,
+            started
+        );
+        assert!(chat.commands.try_recv().is_err());
+    }
 }
 
 #[test]
@@ -330,7 +370,7 @@ fn workspace_consent_replaces_an_auto_off_notice() {
 }
 
 #[test]
-fn full_auto_preserves_explicit_configuration_and_rechecks_queued_work() {
+fn full_auto_respects_launch_flags_and_leaves_newly_queued_work_untouched() {
     let mut chat = Chat::new("/auto on");
     chat.state.workspace_access = WorkspaceAccess::Configured;
     assert!(!chat.render(78).contains("Auto  OFF"));
@@ -349,6 +389,7 @@ fn full_auto_preserves_explicit_configuration_and_rechecks_queued_work() {
         .agents
         .queued_codex_turns
         .push_back(nit_core::QueuedCodexTurn {
+            auto: None,
             agent_id: "codex-test".into(),
             session: Default::default(),
             prompt: "background".into(),
@@ -357,9 +398,31 @@ fn full_auto_preserves_explicit_configuration_and_rechecks_queued_work() {
             operator_workspace: None,
         });
     chat.ctrl('y');
-    assert_eq!(chat.state.workspace_access, WorkspaceAccess::Ask);
+    assert!(chat
+        .state
+        .workspace_access
+        .unattended(&chat.state.workspace_root));
     assert_eq!(chat.state.agents.queued_codex_turns.len(), 1);
+    assert!(chat.state.agents.queued_codex_turns[0].auto.is_none());
     assert!(chat.commands.try_recv().is_err());
+}
+
+#[test]
+fn edit_consent_still_rechecks_before_sending_a_draft() {
+    for key in ['y', 'n'] {
+        let draft = "Fix the typo";
+        let mut chat = Chat::new(draft);
+        chat.enter();
+        assert!(matches!(
+            chat.state.workspace_access,
+            WorkspaceAccess::Pending { .. }
+        ));
+        chat.state.agents.agents[0].status = nit_core::AgentStatus::Running;
+        chat.ctrl(key);
+        assert_eq!(chat.state.workspace_access, WorkspaceAccess::Ask);
+        assert_eq!(chat.state.agents.chat_input, draft);
+        assert!(chat.commands.try_recv().is_err());
+    }
 }
 
 #[test]
@@ -417,8 +480,6 @@ fn auto_switch_and_choices_match_rendered_cells_and_preserve_the_draft() {
 #[test]
 fn a_plain_write_request_to_claude_requires_workspace_consent() {
     let mut chat = Chat::new("Please write README.md");
-    // Exercise the writer directly, bypassing the separate read-only intake turn.
-    chat.state.settings.intake_enabled = false;
     chat.state.agents.claude_cli_available = true;
     chat.state.agents.agents[0].kind = nit_core::AgentLaneKind::Claude;
     let (runner, commands) = ClaudeRunner::test_channel();

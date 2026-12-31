@@ -101,7 +101,7 @@ An agent's **turn** starts when it takes a request and ends when it finishes or 
 | Variable | Default | What you can change |
 | --- | --- | --- |
 | `NIT_CLAUDE_POOL` | Off | Set to `1` to keep Claude programs running between turns and reuse them for compatible requests. |
-| `NIT_CLAUDE_POOL_SIZE` | One quarter of the team's effective size limit, with a minimum of 2 and a maximum of 8 | Choose how many Claude programs to keep available. Use a positive number. |
+| `NIT_CLAUDE_POOL_SIZE` | One quarter of the estimated number of simultaneous turns, with a minimum of 2 and a maximum of 8 | Choose how many Claude programs to keep available. Use a positive number. |
 | `NIT_CLAUDE_TURN_IDLE_TIMEOUT_SECS` | 900 seconds | Stop a turn after this long without new output. Once nit sees a recognized file-writing tool, the limit no longer applies to that turn. Use `0` to disable it. |
 
 Reuse depends on the agent, project, session, effort, permissions, and turn limit. A compatible chat can accept follow-ups while Claude works. Each idle program keeps some files and connections open, which can reduce how many other agents can run at once.
@@ -126,7 +126,7 @@ nit sets `NIT_MCP_AGENT_ID` and the connection address (`NIT_MCP_BACKCHANNEL_SOC
 | Variable | Default | What you can change |
 | --- | --- | --- |
 | `NIT_AUTO_SWARM` | On | Set to `0`, `false`, `no`, or `off` to stop nit from choosing a team automatically in single-pane chat. Your commands and agent selections still apply. |
-| `NIT_INTAKE_DISABLED` | Unset | Set to `1` or `true` to skip the [initial file checklist](INTAKE.md). The equivalent configuration setting is `intake_enabled = false`. |
+| `NIT_INTAKE_DISABLED` | Unset | Set to `1` or `true` to skip [local file hints in Claude chat](INTAKE.md). The equivalent configuration setting is `intake_enabled = false`. |
 | `NIT_SCOPE_WALK_TIMEOUT_MS` | 200 milliseconds | Limit how long nit spends finding files in folders named in a request before sending it. Use `0` to proceed immediately. |
 | `NIT_PLANNER_LEGACY` | Unset | Set to `1`, `true`, `yes`, or `on` to make a single plan and skip checking and repairing it. |
 
@@ -140,9 +140,9 @@ nit sets `NIT_MCP_AGENT_ID` and the connection address (`NIT_MCP_BACKCHANNEL_SOC
 
 ### Limit how much text each agent receives
 
-nit measures requests in bytes. Set `NIT_PROMPT_TIERS` to `0`, `false`, `no`, or `off` to turn off the limits for all roles. Otherwise, replace `<ROLE>` in `NIT_PROMPT_BUDGET_<ROLE>` with a name from the table.
+By default, nit sets no byte limit on task requests. Set `NIT_PROMPT_TIERS=1` to use the limits below. To limit just one role, set `NIT_PROMPT_BUDGET_<ROLE>` with a role from the table. An explicit role limit works even when tiers are off.
 
-| Role | Default bytes |
+| Role | Bytes with tiers enabled |
 | --- | ---: |
 | `INTEGRATE` | 480,000 |
 | `JUDGE` | 320,000 |

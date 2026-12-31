@@ -5,12 +5,7 @@ use super::{
     SwarmMissionKind, SwarmSize,
 };
 use crate::swarm::intent::{detect_intent, write_verb};
-use crate::swarm::{
-    effective_max_swarm_size, is_agent_busy, is_agent_family_busy, is_any_clone_agent_id,
-    SwarmTemplate,
-};
-
-const MAX_TEAM: usize = 6;
+use crate::swarm::{is_agent_busy, is_agent_family_busy, is_any_clone_agent_id, SwarmTemplate};
 
 pub(super) fn infer(
     state: &AppState,
@@ -20,7 +15,6 @@ pub(super) fn infer(
     if state.multipane.is_some()
         || state.agents.selected_context_mission().is_some()
         || state.agents.swarm_draft_target.is_some()
-        || state.agents.pending_intake.is_some()
         || state.agents.swarm_default_template != "lab"
         || !enabled(std::env::var("NIT_AUTO_SWARM").ok().as_deref())
     {
@@ -37,16 +31,11 @@ pub(super) fn infer(
     {
         return None;
     }
-    let capacity = if state.agents.agents_get(id)?.is_codex() {
-        state.agents.codex_max_parallel_turns
-    } else {
-        state.agents.claude_max_parallel_turns
-    };
-    let route = classify(
-        raw,
-        capacity.min(effective_max_swarm_size()),
-        requires_proof,
-    )?;
+    let lane = state.agents.agents_get(id)?;
+    if !lane.is_codex() && !lane.is_claude() {
+        return None;
+    }
+    let route = classify(raw, requires_proof)?;
     let mission_kind =
         effective_swarm_mission_kind(state, raw, None).unwrap_or(SwarmMissionKind::General);
     if mission_kind != SwarmMissionKind::General {
@@ -87,16 +76,9 @@ struct Route {
     reason: &'static str,
 }
 
-/// Keep one owner for edits. Normally we need a planner and two workers
-/// to benefit from concurrent analysis. With a proof requested, a single
-/// worker still benefits from the mission's proof gate.
-fn classify(raw: &str, capacity: usize, requires_proof: bool) -> Option<Route> {
-    if capacity < 2
-        || (capacity < 3 && !requires_proof)
-        || raw.trim_start().starts_with(['@', '/'])
-        || raw.contains("~~~")
-        || raw.contains("```")
-    {
+/// Size the team from the work. Providers can run these turns in waves.
+fn classify(raw: &str, requires_proof: bool) -> Option<Route> {
+    if raw.trim_start().starts_with(['@', '/']) || raw.contains("~~~") || raw.contains("```") {
         return None;
     }
     let lower = raw.trim().to_ascii_lowercase();
@@ -129,7 +111,7 @@ fn classify(raw: &str, capacity: usize, requires_proof: bool) -> Option<Route> {
     let tickets = detect_intent(raw).ticket_count;
     let mut lead = words.clone();
     let mut first = lead.next()?;
-    if tickets.is_some() && first.trim_start_matches('t').parse::<u8>().is_ok() {
+    if tickets.is_some() && first.trim_start_matches('t').parse::<usize>().is_ok() {
         first = lead.next()?;
     }
     if first == "please" {
@@ -139,23 +121,20 @@ fn classify(raw: &str, capacity: usize, requires_proof: bool) -> Option<Route> {
         return None;
     }
 
-    let cap = capacity.min(MAX_TEAM);
     let lab = |size: usize, reason| {
         Some(Route {
             template: SwarmTemplate::Lab,
-            size: size.min(cap),
+            size,
             reason,
         })
     };
-    if cap >= 4
-        && mentions(&[
-            "compare approaches",
-            "compare two approaches",
-            "compare alternative",
-            "competing solutions",
-            "evaluate alternatives",
-        ])
-    {
+    if mentions(&[
+        "compare approaches",
+        "compare two approaches",
+        "compare alternative",
+        "competing solutions",
+        "evaluate alternatives",
+    ]) {
         return Some(Route {
             template: SwarmTemplate::Bulk,
             size: 4,
@@ -212,21 +191,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sizes_team_to_the_request_and_runner_capacity() {
+    fn sizes_team_to_the_work() {
         let prompt = "Implement these fixes:\n- selection\n- clipboard\n- scrolling";
-        assert_eq!(classify(prompt, 8, false).unwrap().size, 4);
-        assert_eq!(classify(prompt, 3, false).unwrap().size, 3);
-        assert!(classify(prompt, 2, false).is_none());
+        assert_eq!(classify(prompt, false).unwrap().size, 4);
         let many = "- Fix one error\n".repeat(100);
-        assert_eq!(classify(&many, usize::MAX, false).unwrap().size, MAX_TEAM);
+        assert_eq!(classify(&many, false).unwrap().size, 101);
         assert_eq!(
-            classify("1. Fix parser\n2. Add tests\n3. Document usage", 4, false)
+            classify("1. Fix parser\n2. Add tests\n3. Document usage", false)
                 .unwrap()
                 .template,
             SwarmTemplate::Lab
         );
         assert_eq!(
-            classify("Please implement the API and CLI with tests.", 8, false)
+            classify("Please implement the API and CLI with tests.", false)
                 .unwrap()
                 .template,
             SwarmTemplate::Lab
@@ -234,7 +211,6 @@ mod tests {
         assert_eq!(
             classify(
                 "Build an index, compare two approaches and implement the faster one",
-                8,
                 false
             )
             .unwrap()
@@ -245,9 +221,9 @@ mod tests {
 
     #[test]
     fn requests_proof_for_a_small_edit_but_respects_questions_and_commands() {
-        assert_eq!(classify("Fix the cursor", 2, true).unwrap().size, 2);
-        assert!(classify("How would you fix this?", 4, true).is_none());
-        assert!(classify("@queue Fix the cursor", 8, true).is_none());
+        assert_eq!(classify("Fix the cursor", true).unwrap().size, 3);
+        assert!(classify("How would you fix this?", true).is_none());
+        assert!(classify("@queue Fix the cursor", true).is_none());
     }
 
     #[test]
@@ -264,7 +240,7 @@ mod tests {
             "/fix the CLI, tests and docs",
             "Fix timings:\n1.23 ms\n2.38 ms\n3.12 ms",
         ] {
-            assert!(classify(request, 8, false).is_none(), "{request}");
+            assert!(classify(request, false).is_none(), "{request}");
         }
         assert!(enabled(None));
         for value in ["0", "no", "False", " OFF "] {

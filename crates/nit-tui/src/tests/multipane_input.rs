@@ -48,6 +48,15 @@ fn burst(
     dirs: &DirSearchRunner,
     events: impl IntoIterator<Item = Event>,
 ) -> bool {
+    burst_with_popup(state, dirs, &mut None, events)
+}
+
+fn burst_with_popup(
+    state: &mut AppState,
+    dirs: &DirSearchRunner,
+    popup: &mut Option<crate::pty::PtySession>,
+    events: impl IntoIterator<Item = Event>,
+) -> bool {
     let (codex, commands) = crate::codex_runner::CodexRunner::test_channel();
     let (claude, other) = crate::claude_runner::ClaudeRunner::test_channel();
     let quit = event_loop::drain_input_burst(
@@ -59,7 +68,7 @@ fn burst(
         &mut crate::shadow::ShadowRuntime::default(),
         dirs,
         &mut Default::default(),
-        &None,
+        popup,
         &mut None,
         &crate::theme::Theme::default(),
         SCREEN,
@@ -432,6 +441,74 @@ fn directory_switch_separates_chats_in_both_completion_orders() {
 }
 
 #[test]
+fn directory_switch_queues_the_new_chat_without_losing_the_running_reply() {
+    use crate::codex_runner::{CodexCommand, CodexRunner};
+    let old = tempfile::tempdir().unwrap();
+    let new = tempfile::tempdir().unwrap();
+    let mut state = chat(old.path(), 1);
+    let CodexCommand::RunTurn {
+        model, mission_id, ..
+    } = send(&mut state, "first")
+    else {
+        panic!()
+    };
+    open_dir_search_with_results(&mut state, vec![new.path().to_owned()]);
+    commit_dir_search(&mut state);
+    let next = focused_pane_mut(&mut state)
+        .unwrap()
+        .chat_mission_id
+        .clone();
+    assert_ne!(mission_id.as_ref(), Some(&next));
+    assert!(!burst(
+        &mut state,
+        &DirSearchRunner::spawn(),
+        [Event::Paste("second".into()), key(KeyCode::Enter)],
+    ));
+    assert_eq!(state.agents.queued_codex_turns.len(), 1);
+
+    let (codex, commands) = CodexRunner::test_channel();
+    let (claude, _other) = crate::claude_runner::ClaudeRunner::test_channel();
+    crate::app::event_drain::drain_codex_event(
+        &mut state,
+        &mut VitalsState::default(),
+        &codex,
+        &claude,
+        &mut SwarmRuntime::default(),
+        &mut crate::shadow::ShadowRuntime::default(),
+        None,
+        None,
+        nit_core::AgentBusEvent::TurnCompleted {
+            agent_id: model,
+            mission_id: mission_id.clone(),
+            thread_id: Some("old-thread".into()),
+            token_count: None,
+            message: "original reply".into(),
+        },
+    );
+    let reply = state
+        .agents
+        .messages
+        .iter()
+        .find(|msg| msg.text == "original reply")
+        .expect("the original turn must complete in the old chat");
+    assert_eq!(reply.mission_id, mission_id);
+    assert_eq!(
+        state.agents.messages[reply.prompt_msg_idx.unwrap()].text,
+        "first"
+    );
+    let queued = commands.try_recv().expect("the new chat must start");
+    let CodexCommand::RunTurn {
+        cwd, mission_id, ..
+    } = &queued
+    else {
+        panic!()
+    };
+    assert_eq!(cwd, new.path());
+    assert_eq!(mission_id.as_ref(), Some(&next));
+    finish(&mut state, queued, "new-thread", None);
+}
+
+#[test]
 fn composer_click_uses_the_visible_grapheme_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let dirs = DirSearchRunner::spawn();
@@ -619,6 +696,7 @@ fn compact_completion_keeps_each_outcome_time_and_exact_reply() {
             prompt_msg_idx: None,
             kind: None,
             turn: Some(AgentTurnReceipt {
+                team_update: None,
                 outcome,
                 elapsed_ms: Some(3250),
             }),
@@ -663,6 +741,60 @@ fn compact_completion_keeps_each_outcome_time_and_exact_reply() {
             .collect::<Vec<_>>();
         assert_eq!(hits, [0, 1, 2]);
     }
+}
+
+#[test]
+fn closing_terminal_popup_routes_the_rest_of_the_burst_to_chat() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dirs = DirSearchRunner::spawn();
+    for close in [key(KeyCode::F(4)), click(0, 0)[0].clone()] {
+        let mut state = chat(workspace.path(), 1);
+        state.terminal_popup.visible = true;
+        assert!(!burst(
+            &mut state,
+            &dirs,
+            [close, key(KeyCode::Char('a')), Event::Paste("bc".into())],
+        ));
+        assert!(!state.terminal_popup.visible);
+        assert!(!state.terminal_popup.toggle_requested);
+        assert_eq!(state.multipane.as_ref().unwrap().panes[0].chat_input, "abc");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn queued_enter_after_opening_the_terminal_does_not_submit_the_chat_draft() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dirs = DirSearchRunner::spawn();
+    let mut state = chat(workspace.path(), 1);
+    let mut popup = Some(
+        crate::pty::PtySession::spawn_program(
+            "/bin/cat",
+            &[],
+            workspace.path(),
+            crate::pty::PtySize { rows: 10, cols: 40 },
+        )
+        .unwrap(),
+    );
+    assert!(!burst_with_popup(
+        &mut state,
+        &dirs,
+        &mut popup,
+        [
+            Event::Paste("draft".into()),
+            key(KeyCode::F(4)),
+            key(KeyCode::Char('z')),
+            key(KeyCode::Enter),
+            key(KeyCode::F(4)),
+            key(KeyCode::Char('!')),
+        ],
+    ));
+    assert!(!state.terminal_popup.visible);
+    assert!(!state.terminal_popup.toggle_requested);
+    assert_eq!(
+        state.multipane.as_ref().unwrap().panes[0].chat_input,
+        "draft!"
+    );
 }
 
 #[test]

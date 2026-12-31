@@ -17,10 +17,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use time::OffsetDateTime;
 
+use crate::app::SWARM_ROLE_OPTIONS as ROSTER_ROLE_OPTIONS;
 use crate::swarm::{
-    chat_clone_base_id, is_chat_clone_agent_id, normalize_role_label, per_dep_budget,
-    task_uses_full_output_budget, SwarmDashboardView, SwarmPersistenceView, SwarmRuntime,
-    SwarmTaskArtifacts, DEP_BUDGET_PER_DEP_CEILING, SWARM_CLONE_INFIX,
+    chat_clone_base_id, is_chat_clone_agent_id, normalize_role_label, SwarmDashboardView,
+    SwarmPersistenceView, SwarmRuntime, SwarmTaskArtifacts, SWARM_CLONE_INFIX,
 };
 use crate::theme::{dim_bg_towards, Theme};
 use crate::widgets::text_selection::apply_ui_selection;
@@ -135,16 +135,6 @@ const ROSTER_BACKEND_NAME_W: usize = 7;
 const ROSTER_MULTIWAY_MOOD_LINE: &str = " Mood:      explore   balanced   exploit ";
 const ROSTER_MULTIWAY_MODE_LINE: &str = " Mode:      linear   multiway ";
 const ROSTER_MULTIWAY_BUTTONS_LINE: &str = " [ Live view ]   [ Graph ] ";
-const ROSTER_ROLE_OPTIONS: [&str; 8] = [
-    "all",
-    "propose",
-    "research",
-    "computational-research",
-    "judge",
-    "integrate",
-    "review",
-    "test",
-];
 
 fn roster_line_word_hit<T: Copy>(
     line: &'static str,
@@ -1259,8 +1249,8 @@ fn roster_backend_group_label(kind: AgentLaneKind) -> &'static str {
     }
 }
 
-/// Cap on how many agent rows we render per backend group. With swarms of
-/// up to `MAX_SWARM_SIZE` (256) clones, the roster would otherwise grow to
+/// Cap on how many agent rows we render per backend group. With many
+/// clones, the roster would otherwise grow to
 /// hundreds of rows in a single backend. The selected agent is always kept
 /// visible (replacing the last shown slot when needed) so keyboard
 /// navigation never lands on a hidden lane. Total count is surfaced in the
@@ -2355,35 +2345,6 @@ done_when: {done_when}"
                     fit_left(&line, task_widths[2]),
                 ));
             }
-
-            // Surface the per-dep character budget for full-output roles
-            // (judge / integrate / writes=true) when the fan-in compresses
-            // each dep below the per-dep ceiling. Below ~8KB the truncated
-            // payload typically conveys headers but not reasoning, so the
-            // hint is upgraded to a "shallow" warning.
-            if task_uses_full_output_budget(task.role.as_deref(), task.writes)
-                && !task.deps.is_empty()
-            {
-                let per_dep = per_dep_budget(task.role.as_deref(), task.writes, task.deps.len());
-                if per_dep < DEP_BUDGET_PER_DEP_CEILING {
-                    let kb = per_dep / 1000;
-                    let detail = if per_dep < 8_000 {
-                        format!("budget: ~{kb}KB/dep — shallow (proposer reasoning truncated)")
-                    } else {
-                        format!("budget: ~{kb}KB/dep")
-                    };
-                    let chunks = wrap_cell_text(&detail, task_widths[2].saturating_sub(2));
-                    for chunk in chunks {
-                        let line = format!("{} {chunk}", arrow_glyph());
-                        out.push(format!(
-                            " {} {} {}",
-                            empty_id,
-                            empty_state,
-                            fit_left(&line, task_widths[2]),
-                        ));
-                    }
-                }
-            }
         }
     }
 
@@ -3072,6 +3033,7 @@ fn legacy_planner_reply(msg: &AgentMessage) -> bool {
         && msg.kind.is_none()
         && msg
             .turn
+            .as_ref()
             .is_none_or(|r| r.outcome == nit_core::state::TurnOutcome::Completed)
 }
 
@@ -4464,7 +4426,7 @@ fn append_swarm_task_detail_lines(
             &format!(
                 ".nit/swarm/{}/tasks/{}/output.md",
                 view.mission_id,
-                sanitize_artifact_path_segment(task.id.as_str())
+                crate::swarm::task_directory(&task.id)
             ),
             width,
         );
@@ -4583,7 +4545,7 @@ fn append_swarm_task_artifacts_detail_lines(
         &format!(
             ".nit/swarm/{}/tasks/{}/artifacts.json",
             view.mission_id,
-            sanitize_artifact_path_segment(task.id.as_str())
+            crate::swarm::task_directory(&task.id)
         ),
         width,
     );
@@ -5210,6 +5172,14 @@ pub fn artifact_cards_for_context(
             // label only the very first non-task reply as PLAN (the actual
             // swarm plan), all others stay REPLY.
             {
+                // Repeated replies from the same worker use the last matching
+                // task in plan order, just as a reverse scan would.
+                let mut outputs = std::collections::HashMap::new();
+                for task in &view.tasks {
+                    if let Some(output) = task.output.as_deref() {
+                        outputs.insert((task.agent_id.as_str(), output), task);
+                    }
+                }
                 let mut plan_found = false;
                 for card in cards.iter_mut() {
                     if card.kind != "REPLY" {
@@ -5218,10 +5188,7 @@ pub fn artifact_cards_for_context(
                     if let ArtifactRef::Message { idx } = &card.reference {
                         if let Some(msg) = state.agents.messages.get(*idx) {
                             if let Some(agent_id) = msg.agent_id.as_deref() {
-                                if let Some(task) = view.tasks.iter().rev().find(|t| {
-                                    t.agent_id == agent_id
-                                        && t.output.as_deref() == Some(msg.text.as_str())
-                                }) {
+                                if let Some(task) = outputs.get(&(agent_id, msg.text.as_str())) {
                                     card.kind = "TASK";
                                     card.at =
                                         task.role.as_deref().unwrap_or(&task.state).to_string();

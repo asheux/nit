@@ -1,25 +1,28 @@
 use std::collections::HashSet;
 
 use super::{
-    sanitize_for_filename, SwarmArtifactCommand, SwarmArtifactDiff, SwarmArtifactFile,
+    task_directory, SwarmArtifactCommand, SwarmArtifactDiff, SwarmArtifactFile,
     SwarmArtifactFinding, SwarmArtifactRisk, SwarmRun, SwarmTask, SwarmTaskArtifacts,
 };
 
-pub(super) fn dependency_payload_text(run: &SwarmRun, task: &SwarmTask) -> String {
-    if let Some(summary) = task_artifacts_summary_for_prompt(task, &run.mission_id) {
-        return summary;
+pub(super) fn dependency_payload_text(
+    run: &SwarmRun,
+    task: &SwarmTask,
+    full: bool,
+) -> (String, super::types::HandoffMode) {
+    use super::types::HandoffMode;
+    if !full {
+        if let Some(summary) = task_artifacts_summary_for_prompt(task, &run.mission_id) {
+            return (summary, HandoffMode::Summary);
+        }
     }
-    task.output
-        .as_deref()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "(no output)".into())
-}
-
-pub(super) fn dependency_payload_text_full(task: &SwarmTask) -> String {
-    task.output
-        .as_deref()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "(no output)".into())
+    match &task.output {
+        Some(output) => (
+            super::task_mail::ordinary(output).into_owned(),
+            HandoffMode::Full,
+        ),
+        None => ("(no output)".into(), HandoffMode::Omitted),
+    }
 }
 
 pub(super) fn task_artifacts_summary_for_prompt(
@@ -44,7 +47,6 @@ pub(super) fn task_artifacts_summary_for_prompt(
         let files = artifacts
             .files
             .iter()
-            .take(8)
             .map(|entry| match entry.notes.as_deref().map(str::trim) {
                 Some(notes) if !notes.is_empty() => format!("{} ({notes})", entry.path),
                 _ => entry.path.clone(),
@@ -57,7 +59,6 @@ pub(super) fn task_artifacts_summary_for_prompt(
         let diffs = artifacts
             .diffs
             .iter()
-            .take(8)
             .map(|entry| match entry.path.as_deref().map(str::trim) {
                 Some(path) if !path.is_empty() => format!("{path}: {}", entry.summary),
                 _ => entry.summary.clone(),
@@ -70,7 +71,6 @@ pub(super) fn task_artifacts_summary_for_prompt(
         let commands = artifacts
             .commands
             .iter()
-            .take(8)
             .map(|entry| match entry.purpose.as_deref().map(str::trim) {
                 Some(purpose) if !purpose.is_empty() => format!("{} ({purpose})", entry.cmd),
                 _ => entry.cmd.clone(),
@@ -83,7 +83,6 @@ pub(super) fn task_artifacts_summary_for_prompt(
         let risks = artifacts
             .risks
             .iter()
-            .take(8)
             .map(|entry| {
                 let prefix = entry
                     .level
@@ -106,27 +105,27 @@ pub(super) fn task_artifacts_summary_for_prompt(
         lines.push(format!("risks: {risks}"));
     }
     if !artifacts.notes.is_empty() {
-        lines.push(format!(
-            "notes: {}",
-            artifacts
-                .notes
-                .iter()
-                .take(8)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("; ")
-        ));
+        lines.push(format!("notes: {}", artifacts.notes.join("; ")));
     }
     lines.push(format!(
         "artifact_path: .nit/swarm/{mission_id}/tasks/{}/artifacts.json",
-        sanitize_for_filename(&task.id)
+        task_directory(&task.id)
     ));
     Some(lines.join("\n"))
 }
 
 pub(super) fn parse_task_artifacts(task_id: &str, message: &str) -> Option<SwarmTaskArtifacts> {
+    parse_report(task_id, message).0
+}
+
+/// Rechecks require evidence and an explicit empty findings list in the
+/// same signed task report. Ordinary handoffs can still use legacy formats.
+pub(super) fn parse_report(task_id: &str, message: &str) -> (Option<SwarmTaskArtifacts>, bool) {
+    let mut confirmed = false;
+    let mut unresolved = false;
     let mut merged = SwarmTaskArtifacts::default();
-    let mut rest = message;
+    let ordinary = super::task_mail::ordinary(message);
+    let mut rest = ordinary.as_ref();
     while let Some(start) = rest.find('{') {
         // Decode one whole object, including quoted braces and nested fields.
         // A reply may mix fenced and plain handoffs with ordinary prose.
@@ -140,10 +139,50 @@ pub(super) fn parse_task_artifacts(task_id: &str, message: &str) -> Option<Swarm
         let prefix = &rest[..start];
         rest = &candidate[values.byte_offset()..];
         if let Some(parsed) = parse_task_artifacts_value(task_id, &value, prefix) {
+            if let Some(items) = value.get("artifacts").unwrap_or(&value).get("findings") {
+                let empty = items.as_array().is_some_and(Vec::is_empty);
+                // A command describes what to run, and the prompt itself
+                // includes a sample summary. Neither records what happened.
+                unresolved |= !empty;
+                confirmed |= empty
+                    && !parsed.notes.is_empty()
+                    && typed_artifacts(&value)
+                    && value["version"].as_u64() == Some(1)
+                    && value["task_id"].as_str() == Some(task_id)
+                    && value["artifacts"].is_object();
+            }
             merge_task_artifacts(&mut merged, parsed);
         }
     }
-    (!merged.is_empty()).then_some(merged)
+    (
+        (!merged.is_empty()).then_some(merged),
+        confirmed && !unresolved,
+    )
+}
+
+fn typed_artifacts(value: &serde_json::Value) -> bool {
+    value
+        .get("type")
+        .and_then(|value| value.as_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("swarm_artifacts"))
+}
+
+// Mail must recognize the same envelope before validating its contents.
+// A wrong owner, version or body cannot turn a private note into shared prose.
+pub(super) fn artifact_envelope<'a>(
+    value: &'a serde_json::Value,
+    prefix: &str,
+) -> Option<&'a serde_json::Map<String, serde_json::Value>> {
+    let object = value.as_object()?;
+    // Only JSON fences support legacy handoffs without a type. Inline
+    // examples with an unrelated "artifacts" field are not file claims.
+    if !typed_artifacts(value) {
+        let opener = prefix.trim_end().lines().next_back()?;
+        if !super::json::opens_json_fence(opener) || !object.contains_key("artifacts") {
+            return None;
+        }
+    }
+    Some(object)
 }
 
 fn parse_task_artifacts_value(
@@ -151,32 +190,17 @@ fn parse_task_artifacts_value(
     value: &serde_json::Value,
     prefix: &str,
 ) -> Option<SwarmTaskArtifacts> {
-    let object = value.as_object()?;
-    let typed = object
-        .get("type")
-        .and_then(|value| value.as_str())
-        .is_some_and(|value| value.eq_ignore_ascii_case("swarm_artifacts"));
-    // Only JSON fences support legacy handoffs without a type. Inline
-    // examples with an unrelated "artifacts" field are not file claims.
-    if !typed {
-        let opener = prefix.trim_end().lines().next_back()?;
-        if !super::json::opens_json_fence(opener) || !object.contains_key("artifacts") {
-            return None;
-        }
-    }
-    if typed
-        && object
-            .get("version")
-            .and_then(|value| value.as_u64())
-            .is_some_and(|version| version != 1)
+    let object = artifact_envelope(value, prefix)?;
+    let source_obj = object.get("artifacts").unwrap_or(value).as_object()?;
+    // Legacy handoffs can omit metadata. Explicit values must still
+    // identify this task and protocol before their findings can trigger edits.
+    if (object.contains_key("type") && !typed_artifacts(value))
+        || object.get("version").is_some_and(|v| v.as_u64() != Some(1))
+        || object
+            .get("task_id")
+            .is_some_and(|id| id.as_str().map(str::trim) != Some(task_id))
     {
         return None;
-    }
-    if let Some(owner) = object.get("task_id").and_then(|value| value.as_str()) {
-        let owner = owner.trim();
-        if !owner.is_empty() && owner != task_id {
-            return None;
-        }
     }
 
     let mut parsed = SwarmTaskArtifacts {
@@ -189,9 +213,6 @@ fn parse_task_artifacts_value(
         ..SwarmTaskArtifacts::default()
     };
 
-    let source = object.get("artifacts").unwrap_or(value);
-    let source_obj = source.as_object()?;
-
     parsed.files = parse_artifact_files(source_obj.get("files"));
     parsed.diffs = parse_artifact_diffs(source_obj.get("diffs"));
     parsed.commands = parse_artifact_commands(source_obj.get("commands"));
@@ -199,11 +220,9 @@ fn parse_task_artifacts_value(
     parsed.notes = parse_artifact_notes(source_obj.get("notes"));
     parsed.findings = parse_artifact_findings(source_obj.get("findings"));
 
-    if parsed.is_empty() {
-        None
-    } else {
-        Some(parsed)
-    }
+    // Even a malformed findings list counts against a clean recheck.
+    // The merged report still discards empty artifacts for ordinary tasks.
+    Some(parsed)
 }
 
 fn parse_artifact_files(value: Option<&serde_json::Value>) -> Vec<SwarmArtifactFile> {
@@ -503,7 +522,7 @@ pub(super) fn merge_task_artifacts(dst: &mut SwarmTaskArtifacts, src: SwarmTaskA
     dedup_extend(&mut dst.findings, src.findings, |finding| {
         format!(
             "{}|{}|{}",
-            finding.file.to_ascii_lowercase(),
+            finding.file,
             finding.line.map(|n| n.to_string()).unwrap_or_default(),
             finding.issue.to_ascii_lowercase()
         )

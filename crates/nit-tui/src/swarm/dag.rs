@@ -88,120 +88,62 @@ enum Color {
     Black,
 }
 
-#[derive(Clone, Copy)]
-enum CycleWant {
-    Path,
-    BackEdge,
-}
-
-enum CycleReport {
-    Path(Vec<String>),
-    BackEdge(usize, String),
-}
-
 pub(super) fn find_swarm_cycle_path(tasks: &[SwarmTask]) -> Option<Vec<String>> {
-    match walk_for_cycle(tasks, CycleWant::Path)? {
-        CycleReport::Path(path) => Some(path),
-        CycleReport::BackEdge(..) => None,
-    }
+    let mut cycle = None;
+    walk_back_edges(tasks, |path, _, neighbor| {
+        let start = path.iter().position(|&(i, _)| i == neighbor).unwrap_or(0);
+        let mut ids: Vec<_> = path[start..]
+            .iter()
+            .map(|&(i, _)| tasks[i].id.clone())
+            .collect();
+        ids.push(tasks[neighbor].id.clone());
+        cycle = Some(ids);
+        true
+    });
+    cycle
 }
 
-fn find_swarm_cycle_back_edge(tasks: &[SwarmTask]) -> Option<(usize, String)> {
-    match walk_for_cycle(tasks, CycleWant::BackEdge)? {
-        CycleReport::BackEdge(idx, dep) => Some((idx, dep)),
-        CycleReport::Path(..) => None,
-    }
-}
-
-fn walk_for_cycle(tasks: &[SwarmTask], want: CycleWant) -> Option<CycleReport> {
-    if tasks.is_empty() {
-        return None;
-    }
-    let idx_by_id = build_idx_by_id(tasks);
+// The stack stores the vertex and the next dependency to inspect. Keeping
+// frames on the heap lets a long plan arrive in reverse dependency order.
+// A visitor can stop on the first cycle or collect every back edge for repair.
+fn walk_back_edges(
+    tasks: &[SwarmTask],
+    mut visit: impl FnMut(&[(usize, usize)], usize, usize) -> bool,
+) {
+    let ids: HashMap<_, _> = tasks
+        .iter()
+        .enumerate()
+        .map(|(i, task)| (task.id.as_str(), i))
+        .collect();
     let mut color = vec![Color::White; tasks.len()];
-    let mut stack: Vec<usize> = Vec::new();
-
+    let mut stack = Vec::new();
     for root in 0..tasks.len() {
         if color[root] != Color::White {
             continue;
         }
-        if let Some(report) = dfs_walk(root, tasks, &idx_by_id, &mut color, &mut stack, want) {
-            return Some(report);
-        }
-    }
-    None
-}
-
-fn dfs_walk(
-    vertex: usize,
-    tasks: &[SwarmTask],
-    idx_by_id: &HashMap<&str, usize>,
-    color: &mut [Color],
-    stack: &mut Vec<usize>,
-    want: CycleWant,
-) -> Option<CycleReport> {
-    color[vertex] = Color::Gray;
-    stack.push(vertex);
-
-    for dep in tasks[vertex].deps.iter() {
-        let Some(&neighbor) = idx_by_id.get(dep.as_str()) else {
-            continue;
-        };
-        match color[neighbor] {
-            Color::White => {
-                if let Some(report) = dfs_walk(neighbor, tasks, idx_by_id, color, stack, want) {
-                    return Some(report);
+        color[root] = Color::Gray;
+        stack.push((root, 0));
+        while let Some(&mut (vertex, ref mut next)) = stack.last_mut() {
+            let edge = *next;
+            let Some(dep) = tasks[vertex].deps.get(edge) else {
+                color[vertex] = Color::Black;
+                stack.pop();
+                continue;
+            };
+            *next += 1;
+            let Some(&neighbor) = ids.get(dep.as_str()) else {
+                continue;
+            };
+            match color[neighbor] {
+                Color::White => {
+                    color[neighbor] = Color::Gray;
+                    stack.push((neighbor, 0));
                 }
+                Color::Gray if visit(&stack, edge, neighbor) => return,
+                _ => {}
             }
-            Color::Gray => {
-                return Some(build_cycle_report(
-                    want, vertex, neighbor, dep, tasks, stack,
-                ));
-            }
-            Color::Black => {}
         }
     }
-
-    stack.pop();
-    color[vertex] = Color::Black;
-    None
-}
-
-fn build_cycle_report(
-    want: CycleWant,
-    from_vertex: usize,
-    gray_vertex: usize,
-    dep_id: &str,
-    tasks: &[SwarmTask],
-    path_stack: &[usize],
-) -> CycleReport {
-    match want {
-        CycleWant::BackEdge => CycleReport::BackEdge(from_vertex, dep_id.to_string()),
-        CycleWant::Path => {
-            // Closed-path invariant: the start vertex is repeated at the end so
-            // callers can render `a -> b -> a`. Gray ↔ on-stack is enforced by
-            // the walker, so the position lookup always succeeds; the fallback
-            // is purely defensive against future regressions of that invariant.
-            let start = path_stack
-                .iter()
-                .position(|&i| i == gray_vertex)
-                .unwrap_or(0);
-            let mut path: Vec<String> = path_stack[start..]
-                .iter()
-                .map(|&i| tasks[i].id.clone())
-                .collect();
-            path.push(tasks[gray_vertex].id.clone());
-            CycleReport::Path(path)
-        }
-    }
-}
-
-fn build_idx_by_id(tasks: &[SwarmTask]) -> HashMap<&str, usize> {
-    tasks
-        .iter()
-        .enumerate()
-        .map(|(idx, task)| (task.id.as_str(), idx))
-        .collect()
 }
 
 #[derive(Default)]
@@ -240,17 +182,28 @@ fn dedupe_and_drop_unknown_deps(
 }
 
 fn break_dependency_cycles(tasks: &mut [SwarmTask]) -> (usize, Vec<(String, String)>) {
-    let mut total = 0usize;
-    let mut examples: Vec<(String, String)> = Vec::new();
-    while let Some((task_idx, dep_id)) = find_swarm_cycle_back_edge(tasks) {
-        let Some(pos) = tasks[task_idx].deps.iter().position(|dep| dep == &dep_id) else {
-            break;
-        };
-        tasks[task_idx].deps.remove(pos);
-        total = total.saturating_add(1);
+    // Removing a back edge does not change the DFS tree. Record them all
+    // in discovery order, then compact each affected dependency list once.
+    let mut remove = HashMap::<usize, Vec<usize>>::new();
+    let mut examples = Vec::new();
+    let mut total = 0;
+    walk_back_edges(tasks, |path, edge, neighbor| {
+        let vertex = path.last().expect("active DFS vertex").0;
+        remove.entry(vertex).or_default().push(edge);
         if examples.len() < 6 {
-            examples.push((tasks[task_idx].id.clone(), dep_id));
+            examples.push((tasks[vertex].id.clone(), tasks[neighbor].id.clone()));
         }
+        total += 1;
+        false
+    });
+    for (vertex, edges) in remove {
+        let mut edges = edges.into_iter().peekable();
+        let mut index = 0;
+        tasks[vertex].deps.retain(|_| {
+            let keep = edges.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
     }
     (total, examples)
 }
@@ -306,6 +259,90 @@ pub(super) fn repair_swarm_dag(tasks: &mut [SwarmTask]) -> Vec<String> {
     warnings
 }
 
+// Index the reverse edges once. When one judge collects thousands of inputs,
+// a single walk from that judge finds every candidate that depends on it.
+// Keep the index current so later roles and repair passes see new edges.
+pub(super) struct DependencyIndex {
+    by_id: HashMap<String, usize>,
+    dependents: Option<Vec<Vec<usize>>>,
+}
+
+impl DependencyIndex {
+    pub(super) fn new(tasks: &[SwarmTask]) -> Self {
+        Self {
+            by_id: tasks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.id.clone(), i))
+                .collect(),
+            dependents: None,
+        }
+    }
+
+    pub(super) fn lookup(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).copied()
+    }
+
+    // Returns the number of edges skipped to preserve the planner's ordering.
+    pub(super) fn add_inputs(
+        &mut self,
+        tasks: &mut [SwarmTask],
+        consumer: usize,
+        producers: &[usize],
+    ) -> usize {
+        let existing: HashSet<usize> = tasks[consumer]
+            .deps
+            .iter()
+            .filter_map(|id| self.lookup(id))
+            .collect();
+        let mut downstream = None;
+        let mut skipped = 0;
+        for &producer in producers {
+            if producer == consumer || existing.contains(&producer) {
+                continue;
+            }
+            let dependents = self.dependents.get_or_insert_with(|| {
+                let mut edges = vec![Vec::new(); tasks.len()];
+                for (i, task) in tasks.iter().enumerate() {
+                    for id in &task.deps {
+                        if let Some(&dep) = self.by_id.get(id) {
+                            edges[dep].push(i);
+                        }
+                    }
+                }
+                edges
+            });
+            // Adding inputs to this consumer cannot change its downstream set.
+            if !tasks[producer].deps.is_empty()
+                && !dependents[consumer].is_empty()
+                && downstream
+                    .get_or_insert_with(|| downstream_tasks(dependents, consumer))
+                    .contains(&producer)
+            {
+                skipped += 1;
+                continue;
+            }
+            let id = tasks[producer].id.clone();
+            tasks[consumer].deps.push(id);
+            dependents[producer].push(consumer);
+        }
+        skipped
+    }
+}
+
+fn downstream_tasks(dependents: &[Vec<usize>], consumer: usize) -> HashSet<usize> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![consumer];
+    while let Some(i) = stack.pop() {
+        for &next in &dependents[i] {
+            if seen.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+    seen
+}
+
 // Parallel-only auto-repair, three passes:
 //   1. Writer tasks (`writes=true`) with unresolved deps AND zero resolved
 //      deps → redirect deps to every propose/research task. Recovers the
@@ -319,131 +356,86 @@ pub(super) fn repair_swarm_dag(tasks: &mut [SwarmTask]) -> Vec<String> {
 //      nothing-to-test.
 //   3. `judge` tasks with EMPTY deps → wire deps to all propose/research
 //      tasks (analogous to integrate's fan-in).
+// In each pass, skip candidates that already depend on the consumer.
 // Writers with any resolved dep are left alone — they surface through the
 // Layer 1 warning path instead.
 pub(super) fn ensure_deps_resolve(tasks: &mut [SwarmTask], template: SwarmTemplate) -> Vec<String> {
     if !matches!(template, SwarmTemplate::Parallel) {
         return Vec::new();
     }
-    let task_ids: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
-    let propose_ids = collect_role_ids(tasks, is_proposer_role);
-    let integrate_ids = collect_role_ids(tasks, |role| role == "integrate");
+    let mut graph = DependencyIndex::new(tasks);
+    let mut proposers = Vec::new();
+    let mut integrators = Vec::new();
+    let mut verifiers = Vec::new();
+    let mut judges = Vec::new();
+    for (i, task) in tasks.iter().enumerate() {
+        match task
+            .role
+            .as_deref()
+            .and_then(normalize_role_label)
+            .as_deref()
+        {
+            Some("propose" | "research" | COMPUTATIONAL_RESEARCH_ROLE) => proposers.push(i),
+            Some("integrate") => integrators.push(i),
+            Some("test" | "review") => verifiers.push(i),
+            Some("judge") => judges.push(i),
+            _ => {}
+        }
+    }
 
     let mut repairs = Vec::new();
-    redirect_unresolved_writers(tasks, &task_ids, &propose_ids, &mut repairs);
-    wire_empty_verifiers_to_integrate(tasks, &integrate_ids, &mut repairs);
-    wire_empty_judges_to_proposers(tasks, &propose_ids, &mut repairs);
+    if !proposers.is_empty() {
+        for i in 0..tasks.len() {
+            let task = &tasks[i];
+            if !task.writes
+                || task.deps.is_empty()
+                || task.deps.iter().any(|id| graph.lookup(id).is_some())
+            {
+                continue;
+            }
+            let original_deps = std::mem::take(&mut tasks[i].deps);
+            graph.add_inputs(tasks, i, &proposers);
+            let task = &mut tasks[i];
+            if task.deps.is_empty() {
+                // No safe alternative. Leave the unresolved input for DAG validation.
+                task.deps = original_deps;
+                continue;
+            }
+            repairs.push(format!(
+                "parallel auto-repair: {} deps [{}] unresolved -> redirected to propose tasks {:?}",
+                task.id,
+                original_deps.join(","),
+                task.deps
+            ));
+        }
+    }
+
+    for (consumers, producers) in [(&verifiers, &integrators), (&judges, &proposers)] {
+        if producers.is_empty() {
+            continue;
+        }
+        for &i in consumers {
+            if !tasks[i].deps.is_empty() {
+                continue;
+            }
+            graph.add_inputs(tasks, i, producers);
+            let task = &tasks[i];
+            if task.deps.is_empty() {
+                continue;
+            }
+            let role = task.role.as_deref().and_then(normalize_role_label);
+            if role.as_deref() == Some("judge") {
+                repairs.push(format!(
+                    "parallel auto-repair: judge {} had empty deps -> wired to propose tasks {:?}",
+                    task.id, task.deps
+                ));
+            } else {
+                repairs.push(format!(
+                    "parallel auto-repair: verifier {} (role={}) had empty deps -> wired to integrate tasks {:?}",
+                    task.id, role.as_deref().unwrap_or("?"), task.deps
+                ));
+            }
+        }
+    }
     repairs
-}
-
-fn is_proposer_role(role: &str) -> bool {
-    matches!(role, "propose" | "research" | COMPUTATIONAL_RESEARCH_ROLE)
-}
-
-fn redirect_unresolved_writers(
-    tasks: &mut [SwarmTask],
-    task_ids: &HashSet<String>,
-    propose_ids: &[String],
-    repairs: &mut Vec<String>,
-) {
-    if propose_ids.is_empty() {
-        return;
-    }
-    for task in tasks.iter_mut() {
-        if !task.writes || task.deps.is_empty() {
-            continue;
-        }
-        let has_resolved = task.deps.iter().any(|d| task_ids.contains(d.as_str()));
-        if has_resolved {
-            continue;
-        }
-        let original_deps = task.deps.join(",");
-        task.deps = propose_ids.to_vec();
-        repairs.push(format!(
-            "parallel auto-repair: {} deps [{}] unresolved -> redirected to propose tasks {:?}",
-            task.id, original_deps, propose_ids
-        ));
-    }
-}
-
-fn wire_empty_verifiers_to_integrate(
-    tasks: &mut [SwarmTask],
-    integrate_ids: &[String],
-    repairs: &mut Vec<String>,
-) {
-    if integrate_ids.is_empty() {
-        return;
-    }
-    for task in tasks.iter_mut() {
-        if !task.deps.is_empty() {
-            continue;
-        }
-        let role = task.role.as_deref().and_then(normalize_role_label);
-        if !matches!(role.as_deref(), Some("test") | Some("review")) {
-            continue;
-        }
-        // Skip self-deps — a verifier task carrying integrate as a secondary
-        // intent in hand-edited plans must not point to its own id.
-        let deps: Vec<String> = integrate_ids
-            .iter()
-            .filter(|id| id.as_str() != task.id.as_str())
-            .cloned()
-            .collect();
-        if deps.is_empty() {
-            continue;
-        }
-        task.deps = deps.clone();
-        repairs.push(format!(
-            "parallel auto-repair: verifier {} (role={}) had empty deps -> wired to integrate tasks {:?}",
-            task.id,
-            role.as_deref().unwrap_or("?"),
-            deps,
-        ));
-    }
-}
-
-fn wire_empty_judges_to_proposers(
-    tasks: &mut [SwarmTask],
-    propose_ids: &[String],
-    repairs: &mut Vec<String>,
-) {
-    if propose_ids.is_empty() {
-        return;
-    }
-    for task in tasks.iter_mut() {
-        if !task.deps.is_empty() {
-            continue;
-        }
-        let role = task.role.as_deref().and_then(normalize_role_label);
-        if role.as_deref() != Some("judge") {
-            continue;
-        }
-        let deps: Vec<String> = propose_ids
-            .iter()
-            .filter(|id| id.as_str() != task.id.as_str())
-            .cloned()
-            .collect();
-        if deps.is_empty() {
-            continue;
-        }
-        task.deps = deps.clone();
-        repairs.push(format!(
-            "parallel auto-repair: judge {} had empty deps -> wired to propose tasks {:?}",
-            task.id, deps,
-        ));
-    }
-}
-
-fn collect_role_ids(tasks: &[SwarmTask], role_match: impl Fn(&str) -> bool) -> Vec<String> {
-    tasks
-        .iter()
-        .filter(|t| {
-            t.role
-                .as_deref()
-                .and_then(normalize_role_label)
-                .map(|r| role_match(r.as_str()))
-                .unwrap_or(false)
-        })
-        .map(|t| t.id.clone())
-        .collect()
 }

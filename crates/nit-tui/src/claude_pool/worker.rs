@@ -2,6 +2,7 @@
 //! the checked-out `PoolWorker` facade, and the stdout/stderr reader
 //! threads. The pool lifecycle and checkout logic live in `super::pool`.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
@@ -19,6 +20,7 @@ use super::{POOL_LINE_CAPACITY, POOL_STDERR_CAP_BYTES};
 // stdout reader silently drops lines until a `PoolWorker` binds a receiver.
 type DemuxSender = Arc<Mutex<Option<Sender<PoolLine>>>>;
 type StderrTail = Arc<Mutex<Vec<u8>>>;
+const WRITE_BACKLOG_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WorkerKey {
@@ -65,6 +67,18 @@ pub enum RecycleReason {
 pub struct PoolLine {
     pub raw: String,
     pub captured_at: Instant,
+}
+
+impl PoolLine {
+    fn buffered_bytes(&self) -> usize {
+        self.raw.capacity() + std::mem::size_of::<Self>()
+    }
+}
+
+#[derive(Default)]
+struct WriteBacklog {
+    lines: VecDeque<PoolLine>,
+    bytes: usize,
 }
 
 pub trait WorkerSpawn: Send + Sync + 'static {
@@ -151,6 +165,7 @@ impl WorkerInner {
 pub struct PoolWorker {
     inner: Option<Box<WorkerInner>>,
     receiver: Receiver<PoolLine>,
+    backlog: Option<Mutex<WriteBacklog>>,
     pool: Arc<ClaudePool>,
     write_cancel: Option<Arc<AtomicBool>>,
     write_timeout: Option<Duration>,
@@ -165,6 +180,7 @@ impl PoolWorker {
         PoolWorker {
             inner: Some(inner),
             receiver: rx,
+            backlog: None,
             pool,
             write_cancel: None,
             write_timeout: None,
@@ -228,17 +244,31 @@ impl PoolWorker {
                 let _ = tx.send((stdin, result));
             })?;
         let start = Instant::now();
+        // A provider can block writing stdout before it reads the rest of
+        // stdin. Drain concurrently, preserving order for the turn parser.
+        let closed = crossbeam_channel::never();
+        let mut output = &self.receiver;
         loop {
-            match rx.recv_timeout(Duration::from_millis(25)) {
-                Ok((stdin, result)) => {
+            crossbeam_channel::select_biased! {
+                recv(rx) -> reply => {
+                    let (stdin, result) = reply.map_err(|_| ErrorKind::BrokenPipe)?;
                     result?;
                     inner.stdin = Some(stdin);
                     return Ok(());
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    return Err(ErrorKind::BrokenPipe.into());
-                }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                recv(output) -> line => match line {
+                    Ok(line) => {
+                        let mut backlog = lock_recover(self.backlog.get_or_insert_default());
+                        let bytes = backlog.bytes + line.buffered_bytes();
+                        if bytes > WRITE_BACKLOG_BYTES {
+                            return Err(Error::other("Claude emitted too much output while waiting for input"));
+                        }
+                        backlog.bytes = bytes;
+                        backlog.lines.push_back(line);
+                    }
+                    Err(_) => output = &closed,
+                },
+                default(Duration::from_millis(25)) => {}
             }
             if cancelled() {
                 return Err(ErrorKind::Interrupted.into());
@@ -255,8 +285,28 @@ impl PoolWorker {
         }
     }
 
+    pub(crate) fn lines(&self) -> &Receiver<PoolLine> {
+        &self.receiver
+    }
+
+    pub(crate) fn take_buffered(&self) -> Option<PoolLine> {
+        let mut backlog = lock_recover(self.backlog.as_ref()?);
+        let line = backlog.lines.pop_front()?;
+        backlog.bytes -= line.buffered_bytes();
+        Some(line)
+    }
+
+    pub(crate) fn has_output(&self) -> bool {
+        !self.receiver.is_empty()
+            || self
+                .backlog
+                .as_ref()
+                .is_some_and(|q| !lock_recover(q).lines.is_empty())
+    }
+
     pub fn recv_timeout(&self, timeout: Duration) -> Option<PoolLine> {
-        self.receiver.recv_timeout(timeout).ok()
+        self.take_buffered()
+            .or_else(|| self.receiver.recv_timeout(timeout).ok())
     }
 
     pub fn kill_child(&mut self) {
@@ -341,16 +391,21 @@ fn pump_stdout(stdout: ChildStdout, demux: DemuxSender, dead: Arc<AtomicBool>) {
         }
         // Stamp capture time before taking the demux lock so a slow consumer
         // can't skew the observed read time of this line.
-        let pool_line = PoolLine {
-            raw: line.clone(),
-            captured_at: Instant::now(),
-        };
+        let captured_at = Instant::now();
         let sender = lock_recover(&demux).as_ref().cloned();
         if let Some(tx) = sender {
-            let _ = tx.try_send(pool_line);
+            // A burst of partial messages can fill the bounded channel.
+            // Losing a result, receipt or tool confirmation can stall a turn.
+            // Never hold the demux lock while waiting for this checkout.
+            let _ = tx.send(PoolLine {
+                raw: std::mem::take(&mut line),
+                captured_at,
+            });
         }
     }
     dead.store(true, Ordering::Release);
+    // Wake the current receiver immediately after its final buffered line.
+    lock_recover(&demux).take();
 }
 
 fn pump_stderr(mut stderr: ChildStderr, buf: StderrTail) {

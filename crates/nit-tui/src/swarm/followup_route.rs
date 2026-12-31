@@ -15,9 +15,39 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|w| !w.is_empty())
 }
 
+fn topic_words(text: &str) -> impl Iterator<Item = &str> {
+    // Keep C, C++ and C# distinct when they name parallel assignments.
+    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '+' | '#'))
+        .map(|w| w.trim_start_matches(['+', '#']))
+        .filter(|w| !w.is_empty())
+}
+
+fn address_filler(word: &str) -> bool {
+    matches!(
+        word,
+        "please"
+            | "can"
+            | "you"
+            | "could"
+            | "the"
+            | "just"
+            | "ask"
+            | "tell"
+            | "would"
+            | "will"
+            | "we"
+            | "have"
+            | "hey"
+            | "hi"
+            | "hello"
+            | "kindly"
+    )
+}
+
 fn topic(word: &str) -> bool {
     (word.len() >= 4 || matches!(word, "ui" | "api" | "cli"))
         && !intent::write_verb(word)
+        && !address_filler(word)
         && !matches!(
             word,
             "this"
@@ -27,9 +57,7 @@ fn topic(word: &str) -> bool {
                 | "only"
                 | "also"
                 | "your"
-                | "have"
                 | "make"
-                | "please"
                 | "should"
                 | "instead"
                 | "there"
@@ -54,6 +82,24 @@ fn topic(word: &str) -> bool {
         )
 }
 
+// A short name or number needs context in both the title and the request.
+// "Pier 2" identifies a task. "Add 2 lines" and "go ahead" do not.
+fn title_phrases(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    let short = |w: &str| {
+        w.len() < 4
+            && !address_filler(w)
+            && !intent::write_verb(w)
+            && !matches!(
+                w,
+                "us" | "to" | "of" | "in" | "on" | "at" | "by" | "and" | "for" | "a" | "an"
+            )
+    };
+    topic_words(text)
+        .zip(topic_words(text).skip(1))
+        // "Pier A" is a label, whereas "a notice" is usually just prose.
+        .filter(move |&(a, b)| (topic(a) && (short(b) || b == "a")) || (short(a) && topic(b)))
+}
+
 fn path_mention(token: &str) -> bool {
     token.contains('/')
         || token.contains('\\')
@@ -64,6 +110,13 @@ fn path_mention(token: &str) -> bool {
 
 fn role_hint(word: &str) -> Option<&'static str> {
     match word {
+        // Use names here. In "check the draft" the draft is the object,
+        // not a request to send the message to its author.
+        "analyst" => Some("analyze"),
+        "drafter" => Some("draft"),
+        "checker" => Some("check"),
+        "researcher" => Some("research"),
+        "proposer" => Some("propose"),
         "reviewer" | "review" | "audit" => Some("review"),
         "tester" | "test" | "tests" | "testing" => Some("test"),
         "writer" | "integrator" | "implementer" => Some("writer"),
@@ -122,18 +175,16 @@ impl SwarmRuntime {
             })
             .collect();
         if tokens.iter().any(|t| {
-            (t.starts_with("task-") || t.starts_with('@'))
+            let numbered = t
+                .strip_prefix('t')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+            (t.starts_with("task-") || t.starts_with('@') || numbered)
                 && !run.tasks.iter().any(|task| task.id == *t)
         }) {
             return Err(clarify(&live));
         }
         let lower = text.to_lowercase();
-        let mut terms = words(&lower).filter(|s| {
-            !matches!(
-                *s,
-                "please" | "can" | "you" | "could" | "the" | "just" | "ask" | "tell"
-            )
-        });
+        let mut terms = words(&lower).filter(|s| !address_filler(s));
         let lead = terms.next().unwrap_or("");
         let prefix = matches!(
             lead,
@@ -222,16 +273,47 @@ impl SwarmRuntime {
 
         // A component like "terminal" or "simulation" can select between
         // parallel writers. Never use task output or a model's private text.
-        if request.is_none() || request == Some("writer") {
-            let query: HashSet<_> = words(&lower).filter(|w| topic(w)).collect();
+        {
+            let query: HashSet<_> = topic_words(&lower)
+                .filter(|w| topic(w) && role_hint(w).is_none())
+                .collect();
+            // Keep exact abbreviations in titles only. In particular "tell us"
+            // and generated IDs like "task-2" must not imply a recipient.
+            let names: HashSet<_> = topic_words(text)
+                .filter(|w| {
+                    *w == "C"
+                        || (2..=3).contains(&w.len())
+                            && w.bytes()
+                                .all(|c| c.is_ascii_uppercase() || matches!(c, b'+' | b'#'))
+                            && !intent::write_verb(&w.to_ascii_lowercase())
+                })
+                .collect();
+            let phrases: HashSet<_> = title_phrases(&lower).collect();
             // Intersect hits by word. A common term cannot override a more
             // specific match, and two disjoint subjects require a choice.
             let mut topics: HashMap<String, HashSet<&str>> = HashMap::new();
             // Keep completed titles in the index. If the named component's
             // writer finished, the remaining writer is not a substitute.
             for task in &run.tasks {
-                let label = format!("{} {}", task.id, task.title).to_lowercase();
-                for word in words(&label).filter(|w| query.contains(w)) {
+                // A checker can refer to the author's topic. Only use
+                // titles within the requested role to pick between peers.
+                if request
+                    .is_some_and(|role| role != "writer" && task.role.as_deref() != Some(role))
+                {
+                    continue;
+                }
+                let id = task.id.to_lowercase();
+                let title = task.title.to_lowercase();
+                let id_hits = words(&id).filter(|w| query.contains(w));
+                let title_hits = topic_words(&title).filter(|w| query.contains(w));
+                let exact = topic_words(&task.title).filter(|w| names.contains(w));
+                for pair in title_phrases(&title).filter(|p| phrases.contains(p)) {
+                    topics
+                        .entry(format!("{} {}", pair.0, pair.1))
+                        .or_default()
+                        .insert(task.id.as_str());
+                }
+                for word in id_hits.chain(title_hits).chain(exact) {
                     topics
                         .entry(word.to_owned())
                         .or_default()

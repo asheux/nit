@@ -162,7 +162,7 @@ pub(super) fn try_dispatch_gate_retry(
 
     let attempt = run.gate_retry_count + 1;
     let prompt = build_gate_retry_prompt(run, report, attempt, limit);
-    let task_id = format!("gate-retry-{attempt}");
+    let task_id = super::bulk_plan::unused_task_id(&run.tasks, &format!("gate-retry-{attempt}"));
     enqueue_retry_task(
         run,
         integrator.clone(),
@@ -243,7 +243,7 @@ pub(super) fn build_gate_retry_prompt(
     push_failing_gates_section(&mut out, &failing);
     push_verifier_output_section(&mut out, run);
     out.push_str(&format!(
-        "\nBriefly describe the edits. Omit JSON and end your reply with {}.\n",
+        "\nBriefly describe the edits. Omit JSON. Put {} exactly once, alone on the final line of your reply.\n",
         super::prompts::TASK_COMPLETE_SENTINEL
     ));
     out.push_str(&super::delivery::blocked_instruction());

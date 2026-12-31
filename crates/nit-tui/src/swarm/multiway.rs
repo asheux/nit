@@ -15,8 +15,9 @@ use super::{effective_max_swarm_size, SwarmCommand};
 fn fork_width(size: SwarmSize) -> usize {
     let ceiling = effective_max_swarm_size();
     let requested = match size {
-        SwarmSize::Default => SearchPolicy::default().k,
-        SwarmSize::All => ceiling,
+        // The chat dispatcher resolves "all" against its roster. Without
+        // that context never infer a worktree count from the OS limit.
+        SwarmSize::Default | SwarmSize::All => SearchPolicy::default().k,
         SwarmSize::Count(explicit) => explicit,
     };
     clamp_fork_width(requested, ceiling)

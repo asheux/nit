@@ -568,6 +568,14 @@ fn swarm_artifacts_popup_follows_completed_clone_task() {
     };
     clone_event.apply(&mut state);
     let clone_outcome = swarm.handle_event_outcome(&mut state, &clone_event);
+    state.agents.artifacts_popup_open = false;
+    state.agents.dock_tab = nit_core::AgentOpsTab::Roster;
+    state.agents.artifacts_popup_scroll = 9;
+    let selected = state.agents.artifacts_selected;
+    maybe_follow_swarm_artifact_in_popup(&mut state, &swarm, clone_outcome.artifact_focus.as_ref());
+    assert_eq!(state.agents.artifacts_selected, selected);
+    assert_eq!(state.agents.artifacts_popup_scroll, 9);
+    state.agents.artifacts_popup_open = true;
     maybe_follow_swarm_artifact_in_popup(&mut state, &swarm, clone_outcome.artifact_focus.as_ref());
 
     assert!(matches!(

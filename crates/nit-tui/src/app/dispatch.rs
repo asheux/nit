@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use nit_core::state::TurnSession;
+use nit_core::state::{AutoGrant, TurnSession, WorkspaceAccess};
 use nit_core::{AgentAlertSeverity, AgentBusEvent, AgentDiagnosticEvent, AgentStatus, AppState};
 
 use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
@@ -14,8 +14,8 @@ use crate::vitals::VitalsState;
 /// `agent_id`. In multipane mode, returns the matching pane's `cwd`
 /// (canonical lane id, lazily-selected lane id, or any suffixed clone
 /// descendant via `parse_pane_agent_id`); otherwise falls back to
-/// `state.workspace_root`. The lookup runs at dispatch leaf time, so
-/// queued prompts pick up the pane's CURRENT cwd at dequeue.
+/// `state.workspace_root`. Use `turn_workspace` for a turn that can
+/// already belong to a running team or an earlier pane chat.
 pub(crate) fn resolve_dispatch_cwd(state: &AppState, agent_id: &str) -> PathBuf {
     state
         .multipane
@@ -36,8 +36,7 @@ pub(crate) fn resolve_dispatch_cwd(state: &AppState, agent_id: &str) -> PathBuf 
 }
 
 pub(super) fn turn_workspace(state: &AppState, agent: &str, mid: Option<&str>) -> PathBuf {
-    // Historical Artifacts replies and queued turns belong to the original
-    // pane chat, even if the operator has changed directories since then.
+    // Earlier chats and running teams keep their original directory.
     mid.and_then(|id| {
         let (_, owner) = crate::multipane::agent_id::parse_pane_agent_id(agent)?;
         state
@@ -123,6 +122,13 @@ pub(super) struct TurnPrompt {
 }
 
 impl TurnPrompt {
+    pub(super) fn fresh_read_only(text: String) -> Self {
+        Self {
+            text,
+            session: TurnSession::FreshReadOnly,
+        }
+    }
+
     pub(super) fn fresh(text: String) -> Self {
         Self {
             text,
@@ -146,6 +152,48 @@ impl From<&str> for TurnPrompt {
     }
 }
 
+/// A submitted turn can lose Auto while waiting, but it must never pick up
+/// a newer grant. Direct dispatch and dequeue share the same workspace check.
+pub(super) enum TurnOrigin {
+    Direct,
+    Queued(Option<AutoGrant>),
+}
+
+impl TurnOrigin {
+    fn auto(self, state: &AppState, cwd: &Path, read_only: bool) -> Option<AutoGrant> {
+        if read_only {
+            return None;
+        }
+        let current = state.workspace_access.grant_for(cwd)?;
+        match self {
+            Self::Direct => Some(current.clone()),
+            Self::Queued(grant) => grant.filter(|submitted| submitted == current),
+        }
+    }
+}
+
+fn queued_access(
+    state: &AppState,
+    model: &str,
+    mission: Option<&str>,
+    session: TurnSession,
+    operator: bool,
+) -> (Option<PathBuf>, Option<AutoGrant>) {
+    // Keep the common case (a background reader) free of path allocations.
+    let eligible = matches!(state.workspace_access, WorkspaceAccess::Unattended(..))
+        && session_for_lane(model, session) != TurnSession::FreshReadOnly;
+    if !operator && !eligible {
+        return (None, None);
+    }
+    let cwd = turn_workspace(state, model, mission);
+    let auto = state
+        .workspace_access
+        .grant_for(&cwd)
+        .filter(|_| eligible)
+        .cloned();
+    (operator.then_some(cwd), auto)
+}
+
 fn session_for_lane(model: &str, requested: TurnSession) -> TurnSession {
     // These two single-agent helpers are always advisory, including when
     // dispatched through the ordinary chat queue.
@@ -156,6 +204,28 @@ fn session_for_lane(model: &str, requested: TurnSession) -> TurnSession {
     } else {
         requested
     }
+}
+
+// Keep the lane reserved until the normal event drain records the failure.
+// Releasing it now would let a queued conversation consume its prompt link.
+fn rejected_swarm_turn(
+    state: &AppState,
+    agent_id: &str,
+    mission_id: Option<&str>,
+) -> Option<AgentBusEvent> {
+    let mid = mission_id?;
+    state
+        .agents
+        .missions
+        .iter()
+        .any(|m| m.swarm && m.id == mid)
+        .then(|| AgentBusEvent::TurnFailed {
+            agent_id: agent_id.into(),
+            mission_id: Some(mid.into()),
+            thread_id: None,
+            token_count: None,
+            message: crate::swarm::RUNNER_DISCONNECTED.into(),
+        })
 }
 
 pub(crate) fn dispatch_swarm_prompt(
@@ -205,7 +275,7 @@ pub(super) fn dispatch_codex_prompt(
             Some(agent_id),
             mission_id,
             prompt,
-            true,
+            TurnOrigin::Direct,
         );
     }
 }
@@ -253,9 +323,7 @@ pub(super) fn enqueue_codex_turn(
     // This queue is only used for Codex lanes; if the selected agent isn't Codex, ignore.
     let is_codex = state
         .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id.as_str() == model.as_str())
+        .agents_get(&model)
         .is_some_and(|lane| lane.is_codex());
     if !is_codex {
         return;
@@ -279,11 +347,17 @@ pub(super) fn enqueue_codex_turn(
         }
     }
 
-    let operator_workspace =
-        prompt_msg_idx.map(|_| turn_workspace(state, &model, mission_id.as_deref()));
+    let (operator_workspace, auto) = queued_access(
+        state,
+        &model,
+        mission_id.as_deref(),
+        session,
+        prompt_msg_idx.is_some(),
+    );
     queue_in_prompt_order(
         &mut state.agents.queued_codex_turns,
         nit_core::QueuedCodexTurn {
+            auto,
             operator_workspace,
             session,
             agent_id: model,
@@ -344,9 +418,7 @@ pub(super) fn maybe_dispatch_next_queued_codex_turn(
 
         let is_codex = state
             .agents
-            .agents
-            .iter()
-            .find(|lane| lane.id.as_str() == model.as_str())
+            .agents_get(&model)
             .is_some_and(|lane| lane.is_codex());
         if !is_codex {
             release_queued_slot(state, &model);
@@ -373,7 +445,7 @@ pub(super) fn maybe_dispatch_next_queued_codex_turn(
                 text: queued.prompt,
                 session: queued.session,
             },
-            false,
+            TurnOrigin::Queued(queued.auto),
         );
     }
 }
@@ -385,7 +457,7 @@ pub(super) fn maybe_dispatch_codex_turn(
     model: Option<String>,
     mission_id: Option<String>,
     prompt: TurnPrompt,
-    count_new_turn: bool,
+    origin: TurnOrigin,
 ) {
     let TurnPrompt {
         text: prompt,
@@ -405,9 +477,7 @@ pub(super) fn maybe_dispatch_codex_turn(
     };
     let is_codex = state
         .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id.as_str() == model.as_str())
+        .agents_get(&model)
         .is_some_and(|lane| lane.is_codex());
     if !is_codex {
         return;
@@ -417,15 +487,6 @@ pub(super) fn maybe_dispatch_codex_turn(
     // (e.g. from @new clones, artifacts popup, or queued turn dequeue).
     let prompt = match build_genome_context(state, &model) {
         Some(ctx) => format!("{ctx}{prompt}"),
-        None => prompt,
-    };
-    // Always-on code-hygiene preamble. The operator shouldn't have to
-    // re-state "no inline tests, no padding, comment hygiene" on every
-    // chat prompt — making it a workspace default at the dispatch leaf
-    // covers chat dispatch, swarm tasks (deduped via the marker check),
-    // shadow main turns, and intake-augmented dispatches in one place.
-    let prompt = match crate::swarm::code_hygiene_preamble(&prompt) {
-        Some(preamble) => format!("{preamble}{prompt}"),
         None => prompt,
     };
 
@@ -533,7 +594,7 @@ pub(super) fn maybe_dispatch_codex_turn(
     if !matches!(agent.status, AgentStatus::Running | AgentStatus::Error) {
         agent.status = AgentStatus::Waiting;
     }
-    if count_new_turn {
+    if matches!(origin, TurnOrigin::Direct) {
         agent.queue_len = agent.queue_len.saturating_add(1).max(1);
     } else {
         agent.queue_len = agent.queue_len.max(1);
@@ -576,11 +637,7 @@ pub(super) fn maybe_dispatch_codex_turn(
     let cwd = turn_workspace(state, &model, mission_id.as_deref());
     let ok = codex.send(CodexCommand::RunTurn {
         model: model.clone(),
-        auto: state
-            .workspace_access
-            .grant_for(&cwd)
-            .filter(|_| !read_only)
-            .cloned(),
+        auto: origin.auto(state, &cwd, read_only),
         workspace_edits: !read_only && state.workspace_access.allows_edits(&cwd),
         cwd,
         mission_id: mission_id.clone(),
@@ -591,7 +648,11 @@ pub(super) fn maybe_dispatch_codex_turn(
         read_only,
     });
     if !ok {
-        // Runner channel is dead -- clean up the optimistic state we just set.
+        if let Some(event) = rejected_swarm_turn(state, &model, mission_id.as_deref()) {
+            state.agents.rejected_codex_turns.push(event);
+            return;
+        }
+        // A direct prompt can be retried immediately from the composer.
         state.agents.active_turns.remove(&model);
         release_queued_slot(state, &model);
         state
@@ -663,7 +724,7 @@ pub(super) fn dispatch_claude_prompt(
             Some(agent_id),
             mission_id,
             prompt,
-            true,
+            TurnOrigin::Direct,
         );
     }
 }
@@ -689,9 +750,7 @@ pub(super) fn enqueue_claude_turn(
     };
     let is_claude = state
         .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id.as_str() == model.as_str())
+        .agents_get(&model)
         .is_some_and(|lane| lane.is_claude());
     if !is_claude {
         return;
@@ -715,11 +774,17 @@ pub(super) fn enqueue_claude_turn(
         }
     }
 
-    let operator_workspace =
-        prompt_msg_idx.map(|_| turn_workspace(state, &model, mission_id.as_deref()));
+    let (operator_workspace, auto) = queued_access(
+        state,
+        &model,
+        mission_id.as_deref(),
+        session,
+        prompt_msg_idx.is_some(),
+    );
     queue_in_prompt_order(
         &mut state.agents.queued_claude_turns,
         nit_core::QueuedClaudeTurn {
+            auto,
             operator_workspace,
             session,
             agent_id: model,
@@ -777,9 +842,7 @@ pub(super) fn maybe_dispatch_next_queued_claude_turn(
 
         let is_claude = state
             .agents
-            .agents
-            .iter()
-            .find(|lane| lane.id.as_str() == model.as_str())
+            .agents_get(&model)
             .is_some_and(|lane| lane.is_claude());
         if !is_claude {
             release_queued_slot(state, &model);
@@ -804,7 +867,7 @@ pub(super) fn maybe_dispatch_next_queued_claude_turn(
                 text: queued.prompt,
                 session: queued.session,
             },
-            false,
+            TurnOrigin::Queued(queued.auto),
         );
     }
 }
@@ -843,7 +906,7 @@ pub(super) fn maybe_dispatch_claude_turn(
     model: Option<String>,
     mission_id: Option<String>,
     prompt: TurnPrompt,
-    count_new_turn: bool,
+    origin: TurnOrigin,
 ) {
     let TurnPrompt {
         text: prompt,
@@ -861,9 +924,7 @@ pub(super) fn maybe_dispatch_claude_turn(
     };
     let is_claude = state
         .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id.as_str() == model.as_str())
+        .agents_get(&model)
         .is_some_and(|lane| lane.is_claude());
     if !is_claude {
         return;
@@ -873,13 +934,6 @@ pub(super) fn maybe_dispatch_claude_turn(
     // (e.g. from @new clones, artifacts popup, or queued turn dequeue).
     let prompt = match build_genome_context(state, &model) {
         Some(ctx) => format!("{ctx}{prompt}"),
-        None => prompt,
-    };
-    // Always-on code-hygiene preamble (see Codex equivalent above for the
-    // rationale). Deduped by marker check so the swarm `integrate` role
-    // contract — which inlines `NO_PADDING_CLAUSE` — isn't doubled.
-    let prompt = match crate::swarm::code_hygiene_preamble(&prompt) {
-        Some(preamble) => format!("{preamble}{prompt}"),
         None => prompt,
     };
 
@@ -979,7 +1033,7 @@ pub(super) fn maybe_dispatch_claude_turn(
     if !matches!(agent.status, AgentStatus::Running | AgentStatus::Error) {
         agent.status = AgentStatus::Waiting;
     }
-    if count_new_turn {
+    if matches!(origin, TurnOrigin::Direct) {
         agent.queue_len = agent.queue_len.saturating_add(1).max(1);
     } else {
         agent.queue_len = agent.queue_len.max(1);
@@ -1025,31 +1079,26 @@ pub(super) fn maybe_dispatch_claude_turn(
     // swarm-clone agent with a non-empty role as at least support-tier so
     // novel planner-generated roles (recon, design, plan, genome-reviewer,
     // etc.) also get the larger envelope without having to enumerate them.
-    let max_turns = state
-        .agents
-        .agents
-        .iter()
-        .find(|a| a.id == model)
-        .and_then(|a| {
-            let role = a.role.to_ascii_lowercase();
-            match role.as_str() {
-                "integrate" | "integrator" | "integration" | "code" | "coding" | "implement"
-                | "refactor" | "refactoring" | "fix" | "fixer" | "bugfix" => {
-                    Some(crate::claude_runner::INTEGRATOR_MAX_TURNS)
-                }
-                _ => {
-                    // Fallback: any other non-empty role on a swarm clone is
-                    // a support/research role that deserves the bigger budget.
-                    let is_clone = crate::swarm::is_any_clone_agent_id(&a.id);
-                    let has_role = !a.role.trim().is_empty();
-                    if is_clone && has_role {
-                        Some(crate::claude_runner::SWARM_SUPPORT_MAX_TURNS)
-                    } else {
-                        None
-                    }
+    let max_turns = state.agents.agents_get(&model).and_then(|a| {
+        let role = a.role.to_ascii_lowercase();
+        match role.as_str() {
+            "integrate" | "integrator" | "integration" | "code" | "coding" | "implement"
+            | "refactor" | "refactoring" | "fix" | "fixer" | "bugfix" => {
+                Some(crate::claude_runner::INTEGRATOR_MAX_TURNS)
+            }
+            _ => {
+                // Fallback: any other non-empty role on a swarm clone is
+                // a support/research role that deserves the bigger budget.
+                let is_clone = crate::swarm::is_any_clone_agent_id(&a.id);
+                let has_role = !a.role.trim().is_empty();
+                if is_clone && has_role {
+                    Some(crate::claude_runner::SWARM_SUPPORT_MAX_TURNS)
+                } else {
+                    None
                 }
             }
-        });
+        }
+    });
     let cwd = turn_workspace(state, &model, mission_id.as_deref());
     // The dispatch call site stays unchanged regardless of whether
     // `NIT_CLAUDE_POOL` is enabled — see `claude_pool.rs`. The pool sits
@@ -1058,11 +1107,7 @@ pub(super) fn maybe_dispatch_claude_turn(
     // the cold-spawn fallback inside the runner.
     let ok = claude.send(ClaudeCommand::RunTurn {
         model: model.clone(),
-        auto: state
-            .workspace_access
-            .grant_for(&cwd)
-            .filter(|_| !read_only)
-            .cloned(),
+        auto: origin.auto(state, &cwd, read_only),
         workspace_edits: !read_only && state.workspace_access.allows_edits(&cwd),
         cwd,
         mission_id: mission_id.clone(),
@@ -1074,7 +1119,11 @@ pub(super) fn maybe_dispatch_claude_turn(
         max_turns,
     });
     if !ok {
-        // Runner channel is dead -- clean up the optimistic state we just set.
+        if let Some(event) = rejected_swarm_turn(state, &model, mission_id.as_deref()) {
+            state.agents.rejected_claude_turns.push(event);
+            return;
+        }
+        // A direct prompt can be retried immediately from the composer.
         state.agents.active_turns.remove(&model);
         release_queued_slot(state, &model);
         state
@@ -1181,12 +1230,7 @@ fn apply_swarm_task_role(state: &mut AppState, dispatch: &SwarmDispatch) {
     if !crate::swarm::is_any_clone_agent_id(&dispatch.agent_id) {
         return;
     }
-    let Some(agent) = state
-        .agents
-        .agents
-        .iter_mut()
-        .find(|a| a.id == dispatch.agent_id)
-    else {
+    let Some(agent) = state.agents.agents_get_mut(&dispatch.agent_id) else {
         return;
     };
     // Capitalise the role for display (e.g. "review" → "Review").
@@ -1334,23 +1378,14 @@ fn dispatch_turn(
     // code path that actually sends a prompt gets it exactly once.  Do NOT add
     // it here — that would duplicate the context.
 
-    let lane_kind = state
-        .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id.as_str() == agent_id.as_str())
-        .map(|lane| lane.kind);
-    match lane_kind {
-        Some(nit_core::AgentLaneKind::Claude) => {
-            dispatch_claude_prompt(state, vitals, claude, agent_id, mission_id, prompt);
-        }
-        Some(nit_core::AgentLaneKind::Codex) => {
-            dispatch_codex_prompt(state, vitals, codex, agent_id, mission_id, prompt);
-        }
-        _ => {
-            // Unknown or unsupported backend -- try Codex as fallback.
-            dispatch_codex_prompt(state, vitals, codex, agent_id, mission_id, prompt);
-        }
+    // The scheduler also accepts older rosters that only carry a lane name.
+    let Some(lane) = state.agents.agents_get(&agent_id) else {
+        return;
+    };
+    if lane.is_claude() {
+        dispatch_claude_prompt(state, vitals, claude, agent_id, mission_id, prompt);
+    } else if lane.is_codex() {
+        dispatch_codex_prompt(state, vitals, codex, agent_id, mission_id, prompt);
     }
 }
 
@@ -1371,9 +1406,7 @@ pub(super) fn apply_claude_event(state: &mut AppState, event: &AgentBusEvent) {
     {
         let is_claude = state
             .agents
-            .agents
-            .iter()
-            .find(|lane| lane.id.as_str() == agent_id.as_str())
+            .agents_get(agent_id)
             .is_some_and(|lane| lane.is_claude());
         if is_claude {
             if let Some(mission_id) = mission_id.as_deref() {

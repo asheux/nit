@@ -1,52 +1,90 @@
 //! Live commentary uses the same scroll window as the conversation.
 //! Only the latest public update per visible speaker survives a redraw.
 use super::{
-    agent_roster_label, user_prompt_bg, AppState, Line, Span, Style, Theme, ThreadRow,
-    ThreadRowKind,
+    breather::WIDE_TURN, dim_bg_towards, Line, Span, Style, Theme, ThreadRow, ThreadRowKind,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-pub(super) fn append(
+// Both ends of each link occupy the same number of cells. The last row
+// turns toward the message, including when there is only one row.
+const LIVE: (&str, &str) = ("  │  ", "  ╰─ ");
+const FINISHED: (&str, &str) = ("    │  ", "    ╰─ ");
+const COMPACT: (&str, &str) = ("│ ", "╰ ");
+const MIN_WIDTH: usize = 7;
+
+/// Leave the full task width in small splits. The frame uses two extra
+/// cells on the right and fits the connector in the existing left margin.
+pub(super) fn frame_width(width: usize) -> Option<u16> {
+    u16::try_from(width)
+        .ok()
+        .filter(|w| *w >= 40)
+        .map(|w| w - 1)
+}
+
+pub(super) fn detail(text: &str, width: usize) -> ThreadRow {
+    let stem = if width < WIDE_TURN { COMPACT.0 } else { LIVE.0 };
+    let frame_width = frame_width(width);
+    let room = body_width(width, stem, frame_width);
+    ThreadRow {
+        text: format!("{stem}{}", super::finished::fit(text, room)),
+        kind: ThreadRowKind::ProgressDetail {
+            body_start: stem.len(),
+            frame_width,
+        },
+    }
+}
+
+fn body_width(width: usize, stem: &str, frame_width: Option<u16>) -> usize {
+    frame_width.map_or(width - 1, |w| usize::from(w) - 2) - stem.width()
+}
+
+pub(super) fn visible(text: &str, width: usize) -> bool {
+    width >= MIN_WIDTH && !text.is_empty()
+}
+
+pub(super) fn append(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: usize) {
+    append_note(rows, badge, text, width, LIVE, frame_width(width));
+}
+
+pub(super) fn append_debug(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: usize) {
+    append_note(rows, badge, text, width, LIVE, None);
+}
+
+pub(super) fn append_finished(rows: &mut Vec<ThreadRow>, badge: &str, text: &str, width: usize) {
+    append_note(rows, badge, text, width, FINISHED, None);
+}
+
+fn append_note(
     rows: &mut Vec<ThreadRow>,
-    state: &AppState,
-    id: &str,
-    mission: Option<&str>,
+    badge: &str,
+    text: &str,
     width: usize,
+    link: (&str, &str),
+    frame_width: Option<u16>,
 ) {
-    let Some(agent) = state.agents.agents_get(id) else {
-        return;
-    };
-    if width < 7 || agent.shadow || mission != agent.current_mission.as_deref() {
+    if !visible(text, width) {
         return;
     }
-    let Some(text) = state
-        .agents
-        .active_turns
-        .get(id)
-        .and_then(|turn| turn.progress_for(mission))
-    else {
-        return;
-    };
-
-    // Match the rail's two-cell outer margin on the right. At the smallest
-    // supported width leave room for one double-width grapheme.
-    let measure = (width - 6).max(2);
-    let kind = ThreadRowKind::Progress {
-        speaker: agent_roster_label(agent).into(),
-        panel_width: width,
-    };
-    let lines = wrap(text, measure);
-    for (i, body) in lines.iter().enumerate() {
-        let rail = match (i == 0, i + 1 == lines.len()) {
-            (true, true) => '▸',
-            (true, false) => '╭',
-            (false, true) => '╰',
-            _ => '│',
-        };
+    let (stem, end) = if width < WIDE_TURN { COMPACT } else { link };
+    let speaker: std::sync::Arc<str> = badge.replace("#clone-", " #").into();
+    let room = body_width(width, stem, frame_width);
+    let mut lines = wrap(text, room).into_iter().peekable();
+    while let Some(body) = lines.next() {
+        let prefix = if lines.peek().is_some() { stem } else { end };
         rows.push(ThreadRow {
-            text: format!("  {rail} {body}"),
-            kind: kind.clone(),
+            text: format!("{prefix}{body}"),
+            kind: ThreadRowKind::Progress {
+                speaker: speaker.clone(),
+                body_start: prefix.len(),
+                frame_width,
+            },
+        });
+    }
+    if let Some(width) = frame_width {
+        rows.push(ThreadRow {
+            text: String::new(),
+            kind: ThreadRowKind::ProgressBottom { width },
         });
     }
 }
@@ -105,16 +143,61 @@ pub(super) fn speaker_label(speaker: &str, free: usize) -> Option<String> {
     .find(|label| label.width() <= free)
 }
 
-pub(super) fn line(text: &str, width: usize, theme: &Theme) -> Line<'static> {
-    let (rail, body) = text.split_at_checked("  │ ".len()).unwrap_or(("", text));
-    Line::from(vec![
-        Span::styled(rail.to_owned(), Style::default().fg(theme.accent)),
-        Span::styled(body.to_owned(), Style::default().fg(theme.foreground)),
-        // Fill the panel only for visible rows. Selection still uses the
-        // original text, without trailing spaces.
-        Span::raw(" ".repeat(width.saturating_sub(text.width()))),
-    ])
-    .style(Style::default().bg(user_prompt_bg(theme)))
+pub(super) fn edge(theme: &Theme) -> Style {
+    let tint = dim_bg_towards(theme.accent, theme.muted, 50);
+    Style::default().fg(dim_bg_towards(tint, theme.background, 62))
+}
+
+pub(super) fn line(
+    text: &str,
+    body_start: usize,
+    frame_width: Option<u16>,
+    detail: bool,
+    theme: &Theme,
+) -> Line<'static> {
+    let (prefix, mut body) = text.split_at_checked(body_start).unwrap_or(("", text));
+    let bar = dim_bg_towards(theme.accent, theme.background, 35);
+    let normal = Style::default().fg(theme.hl.heading);
+    let mut spans = Vec::with_capacity(4);
+    let prefix = if frame_width.is_some() {
+        spans.push(Span::styled("│", edge(theme)));
+        prefix.strip_prefix(' ').unwrap_or(prefix)
+    } else {
+        prefix
+    };
+    spans.push(Span::styled(prefix.to_owned(), Style::default().fg(bar)));
+    if detail {
+        spans.push(Span::styled(body.to_owned(), theme.status_idle_style()));
+        body = "";
+    }
+
+    // Preserve the original characters for selection. A streamed code span
+    // stays plain until its closing backtick appears on the same line.
+    while let Some(start) = body.find('`') {
+        let Some(close) = body[start + 1..].find('`') else {
+            break;
+        };
+        let end = start + close + 2;
+        if start > 0 {
+            spans.push(Span::styled(body[..start].to_owned(), normal));
+        }
+        spans.push(Span::styled(
+            body[start..end].to_owned(),
+            normal.fg(theme.accent),
+        ));
+        body = &body[end..];
+    }
+    if !body.is_empty() {
+        spans.push(Span::styled(body.to_owned(), normal));
+    }
+    // Paint the right margin only for visible rows. Keep it out of copied text.
+    if let Some(width) = frame_width {
+        let gap = usize::from(width).saturating_sub(text.width() + 1);
+        let mut right = " ".repeat(gap);
+        right.push('│');
+        spans.push(Span::styled(right, edge(theme)));
+    }
+    Line::from(spans)
 }
 
 #[cfg(test)]
@@ -134,14 +217,23 @@ mod tests {
     }
 
     #[test]
-    fn update_panel_fills_every_row_in_the_active_theme() {
+    fn progress_keeps_the_chat_background_and_highlights_complete_code() {
         let theme = Theme::default();
-        for text in ["  ╭ A longer opening", "  │ 風", "  ╰ Finish", "  ▸ Update"] {
-            let row = line(text, 40, &theme);
-            assert_eq!(row.width(), 40);
-            assert_eq!(row.style.bg, Some(user_prompt_bg(&theme)));
-            assert_eq!(row.spans[0].style.fg, Some(theme.accent));
-            assert_eq!(row.spans[1].style.fg, Some(theme.foreground));
+        for prefix in [LIVE, FINISHED, COMPACT]
+            .into_iter()
+            .flat_map(|(stem, end)| [stem, end])
+        {
+            let text = format!("{prefix}Running `cargo test` on 風 and `unfinished");
+            let row = line(&text, prefix.len(), None, false, &theme);
+            assert_eq!(row.width(), text.width());
+            assert_eq!(row.to_string(), text);
+            assert!(row.style.bg.is_none());
+            assert!(row.spans.iter().all(|span| span.style.bg.is_none()));
+            assert_eq!(row.spans[0].content, prefix);
+            assert_ne!(row.spans[0].style.fg, row.spans[1].style.fg);
+            assert_eq!(row.spans[1].style.fg, Some(theme.hl.heading));
+            assert_eq!(row.spans[2].style.fg, Some(theme.accent));
+            assert_eq!(row.spans[3].style.fg, Some(theme.hl.heading));
         }
     }
 

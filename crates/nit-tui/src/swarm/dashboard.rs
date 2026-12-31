@@ -77,14 +77,28 @@ pub(super) fn derive_cargo_packages(scope_files: &[String], spawn_cwd: &Path) ->
     packages
 }
 
-pub(super) fn blocked_on(run: &SwarmRun, task: &SwarmTask) -> Vec<String> {
-    task.deps
-        .iter()
-        .filter_map(|dep_id| {
-            let dep = run.tasks.iter().find(|candidate| candidate.id == *dep_id)?;
-            (!dep.state.is_terminal()).then(|| dep.id.clone())
-        })
-        .collect()
+impl SwarmRun {
+    pub(super) fn unfinished_ids(&self) -> std::collections::HashSet<&str> {
+        self.tasks
+            .iter()
+            .filter(|t| !t.state.is_terminal())
+            .map(|t| t.id.as_str())
+            .collect()
+    }
+}
+
+pub(super) fn blocked_on(run: &SwarmRun) -> impl Fn(&SwarmTask) -> Vec<String> + '_ {
+    let unfinished = run.unfinished_ids();
+    move |task| {
+        if task.state.is_terminal() {
+            return Vec::new();
+        }
+        task.deps
+            .iter()
+            .filter(|dep| unfinished.contains(dep.as_str()))
+            .cloned()
+            .collect()
+    }
 }
 
 pub(super) fn task_state_dashboard_label(state: SwarmTaskState) -> &'static str {
@@ -114,6 +128,9 @@ pub(super) fn stage_label(run: &SwarmRun) -> &'static str {
 // `"custom"` wins when explicit gates are configured; otherwise fall back to
 // the detected language bundle. `None` means no gates are active.
 pub(super) fn run_gates_label(run: &SwarmRun) -> Option<String> {
+    if run.skip_detected_gates(&run.tasks) {
+        return None;
+    }
     if run.gate_custom.is_some() {
         Some("custom".to_string())
     } else {
@@ -132,6 +149,9 @@ pub(super) fn run_gates_label(run: &SwarmRun) -> Option<String> {
 // returns the unscoped form regardless of what `effective_scope_files` finds —
 // language-agnostic by construction.
 pub(super) fn run_effective_gates(state: &AppState, run: &SwarmRun) -> Vec<Gate> {
+    if run.skip_detected_gates(&run.tasks) {
+        return Vec::new();
+    }
     let scope = effective_scope_files(state, run);
     let cargo_packages = derive_cargo_packages(&scope, run.spawn_cwd.as_path());
     let base_gates = if let Some(custom) = run.gate_custom.as_ref() {

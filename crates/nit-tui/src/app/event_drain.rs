@@ -9,13 +9,12 @@
 //! pipeline ordering is load-bearing — see inline comments. The
 //! `genome_worker` argument is `None` for multipane.
 use nit_core::verification::{MAX_TURN_PATHS, MAX_VERIFICATION_TURNS};
-use nit_core::{AgentBusEvent, AgentChannel, AppState};
+use nit_core::{AgentBusEvent, AppState};
 
 use super::dispatch::{
     apply_claude_event, augment_dispatch_prompt_with_landscape, claude_session_context_not_found,
     clear_claude_session_context_for_agent, clear_codex_thread_context_for_agent,
-    codex_thread_context_not_found, dispatch_agent_prompt, dispatch_swarm_prompt,
-    enqueue_claude_turn, enqueue_codex_turn, maybe_dispatch_next_queued_claude_turn,
+    codex_thread_context_not_found, dispatch_swarm_prompt, maybe_dispatch_next_queued_claude_turn,
     maybe_dispatch_next_queued_codex_turn,
 };
 use super::popup_keys::maybe_follow_swarm_artifact_in_popup;
@@ -28,9 +27,8 @@ use crate::claude_runner::ClaudeRunner;
 use crate::codex_runner::CodexRunner;
 use crate::compile_gate_worker::CompileGateWorker;
 use crate::genome_worker::GenomeWorker;
-use crate::intake::{self, IntakeResume};
 use crate::shadow::ShadowRuntime;
-use crate::swarm::{create_chat_clone, is_agent_busy, is_agent_family_busy, SwarmRuntime};
+use crate::swarm::SwarmRuntime;
 use crate::vitals::VitalsState;
 use crate::widgets::agent_ops_view;
 
@@ -117,6 +115,11 @@ fn drain_event_inner(
     apply_fn: impl FnOnce(&mut AppState, &AgentBusEvent),
     do_clear: impl FnOnce(&mut AppState, &str, Option<&str>),
 ) -> EventDrainOutcome {
+    // The bus protects its own state. Skip UI and runner side effects as
+    // well, including verification of a different conversation's edits.
+    if event.is_stale_terminal(state) {
+        return EventDrainOutcome::default();
+    }
     swarm.chat_steers.event(state, &event);
     record_agent_bus_vitals(vitals, &event);
     let terminal_agent = match &event {
@@ -125,12 +128,16 @@ fn drain_event_inner(
         _ => None,
     };
     let finished = terminal_agent.is_some();
+    // A rejected dispatch never started. Its lane may still have the previous
+    // turn's changed paths until the next TurnStarted clears them.
+    let rejected = matches!(&event, AgentBusEvent::TurnFailed { message, .. }
+        if message == crate::swarm::RUNNER_DISCONNECTED);
     // Applying a terminal removes the active turn. Ignore duplicate or
     // unstarted terminals so they cannot replay a previous batch.
     let verify_agent = terminal_agent.filter(|agent| {
-        state.verification.enabled && state.agents.active_turns.contains_key(*agent)
+        !rejected && state.verification.enabled && state.agents.active_turns.contains_key(*agent)
     });
-    let pinned_popup_ref = snapshot_pinned_popup_ref(state, swarm);
+    let pinned_popup_ref = snapshot_pinned_popup_ref(state, swarm, &event);
     let pending = pending_clear(&event);
 
     apply_fn(state, &event);
@@ -178,7 +185,6 @@ fn drain_event_inner(
         dispatch_swarm_prompt(state, vitals, Some(codex), Some(claude), dispatch);
     }
 
-    drain_intake_outcome(state, vitals, codex, claude, &event);
     drain_shadow_outcome(state, vitals, codex, claude, shadow, &event);
 
     if finished {
@@ -186,7 +192,7 @@ fn drain_event_inner(
         maybe_dispatch_next_queued_claude_turn(state, vitals, Some(claude));
         cleanup_chat_clone_for_finished_event(state, &event);
     }
-    if finished && !cancelled {
+    if finished && !cancelled && !rejected {
         if let Some(genome) = genome_worker {
             maybe_dispatch_genome_evals(state, genome, &event);
         }
@@ -205,6 +211,7 @@ fn capture_verification_turn(state: &mut AppState, agent: &str) {
         message.agent_id.as_deref() == Some(agent)
             && message
                 .turn
+                .as_ref()
                 .is_some_and(|t| t.outcome == nit_core::state::TurnOutcome::Aborted)
     }) {
         return;
@@ -279,8 +286,22 @@ fn capture_verification_turn(state: &mut AppState, agent: &str) {
 fn snapshot_pinned_popup_ref(
     state: &AppState,
     swarm: &SwarmRuntime,
+    event: &AgentBusEvent,
 ) -> Option<agent_ops_view::ArtifactsPopupRef> {
     if !state.agents.artifacts_popup_open {
+        return None;
+    }
+    // Pinning and resolving can each rebuild the entire mission's artifact
+    // list. Live status updates never reorder it. Queued retries and
+    // interventions can still dispatch a turn during the same event.
+    if matches!(
+        event,
+        AgentBusEvent::TurnHeartbeat { .. }
+            | AgentBusEvent::TurnProgress { .. }
+            | AgentBusEvent::TurnStage { .. }
+    ) && state.pending_claim_retries.is_empty()
+        && state.pending_interventions.is_empty()
+    {
         return None;
     }
     agent_ops_view::artifacts_popup_ref(state, swarm, state.agents.ops_viewport_width)
@@ -343,121 +364,6 @@ fn drain_shadow_outcome(
     let shadow_outcome = shadow.handle_event_outcome(state, event);
     for dispatch in shadow_outcome.dispatches {
         dispatch_shadow_outcome(state, vitals, codex, claude, dispatch);
-    }
-}
-
-/// On `TurnCompleted` / `TurnFailed` for an in-flight intake lane, parse
-/// the JSON decision (or fall back to passthrough) and replay the
-/// deferred operator dispatch with either the augmented or raw prompt.
-/// Bails when `pending_intake` is already cleared (operator-driven abort
-/// path) so we never re-fire a dispatch the operator just cancelled.
-fn drain_intake_outcome(
-    state: &mut AppState,
-    vitals: &mut VitalsState,
-    codex: &CodexRunner,
-    claude: &ClaudeRunner,
-    event: &AgentBusEvent,
-) {
-    let Some(resume) = intake::handle_event_outcome(state, event) else {
-        return;
-    };
-    resume_intake_dispatch(state, vitals, codex, claude, resume);
-}
-
-fn resume_intake_dispatch(
-    state: &mut AppState,
-    vitals: &mut VitalsState,
-    codex: &CodexRunner,
-    claude: &ClaudeRunner,
-    resume: IntakeResume,
-) {
-    if matches!(resume.channel, AgentChannel::Broadcast) {
-        // Defensive: intake gate is `AgentChannel::Agent` only, but the
-        // pending struct is permissive. A broadcast channel here means
-        // someone changed the gate without updating this resume — fall
-        // back to a single dispatch against `target_agent_id` rather
-        // than fanning out unexpectedly.
-    }
-    let base_id = crate::swarm::resolve_base_agent_id(&resume.target_agent_id).to_string();
-    let lane_kind = state
-        .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id == base_id)
-        .map(|lane| lane.kind);
-    let is_claude = matches!(lane_kind, Some(nit_core::AgentLaneKind::Claude));
-    let is_codex = matches!(lane_kind, Some(nit_core::AgentLaneKind::Codex));
-    if !is_claude && !is_codex {
-        return;
-    }
-
-    if resume.force_new && is_agent_family_busy(state, &base_id) {
-        if let Some(clone_id) = create_chat_clone(state, &base_id) {
-            apply_resume_prompt_idx(state, &clone_id, resume.prompt_msg_idx, is_claude);
-            dispatch_agent_prompt(
-                state,
-                vitals,
-                Some(codex),
-                Some(claude),
-                clone_id,
-                resume.mission_id,
-                resume.prompt,
-            );
-            maybe_dispatch_next_queued_codex_turn(state, vitals, Some(codex));
-            maybe_dispatch_next_queued_claude_turn(state, vitals, Some(claude));
-            return;
-        }
-    }
-
-    if is_agent_busy(state, &base_id) {
-        if is_claude {
-            enqueue_claude_turn(
-                state,
-                vitals,
-                Some(base_id),
-                resume.mission_id,
-                resume.prompt.into(),
-                Some(resume.prompt_msg_idx),
-            );
-        } else {
-            enqueue_codex_turn(
-                state,
-                vitals,
-                Some(base_id),
-                resume.mission_id,
-                resume.prompt.into(),
-                Some(resume.prompt_msg_idx),
-            );
-        }
-        return;
-    }
-
-    apply_resume_prompt_idx(state, &base_id, resume.prompt_msg_idx, is_claude);
-    dispatch_agent_prompt(
-        state,
-        vitals,
-        Some(codex),
-        Some(claude),
-        base_id,
-        resume.mission_id,
-        resume.prompt,
-    );
-    maybe_dispatch_next_queued_codex_turn(state, vitals, Some(codex));
-    maybe_dispatch_next_queued_claude_turn(state, vitals, Some(claude));
-}
-
-fn apply_resume_prompt_idx(state: &mut AppState, agent_id: &str, idx: usize, is_claude: bool) {
-    state.genome_retry_counts.remove(agent_id);
-    if is_claude {
-        state
-            .agents
-            .claude_turn_prompt_idx
-            .insert(agent_id.to_string(), idx);
-    } else {
-        state
-            .agents
-            .codex_turn_prompt_idx
-            .insert(agent_id.to_string(), idx);
     }
 }
 

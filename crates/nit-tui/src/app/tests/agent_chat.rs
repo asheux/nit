@@ -881,7 +881,6 @@ fn single_command_bypasses_multiway_and_intake_on_claude() {
         &mut crate::shadow::ShadowRuntime::default(),
     ));
     assert!(state.agents.pending_multiway.is_none());
-    assert!(state.agents.pending_intake.is_none());
     assert!(
         matches!(commands.try_recv(), Ok(ClaudeCommand::RunTurn { model, prompt, .. })
         if model == "claude-test" && prompt.contains("Implement a game") && !prompt.contains("@single"))
@@ -923,7 +922,6 @@ fn direct_address_queues_only_the_named_model_and_keeps_failed_submits_unsent() 
     assert_eq!(state.agents.messages.len(), 1);
     assert_eq!(state.agents.messages[0].channel, AgentChannel::Agent);
     assert_eq!(state.agents.messages[0].text, body);
-    assert!(state.agents.pending_intake.is_none());
     assert!(!shadow.has_run_for("codex-test"));
     assert!(
         matches!(commands.try_recv(), Ok(crate::codex_runner::CodexCommand::RunTurn { model, .. }) if model == "codex-test")
@@ -1119,6 +1117,98 @@ fn scoped_abort_keeps_codex_targets_in_one_command() {
         Ok(CodexCommand::CancelTurns { agent_ids }) if agent_ids == targets.into()
     ));
     assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn abort_named_agent_preserves_a_queued_team_planner() {
+    let (_workspace, mut state) = isolated_test_state();
+    let (runner, commands) = select_test_recipient(&mut state);
+    let mut vitals = VitalsState::default();
+    let mut swarm = SwarmRuntime::default();
+    let mut shadow = crate::shadow::ShadowRuntime::default();
+    for prompt in [
+        "Direct question",
+        "@swarm 2 template=lab compare schedules",
+        "/abort codex-test",
+    ] {
+        state.agents.chat_input = prompt.into();
+        assert!(submit_chat_input_and_dispatch(
+            &mut state,
+            &mut vitals,
+            Some(&runner),
+            None,
+            &mut swarm,
+            &mut shadow,
+        ));
+    }
+    let mid = state.agents.selected_mission.clone().unwrap();
+    assert!(swarm.is_active_mission(&mid));
+    assert_eq!(
+        state.agents.queued_codex_turns.len(),
+        1,
+        "a queued planner has no runner to send a cancellation event"
+    );
+    assert_eq!(
+        state.agents.queued_codex_turns[0].mission_id.as_ref(),
+        Some(&mid)
+    );
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(crate::codex_runner::CodexCommand::RunTurn {
+            mission_id: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(crate::codex_runner::CodexCommand::CancelTurn { .. })
+    ));
+}
+
+#[test]
+fn abort_selected_swarm_queued_behind_an_unrelated_shadow() {
+    for (command, abort_team) in [("/abort", true), ("/abort codex-test", false)] {
+        let (_workspace, mut state) = isolated_test_state();
+        let (runner, _commands) = select_test_recipient(&mut state);
+        let mut vitals = VitalsState::default();
+        let mut swarm = SwarmRuntime::default();
+        let mut shadow = crate::shadow::ShadowRuntime::default();
+        for prompt in [
+            "@shadow original",
+            "@swarm 2 template=lab compare schedules",
+        ] {
+            state.agents.chat_input = prompt.into();
+            assert!(submit_chat_input_and_dispatch(
+                &mut state,
+                &mut vitals,
+                Some(&runner),
+                None,
+                &mut swarm,
+                &mut shadow,
+            ));
+        }
+        let mid = state.agents.selected_mission.clone().unwrap();
+        assert!(swarm.is_active_mission(&mid));
+        assert!(shadow.has_run_for("codex-test"));
+        assert_eq!(state.agents.queued_codex_turns.len(), 1);
+        assert_eq!(
+            state.agents.queued_codex_turns[0].mission_id.as_ref(),
+            Some(&mid)
+        );
+
+        state.agents.chat_input = command.into();
+        assert!(submit_chat_input_and_dispatch(
+            &mut state,
+            &mut vitals,
+            Some(&runner),
+            None,
+            &mut swarm,
+            &mut shadow,
+        ));
+        assert_eq!(swarm.mission_was_aborted(&mid), abort_team);
+        assert_eq!(shadow.has_run_for("codex-test"), abort_team);
+        assert_eq!(state.agents.queued_codex_turns.is_empty(), abort_team);
+    }
 }
 
 #[test]
@@ -1487,5 +1577,274 @@ fn earlier_main_failures_do_not_drop_the_shadow_writer() {
         assert!(!shadow.has_run_for(main));
         assert!(!is_agent_busy(&state, main));
         assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn shared_lane_dispatch_recognizes_legacy_claude_rosters() {
+    let mut state = state_for_test();
+    let (codex, commands) = select_test_recipient(&mut state);
+    let (claude, replies) = ClaudeRunner::test_channel();
+    let lane = &mut state.agents.agents[0];
+    lane.kind = nit_core::AgentLaneKind::Unknown;
+    lane.lane = "cLAUDE".into();
+    state.agents.claude_cli_available = true;
+    dispatch_swarm_prompt(
+        &mut state,
+        &mut VitalsState::default(),
+        Some(&codex),
+        Some(&claude),
+        crate::swarm::SwarmDispatch {
+            read_only: true,
+            agent_id: "codex-test".into(),
+            mission_id: "review".into(),
+            task_role: Some("review".into()),
+            prompt: "Review the report".into(),
+        },
+    );
+    assert!(commands.try_recv().is_err());
+    assert!(
+        matches!(replies.try_recv(), Ok(crate::claude_runner::ClaudeCommand::RunTurn {
+        mission_id: Some(mid), read_only: true, ..
+    }) if mid == "review")
+    );
+}
+
+#[test]
+fn shared_lane_late_terminal_does_not_displace_active_provider_or_trigger_verification() {
+    for is_claude in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for_test();
+        state.workspace_root = dir.path().to_owned();
+        let (codex, _commands) = select_test_recipient(&mut state);
+        let (claude, _replies) = ClaudeRunner::test_channel();
+        let drain = if is_claude {
+            state.agents.agents[0].kind = nit_core::AgentLaneKind::Claude;
+            event_drain::drain_claude_event
+        } else {
+            event_drain::drain_codex_event
+        };
+        let agent = "codex-test";
+        nit_core::AgentBusEvent::TurnStarted {
+            agent_id: agent.into(),
+            mission_id: Some("active".into()),
+            resume_thread_id: None,
+        }
+        .apply(&mut state);
+        state.verification.enabled = true;
+        state
+            .genome_turn_modified
+            .get_mut(agent)
+            .unwrap()
+            .insert("module.rs".into());
+        drain(
+            &mut state,
+            &mut VitalsState::default(),
+            &codex,
+            &claude,
+            &mut SwarmRuntime::default(),
+            &mut crate::shadow::ShadowRuntime::default(),
+            None,
+            None,
+            nit_core::AgentBusEvent::TurnCompleted {
+                agent_id: agent.into(),
+                mission_id: Some("old".into()),
+                thread_id: Some("old-thread".into()),
+                token_count: None,
+                message: "duplicate reply".into(),
+            },
+        );
+        assert!(state.verification.pending_turns.is_empty());
+        assert!(state.agents.active_turns.contains_key(agent));
+        assert!(!state.agents.claude_mission_session_ids.contains_key("old"));
+    }
+}
+
+#[test]
+fn shared_planner_reopen_keeps_prompt_links_on_their_turns() {
+    for is_claude in [false, true] {
+        let (_workspace, mut state) = isolated_test_state();
+        let (codex, commands) = select_test_recipient(&mut state);
+        let (claude, replies) = ClaudeRunner::test_channel();
+        let drain = if is_claude {
+            state.agents.agents[0].kind = nit_core::AgentLaneKind::Claude;
+            state.agents.claude_cli_available = true;
+            event_drain::drain_claude_event
+        } else {
+            event_drain::drain_codex_event
+        };
+        let mut vitals = VitalsState::default();
+        let mut swarm = SwarmRuntime::default();
+        let mut shadow = crate::shadow::ShadowRuntime::default();
+        let agent = "codex-test#mp-pane-00";
+        state.agents.agents[0].id = agent.into();
+        state.agents.selected_agent = Some(agent.into());
+        let original = tempfile::tempdir().unwrap();
+        let project = original.path().to_owned();
+        state.multipane = Some(nit_core::MultipaneState {
+            panes: vec![nit_core::PaneSession {
+                agent_id: agent.into(),
+                selected_agent_id: Some(agent.into()),
+                chat_mission_id: "mp-pane-00-chat".into(),
+                cwd: project.clone(),
+                ..nit_core::PaneSession::for_pane(0)
+            }],
+            ..Default::default()
+        });
+        let active_prompt = |state: &AppState| {
+            if is_claude {
+                state.agents.claude_turn_prompt_idx[agent]
+            } else {
+                state.agents.codex_turn_prompt_idx[agent]
+            }
+        };
+
+        let (mid, _) = swarm
+            .start(
+                &mut state,
+                agent.into(),
+                vec![agent.into()],
+                crate::swarm::SwarmSize::Count(2),
+                Some("lab".into()),
+                None,
+                "Compare departures.".into(),
+            )
+            .unwrap();
+        assert_eq!(state.agents.followup_workspaces[&mid], project);
+        swarm.abort_mission(&mut state, &mid);
+        assert!(!state.agents.followup_workspaces.contains_key(&mid));
+        assert!(swarm.mission_is_complete(&mid));
+        state.agents.selected_mission = Some("mp-pane-00-chat".into());
+        state.agents.selected_agent = Some(agent.into());
+        state.agents.chat_input = "Direct question".into();
+        assert!(submit_chat_input_and_dispatch(
+            &mut state,
+            &mut vitals,
+            Some(&codex),
+            Some(&claude),
+            &mut swarm,
+            &mut shadow,
+        ));
+        let first = active_prompt(&state);
+
+        state.agents.selected_mission = Some(mid.clone());
+        state.agents.chat_input = "Check the totals again".into();
+        let second = state.agents.messages.len();
+        assert!(
+            submit_chat_input_and_dispatch(
+                &mut state,
+                &mut vitals,
+                Some(&codex),
+                Some(&claude),
+                &mut swarm,
+                &mut shadow,
+            ),
+            "{:?}",
+            state.status
+        );
+        assert!(swarm.is_active_mission(&mid));
+        assert_eq!(active_prompt(&state), first);
+        let (link, session, auto, workspace) = if is_claude {
+            let turn = &state.agents.queued_claude_turns[0];
+            (
+                turn.prompt_msg_idx,
+                turn.session,
+                &turn.auto,
+                turn.operator_workspace.as_ref(),
+            )
+        } else {
+            let turn = &state.agents.queued_codex_turns[0];
+            (
+                turn.prompt_msg_idx,
+                turn.session,
+                &turn.auto,
+                turn.operator_workspace.as_ref(),
+            )
+        };
+        assert_eq!(link, Some(second));
+        assert_eq!(session, nit_core::state::TurnSession::FreshReadOnly);
+        assert!(auto.is_none());
+        assert_eq!(workspace, Some(&project));
+
+        // The operator can change directories before the first answer arrives.
+        let other = tempfile::tempdir().unwrap();
+        let pane = &mut state.multipane.as_mut().unwrap().panes[0];
+        crate::multipane::agent_id::advance_chat(pane, "mp-pane-00-visit-1-chat".into());
+        pane.cwd = other.path().to_owned();
+
+        drain(
+            &mut state,
+            &mut vitals,
+            &codex,
+            &claude,
+            &mut swarm,
+            &mut shadow,
+            None,
+            None,
+            nit_core::AgentBusEvent::TurnCompleted {
+                agent_id: agent.into(),
+                mission_id: Some("mp-pane-00-chat".into()),
+                thread_id: None,
+                token_count: None,
+                message: "Direct answer".into(),
+            },
+        );
+        let answer = state
+            .agents
+            .messages
+            .iter()
+            .find(|m| m.text == "Direct answer")
+            .unwrap();
+        assert_eq!(answer.prompt_msg_idx, Some(first));
+        let submitted = if is_claude {
+            replies.try_iter().find_map(|command| match command {
+                crate::claude_runner::ClaudeCommand::RunTurn {
+                    mission_id: Some(id),
+                    cwd,
+                    read_only,
+                    ..
+                } if id == mid => Some((cwd, read_only)),
+                _ => None,
+            })
+        } else {
+            commands.try_iter().find_map(|command| match command {
+                crate::codex_runner::CodexCommand::RunTurn {
+                    mission_id: Some(id),
+                    cwd,
+                    read_only,
+                    ..
+                } if id == mid => Some((cwd, read_only)),
+                _ => None,
+            })
+        };
+        assert_eq!(submitted, Some((project.clone(), true)));
+        assert_eq!(active_prompt(&state), second);
+        assert_eq!(
+            crate::app::dispatch::turn_workspace(&state, agent, None),
+            other.path()
+        );
+        let peer = state
+            .agents
+            .missions
+            .iter()
+            .find(|m| m.id == mid)
+            .unwrap()
+            .assigned_agents
+            .iter()
+            .find(|id| id.as_str() != agent)
+            .unwrap();
+        assert_eq!(
+            crate::app::dispatch::turn_workspace(&state, peer, Some(&mid)),
+            project
+        );
+        assert_eq!(
+            state
+                .agents
+                .agents_get(agent)
+                .unwrap()
+                .current_mission
+                .as_ref(),
+            Some(&mid)
+        );
     }
 }

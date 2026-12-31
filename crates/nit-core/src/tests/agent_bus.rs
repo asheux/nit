@@ -156,7 +156,7 @@ fn turn_completed_stores_thread_id_in_codex_maps() {
         message: "Done.".into(),
     }
     .apply(&mut state);
-    let receipt = state.agents.messages.last().unwrap().turn.unwrap();
+    let receipt = state.agents.messages.last().unwrap().turn.as_ref().unwrap();
     assert_eq!(receipt.outcome, crate::state::TurnOutcome::Completed);
     assert!(receipt.elapsed_ms.is_some());
     assert!(!state.agents.pending_provenance_agent_ids.is_empty());
@@ -176,6 +176,12 @@ fn turn_completed_stores_mission_scoped_thread_id() {
     let (_workspace, mut state) = persistent_test_state();
     add_codex_agent(&mut state, "gpt-test");
 
+    AgentBusEvent::TurnStarted {
+        agent_id: "gpt-test".into(),
+        mission_id: Some("mis-001".into()),
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
     AgentBusEvent::TurnCompleted {
         agent_id: "gpt-test".into(),
         mission_id: Some("mis-001".into()),
@@ -210,7 +216,7 @@ fn turn_failed_source_label_matches_backend() {
         message: "rate limited".into(),
     }
     .apply(&mut state);
-    let receipt = state.agents.messages.last().unwrap().turn.unwrap();
+    let receipt = state.agents.messages.last().unwrap().turn.as_ref().unwrap();
     assert_eq!(receipt.outcome, crate::state::TurnOutcome::Failed);
     assert!(receipt.elapsed_ms.is_some());
     assert!(!state.agents.pending_provenance_agent_ids.is_empty());
@@ -256,7 +262,14 @@ fn retry_clears_only_its_own_turn_failure_banner_and_keeps_history() {
         "[writer] rate limited"
     );
     assert_eq!(
-        agents.messages.last().unwrap().turn.unwrap().outcome,
+        agents
+            .messages
+            .last()
+            .unwrap()
+            .turn
+            .as_ref()
+            .unwrap()
+            .outcome,
         crate::state::TurnOutcome::Failed
     );
     std::fs::remove_dir_all(root).unwrap();
@@ -296,6 +309,55 @@ fn completion_without_start_clears_turn_failure_banner_but_preserves_newer_statu
 }
 
 #[test]
+fn stale_status_cannot_move_the_active_turn_to_another_mission() {
+    let mut state = test_state();
+    let agent = "worker";
+    add_codex_agent(&mut state, agent);
+    AgentBusEvent::TurnStarted {
+        agent_id: agent.into(),
+        mission_id: Some("current".into()),
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
+    let heartbeat = state.agents.active_turns[agent].last_heartbeat_at;
+    for mid in [None, Some("previous".to_owned())] {
+        AgentBusEvent::TurnStage {
+            agent_id: agent.into(),
+            mission_id: mid.clone(),
+            stage: "Stale update".into(),
+        }
+        .apply(&mut state);
+        AgentBusEvent::TurnHeartbeat {
+            agent_id: agent.into(),
+            mission_id: mid,
+        }
+        .apply(&mut state);
+        assert_eq!(
+            state
+                .agents
+                .agents_get(agent)
+                .unwrap()
+                .current_mission
+                .as_deref(),
+            Some("current")
+        );
+        let live = &state.agents.active_turns[agent];
+        assert_eq!(live.last_heartbeat_at, heartbeat);
+        assert!(live.stage.is_none());
+    }
+    AgentBusEvent::TurnStage {
+        agent_id: agent.into(),
+        mission_id: Some("current".into()),
+        stage: "Checking".into(),
+    }
+    .apply(&mut state);
+    assert_eq!(
+        state.agents.active_turns[agent].stage.as_deref(),
+        Some("Checking")
+    );
+}
+
+#[test]
 fn turn_failed_with_operator_cancel_routes_soft_path() {
     // Pins the OPERATOR_CANCEL_TURN_MESSAGE soft-cancel branch in the bus.
     // Drift on either side (the const, the runner emit sites, or the bus
@@ -316,6 +378,15 @@ fn turn_failed_with_operator_cancel_routes_soft_path() {
     let alerts_before = state.agents.alerts.len();
     let signals_before = state.substrate.signals.len();
 
+    // The UI may abort before it drains the runner's already queued start.
+    AgentBusEvent::TurnStarted {
+        agent_id: "claude-opus".into(),
+        mission_id: Some("mis-001".into()),
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
+    assert_eq!(state.agents.missions.last().unwrap().status, "ABORTED");
+
     AgentBusEvent::TurnFailed {
         agent_id: "claude-opus".into(),
         mission_id: Some("mis-001".into()),
@@ -324,7 +395,7 @@ fn turn_failed_with_operator_cancel_routes_soft_path() {
         message: OPERATOR_CANCEL_TURN_MESSAGE.into(),
     }
     .apply(&mut state);
-    let receipt = state.agents.messages.last().unwrap().turn.unwrap();
+    let receipt = state.agents.messages.last().unwrap().turn.as_ref().unwrap();
     assert_eq!(receipt.outcome, crate::state::TurnOutcome::Aborted);
     assert!(receipt.elapsed_ms.is_some());
     assert!(!state.agents.pending_provenance_mission_ids.is_empty());
@@ -546,6 +617,12 @@ fn only_explicitly_addressed_turns_are_broadcast_replies() {
         .claude_turn_prompt_idx
         .insert("claude-opus".into(), 0);
     for kind in [Some("broadcast-reply"), None] {
+        AgentBusEvent::TurnStarted {
+            agent_id: "claude-opus".into(),
+            mission_id: Some("team".into()),
+            resume_thread_id: None,
+        }
+        .apply(&mut state);
         AgentBusEvent::TurnCompleted {
             agent_id: "claude-opus".into(),
             mission_id: Some("team".into()),
@@ -714,6 +791,12 @@ fn turn_completed_emits_done_marker_signal() {
     add_codex_agent(&mut state, "gpt-test");
     assert_eq!(state.substrate.signals.len(), 0);
 
+    AgentBusEvent::TurnStarted {
+        agent_id: "gpt-test".into(),
+        mission_id: Some("mis-001".into()),
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
     AgentBusEvent::TurnCompleted {
         agent_id: "gpt-test".into(),
         mission_id: Some("mis-001".into()),
@@ -852,8 +935,8 @@ fn file_write_auto_claim_conflict_emits_violation_and_queues_retry() {
 }
 
 #[test]
-fn turn_completed_expires_stale_claims() {
-    let (_workspace, mut state) = persistent_test_state();
+fn turn_completed_expires_stale_claims_and_assumptions_before_persisting() {
+    let (workspace, mut state) = persistent_test_state();
     add_codex_agent(&mut state, "gpt-test");
     // Claim with TTL=1 at gen=0. After TurnCompleted advances gen to 1,
     // expire_claims drops it.
@@ -870,6 +953,19 @@ fn turn_completed_expires_stale_claims() {
     };
     state.substrate.assert_claim(claim).unwrap();
     assert_eq!(state.substrate.claims.len(), 1);
+    for ttl_gens in [1, 2] {
+        state
+            .substrate
+            .assert_assumption(crate::substrate::Assumption {
+                id: ttl_gens.to_string(),
+                target: crate::substrate::AssumptionTarget::Global,
+                posted_by: "seed".into(),
+                posted_at_gen: 0,
+                ttl_gens,
+                fact: serde_json::Value::Null,
+                rationale: "temporary".into(),
+            });
+    }
 
     AgentBusEvent::TurnCompleted {
         agent_id: "gpt-test".into(),
@@ -882,6 +978,10 @@ fn turn_completed_expires_stale_claims() {
 
     assert_eq!(state.substrate.current_generation(), 1);
     assert!(state.substrate.claims.is_empty());
+    assert_eq!(state.substrate.assumptions.len(), 1);
+    let saved = crate::substrate::SubstrateState::load(workspace.path());
+    assert_eq!(saved.assumptions.len(), 1);
+    assert!(saved.assumptions.contains_key("2"));
 }
 
 #[test]
@@ -1334,37 +1434,26 @@ fn model_discovery_keeps_selected_backend_when_local_is_first() {
 }
 
 #[test]
-fn model_discovery_preserves_the_recipient_while_intake_is_running() {
+fn model_discovery_preserves_the_recipient_of_a_queued_chat() {
     let mut state = test_state();
     add_claude_agent(&mut state, "claude");
     state.agents.active_turns.clear();
     let lane = state.agents.agents_get_mut("claude").unwrap();
     lane.status = AgentStatus::Idle;
-    lane.queue_len = 0;
+    lane.queue_len = 1;
     state.agents.selected_agent = Some("claude".into());
-    state.agents.pending_intake = Some(crate::state::PendingIntake {
-        mission_id: None,
-        prompt_msg_idx: 0,
-        channel: AgentChannel::Agent,
-        force_new: false,
-        raw_prompt: "Check the saved files".into(),
-        target_cwd: state.workspace_root.clone(),
-        target_agent_id: "claude".into(),
-        intake_agent_id: "claude#intake".into(),
-        started_at: std::time::Instant::now(),
-    });
 
     discover_claude_models(&mut state, &["sonnet"]);
     assert!(state.agents.agents_get("sonnet").is_some());
-    let pending = state.agents.pending_intake.take().unwrap();
-    assert!(state.agents.agents_get(&pending.target_agent_id).is_some());
+    assert!(state.agents.agents_get("claude").is_some());
     assert_eq!(state.agents.selected_agent.as_deref(), Some("claude"));
     assert_eq!(
         state.agents.agents[state.agents.roster_selected].id,
         "claude"
     );
 
-    // Once intake is cancelled, an unused placeholder may be retired.
+    // Once the queue is cleared, an unused placeholder may be retired.
+    state.agents.agents_get_mut("claude").unwrap().queue_len = 0;
     discover_claude_models(&mut state, &["sonnet"]);
     assert!(state.agents.agents_get("claude").is_none());
     assert_eq!(state.agents.selected_agent.as_deref(), Some("sonnet"));
@@ -1538,4 +1627,79 @@ fn mcp_relative_targets_match_legacy_relative_writes_in_the_same_workspace() {
     write(None).apply(&mut state);
     assert!(state.substrate.assumptions.is_empty());
     assert!(state.genome_turn_modified["writer"].contains(&path));
+}
+
+#[test]
+fn late_terminal_cannot_consume_another_missions_active_turn_or_prompt() {
+    let (_dir, mut state) = persistent_test_state();
+    let agent = "shared";
+    add_codex_agent(&mut state, agent);
+    AgentBusEvent::TurnStarted {
+        agent_id: agent.into(),
+        mission_id: Some("active".into()),
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
+    state.agents.codex_turn_prompt_idx.insert(agent.into(), 7);
+    for event in [
+        AgentBusEvent::TurnCompleted {
+            agent_id: agent.into(),
+            mission_id: Some("previous".into()),
+            thread_id: None,
+            token_count: None,
+            message: "late reply".into(),
+        },
+        AgentBusEvent::TurnFailed {
+            agent_id: agent.into(),
+            mission_id: None,
+            thread_id: None,
+            token_count: None,
+            message: crate::OPERATOR_CANCEL_TURN_MESSAGE.into(),
+        },
+    ] {
+        event.apply(&mut state);
+        assert!(state.agents.active_turns.contains_key(agent));
+        assert_eq!(state.agents.codex_turn_prompt_idx[agent], 7);
+        let lane = state.agents.agents_get(agent).unwrap();
+        assert_eq!(lane.current_mission.as_deref(), Some("active"));
+        assert_eq!(lane.status, AgentStatus::Running);
+        assert_eq!(lane.queue_len, 1);
+    }
+}
+
+#[test]
+fn late_telemetry_is_retained_for_its_mission_without_changing_the_current_turn() {
+    let (_dir, mut state) = persistent_test_state();
+    let agent = "shared";
+    add_codex_agent(&mut state, agent);
+    AgentBusEvent::TurnStarted {
+        agent_id: agent.into(),
+        mission_id: None,
+        resume_thread_id: None,
+    }
+    .apply(&mut state);
+    let last = state.agents.active_turns[agent].last_output_at;
+    AgentBusEvent::TokenCount {
+        agent_id: agent.into(),
+        mission_id: Some("previous".into()),
+        token_count: AgentTokenCount {
+            total_tokens: 53,
+            context_window: 8000,
+        },
+    }
+    .apply(&mut state);
+    assert_eq!(
+        state.agents.codex_mission_used_tokens["previous"][agent],
+        53
+    );
+    assert_eq!(state.agents.active_turns[agent].last_output_at, last);
+    let path = PathBuf::from("old.rs");
+    AgentBusEvent::FileWrite {
+        agent_id: agent.into(),
+        mission_id: Some("previous".into()),
+        path: path.clone(),
+    }
+    .apply(&mut state);
+    assert!(state.genome_mission_modified["previous"].contains(&path));
+    assert!(!state.genome_turn_modified[agent].contains(&path));
 }

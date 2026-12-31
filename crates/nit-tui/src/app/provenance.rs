@@ -1,12 +1,16 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::swarm::{chat_clone_base_id, GateReport, SwarmGateDashboardRow, SwarmRuntime};
+use crate::swarm::{
+    chat_clone_base_id, GateReport, SwarmGateDashboardRow, SwarmPersistenceView, SwarmRuntime,
+    SwarmTaskPersistenceView,
+};
 use nit_core::followups::ensure_directory;
-use nit_core::{io as core_io, AgentChannel, AppState};
+use nit_core::{io as core_io, AgentChannel, AppState, MissionRecord};
+use serde::{ser::SerializeStruct, Serialize, Serializer};
 
 use super::chat_cursor::timestamp_label;
 
@@ -29,23 +33,68 @@ pub(super) fn save_notes_on_exit(state: &AppState) -> core_io::Result<()> {
 
 pub(super) fn flush_agent_run_provenance(
     state: &mut AppState,
-    swarm: &SwarmRuntime,
+    swarm: &mut SwarmRuntime,
 ) -> io::Result<()> {
-    let pending = std::mem::take(&mut state.agents.pending_provenance_mission_ids);
+    let mut result = flush_mission_snapshots(state, swarm, write_agent_run_provenance);
     let pending_agents = std::mem::take(&mut state.agents.pending_provenance_agent_ids);
-    if !pending.is_empty() {
-        let unique = pending.into_iter().collect::<BTreeSet<_>>();
-        for mission_id in unique {
-            write_agent_run_provenance(state, swarm, &mission_id)?;
-        }
-    }
     if !pending_agents.is_empty() {
         let unique = pending_agents.into_iter().collect::<BTreeSet<_>>();
         for agent_id in unique {
-            write_ad_hoc_run_provenance(state, &agent_id)?;
+            // Each archive is independent. A broken path must not discard
+            // other terminal receipts already drained from the queue.
+            if let Err(err) = write_ad_hoc_run_provenance(state, &agent_id) {
+                result = Err(err);
+            }
         }
     }
-    Ok(())
+    result
+}
+
+/// Drain once per event batch. A full save already publishes run.json
+/// after writing the evidence, so it supersedes a pending start.
+pub(crate) fn flush_mission_snapshots(
+    state: &mut AppState,
+    swarm: &mut SwarmRuntime,
+    save: impl Fn(&AppState, &SwarmRuntime, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut pending = std::mem::take(&mut state.agents.pending_provenance_mission_ids)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    let mut starts = std::mem::take(&mut swarm.pending_task_starts);
+    // Retry a failed save only on this mission's next update. Until it
+    // succeeds, run.json must not claim that unsaved outputs are present.
+    pending.extend(starts.intersection(&swarm.failed_full_saves).cloned());
+    let mut result = Ok(());
+    for mid in pending {
+        starts.remove(&mid);
+        if let Err(err) = save(state, swarm, &mid) {
+            swarm.failed_full_saves.insert(mid);
+            result = Err(err);
+        } else {
+            swarm.failed_full_saves.remove(&mid);
+        }
+    }
+    for mid in starts {
+        let Some(mission) = state
+            .agents
+            .missions
+            .iter()
+            .find(|m| m.id == mid && m.swarm)
+        else {
+            continue;
+        };
+        let Some(view) = swarm.task_start_snapshot(&mid) else {
+            continue;
+        };
+        let publish = || {
+            let dir = ensure_directory(&view.workspace, &[".nit", "swarm", &mid])?;
+            write_swarm_snapshot(&dir, mission, swarm, &view, None)
+        };
+        if let Err(err) = publish() {
+            result = Err(err);
+        }
+    }
+    result
 }
 
 /// Parent indices on live messages refer to the entire station transcript.
@@ -138,7 +187,7 @@ pub(super) fn write_agent_run_provenance(
     });
     let run_json = serde_json::to_string_pretty(&run_payload)
         .map_err(|err| io::Error::other(format!("serde run.json: {err}")))?;
-    fs::write(run_dir.join("run.json"), run_json)?;
+    write_file_atomic(&run_dir.join("run.json"), run_json.as_bytes())?;
 
     let mut thread_md = String::new();
     thread_md.push_str(&format!("# Mission {}\n\n", mission.id));
@@ -239,11 +288,11 @@ pub(super) fn write_ad_hoc_run_provenance(state: &AppState, agent_id: &str) -> i
     Ok(())
 }
 
-// `to_vec_pretty` is intentional across every write in this function:
+// `to_vec_pretty` is intentional for the human-readable evidence files:
 // `.nit/swarm/<id>/` trees are inspected with cat/jq/grep/git-diff and the
 // artifact paths are embedded in downstream LLM prompts. Do not swap to
 // `to_vec` for byte savings — see docs/SWARM.md "Serialization format".
-pub(super) fn write_swarm_run_provenance(
+pub(crate) fn write_swarm_run_provenance(
     state: &AppState,
     swarm: &SwarmRuntime,
     mission_id: &str,
@@ -289,48 +338,24 @@ pub(super) fn write_swarm_run_provenance(
         }
     }
 
-    let run_payload = serde_json::json!({
-        "id": mission.id,
-        "title": mission.title,
-        "phase": mission.phase.label(),
-        "status": mission.status,
-        "template": view.template,
-        "swarm": mission.swarm,
-        "updated_at": mission.updated_at,
-        "gate_bundle": view.gate_bundle,
-        "gate_selection": view.gate_selection,
-        "proof_required": swarm.requires_proof(),
-        "proof_verdict": proof.map(|r| r.verdict),
-        "report_status": view.report_status,
-        "report_agent_id": final_report.and(view.report_agent_id.as_ref()),
-        "report_present": final_report.is_some(),
-        "task_count": view.tasks.len(),
-        "tasks": view.tasks.iter().map(|task| {
-            serde_json::json!({
-                "id": task.id,
-                "agent_id": task.agent_id,
-                "role": task.role,
-                "title": task.title,
-                "state": task.state,
-                "deps": task.deps,
-                "blocked_on": task.blocked_on,
-                "writes": task.writes,
-                "expected_artifacts": task.expected_artifacts,
-                "expected_artifacts_missing": task.expected_artifacts_missing,
-                "output_present": task.output_present
-            })
-        }).collect::<Vec<_>>()
-    });
-    let run_json = serde_json::to_vec_pretty(&run_payload)
-        .map_err(|err| io::Error::other(format!("serde swarm run.json: {err}")))?;
+    // A follow-up can reuse task IDs. Clear obsolete evidence before publishing.
+    let mut dirs = Vec::with_capacity(view.tasks.len());
+    for task in &view.tasks {
+        let dir = ensure_directory(&tasks_dir, &[&crate::swarm::task_directory(&task.id)])?;
+        if task.artifacts.is_none() {
+            remove_if_present(&dir.join("artifacts.json"))?;
+        }
+        if task.output.is_none() {
+            remove_if_present(&dir.join("output.md"))?;
+        }
+        dirs.push(dir);
+    }
     let mut summary_entries = Vec::new();
-    for task in view.tasks.iter() {
-        let task_dir = ensure_directory(&tasks_dir, &[&sanitize_for_filename(&task.id)])?;
-
+    for (task, task_dir) in view.tasks.iter().zip(dirs) {
         if let Some(artifacts) = task.artifacts.as_ref() {
             let artifacts_json = serde_json::to_vec_pretty(artifacts)
                 .map_err(|err| io::Error::other(format!("serde artifacts.json: {err}")))?;
-            write_file_atomic(&task_dir.join("artifacts.json"), &artifacts_json)?;
+            save_task_evidence(&task_dir.join("artifacts.json"), &artifacts_json)?;
             if let Some(summary) = artifacts.summary.as_deref().map(str::trim) {
                 if !summary.is_empty() {
                     summary_entries.push(serde_json::json!({
@@ -342,7 +367,7 @@ pub(super) fn write_swarm_run_provenance(
         }
 
         if let Some(output) = task.output.as_deref() {
-            write_file_atomic(&task_dir.join("output.md"), output.as_bytes())?;
+            save_task_evidence(&task_dir.join("output.md"), output.as_bytes())?;
         }
     }
 
@@ -386,9 +411,118 @@ pub(super) fn write_swarm_run_provenance(
     }
 
     // Publish the status only after its evidence, then refresh the index.
-    write_file_atomic(&run_dir.join("run.json"), &run_json)?;
+    write_swarm_snapshot(&run_dir, mission, swarm, &view, final_report)?;
     let _ = nit_core::mission_memory::upsert_mission(&view.workspace, mission_id);
     Ok(())
+}
+
+/// A task ID and an unchanged file size do not establish content equality.
+/// Compare at most the expected payload plus one byte, using fixed scratch
+/// space. Fall back to atomic replacement on missing, symlinked or unreadable files.
+fn save_task_evidence(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let matches = || -> io::Result<bool> {
+        let mut file = crate::file_watcher::open_regular(path)?;
+        if file.metadata()?.len() != contents.len() as u64 {
+            return Ok(false);
+        }
+        let mut buffer = [0; 8192];
+        for chunk in contents.chunks(buffer.len()) {
+            let part = &mut buffer[..chunk.len()];
+            file.read_exact(part)?;
+            if part != chunk {
+                return Ok(false);
+            }
+        }
+        Ok(file.read(&mut buffer[..1])? == 0)
+    };
+    if matches().unwrap_or(false) {
+        return Ok(());
+    }
+    write_file_atomic(path, contents)
+}
+
+// The board needs the task graph and handoff receipts, never the output,
+// completion instructions or artifacts. Keep an explicit field allowlist
+// here so new persistence fields stay out of run.json by default.
+struct TaskMetadata<'a>(&'a SwarmTaskPersistenceView);
+
+impl Serialize for TaskMetadata<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let task = self.0;
+        let directory = crate::swarm::task_directory(&task.id);
+        let encoded = directory != task.id;
+        let mut row = serializer.serialize_struct("TaskMetadata", 13 + usize::from(encoded))?;
+        if encoded {
+            row.serialize_field("evidence_dir", directory.as_ref())?;
+        }
+        row.serialize_field("id", &task.id)?;
+        row.serialize_field("agent_id", &task.agent_id)?;
+        row.serialize_field("role", &task.role)?;
+        row.serialize_field("title", &task.title)?;
+        row.serialize_field("state", &task.state)?;
+        row.serialize_field("deps", &task.deps)?;
+        row.serialize_field("handoffs", &task.handoffs)?;
+        row.serialize_field("schedule", &task.schedule)?;
+        row.serialize_field("blocked_on", &task.blocked_on)?;
+        row.serialize_field("writes", &task.writes)?;
+        row.serialize_field("expected_artifacts", &task.expected_artifacts)?;
+        row.serialize_field(
+            "expected_artifacts_missing",
+            &task.expected_artifacts_missing,
+        )?;
+        row.serialize_field("output_present", &task.output_present)?;
+        row.end()
+    }
+}
+
+struct TaskList<'a>(&'a [SwarmTaskPersistenceView]);
+
+impl Serialize for TaskList<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(TaskMetadata))
+    }
+}
+
+// Stream the compact index to the temporary file. A wide graph can contain
+// many more handoffs than tasks, so avoid both a second tree and a full
+// in-memory JSON buffer. Flush successfully before the atomic rename.
+fn write_swarm_snapshot(
+    dir: &Path,
+    mission: &MissionRecord,
+    swarm: &SwarmRuntime,
+    view: &SwarmPersistenceView,
+    final_report: Option<&str>,
+) -> io::Result<()> {
+    write_file_atomic_with(&dir.join("run.json"), |file| {
+        let mut writer = BufWriter::new(file);
+        let mut serializer = serde_json::Serializer::new(&mut writer);
+        let mut run = serializer.serialize_struct("SwarmSnapshot", 17)?;
+        run.serialize_field("id", &mission.id)?;
+        run.serialize_field("title", &mission.title)?;
+        run.serialize_field("phase", mission.phase.label())?;
+        run.serialize_field("status", &mission.status)?;
+        run.serialize_field("template", &view.template)?;
+        run.serialize_field("swarm", &mission.swarm)?;
+        run.serialize_field("updated_at", &mission.updated_at)?;
+        run.serialize_field("gate_bundle", &view.gate_bundle)?;
+        run.serialize_field("gate_selection", &view.gate_selection)?;
+        run.serialize_field("proof_required", &swarm.requires_proof())?;
+        run.serialize_field(
+            "proof_verdict",
+            &swarm.proof_reports.get(&mission.id).map(|r| r.verdict),
+        )?;
+        run.serialize_field("report_status", &view.report_status)?;
+        run.serialize_field(
+            "report_agent_id",
+            &final_report.and(view.report_agent_id.as_ref()),
+        )?;
+        run.serialize_field("report_present", &final_report.is_some())?;
+        run.serialize_field("evidence", &view.evidence)?;
+        run.serialize_field("task_count", &view.tasks.len())?;
+        run.serialize_field("tasks", &TaskList(&view.tasks))?;
+        run.end()?;
+        writer.flush()
+    })
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -605,11 +739,18 @@ pub(super) fn render_verify_markdown(
 }
 
 pub(super) fn write_file_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_file_atomic_with(path, |file| file.write_all(contents))
+}
+
+fn write_file_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     // Exclusive creation avoids following a pre-existing temporary symlink.
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(contents)?;
+    write(tmp.as_file_mut())?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -625,4 +766,88 @@ pub(super) fn sanitize_for_filename(input: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn task_directories_keep_independent_evidence_on_case_insensitive_volumes() {
+        let runtime = crate::swarm::test_runtime_with_running_tasks("m", &[("agent", "review")]);
+        let mut view = runtime.swarm_persistence("m").unwrap();
+        let mut names = BTreeSet::new();
+        let task = &mut view.tasks[0];
+        let long = "a".repeat(300);
+        for id in [
+            "review.1",
+            "review_1",
+            "Review.1",
+            "港",
+            "..",
+            "aux",
+            "path/name",
+            &long,
+        ] {
+            task.id = id.to_owned();
+            let metadata = serde_json::to_value(TaskMetadata(task)).unwrap();
+            let path = crate::swarm::task_directory(id);
+            assert_eq!(metadata["evidence_dir"].as_str().unwrap_or(id), path);
+            assert!(names.insert(path.to_ascii_lowercase()));
+            assert!(path.len() <= 255 && !path.contains('/') && !path.starts_with('.'));
+        }
+        assert!(names.contains("review.1") && names.contains("review_1"));
+    }
+
+    #[test]
+    fn compact_snapshot_keeps_metadata_and_excludes_task_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let swarm = crate::swarm::test_runtime_with_running_tasks("m", &[("agent", "review")]);
+        let mut view = swarm.swarm_persistence("m").unwrap();
+        let mission = MissionRecord {
+            id: "m".into(),
+            title: "Review Δ".into(),
+            phase: nit_core::MissionPhase::Execute,
+            swarm: true,
+            assigned_agents: vec!["agent".into()],
+            status: "EXEC".into(),
+            updated_at: "now".into(),
+        };
+        view.report_agent_id = Some("agent".into());
+        let task = &mut view.tasks[0];
+        task.done_when = Some("private criteria".into());
+        task.output = Some("private body".into());
+        task.output_present = true;
+        task.artifacts = Some(crate::swarm::SwarmTaskArtifacts {
+            summary: Some("private summary".into()),
+            ..Default::default()
+        });
+        let task = &view.tasks[0];
+        for report in [None, Some("private report")] {
+            write_swarm_snapshot(dir.path(), &mission, &swarm, &view, report).unwrap();
+            let expected = serde_json::json!({
+                "id": "m", "title": "Review Δ", "phase": "EXECUTE", "status": "EXEC",
+                "template": view.template, "swarm": true, "updated_at": "now",
+                "gate_bundle": view.gate_bundle, "gate_selection": view.gate_selection,
+                "proof_required": false, "proof_verdict": null, "report_status": null,
+                "report_agent_id": report.map(|_| "agent"), "report_present": report.is_some(),
+                "evidence": [], "task_count": 1, "tasks": [{
+                    "id": task.id, "agent_id": task.agent_id, "role": task.role,
+                    "title": task.title, "state": task.state, "deps": task.deps,
+                    "handoffs": task.handoffs, "schedule": task.schedule,
+                    "blocked_on": task.blocked_on, "writes": task.writes,
+                    "expected_artifacts": task.expected_artifacts,
+                    "expected_artifacts_missing": task.expected_artifacts_missing, "output_present": true,
+                }],
+            });
+            let saved = fs::read(dir.path().join("run.json")).unwrap();
+            // serde_json may sort object keys or preserve insertion order
+            // depending on which other crates are built in this workspace.
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&saved).unwrap(),
+                expected
+            );
+            assert_eq!(saved.len(), serde_json::to_vec(&expected).unwrap().len());
+        }
+    }
 }

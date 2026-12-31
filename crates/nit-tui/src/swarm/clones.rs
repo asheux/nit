@@ -2,9 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use nit_core::{AgentStatus, AppState};
 
-use super::{
-    effective_max_swarm_size, SwarmSize, SwarmTemplate, DEFAULT_SWARM_SIZE, MAX_SWARM_SIZE,
-};
+use super::{SwarmSize, SwarmTemplate, DEFAULT_SWARM_SIZE};
 
 /// Infix in a swarm clone's agent_id: `<base>#swarm-<mission_id>-clone-NN`.
 /// Single source of truth — every site that splits or matches the swarm
@@ -145,16 +143,19 @@ pub(crate) fn insert_swarm_clone_lane(
     if state.agents.agents_get(clone_lane.id.as_str()).is_some() {
         return;
     }
+    let insert_pos = clone_insert_pos(state, base_id);
+    state.agents.agents.insert(insert_pos, clone_lane);
+    state.agents.rebuild_agents_index();
+}
 
+fn clone_insert_pos(state: &AppState, base_id: &str) -> usize {
     let Some(base_pos) = state
         .agents
         .agents
         .iter()
         .position(|lane| lane.id == base_id)
     else {
-        state.agents.agents.push(clone_lane);
-        state.agents.rebuild_agents_index();
-        return;
+        return state.agents.agents.len();
     };
 
     let mut insert_pos = base_pos.saturating_add(1);
@@ -168,15 +169,18 @@ pub(crate) fn insert_swarm_clone_lane(
             break;
         }
     }
-    state.agents.agents.insert(insert_pos, clone_lane);
-    state.agents.rebuild_agents_index();
+    insert_pos
 }
 
 /// Bulk version of `drain_queued_turns_for_agent` for the abort path —
 /// drains queued turns for every agent in the slice in one pass so a
 /// large-mission abort doesn't do N separate Vec scans. Mirrors the
 /// queue_len bookkeeping in the single-agent function.
-pub(super) fn drain_queued_turns_for_mission_agents(state: &mut AppState, agent_ids: &[String]) {
+pub(crate) fn drain_queued_turns_for_agents(
+    state: &mut AppState,
+    agent_ids: &[String],
+    mission: Option<&str>,
+) {
     if agent_ids.is_empty() {
         return;
     }
@@ -184,7 +188,9 @@ pub(super) fn drain_queued_turns_for_mission_agents(state: &mut AppState, agent_
 
     let mut removed_per_agent: HashMap<String, usize> = HashMap::new();
     state.agents.queued_codex_turns.retain(|t| {
-        if target.contains(t.agent_id.as_str()) {
+        if mission.is_none_or(|mid| t.mission_id.as_deref() == Some(mid))
+            && target.contains(t.agent_id.as_str())
+        {
             *removed_per_agent.entry(t.agent_id.clone()).or_insert(0) += 1;
             false
         } else {
@@ -192,7 +198,9 @@ pub(super) fn drain_queued_turns_for_mission_agents(state: &mut AppState, agent_
         }
     });
     state.agents.queued_claude_turns.retain(|t| {
-        if target.contains(t.agent_id.as_str()) {
+        if mission.is_none_or(|mid| t.mission_id.as_deref() == Some(mid))
+            && target.contains(t.agent_id.as_str())
+        {
             *removed_per_agent.entry(t.agent_id.clone()).or_insert(0) += 1;
             false
         } else {
@@ -397,6 +405,7 @@ fn remove_clones_and_restore_selection(state: &mut AppState, clone_ids: &HashSet
         .agents
         .agents
         .retain(|lane| !clone_ids.contains(&lane.id));
+    state.agents.rebuild_agents_index();
 
     if selected_was_clone {
         if let Some(ref base_id) = base_of_selected {
@@ -511,17 +520,14 @@ pub fn create_chat_clone(state: &mut AppState, base_id: &str) -> Option<String> 
         .find(|lane| lane.id == effective_base)
         .cloned()?;
 
-    let mut clone_num: usize = 0;
-    loop {
-        clone_num = clone_num.saturating_add(1);
-        let candidate = format!("{effective_base}#chat-clone-{clone_num:02}");
-        if state.agents.agents.iter().all(|lane| lane.id != candidate) {
-            break;
-        }
-        if clone_num >= 99 {
-            return None;
-        }
-    }
+    let prefix = format!("{effective_base}#chat-clone-");
+    let used: HashSet<_> = state
+        .agents
+        .agents
+        .iter()
+        .filter_map(|lane| lane.id.strip_prefix(&prefix)?.parse::<usize>().ok())
+        .collect();
+    let clone_num = (1..).find(|n| !used.contains(n))?;
 
     let clone_id = format!("{effective_base}#chat-clone-{clone_num:02}");
     let base_role = base_lane.role.trim();
@@ -553,31 +559,28 @@ pub(super) fn ensure_size_clones(
     size: SwarmSize,
     planner_agent_id: &str,
     agents: &mut Vec<String>,
-) {
+) -> bool {
     if !matches!(
         template,
         SwarmTemplate::Lab | SwarmTemplate::Parallel | SwarmTemplate::Bulk
     ) {
-        return;
-    }
-    if matches!(size, SwarmSize::All) {
-        return;
+        return true;
     }
 
     let target = match size {
         SwarmSize::Default => DEFAULT_SWARM_SIZE,
-        SwarmSize::All => MAX_SWARM_SIZE,
+        SwarmSize::All => return true,
         SwarmSize::Count(n) => n,
     }
-    .clamp(1, effective_max_swarm_size());
+    .max(1);
     if agents.len() >= target {
-        return;
+        return true;
     }
 
     // Additional clones always come from the planner (the original
     // roster-selected agent), regardless of how many priority agents
     // were already picked.
-    let Some(base_lane) = state
+    let Some(mut base_lane) = state
         .agents
         .agents
         .iter()
@@ -585,39 +588,62 @@ pub(super) fn ensure_size_clones(
         .filter(|lane| lane.is_codex() || lane.is_claude())
         .cloned()
     else {
-        return;
+        return true;
     };
 
-    let mut clone_num: usize = 0;
-    while agents.len() < target {
-        clone_num = clone_num.saturating_add(1);
-        let source_id = planner_agent_id;
-        let clone_id = format!("{source_id}#swarm-{mission_id}-clone-{clone_num:02}");
-
-        if agents.iter().any(|id| id == &clone_id) {
+    // Expand a whole team with one roster insertion and index rebuild.
+    // A resumed mission may already have some of these lanes.
+    base_lane.status = AgentStatus::Idle;
+    base_lane.heartbeat_age_secs = 0;
+    base_lane.queue_len = 0;
+    base_lane.current_mission = None;
+    base_lane.last_message.clear();
+    let base_role = base_lane.role.trim();
+    let assigned: HashSet<_> = agents.iter().map(String::as_str).collect();
+    let existing: HashSet<_> = state
+        .agents
+        .agents
+        .iter()
+        .map(|lane| lane.id.as_str())
+        .collect();
+    let needed = target - agents.len();
+    let mut new_ids = Vec::new();
+    let mut new_lanes = Vec::new();
+    // Explicit counts are unbounded by policy. Handle arithmetic overflow
+    // or a rejected allocation before changing the roster.
+    if new_lanes.try_reserve_exact(needed).is_err() || new_ids.try_reserve_exact(needed).is_err() {
+        state.status = Some(format!("Cannot allocate a roster for {target} agents."));
+        return false;
+    }
+    for clone_num in 1.. {
+        let clone_id = format!("{planner_agent_id}#swarm-{mission_id}-clone-{clone_num:02}");
+        if assigned.contains(clone_id.as_str()) {
             continue;
         }
-
-        if state.agents.agents.iter().all(|lane| lane.id != clone_id) {
+        if !existing.contains(clone_id.as_str()) {
             let mut lane = base_lane.clone();
             lane.id = clone_id.clone();
-            let base_role = base_lane.role.trim();
-            let display_role = if base_role.is_empty() {
+            lane.role = if base_role.is_empty() {
                 format!("(clone {clone_num:02})")
             } else {
                 format!("{base_role} (clone {clone_num:02})")
             };
-            lane.role = display_role;
-            lane.status = AgentStatus::Idle;
-            lane.heartbeat_age_secs = 0;
-            lane.queue_len = 0;
-            lane.current_mission = None;
-            lane.last_message = String::new();
-            insert_swarm_clone_lane(state, source_id, lane);
+            new_lanes.push(lane);
         }
-
-        copy_codex_runtime_metadata(state, source_id, clone_id.as_str());
-        copy_claude_runtime_metadata(state, source_id, clone_id.as_str());
-        agents.push(clone_id);
+        new_ids.push(clone_id);
+        if new_ids.len() == needed {
+            break;
+        }
     }
+    if !new_lanes.is_empty() {
+        let pos = clone_insert_pos(state, planner_agent_id);
+        state.agents.agents.splice(pos..pos, new_lanes);
+        state.agents.rebuild_agents_index();
+    }
+    for id in &new_ids {
+        copy_codex_runtime_metadata(state, planner_agent_id, id);
+        copy_claude_runtime_metadata(state, planner_agent_id, id);
+    }
+    agents.extend(new_ids);
+    true
 }

@@ -128,6 +128,38 @@ fn off_path_is_byte_identical_across_front_ends() {
 }
 
 #[test]
+fn second_search_keeps_the_live_mission_and_a_retryable_draft() {
+    for input in [
+        "@multiway k=3 compare Δ",
+        "@swarm 4 mode=multiway compare Δ",
+    ] {
+        let mut state = chat_state(true, input);
+        assert!(submit(&mut state));
+        let pending = state.agents.pending_multiway.take().unwrap();
+        let mut runtime = crate::multiway::MultiwayRuntime::from_env();
+        let mut active = Some("first".to_owned());
+        // No real provider should be launched, even if the roster changed.
+        state.agents.claude_cli_available = false;
+        crate::app::runner::start_multiway(
+            &mut state,
+            &mut runtime,
+            &mut active,
+            &Default::default(),
+            &pending,
+        );
+        assert_eq!(active.as_deref(), Some("first"));
+        assert!(state.status.as_deref().unwrap().contains("first"));
+        assert_eq!(
+            state.agents.chat_input_cursor,
+            state.agents.chat_input.chars().count()
+        );
+        state.agents.claude_cli_available = true;
+        assert!(submit(&mut state));
+        assert_eq!(state.agents.pending_multiway.as_ref(), Some(&pending));
+    }
+}
+
+#[test]
 fn swarm_mode_multiway_routes_with_cleaned_command() {
     let mut state = chat_state(true, "@swarm 4 mode=multiway build the parser");
     assert!(submit(&mut state));
@@ -298,6 +330,39 @@ fn graph_and_popup_commands_are_recognised() {
     assert!(!parse_multiway_graph_command("@multiway-graphics"));
     assert!(parse_multiway_popup_command("@multiway-popup"));
     assert!(!parse_multiway_popup_command("@multiway-popups"));
+}
+
+#[test]
+fn swarm_all_uses_available_agents_for_worktrees_and_preserves_the_swarm_policy() {
+    let mut state = chat_state(
+        true,
+        "@swarm all mode=multiway template=lab mission=research compare",
+    );
+    assert!(submit(&mut state));
+    let pending = state.agents.pending_multiway.take().unwrap();
+    let (policy, task) = crate::app::runner::resolve_multiway_dispatch(&state, &pending).unwrap();
+    let ceiling = effective_max_swarm_size();
+    assert_eq!(policy.k, clamp_fork_width(2, ceiling));
+    assert_eq!(policy.mood, Mood::Balanced);
+    assert_eq!(task.prompt, "compare");
+    assert_eq!(task.role, "research");
+    assert_eq!(
+        policy.budget.max_turns,
+        SearchPolicy::default().budget.max_turns
+    );
+
+    let width = |fan_out| {
+        resolve_multiway_policy(pending.source, &pending.command, fan_out)
+            .unwrap()
+            .0
+            .k
+    };
+    assert_eq!(
+        width(0),
+        clamp_fork_width(SearchPolicy::default().k, ceiling)
+    );
+    assert_eq!(width(1), 1);
+    assert_eq!(width(usize::MAX), ceiling);
 }
 
 #[test]

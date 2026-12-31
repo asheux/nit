@@ -39,7 +39,7 @@ just run -- <args>  # cargo run -- <args>
 - `crates/nit-core/src/languages.rs` defines `LANGUAGES` for syntax detection, file watching and swarm scope. To add a language, register its `LanguageInfo` and its highlighting grammar in `nit-syntax/src/language/grammars.rs`. For source analysis, include the grammar in `SourceLanguage` in `nit-core/src/source.rs`.
 - `crates/nit-tui/src/swarm/`: swarm orchestrator (DAG planning and execution, gate bundles `rust-ci` / `node-ci` / `python-ci` / `go-ci`, custom gates, validator, repair, budgets).
 - `crates/nit-tui/src/shadow.rs`: shadow pipeline (`propose-a` / `propose-b`, then `judge`, then `review`, then the main agent).
-- `crates/nit-tui/src/intake.rs`: hidden intake classifier (Claude lanes only).
+- `crates/nit-tui/src/intake.rs`: local directory hints for direct Claude chats.
 - `crates/nit-tui/src/multiway/` and `crates/nit-multiway/`: multiway runtime and engine.
 - `crates/nit-tui/src/codex_runner/`: Codex integration (MCP server and exec runtime).
 - `crates/nit-tui/src/claude_runner.rs` and `claude_pool.rs`: Claude subprocess runner and warm pool.
@@ -70,12 +70,12 @@ the quick version; keep the two in sync.
 | `NIT_ASCII_FALLBACK` | unset | ASCII glyphs instead of Unicode in the agent ops UI. |
 | `NIT_ROSTER_NO_TRUNCATE` | unset | `1` shows every clone in the roster, missions, and chat breather. |
 | `NIT_CLAUDE_POOL` | `0` | `1` enables the warm pool of long-lived `claude -p --input-format stream-json` workers. Only plain turns use it; integrators, resumed sessions, and custom `--effort` turns cold-spawn. The `0` path stays as the rollback. |
-| `NIT_CLAUDE_POOL_SIZE` | `clamp(effective_max_swarm_size / 4, 2..=8)` | Pool worker cap. Each parked worker holds 4 fds, so the swarm ceiling drops by this much. Multipane users with N panes should set at least N. |
+| `NIT_CLAUDE_POOL_SIZE` | `clamp(effective_max_swarm_size / 4, 2..=8)` | Pool worker cap. Allow four open files per parked worker. Multipane users with N panes should set at least N. |
 | `NIT_CLAUDE_TURN_IDLE_TIMEOUT_SECS` | `900` | Kills a Claude turn that has produced no stream-json for N seconds and recovers the last message. Only fires on turns that have not used a write tool. `0` disables. |
 | `NIT_SCOPE_WALK_TIMEOUT_MS` | `200` | How long chat dispatch waits for the background scope walk before sending empty `scope_files`. `0` skips the walk. |
 | `NIT_PLANNER_LEGACY` | unset | Truthy disables the plan validator and repair loop (`swarm/validator.rs`, `repair.rs`). Read once when `SwarmRuntime` is built. |
-| `NIT_PROMPT_TIERS` | enabled | Role-based prompt byte ceilings with three-stage truncation (`swarm/budgets.rs`). `0` / `false` / `no` / `off` disables. Ceilings: integrate 480K, judge 320K, research 240K, propose 160K, review 120K, test 96K, default 96K. Per mission: `@swarm budget=ROLE:N` (`k` suffix allowed). |
-| `NIT_PROMPT_BUDGET_<ROLE>` | per role | Byte ceiling override for `INTEGRATE`, `JUDGE`, `PROPOSE`, `REVIEW`, `TEST`, `RESEARCH`, or `DEFAULT`. Decimal bytes only. |
+| `NIT_PROMPT_TIERS` | unset | Set to `1` to enable the [role limits](docs/ENVIRONMENT.md#limit-how-much-text-each-agent-receives). Use `@swarm budget=ROLE:N` for one mission. |
+| `NIT_PROMPT_BUDGET_<ROLE>` | unset | Byte ceiling override for `INTEGRATE`, `JUDGE`, `PROPOSE`, `REVIEW`, `TEST`, `RESEARCH`, or `DEFAULT`. Decimal bytes only. |
 | `NIT_STRICT_CHECKLIST` | unset | `1` makes a missed checklist file on an integrate turn emit a Warning signal and re-dispatch, instead of an Info diag. |
 | `NIT_NO_COMPILE_GATE` | unset | Skips the `cargo check` nit runs on each crate an integrator touched (`app/compile_gate.rs`). |
 | `NIT_MULTIWAY` | `0` | `1` enables the multiway engine, `@multiway`, `mode=multiway`, the graph view, and the roster controls. Read once in `MultiwayRuntime::from_env`. Claude-only, single-pane. See `docs/MULTIWAY.md`. |
@@ -83,20 +83,25 @@ the quick version; keep the two in sync.
 | `NIT_MCP_TURN_TIMEOUT_SECS` | none | Hard timeout for a Codex MCP turn. `0` or unset means no limit. |
 | `NIT_MCP_TURN_IDLE_TIMEOUT_SECS` | disabled | Idle timeout for a Codex MCP turn, for example `600`. |
 | `NIT_AUTO_SWARM` | enabled | Set to `0`, `false`, `no` or `off` to disable task-based team selection in single-pane chat. Explicit commands and roster choices still apply. |
-| `NIT_INTAKE_DISABLED` | unset | `1` turns the intake agent off. Read on every dispatch. |
+| `NIT_INTAKE_DISABLED` | unset | `1` disables local directory hints for direct Claude chats. |
 
-## Swarm size limits
+## Swarm size and active turns
 
-The user-facing ceiling table is in `docs/SWARM.md` under "Static and effective ceilings".
+The [swarm roster](docs/SWARM.md) has no fixed agent count. Agents waiting for
+work do not each need an open subprocess. Schedule more turns as slots free up.
 
-- Static cap: `MAX_SWARM_SIZE = 256` (`crates/nit-tui/src/swarm/capacity.rs`).
-- Effective cap: `min(MAX_SWARM_SIZE, max(1, (fd_limit - 32) / 4))`, from
-  `compute_effective_max_swarm_size` in `crates/nit-tui/src/swarm/capacity.rs`. Each
-  in-flight turn opens 4 fds. The macOS default `ulimit -n 256` gives 56 agents; run
-  `ulimit -n 4096` and restart to lift it.
-- `NIT_CLAUDE_POOL=1` parks `default_claude_pool_size()` workers at 4 fds each, so the
-  ceiling drops by the pool size (56 to 48 on the macOS default).
-- Bulk proposers cap at `BULK_PRACTICAL_MAX = 12`.
+`compute_effective_max_swarm_size` in `crates/nit-tui/src/swarm/capacity.rs`
+estimates how many turns can run at once. It reserves 32 open files for nit and
+allows four per active turn. With `ulimit -n` at 256, the estimate is 56 active
+turns. A limit of 4,096 gives 1,016. Below 36, nit attempts one turn even though
+the operating system may refuse to start it. Without a finite open-file limit,
+nit estimates one turn per available CPU.
+
+Allow for other open files, including four per parked Claude worker when
+`NIT_CLAUDE_POOL=1`. The [Kani proof](docs/VERIFICATION.md#verify-swarm-size-with-kani)
+checks the arithmetic for every `usize` input. After changing the calculation,
+review and verify both files before updating their LF and CRLF fingerprints in
+`crates/nit-verify/src/builtin.rs`.
 
 ## Agent chat commands
 

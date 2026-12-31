@@ -1,9 +1,7 @@
 //! Each live DAG owns its operator receipts. Archived receipts are inspectable,
 //! but a reused task or mission name can never implicitly replay them.
 use super::{
-    graph_exec::{
-        build_task_prompt, collect_dependency_payload, collect_integrate_scope, collect_shard_files,
-    },
+    graph_exec::{collect_integrate_scope, collect_shard_files, dispatch_task_prompt},
     push_system_alert_to_mission, timestamp_label, SwarmDispatch, SwarmRuntime, SwarmStage,
     SwarmTaskState,
 };
@@ -130,7 +128,7 @@ pub(super) fn transition(
 /// Emit only when the real provider dequeues a prompt that contains receipt
 /// markers. Multiple turns for a lane may be waiting ahead of the continuation.
 pub(crate) fn report_provider_followup_input(
-    tx: &std::sync::mpsc::Sender<nit_core::AgentBusEvent>,
+    tx: &crossbeam_channel::Sender<nit_core::AgentBusEvent>,
     agent: &str,
     mid: Option<&str>,
     prompt: &str,
@@ -447,8 +445,13 @@ impl SwarmRuntime {
                 super::compact_agent_display_id(&review.agent_id)
             ));
         }
+        // A saved receipt names a worker. Never move its pending task,
+        // or the separate reviewer promised in the confirmation.
+        let run = self.runs.get_mut(mid).expect("validated active mission");
+        run.schedule.pin(&receipt.task_id);
         inbox.entries.push(receipt);
         if let Some(tasks) = successor {
+            run.schedule.pin(&tasks[1].id);
             inbox.deferred_writers.push(tasks[0].id.clone());
             // Neither the answer nor its independent check authorizes a repair.
             if !tasks[0].writes {
@@ -456,11 +459,7 @@ impl SwarmRuntime {
                     .read_only_followups
                     .extend(tasks.iter().map(|task| task.id.clone()));
             }
-            self.runs
-                .get_mut(mid)
-                .expect("validated active mission")
-                .tasks
-                .extend(tasks);
+            run.tasks.extend(tasks);
         }
         Ok(confirmation)
     }
@@ -491,18 +490,31 @@ impl SwarmRuntime {
                 .push_str(&format!("\n[nit-task-turn {nonce}]"));
             return;
         };
-        for receipt in inbox.entries.iter_mut().filter(|r| {
-            r.task_id == task.id && r.agent_id == task.agent_id && r.status == Status::Pending
-        }) {
-            state
-                .agents
-                .followup_workspaces
-                .entry(mid.clone())
-                .or_insert_with(|| run.spawn_cwd.clone());
-            dispatch.prompt.push_str(&format!(
-                "\n\n[nit-followup {}]\nOperator follow-up for task {}:\n{}",
-                receipt.id, task.id, receipt.text
-            ));
+        for receipt in inbox
+            .entries
+            .iter_mut()
+            .filter(|r| r.task_id == task.id && r.agent_id == task.agent_id)
+        {
+            match receipt.status {
+                Status::Pending => {
+                    state
+                        .agents
+                        .followup_workspaces
+                        .entry(mid.clone())
+                        .or_insert_with(|| run.spawn_cwd.clone());
+                    dispatch.prompt.push_str(&format!(
+                        "\n\n[nit-followup {}]\nOperator follow-up for task {}:\n",
+                        receipt.id, task.id
+                    ));
+                }
+                // Any continuation can start a fresh session, including a
+                // second note after sign-off. Preserve guidance in order.
+                Status::Delivered => dispatch.prompt.push_str(
+                    "\n\nEarlier operator guidance for this task. Preserve it without repeating completed actions.\n",
+                ),
+                _ => continue,
+            }
+            dispatch.prompt.push_str(&receipt.text);
             if let Some(source) = &receipt.source {
                 dispatch
                     .prompt
@@ -513,6 +525,9 @@ impl SwarmRuntime {
                 if let Some(hunk) = &source.hunk {
                     dispatch.prompt.push_str(&format!("\n{hunk}"));
                 }
+            }
+            if receipt.status == Status::Delivered {
+                continue;
             }
             transition(
                 &inbox.root,
@@ -565,13 +580,14 @@ impl SwarmRuntime {
         if run.stage != SwarmStage::Executing {
             return None;
         }
-        let task = run.tasks.iter().find(|t| {
+        let index = run.tasks.iter().position(|t| {
             t.agent_id == agent
                 && matches!(
                     t.state,
                     SwarmTaskState::Dispatched | SwarmTaskState::Running
                 )
         })?;
+        let task = &run.tasks[index];
         let mut pending = false;
         for r in inbox
             .entries
@@ -580,6 +596,7 @@ impl SwarmRuntime {
         {
             if matches!(r.status, Status::Submitted | Status::Accepted) {
                 if success {
+                    run.mail.updated_by_operator.insert(task.id.clone());
                     transition(
                         &inbox.root,
                         &inbox.notices,
@@ -601,12 +618,12 @@ impl SwarmRuntime {
             }
             pending |= r.status == Status::Pending;
         }
-        if !pending || !success {
+        // Let the normal sign-off path retain drafts and enforce the retry
+        // limit. attach_followups includes pending notes on any continuation.
+        if !pending || !success || super::detect_incomplete_signoff(message).is_some() {
             return None;
         }
-        // A queued correction normally consumes the completion here.
-        // Let the normal failure path finish a blocked writer instead,
-        // so close_undelivered can retain the unsent receipt for recovery.
+        // A signed writer must deliver its files before taking the note.
         if task.writes {
             let artifacts = super::parse_task_artifacts(&task.id, message);
             if super::delivery::failure(&run.spawn_cwd, task, message, artifacts.as_ref()).is_some()
@@ -614,7 +631,9 @@ impl SwarmRuntime {
                 return None;
             }
         }
-        let mut prompt = build_task_prompt(run, task, &collect_dependency_payload(run, task));
+        super::evidence::refresh(run);
+        let mut prompt = dispatch_task_prompt(run, index);
+        let task = &run.tasks[index];
         prompt.push_str("\n\nContinue this same task with the operator follow-up. Preserve prior work and return the required final handoff. Previous turn output:\n");
         prompt.push_str(&super::truncate_chars(message, 8000));
         let dispatch = SwarmDispatch {
@@ -624,20 +643,16 @@ impl SwarmRuntime {
             task_role: task.role.clone(),
             prompt,
         };
-        run.tasks
-            .iter_mut()
-            .find(|t| {
-                t.agent_id == agent
-                    && matches!(
-                        t.state,
-                        SwarmTaskState::Dispatched | SwarmTaskState::Running
-                    )
-            })?
-            .state = SwarmTaskState::Dispatched;
+        run.tasks[index].state = SwarmTaskState::Dispatched;
         Some(dispatch)
     }
 
     pub(super) fn close_undelivered(&mut self, state: &mut AppState, mid: &str) {
+        // The inbox closes before verification and synthesis. Keep the
+        // workspace until the mission itself ends, even without an inbox.
+        if !self.runs.contains_key(mid) {
+            state.agents.followup_workspaces.remove(mid);
+        }
         let active = self
             .runs
             .get(mid)
@@ -676,7 +691,6 @@ impl SwarmRuntime {
             }
         }
         if active.is_none() {
-            state.agents.followup_workspaces.remove(mid);
             self.followups.remove(mid);
         }
     }

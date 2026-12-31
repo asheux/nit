@@ -320,7 +320,7 @@ pub struct AgentsState {
     /// Per-model Codex thread ids for ad-hoc (non-mission) chat resumption.
     #[serde(skip)]
     pub codex_thread_ids: HashMap<String, String>,
-    /// The live DAG pins its follow-up turns to the workspace that owns the task.
+    /// Working directory for each active team, from planning through final checks.
     #[serde(skip)]
     pub followup_workspaces: HashMap<String, std::path::PathBuf>,
     /// Per-mission Codex thread ids for live-mission resumption.
@@ -335,6 +335,10 @@ pub struct AgentsState {
     /// Codex turns queued behind an in-flight Codex turn.
     #[serde(skip)]
     pub queued_codex_turns: VecDeque<QueuedCodexTurn>,
+    /// Local failures for swarm commands rejected before the worker took ownership.
+    /// Drained with the provider's next batch, never saved or replayed.
+    #[serde(skip)]
+    pub rejected_codex_turns: Vec<crate::AgentBusEvent>,
     /// `Some((done, total))` while the workspace-wide genome scan is in
     /// flight, `None` when idle. Drives the "Evaluating genome: X/Y files"
     /// breather in the agent console.
@@ -426,6 +430,10 @@ pub struct AgentsState {
     /// Claude turns queued behind an in-flight Claude turn.
     #[serde(skip)]
     pub queued_claude_turns: VecDeque<QueuedClaudeTurn>,
+    /// Local failures for swarm commands rejected before the worker took ownership.
+    /// Drained with the provider's next batch, never saved or replayed.
+    #[serde(skip)]
+    pub rejected_claude_turns: Vec<crate::AgentBusEvent>,
     #[serde(skip)]
     pub gemini_models: Vec<String>,
     #[serde(skip)]
@@ -434,18 +442,6 @@ pub struct AgentsState {
     /// the Gemini backend.
     #[serde(skip)]
     pub gemini_models_loading: bool,
-    /// Intake decision deferred until `TurnCompleted` / `TurnFailed` lands
-    /// for the synthetic intake lane.
-    #[serde(skip)]
-    pub pending_intake: Option<PendingIntake>,
-    /// Operator override of the intake lane. `None` ⇒ `intake::start`
-    /// clones the dispatching agent's lane — but only when that lane is
-    /// claude-class, because the intake system prompt and 30 s timeout
-    /// are tuned for haiku-style classifiers. Setting this to a claude
-    /// lane id lets a future setup pre-classify with cheap claude even
-    /// when the writer is a non-claude backend.
-    #[serde(skip)]
-    pub intake_agent_id: Option<String>,
 }
 
 impl AgentsState {
@@ -636,6 +632,7 @@ impl Default for AgentsState {
             active_turns: HashMap::new(),
             turn_failure_banner: None,
             queued_codex_turns: VecDeque::new(),
+            rejected_codex_turns: Vec::new(),
             workspace_scan_progress: None,
             workspace_scan_requested: false,
             workspace_scan_clean: false,
@@ -660,11 +657,10 @@ impl Default for AgentsState {
             claude_session_ids: HashMap::new(),
             claude_mission_session_ids: HashMap::new(),
             queued_claude_turns: VecDeque::new(),
+            rejected_claude_turns: Vec::new(),
             gemini_models: Vec::new(),
             gemini_models_error: None,
             gemini_models_loading: false,
-            pending_intake: None,
-            intake_agent_id: None,
         }
     }
 }

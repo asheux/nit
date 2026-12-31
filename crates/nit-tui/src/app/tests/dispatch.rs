@@ -3,7 +3,7 @@
 
 use super::*;
 
-fn fresh_lane(id: &str, kind: nit_core::AgentLaneKind) -> nit_core::AgentLane {
+pub(super) fn fresh_lane(id: &str, kind: nit_core::AgentLaneKind) -> nit_core::AgentLane {
     nit_core::AgentLane {
         id: id.to_string(),
         role: "main".to_string(),
@@ -131,6 +131,39 @@ fn late_swarm_source_reports_update_cache_without_queuing_writes() {
 }
 
 #[test]
+fn direct_dispatch_preserves_the_operator_prompt_on_both_providers() {
+    use crate::claude_runner::ClaudeCommand;
+    use crate::codex_runner::CodexCommand;
+    use nit_core::AgentLaneKind::{Claude, Codex};
+
+    let (_root, mut state) = isolated_test_state();
+    let mut vitals = VitalsState::default();
+    let (codex, codex_rx) = CodexRunner::test_channel();
+    let (claude, claude_rx) = ClaudeRunner::test_channel();
+    let text = "Review this diff\n  Keep the indentation.\n";
+    for (id, kind) in [("codex", Codex), ("claude", Claude)] {
+        state.agents.agents.push(fresh_lane(id, kind));
+        super::super::dispatch::dispatch_agent_prompt(
+            &mut state,
+            &mut vitals,
+            Some(&codex),
+            Some(&claude),
+            id.into(),
+            None,
+            text.into(),
+        );
+    }
+    let CodexCommand::RunTurn { prompt: codex, .. } = codex_rx.try_recv().unwrap() else {
+        panic!("expected a Codex turn");
+    };
+    let ClaudeCommand::RunTurn { prompt: claude, .. } = claude_rx.try_recv().unwrap() else {
+        panic!("expected a Claude turn");
+    };
+    assert_eq!(codex, text);
+    assert_eq!(claude, text);
+}
+
+#[test]
 fn agent_context_shows_source_ranges_without_presets_or_other_agents_results() {
     use crate::codex_runner::CodexCommand;
 
@@ -165,7 +198,13 @@ fn agent_context_shows_source_ranges_without_presets_or_other_agents_results() {
     assert!(prompt.contains("parser.rs"));
     assert!(prompt.contains("lines 1-1: 2 control-flow nodes, nesting-weighted count 3"));
     assert!(!prompt.to_ascii_lowercase().contains("simulation"));
-    assert!(prompt.contains("[/genome context]\n\nCheck parser"));
+    assert!(prompt.starts_with("\n[genome context]\n"));
+    assert!(prompt.ends_with("[/genome context]\n\nCheck parser"));
+    assert!(crate::steering::matches_chat_prompt(
+        &prompt,
+        "Check parser",
+        str::eq
+    ));
     assert!(prompt.contains("\"parser.rs\": 1 function"), "{prompt}");
     assert!(!prompt.contains("unrelated.rs"), "{prompt}");
 }
@@ -213,6 +252,68 @@ fn queued_claude_turns_only_send_selected_or_configured_effort() {
         };
         assert_eq!(model, id);
         assert_eq!(effort.as_deref(), expected, "{id}");
+    }
+}
+
+#[test]
+fn queued_writers_never_inherit_auto_from_a_later_toggle() {
+    use crate::claude_runner::ClaudeCommand;
+    use crate::codex_runner::CodexCommand;
+    use nit_core::state::WorkspaceAccess;
+    use nit_core::AgentLaneKind::{Claude, Codex};
+
+    let mut state = state_for_test();
+    let root = state.workspace_root.clone();
+    let mut vitals = VitalsState::default();
+    let (codex, codex_rx) = CodexRunner::test_channel();
+    let (claude, claude_rx) = ClaudeRunner::test_channel();
+    state.agents.agents.push(fresh_lane("codex", Codex));
+    state.agents.agents.push(fresh_lane("claude", Claude));
+    let mut queue = |state: &mut AppState, text: &str| {
+        enqueue_codex_turn(
+            state,
+            &mut vitals,
+            Some("codex".into()),
+            None,
+            text.into(),
+            None,
+        );
+        enqueue_claude_turn(
+            state,
+            &mut vitals,
+            Some("claude".into()),
+            None,
+            text.into(),
+            None,
+        );
+    };
+    state.workspace_access = WorkspaceAccess::Ask;
+    queue(&mut state, "before Auto");
+    state.workspace_access = WorkspaceAccess::enable_auto(root.clone());
+    queue(&mut state, "first grant");
+    state.workspace_access.grant_for(&root).unwrap().revoke();
+    state.workspace_access = WorkspaceAccess::enable_auto(root.clone());
+    queue(&mut state, "new grant");
+    let current = state.workspace_access.grant_for(&root).unwrap().clone();
+
+    for (text, expected) in [
+        ("before Auto", None),
+        ("first grant", None),
+        ("new grant", Some(current.clone())),
+    ] {
+        maybe_dispatch_next_queued_codex_turn(&mut state, &mut vitals, Some(&codex));
+        maybe_dispatch_next_queued_claude_turn(&mut state, &mut vitals, Some(&claude));
+        let CodexCommand::RunTurn { auto, prompt, .. } = codex_rx.try_recv().unwrap() else {
+            panic!("expected Codex turn");
+        };
+        assert_eq!(prompt, text);
+        assert_eq!(auto, expected);
+        let ClaudeCommand::RunTurn { auto, prompt, .. } = claude_rx.try_recv().unwrap() else {
+            panic!("expected Claude turn");
+        };
+        assert_eq!(prompt, text);
+        assert_eq!(auto, expected);
+        state.agents.active_turns.clear();
     }
 }
 
@@ -428,7 +529,7 @@ fn reset_context_waits_for_claude_then_dispatches_without_the_old_session() {
             Some("worker".into()),
             mission.clone(),
             "old".into(),
-            true,
+            TurnOrigin::Direct,
         );
         let ClaudeCommand::RunTurn {
             resume_session_id, ..
@@ -499,7 +600,7 @@ fn reset_context_waits_for_claude_then_dispatches_without_the_old_session() {
             Some("worker".into()),
             mission,
             "fresh".into(),
-            true,
+            TurnOrigin::Direct,
         );
         assert!(matches!(
             commands.try_recv(),
@@ -556,5 +657,72 @@ fn reset_context_preserves_dispatched_team_work_queued_behind_another_mission() 
         };
         assert_eq!(mission.as_deref(), Some("mis-001"));
         assert_eq!(prompt, None);
+    }
+}
+
+#[test]
+fn disconnected_runner_cannot_strand_a_dispatched_swarm_worker() {
+    use crate::swarm::SwarmDispatch;
+    use nit_core::AgentLaneKind;
+    for kind in [AgentLaneKind::Codex, AgentLaneKind::Claude] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for_test();
+        state.workspace_root = dir.path().to_owned();
+        state.agents.agents.push(fresh_lane("worker", kind));
+        state.agents.missions.push(verifying_swarm());
+        let mut swarm = crate::swarm::test_runtime_with_running_and_queued_tasks(
+            "mis-001",
+            &[("peer", "review")],
+            &[("worker", "integrate")],
+        );
+        swarm.set_test_workspace("mis-001", dir.path());
+        let codex = CodexRunner::disabled();
+        let claude = ClaudeRunner::disabled();
+        let mut vitals = VitalsState::default();
+        dispatch_swarm_prompt(
+            &mut state,
+            &mut vitals,
+            Some(&codex),
+            Some(&claude),
+            SwarmDispatch {
+                read_only: false,
+                agent_id: "worker".into(),
+                mission_id: "mis-001".into(),
+                task_role: Some("integrate".into()),
+                prompt: "Update the checklist".into(),
+            },
+        );
+        // A closed runner cannot publish its own terminal event. Feed the
+        // local failure through the same pipeline as a provider failure.
+        let mut events = Vec::new();
+        let drain = if kind == AgentLaneKind::Codex {
+            events.append(&mut state.agents.rejected_codex_turns);
+            event_drain::drain_codex_event
+        } else {
+            events.append(&mut state.agents.rejected_claude_turns);
+            event_drain::drain_claude_event
+        };
+        assert_eq!(events.len(), 1, "the scheduled task needs a failure");
+        drain(
+            &mut state,
+            &mut vitals,
+            &codex,
+            &claude,
+            &mut swarm,
+            &mut crate::shadow::ShadowRuntime::default(),
+            None,
+            None,
+            events.into_iter().next().unwrap(),
+        );
+        let dashboard = swarm.swarm_dashboard(&state, "mis-001").unwrap();
+        assert_eq!(
+            (dashboard.failed, dashboard.running, dashboard.queued),
+            (1, 1, 0)
+        );
+        assert!(state.agents.rejected_codex_turns.is_empty());
+        assert!(state.agents.rejected_claude_turns.is_empty());
+        assert_eq!(state.agents.agents_get("worker").unwrap().queue_len, 0);
+        assert!(!state.agents.active_turns.contains_key("worker"));
+        assert!(swarm.is_active_mission("mis-001"));
     }
 }

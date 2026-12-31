@@ -65,13 +65,25 @@ impl SwarmRuntime {
 }
 
 fn reviewer<'a>(run: &'a SwarmRun, writer: &str) -> Option<&'a str> {
+    // A stopped worker remains on the roster for the incident report.
+    // A later follow-up must not silently restart it.
+    let failed = |id: &str| {
+        run.tasks
+            .iter()
+            .any(|t| t.agent_id == id && t.state == SwarmTaskState::Failed)
+    };
+    if failed(writer) {
+        return None;
+    }
     run.tasks
         .iter()
         .filter(|t| matches!(t.role.as_deref(), Some("review" | "test")))
         .map(|t| t.agent_id.as_str())
         .chain(run.verifier_agent_id.as_deref())
         .chain(std::iter::once(run.planner_agent_id.as_str()))
-        .find(|a| *a != writer && run.agent_ids.iter().any(|candidate| candidate == a))
+        .find(|a| {
+            *a != writer && !failed(a) && run.agent_ids.iter().any(|candidate| candidate == a)
+        })
 }
 
 pub(super) fn available(run: &SwarmRun, task: &SwarmTask) -> bool {

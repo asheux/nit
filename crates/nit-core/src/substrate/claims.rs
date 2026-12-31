@@ -132,44 +132,42 @@ impl SubstrateState {
         id
     }
 
-    /// Reject access conflicts and attempts to replace another owner's live
-    /// claim by ID. Only refresh overlapping same-owner claims of the same
-    /// kind once all checks pass, preserving the old TTL on rejection.
+    /// Reject access conflicts and attempts to reuse a live ID for a different
+    /// owner, kind or target. A refresh replaces an identical claim only. A file
+    /// auto-claim must never release a wider workspace or region claim.
     #[allow(clippy::result_large_err)]
     pub fn assert_claim(&mut self, claim: Claim) -> Result<(), ClaimConflict> {
         let current_gen = self.generation;
-        let conflicts: Vec<Claim> = self
-            .claims
-            .iter()
-            .filter(|(id, existing)| {
-                let expired = existing.is_expired(current_gen);
-                let same_owner = existing.claimed_by == claim.claimed_by;
-                let live_other = !expired && !same_owner;
-                // Check the actual key that insert would overwrite, even for
-                // compatible kinds or unrelated paths.
-                let id_taken = live_other && id.as_str() == claim.id;
-                id_taken
-                    || claim_blocks(
-                        existing.kind,
-                        claim.kind,
-                        same_owner,
-                        live_other && targets_overlap(&existing.target, &claim.target),
-                        expired,
-                    )
-            })
-            .map(|(_, existing)| existing.clone())
-            .collect();
+        let mut conflicts = Vec::new();
+        let mut refresh = Vec::new();
+        // Check for conflicts and renewals in one pass. Delay every removal
+        // until admission succeeds, so rejection cannot change a deadline.
+        for (id, existing) in &self.claims {
+            if existing.claimed_by == claim.claimed_by
+                && existing.kind == claim.kind
+                && existing.target == claim.target
+            {
+                if id != &claim.id {
+                    refresh.push(id.clone());
+                }
+            } else if !existing.is_expired(current_gen)
+                && (id == &claim.id || claims_conflict(existing, &claim))
+            {
+                conflicts.push(existing.clone());
+            }
+        }
         if !conflicts.is_empty() {
+            // The first conflict informs the retry. Keep that choice stable
+            // independently of hash table iteration and snapshot restores.
+            conflicts.sort_unstable_by(|a, b| a.id.cmp(&b.id));
             return Err(ClaimConflict {
                 attempted: claim,
                 conflicts,
             });
         }
-        self.claims.retain(|_, existing| {
-            !(existing.claimed_by == claim.claimed_by
-                && existing.kind == claim.kind
-                && targets_overlap(&existing.target, &claim.target))
-        });
+        for id in refresh {
+            self.claims.remove(&id);
+        }
         self.claims.insert(claim.id.clone(), claim);
         Ok(())
     }
@@ -194,9 +192,10 @@ impl SubstrateState {
                 (c, remaining)
             })
             .collect();
-        v.sort_by(|a, b| {
+        v.sort_unstable_by(|a, b| {
             b.1.cmp(&a.1)
                 .then(b.0.claimed_at_gen.cmp(&a.0.claimed_at_gen))
+                .then_with(|| a.0.id.cmp(&b.0.id))
         });
         v
     }

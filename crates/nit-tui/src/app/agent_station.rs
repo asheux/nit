@@ -233,15 +233,7 @@ pub(super) fn handle_agent_ops_key(
             modifiers: KeyModifiers::NONE,
             ..
         } if state.agents.dock_tab == AgentOpsTab::Roster => {
-            let intake = state
-                .agents
-                .pending_intake
-                .as_ref()
-                .map(|p| p.intake_agent_id.clone());
             changed = reset_roster_context(state, swarm, shadow);
-            if let Some(lane) = intake.filter(|_| state.agents.pending_intake.is_none()) {
-                chat_input::cancel_targets(codex, claude, swarm, &[lane]);
-            }
         }
         // Missions tab: `x` aborts the highlighted mission. Targeted
         // counterpart to `/abort` and Ctrl+C — kills only the selected
@@ -259,13 +251,13 @@ pub(super) fn handle_agent_ops_key(
                 .get(state.agents.mission_selected)
                 .cloned()
             {
-                let agent_ids = swarm.abort_mission(state, &mission.id);
-                if agent_ids.is_empty() {
+                if !swarm.is_active_mission(&mission.id) {
                     state.status = Some(format!(
                         "Mission `{}` is not active (already complete).",
                         mission.id
                     ));
                 } else {
+                    let agent_ids = swarm.abort_mission(state, &mission.id);
                     chat_input::cancel_targets(codex, claude, swarm, &agent_ids);
                     changed = true;
                 }
@@ -850,11 +842,16 @@ pub(super) fn move_agent_ops_selection(
                     .agents
                     .codex_supported_reasoning_efforts
                     .get(&agent.id)
+                    .or_else(|| state.agents.claude_supported_efforts.get(&agent.id))
                     .map(|v| v.as_slice())
                     .unwrap_or(&[]);
                 let size_len = efforts.len();
-                let has_roles = show_roles && agent.is_codex();
-                let roles_len = if has_roles { 8usize } else { 0usize };
+                let has_roles = show_roles && (agent.is_codex() || agent.is_claude());
+                let roles_len = if has_roles {
+                    SWARM_ROLE_OPTIONS.len()
+                } else {
+                    0
+                };
 
                 match sel.branch {
                     nit_core::RosterTreeBranch::Size => {
@@ -1010,7 +1007,7 @@ pub(super) fn move_agent_ops_selection(
     }
 }
 
-pub(super) const SWARM_ROLE_OPTIONS: [&str; 8] = [
+pub(crate) const SWARM_ROLE_OPTIONS: &[&str] = &[
     "all",
     "propose",
     "research",
@@ -1019,6 +1016,9 @@ pub(super) const SWARM_ROLE_OPTIONS: [&str; 8] = [
     "integrate",
     "review",
     "test",
+    "analyze",
+    "draft",
+    "check",
 ];
 
 pub(super) fn normalize_swarm_role_hint_for_roster(raw: &str) -> String {
@@ -1307,13 +1307,6 @@ fn clear_context_messages(
         .filter_map(remap)
         .collect();
     agents.console_rows_cache.key = None;
-    if let Some(pending) = &mut agents.pending_intake {
-        if let Some(new) = remap(pending.prompt_msg_idx) {
-            pending.prompt_msg_idx = new;
-        } else {
-            crate::intake::cancel_pending_intake(state);
-        }
-    }
     shadow.remap_prompts(remap);
     swarm.remap_followup_notices(remap);
     swarm.chat_steers.remap_prompts(state, remap);
@@ -1803,3 +1796,7 @@ pub(super) fn handle_agent_console_key(
     }
     handled
 }
+
+#[cfg(test)]
+#[path = "../tests/agent_station_roles.rs"]
+mod roster_role_tests;

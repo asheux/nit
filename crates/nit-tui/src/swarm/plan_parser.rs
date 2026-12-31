@@ -2,14 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use nit_core::AppState;
-
 use super::{
     apply_lab_lenses, chat_clone_base_id, explicit_swarm_mission_kind_from_prompt,
-    extract_json_code_block, fallback_tasks, is_swarm_clone_agent_id, normalize_bulk_plan,
-    normalize_lab_plan, parse_swarm_template, swarm_clone_base_id, validate_bulk_plan,
-    ParsedSwarmPlan, SwarmMissionKind, SwarmPlanTaskV2, SwarmPlanV1, SwarmPlanV2, SwarmTask,
-    SwarmTaskState, SwarmTemplate, COMPUTATIONAL_RESEARCH_ROLE, COMPUTATIONAL_RESEARCH_ROLE_LEGACY,
+    extract_json_code_block, fallback_tasks, normalize_bulk_plan, normalize_lab_plan,
+    parse_swarm_template, swarm_clone_base_id, validate_bulk_plan, ParsedSwarmPlan,
+    SwarmMissionKind, SwarmPlanTaskV2, SwarmPlanV1, SwarmPlanV2, SwarmTask, SwarmTaskState,
+    SwarmTemplate, COMPUTATIONAL_RESEARCH_ROLE, COMPUTATIONAL_RESEARCH_ROLE_LEGACY,
 };
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -229,6 +227,13 @@ pub(super) fn planner_role_hint_for_agent(
     integrator_agent_id: Option<&str>,
     mission_kind: SwarmMissionKind,
 ) -> String {
+    // A writer clone must not inherit the planner's soft role. A role
+    // explicitly assigned to the worker still applies.
+    if integrator_agent_id == Some(agent_id)
+        && direct_role_hint_for_agent(role_hints_by_agent_id, agent_id).is_none()
+    {
+        return "all".into();
+    }
     inferred_role_hint_for_agent(
         role_hints_by_agent_id,
         agent_id,
@@ -283,95 +288,19 @@ pub(super) fn deduplicate_inherited_role_hints(
     }
 }
 
-/// Always assigns role hints to fresh clones in the parallel template so the
-/// swarm covers a `propose` lane and a `review`/`test` lane — mirroring the
-/// lab template's read-only worker structure (synthesizer, propose, review,
-/// integrator). Priority agents (or other agents with pre-assigned hints)
-/// that already declare those roles satisfy the requirement; clones are only
-/// filled in where coverage is missing.
-///
-/// Runs regardless of the planner's own role hint — there is no escape hatch.
-/// The planner is always the synthesizer, and the swarm should always have
-/// reasonable role coverage so the LLM produces a balanced plan instead of
-/// the all-integrate failure mode.
-///
-/// Coverage rules:
-/// - The `propose` slot is satisfied by any non-planner agent with role hint
-///   `propose`, `research`, or `computational-research`.
-/// - The `review`/`test` slot is satisfied by any non-planner agent with role
-///   hint `review` or `test`.
-/// - The designated integrator (already chosen by the caller) is excluded
-///   from clone role assignment so it stays a writer.
-pub(super) fn assign_clone_roles_for_parallel_coverage(
-    state: &mut AppState,
-    template: SwarmTemplate,
-    planner_agent_id: &str,
-    integrator_agent_id: Option<&str>,
-    agents: &[String],
-) -> Vec<(String, &'static str)> {
-    if !matches!(template, SwarmTemplate::Parallel) {
-        return Vec::new();
-    }
-
-    let mut has_propose = false;
-    let mut has_review_or_test = false;
-    for id in agents {
-        if id.as_str() == planner_agent_id {
-            continue;
-        }
-        let Some(role) =
-            direct_role_hint_for_agent(&state.agents.swarm_role_by_agent_id, id.as_str())
-        else {
-            continue;
-        };
-        match role.as_str() {
-            "propose" | "research" => has_propose = true,
-            r if r == COMPUTATIONAL_RESEARCH_ROLE => has_propose = true,
-            "review" | "test" => has_review_or_test = true,
-            _ => {}
-        }
-    }
-
-    if has_propose && has_review_or_test {
-        return Vec::new();
-    }
-
-    // Find clones without an explicit role hint that we can assign to.
-    // Exclude the designated integrator so it stays a writer.
-    let assignable_clones: Vec<String> = agents
-        .iter()
-        .filter(|id| id.as_str() != planner_agent_id)
-        .filter(|id| Some(id.as_str()) != integrator_agent_id)
-        .filter(|id| is_swarm_clone_agent_id(id.as_str()))
-        .filter(|id| {
-            direct_role_hint_for_agent(&state.agents.swarm_role_by_agent_id, id.as_str()).is_none()
-        })
-        .cloned()
-        .collect();
-
-    let mut to_assign: Vec<&'static str> = Vec::new();
-    if !has_propose {
-        to_assign.push("propose");
-    }
-    if !has_review_or_test {
-        to_assign.push("review");
-    }
-
-    let mut assignments = Vec::new();
-    for (clone_id, role) in assignable_clones.into_iter().zip(to_assign.into_iter()) {
-        state
-            .agents
-            .swarm_role_by_agent_id
-            .insert(clone_id.clone(), role.to_string());
-        assignments.push((clone_id, role));
-    }
-    assignments
-}
-
 fn infer_role_from_task_id(task_id: &str) -> Option<&'static str> {
     let id = task_id.trim();
     if id.is_empty() {
         return None;
+    }
+    for role in ["analyze", "draft", "check"] {
+        if id
+            .split('-')
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case(role))
+        {
+            return Some(role);
+        }
     }
     if id.to_ascii_lowercase().starts_with("propose-") {
         return Some("propose");
@@ -531,112 +460,59 @@ fn read_workspace_role_deps(
     }
 }
 
-fn would_create_cycle(
-    tasks: &[SwarmTask],
-    idx_by_id: &HashMap<String, usize>,
-    task_id: &str,
-    dep_id: &str,
-) -> bool {
-    if task_id == dep_id {
-        return true;
-    }
-    let Some(&start) = idx_by_id.get(dep_id) else {
-        return false;
-    };
-    let Some(&target) = idx_by_id.get(task_id) else {
-        return false;
-    };
-
-    let mut seen: HashSet<usize> = HashSet::new();
-    let mut stack = vec![start];
-    while let Some(idx) = stack.pop() {
-        if idx == target {
-            return true;
-        }
-        if !seen.insert(idx) {
-            continue;
-        }
-        for dep in tasks[idx].deps.iter() {
-            if let Some(&next) = idx_by_id.get(dep) {
-                stack.push(next);
-            }
-        }
-    }
-    false
-}
-
 fn apply_role_deps(
     tasks: &mut [SwarmTask],
     role_deps: &HashMap<String, Vec<String>>,
+    scoped_reviews: bool,
 ) -> RoleDepStats {
     let mut stats = RoleDepStats::default();
     if tasks.is_empty() || role_deps.is_empty() {
         return stats;
     }
 
-    let idx_by_id = tasks
-        .iter()
-        .enumerate()
-        .map(|(idx, task)| (task.id.clone(), idx))
-        .collect::<HashMap<_, _>>();
-
-    let mut tasks_by_role: HashMap<String, Vec<String>> = HashMap::new();
-    for task in tasks.iter() {
-        if let Some(role) = task.role.as_deref().and_then(normalize_role_label) {
-            tasks_by_role.entry(role).or_default().push(task.id.clone());
-        }
-        if task.writes {
+    let mut graph = super::dag::DependencyIndex::new(tasks);
+    let mut tasks_by_role: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        let role = task.role.as_deref().and_then(normalize_role_label);
+        if task.writes && role.as_deref() != Some("integrate") {
             // Treat writer tasks as integrate-like for role-based ordering.
-            let entry = tasks_by_role.entry("integrate".into()).or_default();
-            if !entry.iter().any(|id| id == &task.id) {
-                entry.push(task.id.clone());
-            }
+            tasks_by_role
+                .entry("integrate".into())
+                .or_default()
+                .push(idx);
+        }
+        if let Some(role) = role {
+            tasks_by_role.entry(role).or_default().push(idx);
         }
     }
 
-    let mut consumer_roles = role_deps.keys().cloned().collect::<Vec<_>>();
+    let mut consumer_roles = role_deps.keys().collect::<Vec<_>>();
     consumer_roles.sort();
-    for consumer_role in consumer_roles.iter() {
-        let Some(producer_roles) = role_deps.get(consumer_role) else {
+    for consumer_role in consumer_roles {
+        let Some(consumers) = tasks_by_role.get(consumer_role) else {
             continue;
         };
-        let Some(consumer_task_ids) = tasks_by_role.get(consumer_role) else {
-            continue;
-        };
-        if consumer_task_ids.is_empty() {
-            continue;
-        }
-        for consumer_task_id in consumer_task_ids.iter() {
-            let Some(&consumer_idx) = idx_by_id.get(consumer_task_id) else {
-                continue;
-            };
-            for producer_role in producer_roles.iter() {
-                let Some(producer_task_ids) = tasks_by_role.get(producer_role) else {
+        for &consumer in consumers {
+            for producer_role in &role_deps[consumer_role] {
+                let Some(producers) = tasks_by_role.get(producer_role) else {
                     continue;
                 };
-                for producer_task_id in producer_task_ids.iter() {
-                    if producer_task_id == consumer_task_id {
-                        continue;
-                    }
-                    if tasks[consumer_idx]
+                // Keep parallel reviews scoped to explicitly assigned writers.
+                // Each role's indices are already sorted in plan order.
+                if scoped_reviews
+                    && matches!(consumer_role.as_str(), "review" | "test")
+                    && producer_role == "integrate"
+                    && tasks[consumer]
                         .deps
                         .iter()
-                        .any(|existing| existing == producer_task_id)
-                    {
-                        continue;
-                    }
-                    if would_create_cycle(
-                        tasks,
-                        &idx_by_id,
-                        consumer_task_id.as_str(),
-                        producer_task_id.as_str(),
-                    ) {
-                        stats.skipped_cycle = stats.skipped_cycle.saturating_add(1);
-                        continue;
-                    }
-                    tasks[consumer_idx].deps.push(producer_task_id.clone());
-                    stats.added = stats.added.saturating_add(1);
+                        .filter_map(|id| graph.lookup(id))
+                        .any(|idx| idx != consumer && producers.binary_search(&idx).is_ok())
+                {
+                    continue;
                 }
+                let before = tasks[consumer].deps.len();
+                stats.skipped_cycle += graph.add_inputs(tasks, consumer, producers);
+                stats.added += tasks[consumer].deps.len() - before;
             }
         }
     }
@@ -650,13 +526,10 @@ fn apply_role_deps(
 // out-of-scope, so the formula trends toward that bucket size.
 pub(super) fn recommended_writer_count(scope_file_count: usize) -> usize {
     const TARGET_FILES_PER_WRITER: usize = 12;
-    const MIN_WRITERS: usize = 2;
-    const MAX_WRITERS: usize = 8;
     if scope_file_count <= 15 {
         return 1;
     }
-    let raw = scope_file_count.div_ceil(TARGET_FILES_PER_WRITER);
-    raw.clamp(MIN_WRITERS, MAX_WRITERS)
+    scope_file_count.div_ceil(TARGET_FILES_PER_WRITER)
 }
 
 // Stable partition: sort the file list, then chunk contiguously, distributing
@@ -665,8 +538,8 @@ pub(super) fn recommended_writer_count(scope_file_count: usize) -> usize {
 // the shard) so both views agree on which files a shard owns.
 pub(super) fn partition_files_for_shard(
     files: &[String],
-    shard_index: u8,
-    shard_total: u8,
+    shard_index: usize,
+    shard_total: usize,
 ) -> Vec<String> {
     if shard_total == 0 || shard_index == 0 || shard_index > shard_total {
         return Vec::new();
@@ -681,8 +554,8 @@ pub(super) fn partition_files_for_shard(
     if sorted.is_empty() {
         return Vec::new();
     }
-    let n = shard_total as usize;
-    let i = (shard_index - 1) as usize;
+    let n = shard_total;
+    let i = shard_index - 1;
     let total = sorted.len();
     let base = total / n;
     let rem = total % n;
@@ -735,8 +608,14 @@ pub(super) fn shard_integrate_for_large_scope(
     let original_title = tasks[original_idx].title.clone();
     let original_clone = tasks[original_idx].clone();
 
-    let shard_ids: Vec<String> = (0..writer_count)
-        .map(|i| format!("{original_id}-shard-{}", i + 1))
+    let original_count = tasks.len();
+    // A planner can already have emitted e.g. "edit-shard-9". Keep
+    // every handoff address unique across generated tasks.
+    let existing: HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
+    let shard_ids: Vec<String> = (1usize..)
+        .map(|i| format!("{original_id}-shard-{i}"))
+        .filter(|id| !existing.contains(id.as_str()))
+        .take(writer_count)
         .collect();
 
     for shard_i in 0..writer_count {
@@ -748,7 +627,7 @@ pub(super) fn shard_integrate_for_large_scope(
             shard_i + 1,
             writer_count
         );
-        shard.shard_index = Some(((shard_i + 1) as u8, writer_count as u8));
+        shard.shard_index = Some((shard_i + 1, writer_count));
         if shard_i > 0 {
             shard.deps.push(shard_ids[shard_i - 1].clone());
         }
@@ -764,8 +643,8 @@ pub(super) fn shard_integrate_for_large_scope(
         .last()
         .cloned()
         .expect("writer_count > 1 guarantees a final shard");
-    for task in tasks.iter_mut() {
-        if shard_ids.iter().any(|sid| sid == &task.id) {
+    for (index, task) in tasks[..original_count].iter_mut().enumerate() {
+        if index == original_idx {
             continue;
         }
         // Replace ALL occurrences (a defensive task could in theory dep on
@@ -833,7 +712,7 @@ pub(super) fn apply_role_dependency_ordering(
         }
     };
 
-    let stats = apply_role_deps(tasks, &role_deps);
+    let stats = apply_role_deps(tasks, &role_deps, multi_integrator && source == "built-in");
     if stats.added > 0 || stats.skipped_cycle > 0 {
         warnings.push(format_role_ordering_summary(source, inferred_roles, stats));
     }
@@ -982,15 +861,19 @@ pub(super) fn parse_plan_from_planner(
             integrator_locked,
             multi_integrator,
         ) {
-            if matches!(template, SwarmTemplate::Bulk) {
+            // The producer -> judge -> writer contract is for writable
+            // missions. Enforcing it on a review replaces the requested
+            // tasks and their dependency IDs with the fallback workflow.
+            if template == SwarmTemplate::Bulk && !super::intent::read_only_request(root_prompt) {
                 let integrator = parsed
                     .integrator_agent_id
                     .as_deref()
                     .or(integrator_hint)
                     .or_else(|| available_agents.first().map(String::as_str));
-                let mut warnings = normalize_bulk_plan(&mut parsed.tasks, integrator);
+                let mut warnings = normalize_bulk_plan(&mut parsed.tasks, integrator, mission_kind);
                 parsed.warnings.append(&mut warnings);
-                if let Err(issue) = validate_bulk_plan(&parsed.tasks, available_agents, integrator)
+                if let Err(issue) =
+                    validate_bulk_plan(&parsed.tasks, available_agents, integrator, mission_kind)
                 {
                     let mut fallback = fallback_tasks(
                         template,
@@ -1062,8 +945,6 @@ pub(super) fn parse_plan_from_planner(
             integrator_hint,
         );
     }
-    let mut tasks = tasks;
-    tasks.truncate(available_agents.len());
 
     ParsedSwarmPlan {
         tasks,
@@ -1079,17 +960,13 @@ fn parse_v1_tasks(
 ) -> Vec<SwarmTask> {
     let mut tasks = Vec::new();
     let mut idx = 0usize;
-    let mut seen_agents = HashSet::new();
+    let available: HashSet<_> = available_agents.iter().map(String::as_str).collect();
     for task in plan_tasks.into_iter() {
         let agent_id = task.agent_id.trim().to_string();
         if agent_id.is_empty() {
             continue;
         }
-        if available_agents.iter().all(|id| id != &agent_id) {
-            continue;
-        }
-        // Keep v1 deterministic: at most one task per agent id.
-        if !seen_agents.insert(agent_id.clone()) {
+        if !available.contains(agent_id.as_str()) {
             continue;
         }
         let title = task.title.trim().to_string();
@@ -1152,11 +1029,12 @@ fn parse_v2_plan(
 
     let mut tasks = Vec::new();
     let mut seen_ids = HashSet::new();
+    let available: HashSet<_> = available_agents.iter().map(String::as_str).collect();
     for (idx, task) in plan.tasks.into_iter().enumerate() {
         if let Some(parsed) = parse_v2_task(
             task,
             idx,
-            available_agents,
+            &available,
             integrator.as_deref(),
             multi_integrator,
             &mut seen_ids,
@@ -1246,14 +1124,14 @@ fn note_template_mismatch(
 fn parse_v2_task(
     task: SwarmPlanTaskV2,
     idx: usize,
-    available_agents: &[String],
+    available_agents: &HashSet<&str>,
     integrator: Option<&str>,
     multi_integrator: bool,
     seen_ids: &mut HashSet<String>,
     warnings: &mut Vec<String>,
 ) -> Option<SwarmTask> {
     let agent_id = task.agent_id.trim().to_string();
-    if agent_id.is_empty() || available_agents.iter().all(|id| id != &agent_id) {
+    if agent_id.is_empty() || !available_agents.contains(agent_id.as_str()) {
         return None;
     }
 

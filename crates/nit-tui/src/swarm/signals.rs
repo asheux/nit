@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use nit_core::AppState;
 
 use super::SwarmRun;
@@ -11,12 +9,12 @@ pub(super) struct UnresolvedDep {
     pub(super) missing_dep: String,
 }
 
-pub(super) fn collect_unresolved_deps(run: &SwarmRun) -> Vec<UnresolvedDep> {
-    let task_ids: HashSet<&str> = run.tasks.iter().map(|t| t.id.as_str()).collect();
+pub(super) fn collect_unresolved_deps(run: &mut SwarmRun) -> Vec<UnresolvedDep> {
+    run.mail.index_tasks(&run.tasks);
     let mut out = Vec::new();
     for task in &run.tasks {
         for dep in &task.deps {
-            if !task_ids.contains(dep.as_str()) {
+            if !run.mail.task_ids.contains_key(dep) {
                 out.push(UnresolvedDep {
                     task_id: task.id.clone(),
                     task_role: task.role.clone(),
@@ -30,9 +28,16 @@ pub(super) fn collect_unresolved_deps(run: &SwarmRun) -> Vec<UnresolvedDep> {
 
 // Dedup against the last 5 generations of matching signals so the planner
 // doesn't re-emit warnings on every refresh tick.
-pub(super) fn emit_unresolved_dep_signals(state: &mut AppState, run: &SwarmRun) {
+pub(super) fn emit_unresolved_dep_signals(state: &mut AppState, run: &mut SwarmRun) {
+    // Tasks are appended until a replan resets the index. Any new edge
+    // between existing tasks points to an already registered repair.
+    // Cache only success so missing dependencies keep producing warnings.
+    if run.mail.deps_validated_at_len == run.tasks.len() {
+        return;
+    }
     let unresolved = collect_unresolved_deps(run);
     if unresolved.is_empty() {
+        run.mail.deps_validated_at_len = run.tasks.len();
         return;
     }
     let posted_by = format!("planner:{}", run.planner_agent_id);

@@ -42,7 +42,7 @@ A summary can arrive while checks are running. A team can also finish without an
 
 ### Add a reference to a request
 
-Enter `:skills`, search with `/`, then press **a** or click **Use skill**. This adds a reference to your draft. Codex and Claude can read these built-in guides on demand. Include any required steps in the request itself.
+Enter `:skills`, search with `/`, then press **a** or click **Use skill**. This adds a reference to your draft. Agents can read a guide on demand with `nit skills NAME` or the `nit_skill` tool when available. Include any required steps in the request itself.
 
 Read a guide locally with `/skills swarm-plan` in chat or `nit skills swarm-plan` in a terminal.
 

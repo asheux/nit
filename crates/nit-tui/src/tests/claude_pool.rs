@@ -96,11 +96,11 @@ fn build_pool(cap: usize) -> (Arc<ClaudePool>, StubSpawner) {
 
 #[test]
 fn default_pool_size_clamps_across_ulimit_corners() {
-    // macOS default ulimit -n 256 → effective swarm 56 → pool min(56/4, 8) = 8.
+    // 256 open files leave room for 56 active turns.
     assert_eq!(compute_default_claude_pool_size(56), 8);
-    // Linux 1024-fd default → effective swarm saturates at 256 → pool 64 → ceiling 8.
+    // 256 active turns still need only eight warm processes by default.
     assert_eq!(compute_default_claude_pool_size(256), 8);
-    // Tight ulimit -n 64 → effective swarm 8 → pool 8/4 = 2.
+    // 64 open files leave room for eight active turns, so keep two warm.
     assert_eq!(compute_default_claude_pool_size(8), 2);
     // Degenerate (effective ceiling 1) → floor of 2.
     assert_eq!(compute_default_claude_pool_size(1), 2);
@@ -420,4 +420,61 @@ fn pool_enabled_from_env_round_trip() {
         Some(v) => std::env::set_var("NIT_CLAUDE_POOL", v),
         None => std::env::remove_var("NIT_CLAUDE_POOL"),
     }
+}
+
+#[test]
+fn bursts_larger_than_the_output_queue_preserve_every_record_and_result() {
+    let (pool, _) = build_pool(1);
+    let key = key("claude", "/tmp/work", false);
+    let mut worker = pool.checkout(&key, "lane", Duration::ZERO).unwrap();
+    worker.set_write_limits(Arc::new(false.into()), Some(Duration::from_secs(5)));
+    // Each write exceeds both OS pipes and the line queue. cat must be able
+    // to flush its output before it reads the rest of our input.
+    for turn in ["primary", "followup"] {
+        let mut burst = String::new();
+        for i in 0..(8 * POOL_LINE_CAPACITY) {
+            burst.push_str(&format!("{turn} {i:04096}\n"));
+        }
+        burst.push_str("result\n");
+        worker.write_envelope(burst.as_bytes()).unwrap();
+        for expected in burst.split_inclusive('\n') {
+            assert_eq!(
+                worker.recv_timeout(Duration::from_secs(2)).unwrap().raw,
+                expected
+            );
+        }
+    }
+    worker.recycle(RecycleReason::Shutdown);
+}
+
+#[test]
+fn changed_session_settings_and_new_conversations_replace_stale_idle_workers() {
+    let (pool, stub) = build_pool(2);
+    let mut key = key("claude", "/tmp/work", false);
+    key.session = Some(DirectSession {
+        id: "first".into(),
+        resume: true,
+        agent: "claude".into(),
+        mission: None,
+        effort: None,
+        max_turns: None,
+    });
+    let run = |key: &WorkerKey| {
+        pool.checkout(key, "claude", Duration::ZERO)
+            .unwrap()
+            .check_in()
+    };
+    run(&key);
+    key.session.as_mut().unwrap().effort = Some("high".into());
+    run(&key);
+    assert_eq!(pool.snapshot_sizes(), (1, 0));
+    key.session.as_mut().unwrap().effort = None;
+    run(&key);
+    assert_eq!(stub.inner.spawn_count(), 3);
+    for id in ["second", "third", "third"] {
+        key.session.as_mut().unwrap().id = id.into();
+        run(&key);
+    }
+    assert_eq!(pool.snapshot_sizes(), (2, 0));
+    assert_eq!(stub.inner.spawn_count(), 5);
 }

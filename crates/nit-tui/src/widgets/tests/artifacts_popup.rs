@@ -152,6 +152,7 @@ fn render_markdown_document_uses_builtin_syntax_highlighting_for_rust_blocks() {
 fn build_swarm_task_lines_renders_raw_markdown_output() {
     let theme = Theme::default();
     let view = SwarmPersistenceView {
+        evidence: Vec::new(),
         proof: None,
         workspace: ".".into(),
         mission_id: "mis-001".into(),
@@ -167,6 +168,8 @@ fn build_swarm_task_lines_renders_raw_markdown_output() {
         tasks: Vec::new(),
     };
     let task = SwarmTaskPersistenceView {
+        schedule: vec![],
+        handoffs: Vec::new(),
         id: "source-map".into(),
         title: "Map source-backed ideas".into(),
         role: Some("research".into()),

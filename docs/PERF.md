@@ -60,6 +60,12 @@ Each release build ran in 20 fresh sessions on the same Mac with local agents. W
 
 For a generated 12.9 MB Rust file, the first screen took about 1.46 seconds to show colors in one run. When nit colored the first few lines and handled the rest in the background, the same screen took 54, 54, and 55 ms in three runs. This test covered only the top of the file.
 
+## How much text does nit add to direct chat?
+
+We sent a 41-byte message without extra context through both chat paths using stand-ins for the providers. At `d2dd879`, the request was 577 bytes for Codex and 442 for Claude. Both now receive the original 41 bytes. The old Codex hint included a local directory path, so its length varied. These sizes measure text before the provider processes it.
+
+Selected guides and [local file hints](INTAKE.md) can add context. nit leaves the provider’s own system instructions in place.
+
 ## How much text do agent guides save?
 
 nit sends the instructions an agent needs for the task and lets it read [built-in guides](KEYBINDINGS.md#read-a-built-in-reference) as needed. The editor calls these guides **NitSkills**.

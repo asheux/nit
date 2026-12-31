@@ -40,6 +40,32 @@ pub(super) const CHORD_TIMEOUT: Duration = Duration::from_millis(300);
 
 pub(super) const INITIAL_SIZE_SETTLE: Duration = Duration::from_millis(80);
 
+/// Auto and a provider request both use Ctrl+Y. Keep the current question in
+/// front until it is answered, including on frames drawn for other reasons.
+pub(crate) fn provider_approval_ready(
+    state: &mut AppState,
+    approvals: &crate::approval_ui::ApprovalUi,
+) -> bool {
+    use nit_core::state::WorkspaceAccess;
+    if !matches!(
+        state.workspace_access,
+        WorkspaceAccess::ConfirmAuto { .. } | WorkspaceAccess::Pending { .. }
+    ) {
+        return true;
+    }
+    let in_chat = state.focus == PaneId::Notes
+        && !state.terminal_pane_active
+        && !state.terminal_popup.visible
+        && !state.agents.artifacts_popup_open;
+    if !approvals.visible() && (in_chat || !approvals.changed()) {
+        return false;
+    }
+    // A hidden composer must not strand a provider. Keep the draft and
+    // restore the previous setting before showing the provider request.
+    super::chat_input::workspace_access::cancel(state);
+    true
+}
+
 pub fn run(
     state: AppState,
     theme: Theme,
@@ -205,7 +231,7 @@ pub(super) fn run_loop(
     let mut input_state = InputState::new();
     let mut reader = markdown::Reader::default();
     let mut stashed_event: Option<Event> = None;
-    let mut buffered_keys = 0;
+    let mut buffered_input = 0;
     let mut review_runtime = crate::change_review::ReviewRuntime::default();
     let mut system_stats = SystemStats::new();
     let mut clipboard = Clipboard::new().ok();
@@ -344,7 +370,13 @@ pub(super) fn run_loop(
         INITIAL_SIZE_SETTLE.as_millis()
     );
     tracing::info!("Nit editor started. Local proof monitoring uses configured checkers.");
+    let mut ui = super::ui_events::UiEvents::start(&codex_runner.events, &claude_runner.events)?;
     while !interrupted.load(Ordering::Acquire) {
+        // Shortcuts can continue the loop before the regular reconciliation.
+        // Change the input target before reading another key or paste.
+        if state.terminal_popup.toggle_requested {
+            needs_redraw |= reconcile_terminal_popup(state, &mut terminal_popup_session, terminal);
+        }
         fuzzy_runtime.tick_open(state);
         if let Some(deferred) = input_state.take_deferred() {
             if let Some(action) = map_key_to_action(deferred, state, &mut input_state) {
@@ -381,17 +413,17 @@ pub(super) fn run_loop(
             TICK_RATE
         };
         let mut handled_input = false;
-        let next_event = match stashed_event.take() {
-            Some(e) => Some(e),
-            None => {
-                if event::poll(timeout)? {
-                    Some(event::read()?)
-                } else {
-                    None
-                }
-            }
+        // Modal handlers can continue directly to the next key. Yield to
+        // both providers and the renderer even during sustained input.
+        let next_event = if buffered_input >= 16 {
+            None
+        } else if let Some(event) = stashed_event.take() {
+            Some(event)
+        } else {
+            ui.wait(timeout)?
         };
-        if approvals.changed() {
+        buffered_input += usize::from(next_event.is_some());
+        if provider_approval_ready(state, &approvals) && approvals.changed() {
             if let Some(r) = state.verification.session_request.as_mut() {
                 r.shown = None;
             }
@@ -841,8 +873,8 @@ pub(super) fn run_loop(
                     // scroll throughput.
                     let mut to_handle = mouse;
                     if matches!(to_handle.kind, MouseEventKind::Drag(_)) {
-                        while event::poll(Duration::ZERO)? {
-                            match event::read()? {
+                        for next in ui.input.try_iter().take(31) {
+                            match next? {
                                 Event::Mouse(m) if matches!(m.kind, MouseEventKind::Drag(_)) => {
                                     to_handle = m;
                                 }
@@ -873,6 +905,7 @@ pub(super) fn run_loop(
                             nit_core::state::WorkspaceAccess::Pending { .. }
                                 | nit_core::state::WorkspaceAccess::ConfirmAuto { .. }
                         ) {
+                            approvals.workspace_clicked();
                             super::agent_station::handle_agent_console_key(
                                 choice,
                                 state,
@@ -890,8 +923,8 @@ pub(super) fn run_loop(
                     // queued scroll event triggers a full render cycle, so
                     // reversing direction feels delayed.
                     if is_scroll {
-                        while event::poll(Duration::ZERO)? {
-                            match event::read()? {
+                        for next in ui.input.try_iter().take(31) {
+                            match next? {
                                 Event::Mouse(m)
                                     if matches!(
                                         m.kind,
@@ -951,13 +984,12 @@ pub(super) fn run_loop(
         if handled_input
             && state.focus == PaneId::Editor
             && state.mode == Mode::Insert
-            && buffered_keys < 16
-            && event::poll(Duration::ZERO)?
+            && buffered_input < 16
+            && !ui.input.is_empty()
         {
-            buffered_keys += 1;
             continue;
         }
-        buffered_keys = 0;
+        buffered_input = 0;
         if !handled_input && matches!(state.focus, PaneId::Editor) && state.mode == Mode::Insert {
             if let Some(action) = input_state.flush_insert_timeout() {
                 prepare_clipboard_paste(state, &mut clipboard, &action);
@@ -1049,7 +1081,8 @@ pub(super) fn run_loop(
             .poll(state, &mut vitals, &codex_runner, &claude_runner);
         needs_redraw |= swarm.poll_live_followups(state);
         let mut codex_batch = swarm.take_ready_live_terminals();
-        codex_batch.extend(codex_runner.events.try_iter());
+        codex_batch.extend(ui.codex.drain());
+        codex_batch.append(&mut state.agents.rejected_codex_turns);
         if !codex_batch.is_empty() {
             super::event_coalesce::coalesce_heartbeats(&mut codex_batch);
             for event in codex_batch {
@@ -1071,7 +1104,8 @@ pub(super) fn run_loop(
         }
 
         // claude runner events
-        let mut claude_batch: Vec<AgentBusEvent> = claude_runner.events.try_iter().collect();
+        let mut claude_batch: Vec<AgentBusEvent> = ui.claude.drain().collect();
+        claude_batch.append(&mut state.agents.rejected_claude_turns);
         if !claude_batch.is_empty() {
             super::event_coalesce::coalesce_heartbeats(&mut claude_batch);
             for event in claude_batch {
@@ -1227,7 +1261,7 @@ pub(super) fn run_loop(
             }
         }
 
-        if flush_agent_run_provenance(state, &swarm).is_err() {
+        if flush_agent_run_provenance(state, &mut swarm).is_err() {
             let now = Instant::now();
             vitals.record_diag_event(now, DiagSeverity::Warn);
         }
@@ -1591,19 +1625,22 @@ fn drive_multiway(
     claude_config: &ClaudeRunnerConfig,
 ) -> bool {
     let mut changed = false;
-    if let Some(pending) = state.agents.pending_multiway.take() {
-        start_multiway(state, multiway, active_mission, claude_config, &pending);
-        changed = true;
-    }
-    if std::mem::take(&mut state.agents.pending_multiway_abort) {
+    let abort = std::mem::take(&mut state.agents.pending_multiway_abort);
+    if abort {
         multiway.abort_all();
+        state.agents.pending_multiway = None;
+        state.agents.pending_multiway_mood = None;
     }
     if std::mem::take(&mut state.agents.pending_multiway_graph) {
         render_multiway_graph(state);
         changed = true;
     }
-    if let Some(mission) = active_mission.clone() {
-        for event in multiway.poll(&mission) {
+    if let Some(mission) = active_mission.as_deref() {
+        // The worker sends its final event before marking itself finished.
+        // Sample first so a concurrent completion cannot lose the final
+        // message between poll and cleanup.
+        let finished = !multiway.is_active(mission);
+        for event in multiway.poll(mission) {
             match event {
                 crate::multiway::MultiwayEvent::View(view) => {
                     // Live "watch the agents think" feed: swap in the latest
@@ -1617,11 +1654,15 @@ fn drive_multiway(
             }
             changed = true;
         }
-        if !multiway.is_active(&mission) {
+        if finished {
+            multiway.cleanup_finished();
             *active_mission = None;
         }
     }
-    multiway.cleanup_finished();
+    if let Some(pending) = state.agents.pending_multiway.take() {
+        start_multiway(state, multiway, active_mission, claude_config, &pending);
+        changed = true;
+    }
     changed
 }
 
@@ -1680,13 +1721,36 @@ pub(super) fn next_multiway_mission_id() -> String {
 /// dispatch, mapping its source to a `(SearchPolicy, Task)` first. v1 runs one
 /// search at a time; the mission id keys both the persisted DAG file and the
 /// throwaway `refs/nit-multiway/<mission>/*` namespace.
-fn start_multiway(
+pub(super) fn start_multiway(
     state: &mut AppState,
     multiway: &mut crate::multiway::MultiwayRuntime,
     active_mission: &mut Option<String>,
     claude_config: &ClaudeRunnerConfig,
     pending: &nit_core::PendingMultiway,
 ) {
+    // Each request gets a fresh mission ID. A per-ID runtime check cannot
+    // protect the UI's single live search from being replaced.
+    if let Some(mission) = active_mission.as_deref() {
+        let draft = if pending.source == nit_core::MultiwaySource::Explicit
+            || state.agents.pending_multiway_mood.is_some()
+        {
+            pending.command.clone()
+        } else {
+            format!("mode=multiway {}", pending.command)
+        };
+        let saved = if state.agents.chat_input.is_empty() {
+            state.agents.chat_input_cursor = draft.chars().count();
+            state.agents.chat_input = draft;
+            "Draft kept."
+        } else {
+            super::chat_input::chat_history_remember(state, &draft);
+            "Request saved in chat history."
+        };
+        state.status = Some(format!(
+            "Multiway search `{mission}` is running. {saved} Wait for it to finish or use /abort."
+        ));
+        return;
+    }
     if !state.agents.claude_cli_available {
         state.status = Some("Multiway requires an enabled Claude runner.".into());
         return;

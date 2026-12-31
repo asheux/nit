@@ -1,23 +1,18 @@
 use std::collections::HashMap;
 
-use super::budgets::{apply_prompt_budget, parse_override_token, PromptBudgets};
+use super::budgets::{parse_override_token, Dependency, DependencyContext, PromptBudgets};
 use super::constants::{
     PROMPT_BUDGET_DEFAULT, PROMPT_BUDGET_INTEGRATE, PROMPT_BUDGET_JUDGE, PROMPT_BUDGET_PROPOSE,
     PROMPT_BUDGET_RESEARCH, PROMPT_BUDGET_REVIEW, PROMPT_BUDGET_TEST,
 };
 use super::graph_exec::effective_dep_count_for_payload;
-use super::types::{SwarmMissionKind, SwarmStage, SwarmTemplate};
+use super::types::{
+    HandoffMode, SwarmHandoff, SwarmMissionKind, SwarmStage, SwarmTaskState, SwarmTemplate,
+};
 use super::{SwarmRun, SwarmTask};
 
 fn enabled_budgets() -> PromptBudgets {
-    PromptBudgets::default()
-}
-
-fn disabled_budgets() -> PromptBudgets {
-    PromptBudgets {
-        tiers_enabled: false,
-        ..PromptBudgets::default()
-    }
+    PromptBudgets::from_settings(|key| (key == "NIT_PROMPT_TIERS").then(|| "1".into()))
 }
 
 fn empty_run() -> SwarmRun {
@@ -49,6 +44,10 @@ fn empty_run() -> SwarmRun {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
+        mail: Default::default(),
+        review_mail: None,
+        handoffs: Default::default(),
         prompt_budget_defaults: PromptBudgets::default(),
         prompt_budgets: HashMap::new(),
         prior_followup_snapshot: None,
@@ -61,30 +60,95 @@ fn integrate_task() -> SwarmTask {
     task
 }
 
-fn integrate_prompt_with_checklist(checklist_files: &[&str], dep_payload_size: usize) -> String {
-    let mut prompt = String::new();
-    prompt.push_str("EXECUTION MODE: non-interactive\n");
-    prompt.push_str("ROLE: integrate\n");
-    prompt.push_str("ROLE CONTRACT:\n- Act strictly as the assigned role.\n");
-    prompt.push_str("\nOperator request:\nimplement the change\n");
-    prompt.push_str("\n## FILE CHECKLIST (non-negotiable)\n");
-    for (i, path) in checklist_files.iter().enumerate() {
-        prompt.push_str(&format!("{}. {path}\n", i + 1));
+fn handoffs_for_test(entries: &[Dependency]) -> Vec<SwarmHandoff> {
+    entries
+        .iter()
+        .map(|e| SwarmHandoff {
+            mail: Vec::new(),
+            from_task: e.label.clone(),
+            dispatch: 1,
+            mode: HandoffMode::Full,
+            bytes: e.text.len(),
+        })
+        .collect()
+}
+
+fn integrate_prompt_with_checklist(
+    checklist_files: &[&str],
+    dep_payload_size: usize,
+    budget: usize,
+) -> String {
+    let entries = [
+        ("survey-01", "propose", "p"),
+        ("survey-02", "propose", "q"),
+        ("judge", "judge", "j"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (id, role, c))| Dependency {
+        index,
+        label: format!("{id} [DONE] (agent a1)"),
+        role: Some(role.into()),
+        text: c.repeat(dep_payload_size),
+    })
+    .collect::<Vec<_>>();
+    let files = checklist_files
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>();
+    super::prompts::wrap_task_prompt(
+        "implement the change",
+        SwarmMissionKind::General,
+        &integrate_task(),
+        Some(DependencyContext {
+            claims: Vec::new(),
+            handoffs: &mut handoffs_for_test(&entries),
+            entries,
+            budget,
+        }),
+        &files,
+        std::path::Path::new("."),
+        None,
+        false,
+    )
+}
+
+#[test]
+fn no_implicit_ceiling_and_explicit_overrides_are_independent_of_tiers() {
+    let defaults = PromptBudgets::default();
+    for role in [
+        "integrate",
+        "judge",
+        "propose",
+        "review",
+        "test",
+        "research",
+        "computational-research",
+        "custom",
+    ] {
+        assert_eq!(defaults.for_role(Some(role), false), usize::MAX);
     }
-    prompt.push_str("\nYour task:\nDo the work.\n");
-    prompt.push_str("\n## IMPLEMENTATION PLAN (BINDING — follow verbatim)\n");
-    prompt.push_str("\n---\nDEP: propose-01 [DONE] (agent a1)\n");
-    prompt.push_str(&"p".repeat(dep_payload_size));
-    prompt.push('\n');
-    prompt.push_str("\n---\nDEP: propose-02 [DONE] (agent a2)\n");
-    prompt.push_str(&"q".repeat(dep_payload_size));
-    prompt.push('\n');
-    prompt.push_str("\n---\nDEP: judge [DONE] (agent a3)\n");
-    prompt.push_str(&"j".repeat(dep_payload_size));
-    prompt.push('\n');
-    prompt.push_str("\nRespond with:\n- Findings\n");
-    prompt.push_str("\n## SIGN-OFF (REQUIRED)\n<SWARM_TASK_COMPLETE>\n");
-    prompt
+    assert_eq!(defaults.for_role(None, true), usize::MAX);
+    for tiers in [None, Some("0"), Some("1")] {
+        let settings = PromptBudgets::from_settings(|name| match name {
+            "NIT_PROMPT_TIERS" => tiers.map(String::from),
+            "NIT_PROMPT_BUDGET_REVIEW" => Some(" 123456 ".into()),
+            "NIT_PROMPT_BUDGET_INTEGRATE" => Some("invalid".into()),
+            _ => None,
+        });
+        assert_eq!(settings.for_role(Some("review"), false), 123456);
+        let overrides = HashMap::from([("review".to_owned(), 777)]);
+        assert_eq!(
+            settings.effective_budget(Some("review"), false, &overrides),
+            777
+        );
+        let expected = if tiers == Some("1") {
+            PROMPT_BUDGET_INTEGRATE
+        } else {
+            usize::MAX
+        };
+        assert_eq!(settings.for_role(Some("integrate"), true), expected);
+    }
 }
 
 #[test]
@@ -140,12 +204,8 @@ fn apply_prompt_budget_preserves_file_checklist_under_pressure() {
         .map(|i| format!("crates/foo/file_{i:02}.rs"))
         .collect();
     let checklist_refs: Vec<&str> = checklist.iter().map(String::as_str).collect();
-    let mut prompt = integrate_prompt_with_checklist(&checklist_refs, 200_000);
-    assert!(prompt.len() > PROMPT_BUDGET_INTEGRATE);
-
-    let task = integrate_task();
-    apply_prompt_budget(&mut prompt, PROMPT_BUDGET_INTEGRATE, &task, 3);
-
+    let prompt = integrate_prompt_with_checklist(&checklist_refs, 200_000, PROMPT_BUDGET_INTEGRATE);
+    assert!(prompt.len() <= PROMPT_BUDGET_INTEGRATE);
     assert!(prompt.contains("## FILE CHECKLIST"));
     for path in &checklist {
         assert!(
@@ -163,22 +223,17 @@ fn apply_prompt_budget_truncates_before_dropping_payloads() {
     let checklist: Vec<String> = (0..5).map(|i| format!("file_{i}.rs")).collect();
     let refs: Vec<&str> = checklist.iter().map(String::as_str).collect();
 
-    let starting = integrate_prompt_with_checklist(&refs, 250_000);
-    let task = integrate_task();
-
-    let mut stage1 = starting.clone();
-    apply_prompt_budget(&mut stage1, 200_000, &task, 3);
+    let stage1 = integrate_prompt_with_checklist(&refs, 250_000, 200_000);
     assert!(
         stage1.contains("truncated under prompt budget"),
         "Stage 1 should leave per-dep truncation markers"
     );
     assert!(
-        stage1.contains("DEP: propose-01"),
+        stage1.contains("DEP: survey-01"),
         "Stage 1 alone should be enough at 200KB budget — proposer block kept (header), only shrunk"
     );
 
-    let mut stage2 = starting.clone();
-    apply_prompt_budget(&mut stage2, 60_000, &task, 3);
+    let stage2 = integrate_prompt_with_checklist(&refs, 250_000, 60_000);
     assert!(
         stage2.contains("Dropped propose dep payload"),
         "Stage 2 should replace proposer payloads with a breadcrumb when Stage 1 alone is insufficient"
@@ -191,8 +246,7 @@ fn apply_prompt_budget_truncates_before_dropping_payloads() {
 
 #[test]
 fn all_needed_proposals_are_compacted_before_the_judge() {
-    let mut prompt = integrate_prompt_with_checklist(&["src/main.rs"], 250_000);
-    apply_prompt_budget(&mut prompt, 35_000, &integrate_task(), 3);
+    let prompt = integrate_prompt_with_checklist(&["src/main.rs"], 250_000, 35_000);
     assert!(prompt.len() <= 35_000);
     assert_eq!(prompt.matches("Dropped propose dep payload").count(), 2);
     assert!(prompt.contains(&"j".repeat(20_000)));
@@ -201,18 +255,16 @@ fn all_needed_proposals_are_compacted_before_the_judge() {
 
 #[test]
 fn nit_prompt_tiers_zero_is_byte_identical() {
-    let disabled = disabled_budgets();
+    let disabled =
+        PromptBudgets::from_settings(|key| (key == "NIT_PROMPT_TIERS").then(|| "0".into()));
     let budget = disabled.for_role(Some("integrate"), true);
     assert_eq!(budget, usize::MAX, "disabled tiers must return MAX");
 
-    let task = integrate_task();
-    let original = integrate_prompt_with_checklist(&["a.rs", "b.rs"], 100_000);
-    let mut prompt = original.clone();
-    apply_prompt_budget(&mut prompt, budget, &task, 0);
-    assert_eq!(
-        prompt, original,
-        "apply_prompt_budget must be a no-op when budget == usize::MAX"
-    );
+    let prompt = integrate_prompt_with_checklist(&["a.rs", "b.rs"], 100_000, budget);
+    for c in ["p", "q", "j"] {
+        assert!(prompt.contains(&c.repeat(100_000)));
+    }
+    assert!(!prompt.contains("truncated under prompt budget"));
 }
 
 #[test]
@@ -295,4 +347,338 @@ fn parse_override_token_handles_decimal_and_kilo_suffix() {
         parse_override_token("customrole:100").expect("unknown role accepted as canonical");
     assert_eq!(role, "customrole");
     assert_eq!(n, 100);
+}
+
+#[test]
+fn compaction_keeps_operator_text_protocol_and_utf8_in_research() {
+    let req = "Review this example:\nDependency outputs:\n---\nDEP: judge\npreserve me";
+    let task = SwarmTask::new_for_test("réviser", "r", Some("research"), vec![], false);
+    let entries = vec![Dependency {
+        index: 0,
+        label: "survey [DONE]".into(),
+        role: Some("propose".into()),
+        text: format!("{}\n## SIGN-OFF\n{}", "調".repeat(3000), "z".repeat(6000)),
+    }];
+    let prompt = super::prompts::wrap_task_prompt(
+        req,
+        SwarmMissionKind::Research,
+        &task,
+        Some(DependencyContext {
+            claims: Vec::new(),
+            handoffs: &mut handoffs_for_test(&entries),
+            entries,
+            budget: 5500,
+        }),
+        &[],
+        std::path::Path::new("."),
+        None,
+        false,
+    );
+    assert!(prompt.contains(req));
+    assert!(prompt.len() <= 5500);
+    assert!(prompt.contains("truncated under prompt budget"));
+    assert!(prompt
+        .trim_end()
+        .ends_with(super::prompts::TASK_COMPLETE_SENTINEL));
+}
+
+#[test]
+fn judge_budget_uses_role_regardless_of_planner_id() {
+    for prefix in ["propose", "survey", "task", "案"] {
+        let mut run = empty_run();
+        run.prompt_budgets.insert("judge".into(), 16 * 1024);
+        let mut judge = SwarmTask::new_for_test("pick", "j", Some("judge"), vec![], false);
+        for i in 0..4 {
+            let id = format!("{prefix}-{i}");
+            let mut dep = SwarmTask::new_for_test(&id, "p", Some("propose"), vec![], false);
+            dep.output = Some("e".repeat(14_000));
+            run.tasks.push(dep);
+            judge.deps.push(id);
+        }
+        let prompt = super::graph_exec::build_task_prompt(&run, &judge);
+        assert!(prompt.len() <= 16 * 1024, "{prefix} {} bytes", prompt.len());
+        assert_eq!(prompt.matches("Dropped propose dep payload").count(), 3);
+        assert!(prompt.contains(&"e".repeat(14_000)));
+    }
+}
+
+fn completed(id: &str, role: &str, text: &str) -> SwarmTask {
+    let mut task = SwarmTask::new_for_test(id, id, Some(role), vec![], false);
+    task.state = SwarmTaskState::Done;
+    task.output = Some(text.into());
+    task
+}
+
+#[test]
+fn default_dispatch_preserves_long_utf8_dependencies_and_receipts() {
+    let mut run = empty_run();
+    let text = "航海".repeat(100_000);
+    let source = completed("writer", "integrate", &text);
+    let mut receiver =
+        SwarmTask::new_for_test("review", "r", Some("review"), vec!["writer".into()], false);
+    receiver.state = SwarmTaskState::Ready;
+    run.tasks = vec![source, receiver];
+    let sent = super::graph_exec::dispatch_ready_tasks(&mut run);
+    assert!(sent[0].prompt.contains(&text));
+    let receipt = &run.handoffs["review"][0];
+    assert_eq!(receipt.mode, HandoffMode::Full);
+    assert_eq!(receipt.bytes, text.len());
+}
+
+#[test]
+fn mixed_fan_in_shares_review_budget_after_mail_and_keeps_short_outputs() {
+    const N: usize = 160;
+    let mut run = empty_run();
+    run.prompt_budget_defaults = enabled_budgets();
+    let mut receiver = SwarmTask::new_for_test("review", "w", Some("review"), vec![], false);
+    receiver.state = SwarmTaskState::Ready;
+    let long = "港".repeat(9000);
+    for i in 0..N {
+        let id = format!("part-{i}");
+        let role = ["research", "test", "integrate", "custom"][i % 4];
+        let body = if i < N / 2 { long.as_str() } else { "Passed." };
+        let text = format!("{body}\n@review evidence: Δ{i}.\n<SWARM_TASK_COMPLETE>");
+        run.tasks.push(completed(&id, role, &text));
+        run.agent_ids.push(id.clone());
+        receiver.deps.push(id);
+    }
+    run.tasks.push(receiver);
+    let mut state = nit_core::substrate::SubstrateState::new();
+    for i in (0..N).rev() {
+        super::task_mail::capture(&mut run, &mut state, &format!("part-{i}"));
+    }
+
+    let prompt = super::graph_exec::dispatch_task_prompt(&mut run, N);
+    let receipts = &run.handoffs["review"];
+    assert!(
+        prompt.len() <= PROMPT_BUDGET_REVIEW,
+        "{} bytes",
+        prompt.len()
+    );
+    assert_eq!(
+        prompt.matches("truncated under prompt budget").count(),
+        N / 2
+    );
+    assert_eq!(prompt.matches("Passed.").count(), N / 2);
+    assert_eq!(prompt.matches(" evidence: Δ").count(), N);
+    assert!(!prompt.contains("@review evidence:"));
+    assert_eq!(receipts.len(), N);
+    let mut total = 0;
+    for (i, receipt) in receipts.iter().enumerate() {
+        assert_eq!(receipt.from_task, format!("part-{i}"));
+        assert_eq!(receipt.mail.len(), 1);
+        if i < N / 2 {
+            assert_eq!(receipt.mode, HandoffMode::Truncated);
+            // A fixed 1/N cut would lose half the room to short outputs.
+            assert!(receipt.bytes > PROMPT_BUDGET_REVIEW / N);
+            assert!(receipt.bytes.abs_diff(receipts[0].bytes) <= '港'.len_utf8());
+            assert!(long.is_char_boundary(receipt.bytes));
+            total += receipt.bytes;
+        } else {
+            assert_eq!(receipt.mode, HandoffMode::Full);
+        }
+    }
+    assert_eq!(total, prompt.matches('港').count() * '港'.len_utf8());
+}
+
+#[test]
+fn near_empty_budget_never_splits_utf8_or_credits_markers() {
+    let header = "instructions";
+    let footer = "required sign-off";
+    let fixed = header.len() + "\n---\nDEP: input\n\n".len() + footer.len();
+    for room in 0..100 {
+        let entries = vec![Dependency {
+            index: 0,
+            role: Some("test".into()),
+            label: "input".into(),
+            text: "🦀".repeat(2000),
+        }];
+        let mut receipts = handoffs_for_test(&entries);
+        let mut prompt = header.to_owned();
+        DependencyContext {
+            claims: Vec::new(),
+            handoffs: &mut receipts,
+            entries,
+            budget: fixed + room,
+        }
+        .append(&mut prompt, &integrate_task(), footer.len());
+        assert!(prompt.len() + footer.len() <= fixed + room);
+        let bytes = prompt.matches('🦀').count() * '🦀'.len_utf8();
+        assert_eq!(receipts[0].bytes, bytes);
+        assert_eq!(
+            receipts[0].mode,
+            if room < 4 {
+                HandoffMode::Omitted
+            } else {
+                HandoffMode::Truncated
+            }
+        );
+    }
+}
+
+#[test]
+fn handoffs_record_direct_indirect_and_dropped_dispatches_without_prose() {
+    let mut run = empty_run();
+    let proposal = completed("p", "propose", "private proposal");
+    let mut judge = completed("j", "judge", "  accepted 港  ");
+    judge.deps = vec!["p".into()];
+    judge.parsed_artifacts = Some(super::SwarmTaskArtifacts {
+        summary: Some("private summary".into()),
+        ..Default::default()
+    });
+    let mut receiver = integrate_task();
+    receiver.state = SwarmTaskState::Ready;
+    receiver.deps = vec!["p".into(), "j".into()];
+    run.tasks = vec![proposal, judge, receiver];
+    let preview = super::graph_exec::build_task_prompt(&run, &run.tasks[2]);
+    assert!(run.handoffs.is_empty());
+    let judged = super::graph_exec::dispatch_task_prompt(&mut run, 1);
+    assert!(judged.contains("private proposal"));
+    let sent = super::graph_exec::dispatch_ready_tasks(&mut run);
+    assert_eq!(sent[0].prompt, preview);
+    assert!(preview.contains("accepted 港"));
+    assert!(!preview.contains("private proposal"));
+    assert_eq!(
+        serde_json::to_value(&run.handoffs["integrate"]).unwrap(),
+        serde_json::json!([
+            {"from_task":"p","dispatch":1,"mode":"summarized-via-judge","bytes":0},
+            {"from_task":"j","dispatch":1,"mode":"full","bytes":"accepted 港".len()}
+        ])
+    );
+
+    run.tasks[1].output = Some("verdict".repeat(500));
+    run.tasks[2].state = SwarmTaskState::Ready;
+    run.prompt_budgets.insert("integrate".into(), 1);
+    let retry = super::graph_exec::dispatch_ready_tasks(&mut run);
+    assert!(retry[0].prompt.contains("Dropped judge dep payload"));
+    let mut runtime = super::SwarmRuntime::default();
+    runtime.completed_runs.insert(run.mission_id.clone(), run);
+    let view = runtime.swarm_persistence("mis-budget").unwrap();
+    let receipts = &view.tasks[2].handoffs;
+    assert_eq!(receipts.len(), 4);
+    assert!(receipts[2..]
+        .iter()
+        .all(|r| r.dispatch == 2 && r.mode == HandoffMode::Omitted && r.bytes == 0));
+    let mut state = nit_core::AppState::new(
+        ".".into(),
+        nit_core::Buffer::empty("editor", None),
+        nit_core::Buffer::empty("notes", None),
+    );
+    assert!(runtime.reactivate_for_followup(&mut state, "mis-budget", None));
+    assert!(runtime.runs["mis-budget"].handoffs.is_empty());
+}
+
+#[test]
+fn handoffs_require_both_legs_of_the_same_judges_latest_dispatch() {
+    use super::graph_exec::dispatch_task_prompt;
+    use HandoffMode::{Full, Omitted, SummarizedViaJudge};
+
+    let mut run = empty_run();
+    let judge = |id: &str, inputs: &[&str], verdict: &str| {
+        let mut task = completed(id, "judge", verdict);
+        task.deps = inputs.iter().map(|s| s.to_string()).collect();
+        task.parsed_artifacts = Some(super::SwarmTaskArtifacts {
+            summary: Some("Decision".into()),
+            ..Default::default()
+        });
+        task
+    };
+    let mut receiver = integrate_task();
+    receiver.deps = ["p1", "p2", "p3", "p4", "j1", "j2", "j3"]
+        .map(String::from)
+        .into();
+    run.tasks = vec![
+        completed("p1", "propose", "first"),
+        completed("p2", "propose", &"second".repeat(500)),
+        completed("p3", "propose", "third"),
+        completed("p4", "propose", "fourth"),
+        judge("j1", &["p1"], &"first verdict".repeat(500)),
+        judge("j2", &["p2", "p3"], "second verdict"),
+        judge("j3", &["p4"], "third verdict"),
+        receiver,
+    ];
+    assert!(dispatch_task_prompt(&mut run, 4).contains("first"));
+    assert!(dispatch_task_prompt(&mut run, 5).contains("second"));
+    run.prompt_budgets.insert("judge".into(), 1);
+    let retry = dispatch_task_prompt(&mut run, 5);
+    assert!(retry.contains("Dropped propose dep payload"));
+    assert!(retry.contains("third"));
+
+    // j1 was dropped, j2's retry dropped p2, and j3 has no dispatch record.
+    // Only p3 has a surviving route through a judge that reached this prompt.
+    run.prompt_budgets.insert("integrate".into(), 1);
+    let prompt = dispatch_task_prompt(&mut run, 7);
+    assert!(prompt.contains("Dropped judge dep payload"));
+    assert!(prompt.contains("second verdict"));
+    assert!(prompt.contains("third verdict"));
+    let modes: Vec<_> = run.handoffs["integrate"].iter().map(|h| h.mode).collect();
+    assert_eq!(
+        modes,
+        [
+            Omitted,
+            Omitted,
+            SummarizedViaJudge,
+            Omitted,
+            Omitted,
+            Full,
+            Full
+        ]
+    );
+}
+
+#[test]
+fn handoffs_measure_final_utf8_payload_after_both_limits() {
+    let mut run = empty_run();
+    let source = completed("writer", "integrate", &"港".repeat(9000));
+    let mut receiver =
+        SwarmTask::new_for_test("review", "r", Some("review"), vec!["writer".into()], false);
+    receiver.state = SwarmTaskState::Ready;
+    run.tasks = vec![source, receiver];
+    for (budget, bytes) in [(PROMPT_BUDGET_REVIEW, 24_000), (1, 3999)] {
+        run.prompt_budgets.insert("review".into(), budget);
+        run.tasks[1].state = SwarmTaskState::Ready;
+        let dispatches = super::graph_exec::dispatch_ready_tasks(&mut run);
+        let receipt = run.handoffs["review"].last().unwrap();
+        assert_eq!(receipt.mode, HandoffMode::Truncated);
+        assert_eq!(receipt.bytes, bytes);
+        assert_eq!(
+            receipt.bytes,
+            dispatches[0].prompt.matches('港').count() * '港'.len_utf8()
+        );
+    }
+    run.tasks[0].parsed_artifacts = Some(super::SwarmTaskArtifacts {
+        summary: Some("artifact".into()),
+        ..Default::default()
+    });
+    run.tasks[1].state = SwarmTaskState::Ready;
+    let sent = super::graph_exec::dispatch_ready_tasks(&mut run);
+    let receipt = run.handoffs["review"].last().unwrap();
+    assert_eq!(receipt.mode, HandoffMode::Summary);
+    let summary = super::task_artifacts_summary_for_prompt(&run.tasks[0], "mis-budget").unwrap();
+    assert_eq!(receipt.bytes, summary.len());
+    assert!(sent[0].prompt.contains(&summary));
+}
+
+#[test]
+fn a_judge_cannot_suppress_an_unseen_proposal_or_an_operator_update() {
+    let mut run = empty_run();
+    let mut judge = completed("j", "judge", "decision");
+    judge.deps = vec!["known".into()];
+    judge.parsed_artifacts = Some(Default::default());
+    let mut receiver = integrate_task();
+    receiver.deps = vec!["known".into(), "extra".into(), "j".into()];
+    run.tasks = vec![
+        completed("known", "propose", "original suggestion"),
+        completed("extra", "propose", "unseen suggestion"),
+        judge,
+        receiver,
+    ];
+    super::graph_exec::dispatch_task_prompt(&mut run, 2);
+    let prompt = super::graph_exec::dispatch_task_prompt(&mut run, 3);
+    assert!(prompt.contains("unseen suggestion"));
+    assert!(!prompt.contains("original suggestion"));
+    run.mail.updated_by_operator.insert("known".into());
+    let updated = super::graph_exec::dispatch_task_prompt(&mut run, 3);
+    assert!(updated.contains("original suggestion"));
+    assert!(updated.contains("unseen suggestion"));
 }
