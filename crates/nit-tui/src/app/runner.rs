@@ -1082,6 +1082,7 @@ pub(super) fn run_loop(
         needs_redraw |= swarm.poll_live_followups(state);
         let mut codex_batch = swarm.take_ready_live_terminals();
         codex_batch.extend(ui.codex.drain());
+        codex_batch.append(&mut state.agents.rejected_codex_turns);
         if !codex_batch.is_empty() {
             super::event_coalesce::coalesce_heartbeats(&mut codex_batch);
             for event in codex_batch {
@@ -1104,6 +1105,7 @@ pub(super) fn run_loop(
 
         // claude runner events
         let mut claude_batch: Vec<AgentBusEvent> = ui.claude.drain().collect();
+        claude_batch.append(&mut state.agents.rejected_claude_turns);
         if !claude_batch.is_empty() {
             super::event_coalesce::coalesce_heartbeats(&mut claude_batch);
             for event in claude_batch {

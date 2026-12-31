@@ -659,3 +659,70 @@ fn reset_context_preserves_dispatched_team_work_queued_behind_another_mission() 
         assert_eq!(prompt, None);
     }
 }
+
+#[test]
+fn disconnected_runner_cannot_strand_a_dispatched_swarm_worker() {
+    use crate::swarm::SwarmDispatch;
+    use nit_core::AgentLaneKind;
+    for kind in [AgentLaneKind::Codex, AgentLaneKind::Claude] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_for_test();
+        state.workspace_root = dir.path().to_owned();
+        state.agents.agents.push(fresh_lane("worker", kind));
+        state.agents.missions.push(verifying_swarm());
+        let mut swarm = crate::swarm::test_runtime_with_running_and_queued_tasks(
+            "mis-001",
+            &[("peer", "review")],
+            &[("worker", "integrate")],
+        );
+        swarm.set_test_workspace("mis-001", dir.path());
+        let codex = CodexRunner::disabled();
+        let claude = ClaudeRunner::disabled();
+        let mut vitals = VitalsState::default();
+        dispatch_swarm_prompt(
+            &mut state,
+            &mut vitals,
+            Some(&codex),
+            Some(&claude),
+            SwarmDispatch {
+                read_only: false,
+                agent_id: "worker".into(),
+                mission_id: "mis-001".into(),
+                task_role: Some("integrate".into()),
+                prompt: "Update the checklist".into(),
+            },
+        );
+        // A closed runner cannot publish its own terminal event. Feed the
+        // local failure through the same pipeline as a provider failure.
+        let mut events = Vec::new();
+        let drain = if kind == AgentLaneKind::Codex {
+            events.append(&mut state.agents.rejected_codex_turns);
+            event_drain::drain_codex_event
+        } else {
+            events.append(&mut state.agents.rejected_claude_turns);
+            event_drain::drain_claude_event
+        };
+        assert_eq!(events.len(), 1, "the scheduled task needs a failure");
+        drain(
+            &mut state,
+            &mut vitals,
+            &codex,
+            &claude,
+            &mut swarm,
+            &mut crate::shadow::ShadowRuntime::default(),
+            None,
+            None,
+            events.into_iter().next().unwrap(),
+        );
+        let dashboard = swarm.swarm_dashboard(&state, "mis-001").unwrap();
+        assert_eq!(
+            (dashboard.failed, dashboard.running, dashboard.queued),
+            (1, 1, 0)
+        );
+        assert!(state.agents.rejected_codex_turns.is_empty());
+        assert!(state.agents.rejected_claude_turns.is_empty());
+        assert_eq!(state.agents.agents_get("worker").unwrap().queue_len, 0);
+        assert!(!state.agents.active_turns.contains_key("worker"));
+        assert!(swarm.is_active_mission("mis-001"));
+    }
+}

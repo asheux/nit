@@ -490,6 +490,14 @@ fn handle_failed_planning(
     message: &str,
 ) -> RunFate {
     tag_last_agent_message_kind(state, agent_id, &run.mission_id, "plan");
+    if message == super::RUNNER_DISCONNECTED {
+        run.report_status = Some("ERROR".into());
+        run.report_output = Some(message.into());
+        super::push_system_alert_to_mission(state, &run.mission_id, message.into());
+        update_mission_final(state, &run.mission_id, "ERROR");
+        cleanup_swarm_clones_for_mission(state, &run.mission_id);
+        return RunFate::Completed;
+    }
     if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
         let notice = format!("Planning cancelled by operator on {agent_id}. No tasks started.");
         run.report_status = Some("ABORTED".into());
@@ -1226,7 +1234,8 @@ fn handle_failed_executing(
         .peekable();
     let has_followup = notes.peek().is_some();
     let retry_keeps_notes = notes.all(|r| r.status == nit_core::followups::Status::Pending);
-    let lost = message == crate::codex_runner::MCP_STOP_CONNECTION_LOST;
+    let lost = message == crate::codex_runner::MCP_STOP_CONNECTION_LOST
+        || message == super::RUNNER_DISCONNECTED;
     if lost || message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
         // A sibling may still be writing remotely. As with a targeted
         // stop, don't silently reopen this lane for another task or retry.

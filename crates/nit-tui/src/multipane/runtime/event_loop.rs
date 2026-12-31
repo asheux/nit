@@ -163,6 +163,7 @@ pub fn run_loop(
         needs_redraw |= swarm.poll_live_followups(state);
         let mut codex_batch = swarm.take_ready_live_terminals();
         codex_batch.extend(ui.codex.drain());
+        codex_batch.append(&mut state.agents.rejected_codex_turns);
         if !codex_batch.is_empty() {
             needs_redraw = true;
             crate::app::event_coalesce::coalesce_heartbeats(&mut codex_batch);
@@ -181,6 +182,7 @@ pub fn run_loop(
             }
         }
         let mut claude_batch: Vec<nit_core::AgentBusEvent> = ui.claude.drain().collect();
+        claude_batch.append(&mut state.agents.rejected_claude_turns);
         if !claude_batch.is_empty() {
             needs_redraw = true;
             crate::app::event_coalesce::coalesce_heartbeats(&mut claude_batch);

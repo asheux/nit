@@ -4876,6 +4876,33 @@ fn failed_planner_cannot_grant_edit_access_on_a_read_only_request() {
 }
 
 #[test]
+fn rejected_planner_does_not_start_fallback_writers() {
+    let mut state = new_state();
+    let mid = "offline-plan";
+    let mut runtime = build_active_swarm_run(&mut state, mid, &["planner", "writer"]);
+    let run = runtime.runs.get_mut(mid).unwrap();
+    run.stage = SwarmStage::Planning;
+    run.tasks.clear();
+    let output = runtime.handle_event(
+        &mut state,
+        &AgentBusEvent::TurnFailed {
+            agent_id: "planner".into(),
+            mission_id: Some(mid.into()),
+            thread_id: None,
+            token_count: None,
+            message: super::RUNNER_DISCONNECTED.into(),
+        },
+    );
+    assert!(output.is_empty());
+    assert!(runtime.completed_runs[mid].tasks.is_empty());
+    assert_eq!(state.agents.missions[0].status, "ERROR");
+    assert_eq!(
+        runtime.completed_runs[mid].report_output.as_deref(),
+        Some(super::RUNNER_DISCONNECTED)
+    );
+}
+
+#[test]
 fn operator_cancel_during_planning_never_starts_fallback_writers() {
     let mut state = new_state();
     let mut runtime = build_active_swarm_run(&mut state, "stop-plan", &["planner", "writer"]);

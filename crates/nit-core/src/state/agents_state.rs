@@ -335,6 +335,10 @@ pub struct AgentsState {
     /// Codex turns queued behind an in-flight Codex turn.
     #[serde(skip)]
     pub queued_codex_turns: VecDeque<QueuedCodexTurn>,
+    /// Local failures for swarm commands rejected before the worker took ownership.
+    /// Drained with the provider's next batch, never saved or replayed.
+    #[serde(skip)]
+    pub rejected_codex_turns: Vec<crate::AgentBusEvent>,
     /// `Some((done, total))` while the workspace-wide genome scan is in
     /// flight, `None` when idle. Drives the "Evaluating genome: X/Y files"
     /// breather in the agent console.
@@ -426,6 +430,10 @@ pub struct AgentsState {
     /// Claude turns queued behind an in-flight Claude turn.
     #[serde(skip)]
     pub queued_claude_turns: VecDeque<QueuedClaudeTurn>,
+    /// Local failures for swarm commands rejected before the worker took ownership.
+    /// Drained with the provider's next batch, never saved or replayed.
+    #[serde(skip)]
+    pub rejected_claude_turns: Vec<crate::AgentBusEvent>,
     #[serde(skip)]
     pub gemini_models: Vec<String>,
     #[serde(skip)]
@@ -624,6 +632,7 @@ impl Default for AgentsState {
             active_turns: HashMap::new(),
             turn_failure_banner: None,
             queued_codex_turns: VecDeque::new(),
+            rejected_codex_turns: Vec::new(),
             workspace_scan_progress: None,
             workspace_scan_requested: false,
             workspace_scan_clean: false,
@@ -648,6 +657,7 @@ impl Default for AgentsState {
             claude_session_ids: HashMap::new(),
             claude_mission_session_ids: HashMap::new(),
             queued_claude_turns: VecDeque::new(),
+            rejected_claude_turns: Vec::new(),
             gemini_models: Vec::new(),
             gemini_models_error: None,
             gemini_models_loading: false,

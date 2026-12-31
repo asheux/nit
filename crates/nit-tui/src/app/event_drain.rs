@@ -128,10 +128,14 @@ fn drain_event_inner(
         _ => None,
     };
     let finished = terminal_agent.is_some();
+    // A rejected dispatch never started. Its lane may still have the previous
+    // turn's changed paths until the next TurnStarted clears them.
+    let rejected = matches!(&event, AgentBusEvent::TurnFailed { message, .. }
+        if message == crate::swarm::RUNNER_DISCONNECTED);
     // Applying a terminal removes the active turn. Ignore duplicate or
     // unstarted terminals so they cannot replay a previous batch.
     let verify_agent = terminal_agent.filter(|agent| {
-        state.verification.enabled && state.agents.active_turns.contains_key(*agent)
+        !rejected && state.verification.enabled && state.agents.active_turns.contains_key(*agent)
     });
     let pinned_popup_ref = snapshot_pinned_popup_ref(state, swarm, &event);
     let pending = pending_clear(&event);
@@ -188,7 +192,7 @@ fn drain_event_inner(
         maybe_dispatch_next_queued_claude_turn(state, vitals, Some(claude));
         cleanup_chat_clone_for_finished_event(state, &event);
     }
-    if finished && !cancelled {
+    if finished && !cancelled && !rejected {
         if let Some(genome) = genome_worker {
             maybe_dispatch_genome_evals(state, genome, &event);
         }

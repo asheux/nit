@@ -4,6 +4,10 @@ use nit_core::AppState;
 #[cfg(test)]
 use nit_core::{AgentBusEvent, AgentStatus, MissionPhase};
 
+/// The runner did not accept this command, so no terminal event will arrive.
+pub(crate) const RUNNER_DISCONNECTED: &str =
+    "The agent runner disconnected before accepting this task. No work started on this turn.";
+
 mod artifacts;
 mod budgets;
 mod bulk_plan;

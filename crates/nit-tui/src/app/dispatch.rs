@@ -200,6 +200,28 @@ fn session_for_lane(model: &str, requested: TurnSession) -> TurnSession {
     }
 }
 
+// Keep the lane reserved until the normal event drain records the failure.
+// Releasing it now would let a queued conversation consume its prompt link.
+fn rejected_swarm_turn(
+    state: &AppState,
+    agent_id: &str,
+    mission_id: Option<&str>,
+) -> Option<AgentBusEvent> {
+    let mid = mission_id?;
+    state
+        .agents
+        .missions
+        .iter()
+        .any(|m| m.swarm && m.id == mid)
+        .then(|| AgentBusEvent::TurnFailed {
+            agent_id: agent_id.into(),
+            mission_id: Some(mid.into()),
+            thread_id: None,
+            token_count: None,
+            message: crate::swarm::RUNNER_DISCONNECTED.into(),
+        })
+}
+
 pub(crate) fn dispatch_swarm_prompt(
     state: &mut AppState,
     vitals: &mut VitalsState,
@@ -620,7 +642,11 @@ pub(super) fn maybe_dispatch_codex_turn(
         read_only,
     });
     if !ok {
-        // Runner channel is dead -- clean up the optimistic state we just set.
+        if let Some(event) = rejected_swarm_turn(state, &model, mission_id.as_deref()) {
+            state.agents.rejected_codex_turns.push(event);
+            return;
+        }
+        // A direct prompt can be retried immediately from the composer.
         state.agents.active_turns.remove(&model);
         release_queued_slot(state, &model);
         state
@@ -1087,7 +1113,11 @@ pub(super) fn maybe_dispatch_claude_turn(
         max_turns,
     });
     if !ok {
-        // Runner channel is dead -- clean up the optimistic state we just set.
+        if let Some(event) = rejected_swarm_turn(state, &model, mission_id.as_deref()) {
+            state.agents.rejected_claude_turns.push(event);
+            return;
+        }
+        // A direct prompt can be retried immediately from the composer.
         state.agents.active_turns.remove(&model);
         release_queued_slot(state, &model);
         state
