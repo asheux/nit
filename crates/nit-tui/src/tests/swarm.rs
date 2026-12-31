@@ -204,7 +204,7 @@ fn research_role_allowed_in_general_mission() {
     assert!(SwarmMissionKind::ComputationalResearch.allows_role("computational-research"));
 }
 
-fn make_lane(id: &str, role: &str) -> AgentLane {
+pub(super) fn make_lane(id: &str, role: &str) -> AgentLane {
     AgentLane {
         id: id.into(),
         role: role.into(),
@@ -3892,6 +3892,7 @@ fn make_state_for_retry() -> nit_core::AppState {
     state.agents.agents.push(make_lane("planner", "planner"));
     state.agents.agents.push(make_lane("integ", "integrate"));
     state.agents.agents.push(make_lane("verify", "verify"));
+    state.agents.agents.push(make_lane("s1", "worker"));
     state
 }
 

@@ -751,7 +751,6 @@ fn read_only_answer_in_a_rust_workspace_skips_auto_ci_for_this_turn_only() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
     let mut state = make_state_for_retry();
-    state.agents.agents.push(make_lane("s1", "worker"));
     let mut runtime = planning(
         "No edits. A train has 20 seats, 7 adults and 5 children. How many seats are free?",
         false,

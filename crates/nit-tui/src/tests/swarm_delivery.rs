@@ -187,6 +187,10 @@ fn reviewer_finishing_first_defers_repair_until_the_writer_delivers() {
             MID,
             &[("writer", "integrate"), ("independent", "review")],
         );
+        state.agents.agents = vec![
+            crate::swarm::tests::make_lane("writer", "integrate"),
+            crate::swarm::tests::make_lane("independent", "review"),
+        ];
         let run = rt.runs.get_mut(MID).unwrap();
         run.spawn_cwd = dir.path().into();
         run.tasks[0].writes = true;

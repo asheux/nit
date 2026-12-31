@@ -319,16 +319,12 @@ fn ownership(run: &SwarmRun, task: &SwarmTask, roster: &Roster<'_>) -> Ownership
 
 fn workers(
     state: Option<&AppState>,
+    lanes: &HashMap<&str, &nit_core::AgentLane>,
     run: &SwarmRun,
     ready: &[usize],
     occupied: &HashSet<&str>,
     roster: &Roster<'_>,
 ) -> Vec<Worker> {
-    let lanes: HashMap<_, _> = state
-        .into_iter()
-        .flat_map(|s| &s.agents.agents)
-        .map(|lane| (lane.id.as_str(), lane))
-        .collect();
     let loads = state.map(agent_workloads);
     let planned: HashSet<_> = ready
         .iter()
@@ -374,22 +370,21 @@ fn workers(
         .chain(ready.iter().map(|&i| &run.tasks[i].agent_id))
         .map(String::as_str)
         .filter(|id| !occupied.contains(id) && seen.insert(*id))
-        .map(|id| {
-            let idle = state.is_some_and(|s| {
-                lanes.get(id).is_some_and(|lane| {
-                    !lane.shadow
-                        && (lane.is_codex() || lane.is_claude())
-                        && lane.status == AgentStatus::Idle
-                }) && !loads.as_ref().is_some_and(|load| load(id).0)
+        .filter_map(|id| {
+            let idle = if let Some(s) = state {
+                lanes.get(id)?.status == AgentStatus::Idle
+                    && !loads.as_ref().is_some_and(|load| load(id).0)
                     && crate::app::resolve_dispatch_cwd(s, id) == run.spawn_cwd
-            });
-            Worker {
+            } else {
+                false
+            };
+            Some(Worker {
                 id: id.to_owned(),
                 role: roster.get(id).cloned().flatten(),
                 idle,
                 spare: !planned.contains(id),
                 reserved: reserved.contains(id) || !roster.contains_key(id),
-            }
+            })
         })
         .collect()
 }
@@ -746,7 +741,17 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
         .filter_map(|(i, t)| (t.state == State::Ready).then_some(i))
         .collect();
     let mut occupied = HashSet::new();
+    let mut lanes = HashMap::new();
     if !ready.is_empty() {
+        // A busy owner has a queue. A removed or unsupported lane cannot
+        // accept a turn at all and would never send a completion event.
+        lanes.extend(
+            state
+                .into_iter()
+                .flat_map(|s| &s.agents.agents)
+                .filter(|lane| !lane.shadow && (lane.is_codex() || lane.is_claude()))
+                .map(|lane| (lane.id.as_str(), lane)),
+        );
         let parallel = run.template == SwarmTemplate::Parallel;
         let mut writer_taken = false;
         for task in &run.tasks {
@@ -759,6 +764,11 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
         ready.retain(|&i| {
             let task = &run.tasks[i];
             if !task.writes {
+                return true;
+            }
+            // A missing writer must fail its own handoff without taking
+            // the one available writing slot from an independent task.
+            if state.is_some() && !lanes.contains_key(task.agent_id.as_str()) {
                 return true;
             }
             if (!parallel && writer_taken) || occupied.contains(task.agent_id.as_str()) {
@@ -778,7 +788,7 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
     run.mail.index_tasks(&run.tasks);
     let ids = &run.mail.task_ids;
     let roster = roster(state, run);
-    let workers = workers(state, run, &ready, &occupied, &roster);
+    let workers = workers(state, &lanes, run, &ready, &occupied, &roster);
     let mut pool = Candidates::new(&workers);
     let depth = depths(&run.tasks, ids);
     let mut candidates = |reserve_flexible| {
@@ -795,29 +805,40 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
     if occupied.is_empty() && jobs.iter().all(|j| j.choices.len == 0) {
         jobs = candidates(false);
     }
-    // A legacy or exhausted plan can disagree with an explicit roster
-    // role. Wait for another wave while peers are working. If nothing can
-    // advance, surface the conflict instead of sending it to the wrong lane.
-    if occupied.is_empty() && jobs.iter().all(|j| j.choices.len == 0) {
+    // A flexible job can wait for a peer to finish before we report a
+    // missing owner or incompatible role. A pinned job can only wait if
+    // its own worker is still occupied.
+    let blocked = occupied.is_empty() && jobs.iter().all(|j| j.choices.len == 0);
+    let unavailable: Vec<_> = jobs
+        .iter()
+        .filter(|j| {
+            j.choices.len == 0
+                && (blocked
+                    || (j.pinned && !occupied.contains(run.tasks[j.index].agent_id.as_str())))
+        })
+        .collect();
+    if !unavailable.is_empty() {
         let mut failed = Vec::new();
-        for job in jobs.iter().filter(|j| j.role_conflict) {
+        for job in unavailable {
             let task = &mut run.tasks[job.index];
             let id = task.id.clone();
-            let message = format!(
-                "No eligible worker for task '{id}' ({}). Check the roster roles or select a flexible worker.",
-                task.role.as_deref().unwrap_or("unassigned")
-            );
+            let message = if job.role_conflict {
+                format!(
+                    "No eligible worker for task '{id}' ({}). Check the roster roles or select a flexible worker.",
+                    task.role.as_deref().unwrap_or("unassigned")
+                )
+            } else {
+                format!("Worker '{}' is unavailable for task '{id}'. Check the team roster before retrying.", task.agent_id)
+            };
             task.state = State::Failed;
             task.failed = true;
             task.output = Some(message.clone());
             run.report_output.get_or_insert(message);
             failed.push(id);
         }
-        if !failed.is_empty() {
-            super::delivery::skip_dependents_of(run, failed.iter().map(String::as_str));
-        }
+        super::delivery::skip_dependents_of(run, failed.iter().map(String::as_str));
     }
-    jobs.retain(|j| j.choices.len != 0);
+    jobs.retain(|j| j.choices.len != 0 && run.tasks[j.index].state == State::Ready);
     // A ready task waiting for its owner is not a dispatch. Only read
     // the evidence files once we know there is actual work to send.
     if jobs.is_empty() && !run.mail.writer_finished {

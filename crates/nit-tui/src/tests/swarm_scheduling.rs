@@ -100,6 +100,66 @@ fn idle_workers_accept_only_unopened_read_tasks_inside_the_mission() {
 }
 
 #[test]
+fn missing_lanes_are_not_queues_and_unopened_work_waits_for_a_peer() {
+    for unavailable in ["removed", "shadow", "unsupported"] {
+        let (mut state, mut run) = team(&["a", "b"]);
+        match unavailable {
+            "removed" => state.agents.agents.retain(|lane| lane.id != "a"),
+            "shadow" => state.agents.agents_get_mut("a").unwrap().shadow = true,
+            _ => state.agents.agents_get_mut("a").unwrap().kind = AgentLaneKind::Mock,
+        }
+        let mut live = ready("live", "b");
+        live.state = SwarmTaskState::Running;
+        run.tasks = vec![live, ready("next", "a")];
+        assert!(
+            dispatch_ready_tasks_in(&state, &mut run).is_empty(),
+            "{unavailable}"
+        );
+        assert_eq!(run.tasks[1].state, SwarmTaskState::Ready);
+        assert!(run.schedule.history("next").is_empty());
+        run.tasks[0].state = SwarmTaskState::Done;
+        let wave = dispatch_ready_tasks_in(&state, &mut run);
+        assert_eq!(wave.len(), 1);
+        assert_eq!(wave[0].agent_id, "b");
+        assert_eq!(run.schedule.history("next")[0].from_agent, "a");
+    }
+}
+
+#[test]
+fn losing_a_pinned_writer_blocks_its_dependents_but_not_the_next_writer() {
+    let (mut state, mut run) = team(&["a", "b", "c"]);
+    state.agents.agents.retain(|lane| lane.id != "a");
+    let mut missing = ready("first", "a");
+    missing.role = Some("integrate".into());
+    missing.writes = true;
+    let mut independent = ready("other", "b");
+    independent.role = Some("integrate".into());
+    independent.writes = true;
+    let check = make_task("test", "c", Some("test"), vec!["first"]);
+    run.tasks = vec![missing, independent, check];
+    let wave = dispatch_ready_tasks_in(&state, &mut run);
+    assert_eq!(wave.len(), 1);
+    assert_eq!(wave[0].agent_id, "b");
+    assert!(!wave[0].read_only);
+    assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+    assert_eq!(run.tasks[2].state, SwarmTaskState::Skipped);
+    assert!(run.schedule.history("first").is_empty());
+    assert!(run.report_output.as_deref().unwrap().contains("first"));
+}
+
+#[test]
+fn orphaned_task_without_a_peer_ends_instead_of_waiting_forever() {
+    let (mut state, mut run) = team(&["a"]);
+    state.agents.agents.retain(|lane| lane.id != "a");
+    let check = make_task("check", "planner", Some("review"), vec!["orphan"]);
+    run.tasks = vec![ready("orphan", "a"), check];
+    assert!(dispatch_ready_tasks_in(&state, &mut run).is_empty());
+    assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+    assert_eq!(run.tasks[1].state, SwarmTaskState::Skipped);
+    assert!(run.handoff_failed());
+}
+
+#[test]
 fn signed_context_offer_moves_task_and_preserves_addressed_mail_once() {
     let (mut state, mut run) = team(&["a", "b", "c"]);
     let mut source = ready("source", "c");

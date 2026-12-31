@@ -8,11 +8,15 @@ fn fixture() -> (SwarmRuntime, AppState, PathBuf) {
     fs::create_dir_all(&dir).unwrap();
     let mut runtime = test_runtime_with_running_tasks(MID, &[("a", "review"), ("b", "test")]);
     runtime.set_test_workspace(MID, &dir);
-    let state = AppState::new(
+    let mut state = AppState::new(
         dir.clone(),
         Buffer::empty("editor", None),
         Buffer::empty("notes", None),
     );
+    state.agents.agents = vec![
+        crate::swarm::tests::make_lane("a", "review"),
+        crate::swarm::tests::make_lane("b", "test"),
+    ];
     (runtime, state, dir)
 }
 fn completed(agent: &str) -> AgentBusEvent {
