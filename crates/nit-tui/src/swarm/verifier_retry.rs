@@ -22,6 +22,8 @@ pub(super) struct ReviewMail {
     late: HashSet<String>,
     routes: HashMap<String, Vec<Report>>,
     pub(super) recheck_id: Option<String>,
+    reviewed_files: Vec<String>,
+    revisions: nit_core::substrate::evidence::Revisions,
 }
 
 struct Report {
@@ -128,6 +130,8 @@ pub(super) fn queue_findings(
             late: HashSet::new(),
             routes: HashMap::new(),
             recheck_id: None,
+            reviewed_files: vec![],
+            revisions: Default::default(),
         }));
         run.verifier_retry_budget -= 1;
         push_system_message_to_mission(
@@ -403,9 +407,54 @@ fn queue_recheck(run: &mut SwarmRun, state: &mut AppState) {
             }
         }
     }
+    let mut paths: Vec<_> = seen.into_iter().map(|(file, _, _)| file).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let mail = run.review_mail.as_mut().unwrap();
+    mail.reviewed_files = paths.into_iter().map(str::to_owned).collect();
+    mail.revisions = run
+        .mail
+        .evidence
+        .review_snapshot(&run.spawn_cwd, &mail.reviewed_files);
+    mail.recheck_id = Some(id);
     check.state = SwarmTaskState::Ready;
-    run.review_mail.as_mut().unwrap().recheck_id = Some(id);
     run.tasks.push(check);
+}
+
+/// An editor, another mission or a gate can change the same file without
+/// adding a writer to this graph. Never certify an earlier revision.
+pub(super) fn invalidate_stale_recheck(run: &mut SwarmRun, state: &mut AppState) -> bool {
+    let Some(mail) = &run.review_mail else {
+        return false;
+    };
+    let Some(id) = &mail.recheck_id else {
+        return false;
+    };
+    let current = run
+        .mail
+        .evidence
+        .review_snapshot(&run.spawn_cwd, &mail.reviewed_files);
+    if current == mail.revisions {
+        return false;
+    }
+    let path = mail
+        .revisions
+        .keys()
+        .chain(current.keys())
+        .find(|key| current.get(*key) != mail.revisions.get(*key))
+        .expect("different revisions have a changed file");
+    let warning = format!(
+        "The independent recheck is stale. '{path}' changed after the review started. Check the current files before continuing."
+    );
+    super::mission::push_system_alert_to_mission(state, &run.mission_id, warning.clone());
+    run.report_output = Some(warning);
+    if let Some(&index) = run.mail.task_ids.get(id) {
+        run.tasks[index].state = SwarmTaskState::Failed;
+        run.tasks[index].failed = true;
+    }
+    let id = id.clone();
+    super::delivery::skip_dependents(run, &id);
+    true
 }
 
 impl ReviewMail {

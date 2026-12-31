@@ -170,6 +170,11 @@ impl SwarmRuntime {
                 }
             }
             let status = match verdict {
+                Some(Verdict::Verified)
+                    if super::verifier_retry::invalidate_stale_recheck(&mut run, state) =>
+                {
+                    "FAILED"
+                }
                 Some(Verdict::Verified) => "DONE",
                 Some(Verdict::Counterexample) => "FAILED",
                 _ => "ERROR",

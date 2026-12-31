@@ -172,6 +172,38 @@ pub(super) fn parse(run: &SwarmRun, from: &str, text: &str) -> Option<Report> {
 }
 
 impl Tracker {
+    /// Compare only files named by the reviewers. Resolve aliases again
+    /// on each comparison and keep these paths out of the general evidence scope.
+    pub(super) fn review_snapshot(
+        &mut self,
+        root: &std::path::Path,
+        paths: &[String],
+    ) -> Revisions {
+        let Ok(physical) = root.canonicalize() else {
+            return Revisions::new();
+        };
+        // Preserve the original names even when two findings point to
+        // the same file. One alias can disappear while the other survives.
+        let mut names = Vec::with_capacity(paths.len());
+        let mut relative = Vec::with_capacity(paths.len());
+        for path in paths {
+            if let Some(file) = super::finished_followup::workspace_path(root, path.as_ref())
+                .and_then(|p| p.into_os_string().into_string().ok())
+            {
+                names.push(path);
+                #[cfg(windows)]
+                let file = file.replace('\\', "/");
+                relative.push(file);
+            }
+        }
+        let revisions = self.files.snapshot(&physical, &relative);
+        names
+            .into_iter()
+            .zip(relative)
+            .filter_map(|(name, path)| Some((name.clone(), revisions.get(&path)?.clone())))
+            .collect()
+    }
+
     /// Re-read only files actually named by this task's checks. Restrict
     /// lookups to paths already resolved locally at dispatch.
     pub(super) fn observe<'a>(

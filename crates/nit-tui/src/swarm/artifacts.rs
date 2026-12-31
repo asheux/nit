@@ -192,19 +192,15 @@ fn parse_task_artifacts_value(
 ) -> Option<SwarmTaskArtifacts> {
     let object = artifact_envelope(value, prefix)?;
     let source_obj = object.get("artifacts").unwrap_or(value).as_object()?;
-    if typed_artifacts(value)
-        && object
-            .get("version")
-            .and_then(|value| value.as_u64())
-            .is_some_and(|version| version != 1)
+    // Legacy handoffs can omit metadata. Explicit values must still
+    // identify this task and protocol before their findings can trigger edits.
+    if (object.contains_key("type") && !typed_artifacts(value))
+        || object.get("version").is_some_and(|v| v.as_u64() != Some(1))
+        || object
+            .get("task_id")
+            .is_some_and(|id| id.as_str().map(str::trim) != Some(task_id))
     {
         return None;
-    }
-    if let Some(owner) = object.get("task_id").and_then(|value| value.as_str()) {
-        let owner = owner.trim();
-        if !owner.is_empty() && owner != task_id {
-            return None;
-        }
     }
 
     let mut parsed = SwarmTaskArtifacts {

@@ -869,6 +869,11 @@ fn handle_completed_executing(
             handle_incomplete_signoff(state, run, &completed.task_id, reason);
             return advance_execution(state, outcome, run, writes);
         }
+        if run.review_mail.as_ref().and_then(|m| m.recheck_id.as_ref()) == Some(&completed.task_id)
+            && super::verifier_retry::invalidate_stale_recheck(run, state)
+        {
+            return advance_execution(state, outcome, run, writes);
+        }
         handle_structural_compliance_gap(state, run, &completed.task_id);
         super::task_mail::capture(run, &mut state.substrate, &completed.task_id);
         super::verifier_retry::queue_findings(run, state, &completed.task_id, inbox);
@@ -1171,10 +1176,10 @@ fn handle_completed_synthesizing(
         .tasks
         .iter()
         .all(|task| matches!(task.state, SwarmTaskState::Done));
-    let final_status = match run.gate_report.as_ref() {
+    let final_status = match run.gate_report.as_ref().map(|report| report.overall_ok) {
         None if run_gates_label(run).is_some() => "ERROR",
-        Some(report) if !report.overall_ok => "FAILED",
-        _ if !tasks_ok => "FAILED",
+        Some(false) => "FAILED",
+        _ if !tasks_ok || super::verifier_retry::invalidate_stale_recheck(run, state) => "FAILED",
         _ => "DONE",
     };
     if final_status == "DONE" && runtime.requires_proof() {

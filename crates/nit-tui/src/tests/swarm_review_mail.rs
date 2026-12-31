@@ -1119,3 +1119,132 @@ fn findings_on_paths_differing_only_in_case_reach_repair_and_recheck() {
         }
     }
 }
+
+#[test]
+fn malformed_review_metadata_cannot_start_a_writer() {
+    for (key, invalid) in [
+        ("version", json!("1")),
+        ("version", json!(false)),
+        ("task_id", json!(0)),
+        ("task_id", json!("")),
+        ("type", json!("example")),
+    ] {
+        let (mut state, mut rt) = reviewing(1);
+        let mut block = json!({
+            "type":"swarm_artifacts","task_id":"r0","version":1,
+            "artifacts":{"findings":[{"file":"engine.c","issue":"broken timer"}]}
+        });
+        block[key] = invalid;
+        let text = format!("```json\n{block}\n```\n<SWARM_TASK_COMPLETE>");
+        let reply = writer_reply(&reviewer(0), &text);
+        let wave = rt.handle_event(&mut state, &reply);
+        assert!(wave.iter().all(|d| d.read_only), "{block}");
+        assert_eq!(rt.runs[MID].tasks.len(), 2);
+    }
+}
+
+fn rechecking_local_file() -> (tempfile::TempDir, AppState, SwarmRuntime) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("engine.c");
+    std::fs::write(&file, "int frame = 8;").unwrap();
+    let (mut state, mut rt) = reviewing(1);
+    state.workspace_root = root.clone();
+    rt.runs.get_mut(MID).unwrap().spawn_cwd = root;
+    let issue = json!([{"file":"./engine.c","line":1,"issue":"broken timer"}]);
+    let work = rt.handle_event(&mut state, &review(0, issue, false));
+    assert_eq!(work[0].agent_id, WRITER);
+    std::fs::write(file, "int frame = 7;").unwrap();
+    let fixed = writer_reply(WRITER, "Fixed.\n<SWARM_TASK_COMPLETE>");
+    let checks = rt.handle_event(&mut state, &fixed);
+    assert_eq!(checks[0].agent_id, reviewer(0));
+    (dir, state, rt)
+}
+
+#[test]
+fn recheck_is_scoped_to_the_files_named_by_the_review() {
+    for change in ["unrelated", "edit", "delete"] {
+        let (dir, mut state, mut rt) = rechecking_local_file();
+        let path = dir.path().join("engine.c");
+        match change {
+            "unrelated" => std::fs::write(dir.path().join("other.c"), "new").unwrap(),
+            "edit" => std::fs::write(path, "int frame = 9;").unwrap(),
+            _ => std::fs::remove_file(path).unwrap(),
+        }
+        let reply = writer_reply(&reviewer(0), &signed_check("review-repairs"));
+        let work = rt.handle_event(&mut state, &reply);
+        if change == "unrelated" {
+            assert_eq!(work.len(), 1);
+            assert_eq!(work[0].agent_id, "planner");
+        } else {
+            assert!(work.is_empty(), "stale recheck accepted after {change}");
+            let run = &rt.completed_runs[MID];
+            assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+            assert_eq!(run.tasks.last().unwrap().state, SwarmTaskState::Failed);
+            assert!(run.report_output.as_deref().unwrap().contains("engine.c"));
+        }
+    }
+}
+
+#[test]
+fn edits_during_synthesis_cannot_reuse_a_clean_recheck() {
+    let (dir, mut state, mut rt) = rechecking_local_file();
+    let reply = writer_reply(&reviewer(0), &signed_check("review-repairs"));
+    let work = rt.handle_event(&mut state, &reply);
+    assert_eq!(work[0].agent_id, "planner");
+    std::fs::write(dir.path().join("engine.c"), "int frame = 0;").unwrap();
+    let summary = writer_reply("planner", "Timer fixed.");
+    assert!(rt.handle_event(&mut state, &summary).is_empty());
+    let run = &rt.completed_runs[MID];
+    assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+    assert!(run.report_output.as_deref().unwrap().contains("engine.c"));
+}
+
+#[test]
+fn local_proof_result_cannot_certify_a_changed_reviewed_file() {
+    let (dir, mut state, mut rt) = rechecking_local_file();
+    let reply = writer_reply(&reviewer(0), &signed_check("review-repairs"));
+    let work = rt.handle_event(&mut state, &reply);
+    assert_eq!(work[0].agent_id, "planner");
+    let run = rt.runs.get_mut(MID).unwrap();
+    run.stage = SwarmStage::Proving;
+    run.report_output = Some("Timer fixed.".into());
+    rt.proofs_pending.insert(
+        MID.into(),
+        proof::Pending::completed(nit_verify::Report {
+            verdict: nit_verify::Verdict::Verified,
+            checker: "fixture".into(),
+            harness: "timer".into(),
+            unwind: 1,
+            inputs_blake3: Default::default(),
+            checks: Vec::new(),
+            reason: String::new(),
+        }),
+    );
+    std::fs::write(dir.path().join("engine.c"), "int frame = 3;").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rt.poll_proofs(&mut state).is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let run = &rt.completed_runs[MID];
+    assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+    assert!(run.report_output.as_deref().unwrap().contains("engine.c"));
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_a_reviewed_alias_is_visible_even_if_its_target_remains() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("engine.c"), "int frame = 7;").unwrap();
+    std::os::unix::fs::symlink("engine.c", root.join("alias.c")).unwrap();
+    let paths = vec!["engine.c".into(), "alias.c".into()];
+    let mut tracker = super::super::evidence::Tracker::default();
+    let before = tracker.review_snapshot(root, &paths);
+    assert_eq!(before.len(), 2);
+    std::fs::remove_file(root.join("alias.c")).unwrap();
+    let after = tracker.review_snapshot(root, &paths);
+    assert!(!after.contains_key("alias.c"));
+    assert_eq!(before["engine.c"], after["engine.c"]);
+}
