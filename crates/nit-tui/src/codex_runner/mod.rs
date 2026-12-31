@@ -1602,6 +1602,23 @@ fn runner_loop_mcp(
                             };
 
                             match extract_codex_mcp_output(result) {
+                                Some((thread_id, _))
+                                    if turn
+                                        .resume_thread_id
+                                        .as_ref()
+                                        .is_some_and(|expected| *expected != thread_id) =>
+                                {
+                                    // A matching RPC id alone cannot rebind a resumed
+                                    // conversation or overwrite another thread's context.
+                                    let _ = event_tx.send(AgentBusEvent::TurnFailed {
+                                        agent_id: turn.agent_id,
+                                        mission_id: turn.mission_id,
+                                        thread_id: turn.resume_thread_id,
+                                        token_count: turn.last_token_count,
+                                        message: "MCP reply belongs to a different Codex thread"
+                                            .into(),
+                                    });
+                                }
                                 Some((thread_id, content)) => {
                                     srv.threads
                                         .insert(thread_id.clone(), (turn.cwd, turn.sandbox));

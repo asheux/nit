@@ -1351,6 +1351,11 @@ record
 record
 record
 echo '{"id":7,"result":{"threadId":"fresh","content":"ready"}}'
+# A delayed reply with the current RPC ID still belongs to the wrong thread.
+record
+echo '{"id":8,"result":{"structuredContent":{"threadId":"old","content":"unrelated"}}}'
+record
+echo '{"id":9,"result":{"threadId":"fresh","content":"resumed"}}'
 read -r next
 "#,
     )
@@ -1374,12 +1379,12 @@ read -r next
             _ => {}
         }
     };
-    let start = |agent: &str| {
+    let submit = |agent: &str, resume: Option<&str>| {
         assert!(runner.send(CodexCommand::RunTurn {
             model: agent.into(),
             cwd: dir.path().to_owned(),
             mission_id: Some(format!("mission-{agent}")),
-            resume_thread_id: None,
+            resume_thread_id: resume.map(str::to_owned),
             persist_session: true,
             reasoning_effort: None,
             prompt: agent.into(),
@@ -1391,6 +1396,7 @@ read -r next
             matches!(next_turn_event(), AgentBusEvent::TurnStarted { agent_id, .. } if agent_id == agent)
         );
     };
+    let start = |agent: &str| submit(agent, None);
     let cancelled = || match next_turn_event() {
         AgentBusEvent::TurnFailed {
             agent_id,
@@ -1427,6 +1433,16 @@ read -r next
         matches!(next_turn_event(), AgentBusEvent::TurnCompleted { agent_id, message, .. }
         if agent_id == "fresh" && message == "ready")
     );
+    submit("fresh", Some("fresh"));
+    assert!(
+        matches!(next_turn_event(), AgentBusEvent::TurnFailed { thread_id, message, .. }
+        if thread_id.as_deref() == Some("fresh") && message.contains("thread"))
+    );
+    submit("fresh", Some("fresh"));
+    assert!(
+        matches!(next_turn_event(), AgentBusEvent::TurnCompleted { thread_id, message, .. }
+        if thread_id.as_deref() == Some("fresh") && message == "resumed")
+    );
 
     let wire: Vec<serde_json::Value> = fs::read_to_string(dir.path().join("codex.wire"))
         .unwrap()
@@ -1450,6 +1466,10 @@ read -r next
     ids.sort();
     assert_eq!(ids, [call_id(3, "target"), call_id(4, "sibling")]);
     call_id(7, "fresh");
+    for request in &wire[8..10] {
+        assert_eq!(request["params"]["name"], "codex-reply");
+        assert_eq!(request["params"]["arguments"]["threadId"], "fresh");
+    }
 }
 
 #[cfg(unix)]

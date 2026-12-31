@@ -792,6 +792,7 @@ fn run_cold_process(
     let interactive = host.is_some();
     let mut stream = TurnStream {
         host,
+        primary_session: resume_session_id.clone(),
         ..TurnStream::new()
     };
     let mut pending = Vec::new();
@@ -2054,6 +2055,7 @@ fn elapsed_ms(started_at: Instant) -> u64 {
 
 struct TurnStream {
     preview: partial::Preview,
+    primary_session: Option<String>,
     // Claude can emit text and the next tool in separate assistant records.
     // Only surface that text once we know it preceded a tool.
     before_tool: Option<String>,
@@ -2076,6 +2078,7 @@ impl TurnStream {
     fn new() -> Self {
         Self {
             preview: partial::Preview::default(),
+            primary_session: None,
             before_tool: None,
             host: None,
             protocol_failed: false,
@@ -2133,8 +2136,21 @@ impl TurnStream {
         };
         // Share the parsed JSON between correlation and UI handling. Never
         // forward foreign, ambiguous or supplemental replies to the primary.
-        if live.is_some_and(|s| s.observe_value(&value) || s.uncertain) {
-            return;
+        if let Some(live) = live {
+            if live.observe_value(&value) || live.uncertain {
+                return;
+            }
+        } else if is_primary_event(&value) {
+            // Cold turns resume an existing session or learn its ID at init.
+            // Filter foreign records before streaming text or attributing tools.
+            if let Some(id) = value["session_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+            {
+                if self.primary_session.get_or_insert_with(|| id.to_owned()) != id {
+                    return;
+                }
+            }
         }
         if let Some(host) = &mut self.host {
             match host.handle(&value, model, mission_id.as_deref(), cwd) {

@@ -602,12 +602,7 @@ struct Session<'a> {
     final_answer_seen: bool,
 }
 impl Session<'_> {
-    fn observe_item(&mut self, item: &Value) {
-        // Older servers omit phase. Their terminal fallback must be the last
-        // completed item, never an intermediate answer before a later tool.
-        if !self.final_answer_seen {
-            self.text = None;
-        }
+    fn observe_writes(&mut self, item: &Value) {
         if item["type"] == "fileChange" {
             for path in super::confirmed_patch_paths(item, &self.target.cwd) {
                 if self.written.insert(path.clone()) {
@@ -618,6 +613,15 @@ impl Session<'_> {
                     });
                 }
             }
+        }
+    }
+
+    fn observe_item(&mut self, item: &Value) {
+        self.observe_writes(item);
+        // Older servers omit phase. Their terminal fallback must be the last
+        // completed item, never an intermediate answer before a later tool.
+        if !self.final_answer_seen {
+            self.text = None;
         }
 
         // A partial turn/completed snapshot may replay older, unphased
@@ -640,6 +644,8 @@ impl Session<'_> {
         let mission = &self.target.mission_id;
         let direct = crate::runner_output::direct_chat(agent, mission.as_deref());
         let mut streaming_item: Option<String> = None;
+        let mut latest_item: Option<String> = None;
+        let mut superseded = HashSet::<String>::new();
         let mut live = crate::runner_output::LiveText::default();
         let mut pending = Pending::default();
         let mut sent = HashSet::new();
@@ -754,6 +760,15 @@ impl Session<'_> {
                     live.push(p["delta"].as_str());
                 }
                 "item/completed" => {
+                    let id = p["item"]["id"].as_str().filter(|s| !s.is_empty());
+                    if id.is_some_and(|id| superseded.contains(id)) {
+                        self.observe_writes(&p["item"]);
+                        continue;
+                    }
+                    if latest_item.as_deref() != id {
+                        superseded.extend(latest_item.take());
+                        latest_item = id.map(str::to_owned);
+                    }
                     let matched = streaming_item.is_some()
                         && streaming_item.as_deref() == p["item"]["id"].as_str();
                     if matched {
@@ -801,8 +816,21 @@ impl Session<'_> {
                     }
                     let turn = &p["turn"];
                     if let Some(items) = turn["items"].as_array() {
+                        // Partial snapshots can end before the most recent
+                        // completed item. They can confirm file changes, but
+                        // cannot reinstate an older unphased answer.
+                        let stale_tail = items
+                            .last()
+                            .and_then(|item| item["id"].as_str())
+                            .is_some_and(|id| superseded.contains(id));
                         for item in items {
-                            self.observe_item(item);
+                            if stale_tail
+                                && (self.final_answer_seen || item["phase"] != "final_answer")
+                            {
+                                self.observe_writes(item);
+                            } else {
+                                self.observe_item(item);
+                            }
                         }
                     }
                     return match turn["status"].as_str() {

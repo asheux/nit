@@ -722,6 +722,55 @@ fn cold_result_and_same_lane_successor_finish_while_descendants_hold_streams() {
 
 #[cfg(unix)]
 #[test]
+fn cold_turn_ignores_foreign_session_writes_and_results() {
+    let dir = tempfile::tempdir().unwrap();
+    for resume in [None, Some("saved".to_owned())] {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut cmd = Command::new("/bin/sh");
+        let init = if resume.is_some() { "foreign" } else { "saved" };
+        cmd.arg("-c")
+            .arg(r#"printf '%s\n' "$1"
+cat <<'EOF'
+{"type":"assistant","session_id":"foreign","message":{"content":[{"type":"tool_use","id":"tool","name":"Write","input":{"file_path":"foreign.rs"}}]}}
+{"type":"user","session_id":"foreign","message":{"content":[{"type":"tool_result","tool_use_id":"tool","content":"done"}]}}
+{"type":"result","session_id":"foreign","result":"wrong"}
+{"type":"result","session_id":"saved","result":"right"}
+EOF"#)
+            .arg("fixture")
+            .arg(format!(r#"{{"type":"system","subtype":"init","session_id":"{init}"}}"#));
+        run_cold_process(
+            cmd,
+            &crate::verification::TurnProof::default().events(tx),
+            17,
+            "model".into(),
+            dir.path().into(),
+            None,
+            resume,
+            "hi".into(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut replies = 0;
+        for event in rx.try_iter() {
+            match event {
+                AgentBusEvent::TurnCompleted {
+                    message, thread_id, ..
+                } => {
+                    assert_eq!(message, "right");
+                    assert_eq!(thread_id.as_deref(), Some("saved"));
+                    replies += 1;
+                }
+                AgentBusEvent::FileWrite { .. } => panic!("foreign write attributed to the turn"),
+                AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(replies, 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn cold_error_malformed_and_cancel_emit_one_failure_while_streams_are_inherited() {
     let dir = tempfile::tempdir().unwrap();
     for (result, cancelled, expected) in [

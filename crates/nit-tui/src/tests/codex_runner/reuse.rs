@@ -83,7 +83,22 @@ for line in sys.stdin:
             done(previous, last, 'stale reply')
             send(id=867,method='item/commandExecution/requestApproval',
                  params=dict(threadId=previous,turnId=last,itemId='old',cwd=os.getcwd(),command='echo old'))
-        if prompt != 'wait':
+        if prompt in ('partial snapshot', 'tool after reply', 'corrected snapshot'):
+            interim = dict(type='agentMessage', id='interim', text='Starting my inspection')
+            tool = dict(type='commandExecution', id='cmd', status='completed')
+            reply = dict(type='agentMessage', id='reply', text=prompt)
+            items = [interim, tool]
+            tail = [interim]
+            if prompt == 'partial snapshot':
+                items.append(reply)
+            elif prompt == 'corrected snapshot':
+                items.append(dict(reply, text='uncorrected'))
+                tail.append(reply)
+            for item in items:
+                send(method='item/completed', params=dict(threadId=thread,turnId=turn,item=item))
+            result = dict(id=turn,status='completed',items=tail)
+            send(method='turn/completed',params=dict(threadId=thread,turn=result))
+        elif prompt != 'wait':
             done(thread, turn, prompt)
         previous, last = thread, turn
     elif method == 'turn/interrupt':
@@ -158,6 +173,19 @@ record('eof')
             .filter(|r: &Value| r["method"] == method)
             .collect()
     }
+}
+
+#[test]
+fn partial_snapshot_cannot_reinstate_a_superseded_unphased_reply() {
+    let fixture = Fixture::new(CodexRuntimeMode::AppServer);
+    let thread = fixture.run("seed", None);
+    assert_eq!(fixture.run("partial snapshot", Some(&thread)), thread);
+    assert_eq!(fixture.run("corrected snapshot", Some(&thread)), thread);
+    fixture.start("tool after reply", Some(&thread));
+    assert!(fixture
+        .outcome("tool after reply")
+        .unwrap_err()
+        .contains("without a final"));
 }
 
 #[test]
