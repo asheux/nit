@@ -3,7 +3,7 @@
 
 use super::*;
 
-fn fresh_lane(id: &str, kind: nit_core::AgentLaneKind) -> nit_core::AgentLane {
+pub(super) fn fresh_lane(id: &str, kind: nit_core::AgentLaneKind) -> nit_core::AgentLane {
     nit_core::AgentLane {
         id: id.to_string(),
         role: "main".to_string(),

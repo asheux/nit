@@ -8171,3 +8171,35 @@ fn aborting_a_mission_keeps_independent_work_on_shared_lanes() {
     }
     assert!(runtime.mission_is_complete("mis-001"));
 }
+
+#[test]
+fn rejected_writer_does_not_report_a_previous_turns_edits() {
+    let mut state = make_state_for_retry();
+    state
+        .genome_turn_modified
+        .entry("integ".into())
+        .or_default()
+        .insert("previous.rs".into());
+    let mut runtime = SwarmRuntime::default();
+    let mut run = make_verifying_run_with_fail_report();
+    run.stage = SwarmStage::Executing;
+    run.tasks[0].state = SwarmTaskState::Dispatched;
+    let mut peer = make_writer_task("peer", "reader", Some("research"), false);
+    peer.state = SwarmTaskState::Running;
+    run.tasks.push(peer);
+    runtime.runs.insert("mis-retry".into(), run);
+    let dispatches = runtime.handle_event(
+        &mut state,
+        &AgentBusEvent::TurnFailed {
+            agent_id: "integ".into(),
+            mission_id: Some("mis-retry".into()),
+            thread_id: None,
+            token_count: None,
+            message: super::RUNNER_DISCONNECTED.into(),
+        },
+    );
+    assert!(dispatches.is_empty());
+    let task = &runtime.runs["mis-retry"].tasks[0];
+    assert_eq!(task.state, SwarmTaskState::Failed);
+    assert_eq!(task.output.as_deref(), Some(super::RUNNER_DISCONNECTED));
+}

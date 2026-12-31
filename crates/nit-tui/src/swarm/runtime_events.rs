@@ -1213,10 +1213,13 @@ fn handle_failed_executing(
     inbox: Option<&super::operator_followups::Inbox>,
     writes: Option<&super::finished_followup::TaskWrites>,
 ) -> RunFate {
-    let agent_has_writes = state
-        .genome_turn_modified
-        .get(agent_id)
-        .is_some_and(|files| !files.is_empty());
+    // A rejected dispatch never reaches TurnStarted, so any paths still
+    // attached to the lane belong to an earlier task.
+    let agent_has_writes = message != super::RUNNER_DISCONNECTED
+        && state
+            .genome_turn_modified
+            .get(agent_id)
+            .is_some_and(|files| !files.is_empty());
 
     let active = run.tasks.iter().find(|task| {
         task.agent_id == agent_id

@@ -261,6 +261,11 @@ If a worker fails after all retries, nit skips tasks that need the missing
 result. Independent work can continue. A reviewer can still inspect files
 a writer changed before the failure.
 
+If an assigned worker disappears, an eligible teammate can take an unopened
+task that allows reassignment. If the task must stay with its original
+worker, nit reports the failure. Check the roster and reconnect the
+provider before retrying. If the planner could not accept the request,
+nit stops before starting any writers.
 
 This exercise measures how well nit distributes uneven work. Hosted models
 can have different runtimes, queue delays and approval requirements.

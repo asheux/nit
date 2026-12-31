@@ -1205,6 +1205,12 @@ fn task_evidence_skips_identical_files_and_replaces_reused_followup_ids() {
         assigned_agents: vec!["planner".into(), "worker".into()],
         ..verifying_swarm()
     }];
+    for id in ["planner", "worker"] {
+        state.agents.agents.push(super::dispatch::fresh_lane(
+            id,
+            nit_core::AgentLaneKind::Codex,
+        ));
+    }
     let mut swarm = crate::swarm::test_runtime_with_running_tasks(
         mid,
         &[("planner", "propose"), ("worker", "propose")],
