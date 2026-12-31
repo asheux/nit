@@ -9,7 +9,7 @@
 //! auto-enable, `push_chat_message`) without duplicating its logic.
 //!
 //! `pin_pane_chat_mission_on_lane` runs INSIDE the alias closure to
-//! anchor the lane's `current_mission` on the pane's synthetic chat
+//! anchor an idle lane's `current_mission` on the pane's synthetic chat
 //! id before dispatch — load-bearing for the breather isolation
 //! filter that prevents pane A's lane status from leaking into pane B.
 
@@ -20,7 +20,7 @@ use super::runtime::{
     capture_pane_mission_ids, clear_focused_pane_input, focused_pane_agent_id, focused_pane_idx,
     focused_pane_mut, push_pane_system_message,
 };
-use crate::app::{parse_abort_command, submit_chat_input_and_dispatch};
+use crate::app::{lane_has_in_flight_turn, parse_abort_command, submit_chat_input_and_dispatch};
 use crate::claude_runner::ClaudeRunner;
 use crate::codex_runner::CodexRunner;
 use crate::shadow::ShadowRuntime;
@@ -111,6 +111,11 @@ pub(super) fn pin_pane_chat_mission_on_lane(state: &mut AppState, pane_idx: usiz
     let (Some(mid), Some(agent_id)) = (synthetic, focused_pane_agent_id(state)) else {
         return;
     };
+    // Switching directories starts a new chat on the same lane. Keep the
+    // old mission until its reply arrives or it will be discarded as stale.
+    if lane_has_in_flight_turn(state, &agent_id) {
+        return;
+    }
     if let Some(lane) = state.agents.agents_get_mut(&agent_id) {
         lane.current_mission = Some(mid);
     }

@@ -648,6 +648,11 @@ impl SwarmRuntime {
     }
 
     pub(super) fn close_undelivered(&mut self, state: &mut AppState, mid: &str) {
+        // The inbox closes before verification and synthesis. Keep the
+        // workspace until the mission itself ends, even without an inbox.
+        if !self.runs.contains_key(mid) {
+            state.agents.followup_workspaces.remove(mid);
+        }
         let active = self
             .runs
             .get(mid)
@@ -686,7 +691,6 @@ impl SwarmRuntime {
             }
         }
         if active.is_none() {
-            state.agents.followup_workspaces.remove(mid);
             self.followups.remove(mid);
         }
     }

@@ -320,7 +320,7 @@ pub struct AgentsState {
     /// Per-model Codex thread ids for ad-hoc (non-mission) chat resumption.
     #[serde(skip)]
     pub codex_thread_ids: HashMap<String, String>,
-    /// The live DAG pins its follow-up turns to the workspace that owns the task.
+    /// Working directory for each active team, from planning through final checks.
     #[serde(skip)]
     pub followup_workspaces: HashMap<String, std::path::PathBuf>,
     /// Per-mission Codex thread ids for live-mission resumption.

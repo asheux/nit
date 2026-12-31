@@ -70,7 +70,9 @@ When [chat suggestions](KEYBINDINGS.md#work-with-agents) are open, `Tab` inserts
 
 Use `Alt+F` to include hidden directories. Search skips common folders for build output and folders your project settings exclude.
 
-Changing directories starts a new chat. Earlier replies stay visible. A follow-up from **Artifacts** uses the original reply's directory and conversation, even after `@new`.
+Changing directories starts a new chat. If an agent is still answering, its reply stays with the original question. Your next message waits for the agent and uses the new directory.
+
+A team keeps the directory where it started, even if the planner is still in the queue when you switch. Its writers and reviewers work in that same directory. A follow-up from **Artifacts** uses the original reply's directory and conversation, even after `@new`.
 
 ## Leave and resume
 

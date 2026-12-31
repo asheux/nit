@@ -14,8 +14,8 @@ use crate::vitals::VitalsState;
 /// `agent_id`. In multipane mode, returns the matching pane's `cwd`
 /// (canonical lane id, lazily-selected lane id, or any suffixed clone
 /// descendant via `parse_pane_agent_id`); otherwise falls back to
-/// `state.workspace_root`. The lookup runs at dispatch leaf time, so
-/// queued prompts pick up the pane's CURRENT cwd at dequeue.
+/// `state.workspace_root`. Use `turn_workspace` for a turn that can
+/// already belong to a running team or an earlier pane chat.
 pub(crate) fn resolve_dispatch_cwd(state: &AppState, agent_id: &str) -> PathBuf {
     state
         .multipane
@@ -36,8 +36,7 @@ pub(crate) fn resolve_dispatch_cwd(state: &AppState, agent_id: &str) -> PathBuf 
 }
 
 pub(super) fn turn_workspace(state: &AppState, agent: &str, mid: Option<&str>) -> PathBuf {
-    // Historical Artifacts replies and queued turns belong to the original
-    // pane chat, even if the operator has changed directories since then.
+    // Earlier chats and running teams keep their original directory.
     mid.and_then(|id| {
         let (_, owner) = crate::multipane::agent_id::parse_pane_agent_id(agent)?;
         state

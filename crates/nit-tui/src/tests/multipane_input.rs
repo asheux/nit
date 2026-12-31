@@ -441,6 +441,74 @@ fn directory_switch_separates_chats_in_both_completion_orders() {
 }
 
 #[test]
+fn directory_switch_queues_the_new_chat_without_losing_the_running_reply() {
+    use crate::codex_runner::{CodexCommand, CodexRunner};
+    let old = tempfile::tempdir().unwrap();
+    let new = tempfile::tempdir().unwrap();
+    let mut state = chat(old.path(), 1);
+    let CodexCommand::RunTurn {
+        model, mission_id, ..
+    } = send(&mut state, "first")
+    else {
+        panic!()
+    };
+    open_dir_search_with_results(&mut state, vec![new.path().to_owned()]);
+    commit_dir_search(&mut state);
+    let next = focused_pane_mut(&mut state)
+        .unwrap()
+        .chat_mission_id
+        .clone();
+    assert_ne!(mission_id.as_ref(), Some(&next));
+    assert!(!burst(
+        &mut state,
+        &DirSearchRunner::spawn(),
+        [Event::Paste("second".into()), key(KeyCode::Enter)],
+    ));
+    assert_eq!(state.agents.queued_codex_turns.len(), 1);
+
+    let (codex, commands) = CodexRunner::test_channel();
+    let (claude, _other) = crate::claude_runner::ClaudeRunner::test_channel();
+    crate::app::event_drain::drain_codex_event(
+        &mut state,
+        &mut VitalsState::default(),
+        &codex,
+        &claude,
+        &mut SwarmRuntime::default(),
+        &mut crate::shadow::ShadowRuntime::default(),
+        None,
+        None,
+        nit_core::AgentBusEvent::TurnCompleted {
+            agent_id: model,
+            mission_id: mission_id.clone(),
+            thread_id: Some("old-thread".into()),
+            token_count: None,
+            message: "original reply".into(),
+        },
+    );
+    let reply = state
+        .agents
+        .messages
+        .iter()
+        .find(|msg| msg.text == "original reply")
+        .expect("the original turn must complete in the old chat");
+    assert_eq!(reply.mission_id, mission_id);
+    assert_eq!(
+        state.agents.messages[reply.prompt_msg_idx.unwrap()].text,
+        "first"
+    );
+    let queued = commands.try_recv().expect("the new chat must start");
+    let CodexCommand::RunTurn {
+        cwd, mission_id, ..
+    } = &queued
+    else {
+        panic!()
+    };
+    assert_eq!(cwd, new.path());
+    assert_eq!(mission_id.as_ref(), Some(&next));
+    finish(&mut state, queued, "new-thread", None);
+}
+
+#[test]
 fn composer_click_uses_the_visible_grapheme_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let dirs = DirSearchRunner::spawn();

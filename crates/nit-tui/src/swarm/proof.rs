@@ -186,6 +186,7 @@ impl SwarmRuntime {
                 report.push_str(&format!("    {line}\n"));
             }
             update_mission_final(state, &mid, status);
+            state.agents.followup_workspaces.remove(&mid);
             cleanup_swarm_clones_for_mission(state, &mid);
             self.completed_runs.insert(mid.clone(), run);
             updates.push((mid, None));

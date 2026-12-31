@@ -224,6 +224,12 @@ impl SwarmRuntime {
         run.prior_violations.clear();
         state.genome_mission_modified.remove(mission_id);
         run.prior_followup_snapshot = Some(prior_snapshot);
+        // A reopened planner may wait on a busy lane while the pane
+        // changes directory. All stages must use the original project.
+        state
+            .agents
+            .followup_workspaces
+            .insert(mission_id.to_owned(), run.spawn_cwd.clone());
         self.runs.insert(mission_id.to_string(), run);
         true
     }
@@ -564,6 +570,10 @@ impl SwarmRuntime {
 
         self.completed_runs.remove(&mission_id);
         state.genome_mission_modified.remove(&mission_id);
+        state
+            .agents
+            .followup_workspaces
+            .insert(mission_id.clone(), spawn_cwd.clone());
         self.runs.insert(
             mission_id.clone(),
             SwarmRun {
