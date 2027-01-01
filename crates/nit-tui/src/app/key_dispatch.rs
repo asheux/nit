@@ -467,8 +467,14 @@ pub(super) fn handle_paste_event(
     }
 
     if state.fuzzy_search.open {
-        state.fuzzy_search.query.push_str(text);
-        fuzzy_runtime.run_search_for_mode(state);
+        // The picker is single-line. A trailing newline from the clipboard
+        // should not turn a valid path into an invisible, unmatchable query.
+        let query = text.lines().next().unwrap_or_default();
+        if !query.is_empty() {
+            let clean: String = query.chars().filter(|c| !c.is_control()).collect();
+            state.fuzzy_search.insert_query(&clean);
+            fuzzy_runtime.run_search_for_mode(state);
+        }
         return true;
     }
 

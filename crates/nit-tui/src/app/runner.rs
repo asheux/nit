@@ -410,7 +410,9 @@ pub(super) fn run_loop(
         // A shortcut may have requested a frame and continued the loop.
         // Once due, check the input queue without sleeping before the paint.
         let timeout = if needs_redraw {
-            frame_interval.saturating_sub(last_render.elapsed())
+            frame_interval
+                .saturating_sub(last_render.elapsed())
+                .max(fuzzy_runtime.paint_delay(state))
         } else if syntax.awaiting_interactive_result(state.active_editor_buffer_id)
             || syntax.awaiting_interactive_result(state.notes_buffer_id)
         {
@@ -425,6 +427,8 @@ pub(super) fn run_loop(
             None
         } else if let Some(event) = stashed_event.take() {
             Some(event)
+        } else if state.fuzzy_search.open {
+            ui.wait_for_search(timeout, &fuzzy_runtime)?
         } else {
             ui.wait(timeout)?
         };
@@ -1305,7 +1309,9 @@ pub(super) fn run_loop(
         if (needs_redraw
             || last_tick.elapsed() >= repaint_interval(state, &swarm, workspace_scan.is_scanning()))
             && last_render.elapsed() >= frame_interval
+            && fuzzy_runtime.paint_delay(state).is_zero()
         {
+            fuzzy_runtime.pending_frame = None;
             system_stats.refresh_if_needed();
             let now = Instant::now();
             let dt = now.saturating_duration_since(last_vitals_sample);
@@ -1394,7 +1400,10 @@ pub(super) fn run_loop(
                 &popup_theme,
                 syntax,
                 &system_stats,
-                fuzzy_runtime.preview_model.as_ref(),
+                fuzzy_runtime
+                    .preview_error
+                    .as_deref()
+                    .map_or(Ok(fuzzy_runtime.preview_model.as_ref()), Err),
                 &mut fuzzy_runtime.preview_scroll_delta,
                 terminal_pane.as_ref(),
                 terminal_popup_session.as_ref(),
@@ -1466,7 +1475,7 @@ fn scroll_terminal_under_pointer(
     };
     let session = match region.pane {
         nit_core::UiSelectionPane::TerminalPopup => terminal_popup_session,
-        nit_core::UiSelectionPane::Terminal => terminal_pane,
+        nit_core::UiSelectionPane::Terminal if !state.fuzzy_search.open => terminal_pane,
         _ => None,
     };
     let Some(session) = session else {

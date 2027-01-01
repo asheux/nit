@@ -868,7 +868,7 @@ fn fuzzy_mode_switch_rejects_pending_results_and_preview() {
                 start_line: 0,
                 anchor_line: 0,
                 truncated: false,
-                lines: vec![],
+                lines: vec![].into(),
             },
         },
     );
@@ -883,14 +883,20 @@ fn fuzzy_mode_switch_rejects_pending_results_and_preview() {
         &mut reader,
         screen
     ));
+    // The replacement file query is still pending. A late content event
+    // must leave its status intact, even if the content scan failed.
+    assert!(state.fuzzy_search.searching);
+    let status = state.fuzzy_search.status_msg.clone();
     file_tree_fuzzy::handle_fuzzy_content_event(
         &mut state,
         &mut runtime,
-        ContentEvent::Started {
+        ContentEvent::Error {
             generation: content_generation,
+            message: "superseded".into(),
         },
     );
-    assert!(!state.fuzzy_search.searching);
+    assert!(state.fuzzy_search.searching);
+    assert_eq!(state.fuzzy_search.status_msg, status);
     runtime.shutdown();
 }
 
@@ -942,4 +948,145 @@ fn fuzzy_missing_content_match_preserves_cursor_and_picker() {
     assert_eq!(state.editor_buffer().cursor, nit_core::Cursor::new(0, 2));
     runtime.shutdown();
     fs::remove_dir_all(&state.workspace_root).unwrap();
+}
+
+#[test]
+fn fuzzy_mouse_and_paging_use_the_actual_result_rows_after_resize() {
+    let mut state = state_for_test();
+    state.fuzzy_search.open = true;
+    let mut runtime = FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+    let mut reader = markdown::Reader::default();
+    let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
+    state.fuzzy_search.file_results = (0..90)
+        .map(|i| nit_core::SearchResultFile {
+            rel_path: format!("{i}.txt"),
+            abs_path: format!("{i}.txt").into(),
+            score: 0,
+            matched_indices: vec![],
+        })
+        .collect();
+    for (w, h) in [(292, 71), (80, 22), (120, 36)] {
+        let screen = Rect::new(0, 0, w, h);
+        let panes = fuzzy_search_popup::areas(
+            dynamic_popup_rect(screen, fuzzy_popup_size(screen, &state)),
+            SearchMode::Files,
+        );
+        let rows = panes.results;
+        state.fuzzy_search.selected = 89;
+        state.fuzzy_search.scroll_offset = 89;
+        let click = |row| MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: rows.x + 2,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_fuzzy_search_mouse_down(click(rows.y - 1), screen, &mut state, &mut runtime);
+        assert_eq!(state.fuzzy_search.selected, 89);
+        handle_fuzzy_search_mouse_down(click(rows.y), screen, &mut state, &mut runtime);
+        assert_eq!(state.fuzzy_search.selected, 90 - rows.height as usize);
+        handle_fuzzy_search_key(
+            &KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            &mut state,
+            &mut syntax,
+            &mut runtime,
+            &mut reader,
+            screen,
+        );
+        assert_eq!(state.fuzzy_search.selected, 90 - 2 * rows.height as usize);
+        handle_fuzzy_search_mouse_down(click(rows.bottom() - 1), screen, &mut state, &mut runtime);
+        assert_eq!(
+            state.fuzzy_search.selected,
+            state.fuzzy_search.scroll_offset + rows.height as usize - 1
+        );
+    }
+    runtime.shutdown();
+}
+
+#[test]
+fn fuzzy_controls_and_paste_keep_the_active_mode_and_query_in_sync() {
+    let (workspace, mut state) = isolated_test_state();
+    state
+        .fuzzy_search
+        .open(SearchMode::Files, workspace.path().to_owned());
+    let mut runtime = FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+    let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
+    let screen = Rect::new(0, 0, 124, 36);
+    let panes = fuzzy_search_popup::areas(
+        dynamic_popup_rect(screen, fuzzy_popup_size(screen, &state)),
+        SearchMode::Files,
+    );
+    for (control, area) in panes.controls() {
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: area.x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_fuzzy_search_mouse_down(click, screen, &mut state, &mut runtime);
+        if let fuzzy_search_popup::Control::Mode(mode) = control {
+            assert_eq!(state.fuzzy_search.mode, mode);
+        }
+    }
+    assert!(state.fuzzy_search.show_hidden && state.fuzzy_search.show_ignored);
+    assert!(!state.fuzzy_search.searching);
+    assert_eq!(state.fuzzy_search.status_msg, "Case sensitive");
+    assert_eq!(runtime.index_gen, 4);
+    handle_paste_event(
+        "first\r\nsecond",
+        &mut state,
+        &mut syntax,
+        &mut runtime,
+        &mut VitalsState::default(),
+    );
+    assert_eq!(state.fuzzy_search.query, "first");
+    assert!(state.fuzzy_search.searching);
+    runtime.shutdown();
+}
+
+#[test]
+fn fuzzy_query_shares_pending_index_and_rechecks_the_watcher_revision() {
+    let (workspace, mut state) = isolated_test_state();
+    state
+        .fuzzy_search
+        .open(SearchMode::Files, workspace.path().to_owned());
+    let mut runtime = FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+    runtime.tick_open(&mut state);
+    let first = runtime.index_gen;
+    runtime.run_search_for_mode(&mut state);
+    assert_eq!(runtime.index_gen, first);
+    handle_fuzzy_index_event(
+        &mut state,
+        &mut runtime,
+        IndexEvent::Done {
+            generation: first,
+            total_files: 3300,
+            duration_ms: 10,
+        },
+    );
+    let generation = runtime.file_gen;
+    handle_fuzzy_file_event(
+        &mut state,
+        &mut runtime,
+        FuzzyEvent::ResultsAppend {
+            generation,
+            results: vec![],
+            total_indexed: 2000,
+        },
+    );
+    assert_eq!(state.fuzzy_search.status_msg, "3300 files · showing 2000");
+    state.fuzzy_search.invalidate_paths();
+    runtime.switch_mode(&mut state, SearchMode::Content);
+    assert_ne!(runtime.index_gen, first);
+    let generation = runtime.index_gen;
+    handle_fuzzy_index_event(
+        &mut state,
+        &mut runtime,
+        IndexEvent::Done {
+            generation,
+            total_files: 3301,
+            duration_ms: 1,
+        },
+    );
+    assert_eq!(state.fuzzy_search.status_msg, "Case sensitive");
+    runtime.shutdown();
 }

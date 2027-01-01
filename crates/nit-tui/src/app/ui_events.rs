@@ -143,6 +143,28 @@ impl UiEvents {
         false
     }
 
+    /// Wake as soon as any search stage finishes. Only observe readiness
+    /// here so the normal drain still applies index, results and preview in
+    /// order, even when a key changes the query at the same instant.
+    pub(super) fn wait_for_search(
+        &mut self,
+        timeout: Duration,
+        search: &super::FuzzySearchRuntime,
+    ) -> io::Result<Option<Event>> {
+        if !timeout.is_zero() && self.codex.first.is_none() && self.claude.first.is_none() {
+            let mut ready = crossbeam_channel::Select::new();
+            ready.recv(&self.input);
+            ready.recv(&self.codex.events);
+            ready.recv(&self.claude.events);
+            ready.recv(&search.indexer.events);
+            ready.recv(&search.fuzzy.events);
+            ready.recv(&search.content.events);
+            ready.recv(&search.preview.events);
+            let _ = ready.ready_timeout(timeout);
+        }
+        self.wait(Duration::ZERO)
+    }
+
     /// A provider wake leaves its first event in order for the normal drain.
     /// A key always wins a tie, including a pending cancellation or quit.
     pub fn wait(&mut self, timeout: Duration) -> io::Result<Option<Event>> {

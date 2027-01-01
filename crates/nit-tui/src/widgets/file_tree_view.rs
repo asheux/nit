@@ -121,7 +121,6 @@ pub fn render(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         return;
     }
 
-    let markers = Markers::new(state);
     if finding {
         render_input(f, bounds, "/", &search.query, theme);
         let rows = search_rows(area);
@@ -138,16 +137,7 @@ pub fn render(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 rows,
             );
         }
-        for (y, item) in search
-            .file_results
-            .iter()
-            .skip(search.scroll_offset)
-            .take(rows.height as usize)
-            .enumerate()
-        {
-            let selected = y + search.scroll_offset == search.selected;
-            Row::new(f, rows, y, selected, focused, theme).search(item, &markers);
-        }
+        render_file_results(f, rows, state, theme, focused);
         let max = search
             .file_results
             .len()
@@ -156,6 +146,7 @@ pub fn render(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         return;
     }
 
+    let markers = Markers::new(state);
     let rows = rows_area(area, state);
     if tree.rows.is_empty() && !rows.is_empty() {
         f.render_widget(
@@ -230,6 +221,28 @@ fn controls(state: &AppState, finding: bool, width: usize) -> String {
         text.push(' ');
     }
     text
+}
+
+/// Shared by the inline tree search and the project picker.
+pub(super) fn render_file_results(
+    f: &mut Frame,
+    rows: Rect,
+    state: &AppState,
+    theme: &Theme,
+    focused: bool,
+) {
+    let markers = Markers::new(state);
+    let search = &state.fuzzy_search;
+    for (y, item) in search
+        .file_results
+        .iter()
+        .skip(search.scroll_offset)
+        .take(rows.height as usize)
+        .enumerate()
+    {
+        let selected = y + search.scroll_offset == search.selected;
+        Row::new(f, rows, y, selected, focused, theme).search(item, &markers);
+    }
 }
 
 fn render_input(f: &mut Frame, area: Rect, label: &str, value: &str, theme: &Theme) {
@@ -462,7 +475,7 @@ impl<'a> Row<'a> {
 
 // File names may contain tabs, newlines or terminal controls. Substitute
 // only in the view. Preserve UTF-8 byte offsets for fuzzy search matches.
-fn display_name(text: &str) -> Cow<'_, str> {
+pub(super) fn display_name(text: &str) -> Cow<'_, str> {
     if !text.chars().any(char::is_control) {
         return Cow::Borrowed(text);
     }
@@ -556,7 +569,7 @@ fn tail_start(text: &str, width: usize) -> usize {
     0
 }
 
-fn tail(text: &str, width: usize) -> String {
+pub(super) fn tail(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }

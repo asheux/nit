@@ -228,12 +228,13 @@ pub(super) fn handle_fuzzy_index_event(
     event: IndexEvent,
 ) {
     let open = state.fuzzy_search.open;
+    let files_mode = open && state.fuzzy_search.mode == SearchMode::Files;
     match event {
         IndexEvent::Started { generation } => {
             if generation != runtime.index_gen {
                 return;
             }
-            if open {
+            if files_mode {
                 state.fuzzy_search.indexing = true;
                 state.fuzzy_search.status_msg = "Indexing…".into();
             }
@@ -246,7 +247,7 @@ pub(super) fn handle_fuzzy_index_event(
             if generation != runtime.index_gen {
                 return;
             }
-            if open {
+            if files_mode {
                 state.fuzzy_search.indexing = true;
                 state.fuzzy_search.status_msg = format!("Indexing… ({total_indexed} files)");
             }
@@ -262,15 +263,13 @@ pub(super) fn handle_fuzzy_index_event(
             if generation != runtime.index_gen {
                 return;
             }
-            runtime.index_ready = true;
+            runtime.indexed_count = Some(total_files);
             runtime.fuzzy.send(FuzzyCommand::IndexDone { generation });
             if open {
                 state.fuzzy_search.indexing = false;
-                if state.fuzzy_search.mode == SearchMode::Files
-                    && state.fuzzy_search.query.is_empty()
-                {
-                    state.fuzzy_search.status_msg = format!("{total_files} files");
-                } else if !state.fuzzy_search.searching {
+                if files_mode && state.fuzzy_search.query.trim().is_empty() {
+                    state.fuzzy_search.status_msg = indexed_label(total_files);
+                } else if files_mode && !state.fuzzy_search.searching {
                     state.fuzzy_search.status_msg =
                         format!("Indexed {total_files} files in {duration_ms}ms");
                 }
@@ -283,13 +282,26 @@ pub(super) fn handle_fuzzy_index_event(
             if generation != runtime.index_gen {
                 return;
             }
-            runtime.index_ready = false;
+            runtime.indexed_count = None;
+            runtime.index_filters = None;
+            // A partial empty result may still be in the matcher queue.
+            runtime.file_gen = runtime.file_gen.wrapping_add(1);
             if open {
                 state.fuzzy_search.indexing = false;
+                state.fuzzy_search.searching = false;
                 state.fuzzy_search.status_msg = format!("Index error: {message}");
                 state.status = Some(format!("Search index error: {message}"));
             }
         }
+    }
+}
+
+fn indexed_label(count: usize) -> String {
+    use crate::fuzzy_search_runner::MAX_FILE_RESULTS;
+    match count {
+        1 => "1 file".into(),
+        n if n > MAX_FILE_RESULTS => format!("{n} files · showing {MAX_FILE_RESULTS}"),
+        n => format!("{n} files"),
     }
 }
 
@@ -317,15 +329,26 @@ pub(super) fn handle_fuzzy_file_event(
             let len = state.fuzzy_search.file_results.len();
             state.fuzzy_search.selected = state.fuzzy_search.selected.min(len.saturating_sub(1));
             state.fuzzy_search.scroll_offset = state.fuzzy_search.scroll_offset.min(len);
-            if state.fuzzy_search.query.is_empty() {
+            if state.fuzzy_search.query.trim().is_empty() {
                 if state.fuzzy_search.indexing {
                     state.fuzzy_search.status_msg = format!("Indexing… ({total_indexed} files)");
                 } else {
-                    state.fuzzy_search.status_msg = format!("{total_indexed} files");
+                    state.fuzzy_search.status_msg =
+                        indexed_label(runtime.indexed_count.unwrap_or(total_indexed));
                 }
             } else {
+                let shown = if len < total_matches {
+                    format!(" · showing {len}")
+                } else {
+                    String::new()
+                };
+                let noun = if total_matches == 1 {
+                    "match"
+                } else {
+                    "matches"
+                };
                 state.fuzzy_search.status_msg =
-                    format!("{total_matches} matches (showing {len}) · {duration_ms}ms");
+                    format!("{total_matches} {noun}{shown} · {duration_ms} ms");
             }
             runtime.request_preview_for_selection(state);
         }
@@ -340,8 +363,9 @@ pub(super) fn handle_fuzzy_file_event(
             state.fuzzy_search.file_results.extend(results);
             if state.fuzzy_search.indexing {
                 state.fuzzy_search.status_msg = format!("Indexing… ({total_indexed} files)");
-            } else if state.fuzzy_search.query.is_empty() {
-                state.fuzzy_search.status_msg = format!("{total_indexed} files");
+            } else if state.fuzzy_search.query.trim().is_empty() {
+                state.fuzzy_search.status_msg =
+                    indexed_label(runtime.indexed_count.unwrap_or(total_indexed));
             }
             runtime.request_preview_for_selection(state);
         }
@@ -387,7 +411,18 @@ pub(super) fn handle_fuzzy_content_event(
                 return;
             }
             state.fuzzy_search.searching = false;
-            state.fuzzy_search.status_msg = format!("{total_matches} matches · {duration_ms}ms");
+            let noun = if total_matches == 1 {
+                "match"
+            } else {
+                "matches"
+            };
+            let limit = if total_matches == crate::fuzzy_search_runner::MAX_MATCH_RESULTS {
+                "First "
+            } else {
+                ""
+            };
+            state.fuzzy_search.status_msg =
+                format!("{limit}{total_matches} {noun} · {duration_ms} ms");
             runtime.request_preview_for_selection(state);
         }
         ContentEvent::Error {
@@ -417,6 +452,7 @@ pub(super) fn handle_fuzzy_preview_event(
             if generation != runtime.preview_gen {
                 return;
             }
+            runtime.preview_error = None;
             runtime.preview_model = Some(model);
         }
         PreviewEvent::Error {
@@ -427,7 +463,7 @@ pub(super) fn handle_fuzzy_preview_event(
                 return;
             }
             runtime.preview_model = None;
-            tracing::debug!("preview error: {message}");
+            runtime.preview_error = Some(message);
         }
     }
 }
@@ -790,23 +826,31 @@ pub(super) fn handle_fuzzy_search_key(
         return false;
     }
 
-    let list_height = if state.fuzzy_search.in_tree {
-        file_tree_view::search_rows(crate::layout::split_for_state(screen, state).tree).height
+    let (list_height, preview_height) = if state.fuzzy_search.in_tree {
+        (
+            file_tree_view::search_rows(crate::layout::split_for_state(screen, state).tree).height,
+            0,
+        )
     } else {
-        dynamic_popup_rect(screen, fuzzy_popup_size(screen, state))
-            .height
-            .saturating_sub(6)
+        let layout = fuzzy_search_popup::areas(
+            dynamic_popup_rect(screen, fuzzy_popup_size(screen, state)),
+            state.fuzzy_search.mode,
+        );
+        (layout.results.height, layout.preview.height)
+    };
+    let list_height = usize::from(list_height.max(1));
+    let preview_page = i32::from(preview_height / 2).max(1);
+    if let Some(action) = search_control(key) {
+        apply_search_control(action, state, runtime);
+        return true;
     }
-    .max(1) as usize;
-    let preview_page = ((list_height as i32) / 2).max(1);
 
     match key {
         KeyEvent {
             code: KeyCode::Esc, ..
         } => {
             state.fuzzy_search.close();
-            runtime.preview_model = None;
-            runtime.last_preview_key = None;
+            runtime.invalidate_preview();
             true
         }
         KeyEvent {
@@ -856,140 +900,40 @@ pub(super) fn handle_fuzzy_search_key(
             }
             state.file_tree.open = state.station_chat_center();
             state.fuzzy_search.close();
-            runtime.preview_model = None;
-            runtime.last_preview_key = None;
+            runtime.invalidate_preview();
             true
         }
         KeyEvent {
-            code: KeyCode::Tab, ..
+            code: KeyCode::Tab | KeyCode::BackTab,
+            ..
         } => {
-            // Tab expands the same query into the full content picker.
-            state.fuzzy_search.in_tree = false;
-            state.fuzzy_search.mode = match state.fuzzy_search.mode {
+            let mode = match state.fuzzy_search.mode {
                 SearchMode::Files => SearchMode::Content,
                 SearchMode::Content => SearchMode::Files,
             };
-            state.fuzzy_search.selected = 0;
-            state.fuzzy_search.scroll_offset = 0;
-            runtime.run_search_for_mode(state);
+            runtime.switch_mode(state, mode);
             true
         }
         KeyEvent {
-            code: KeyCode::F(2),
+            code: KeyCode::Left | KeyCode::Right,
             ..
-        } => {
-            state.fuzzy_search.show_hidden = !state.fuzzy_search.show_hidden;
-            runtime.rebuild_index(state);
-            runtime.run_search_for_mode(state);
+        } if !state.fuzzy_search.in_tree => {
+            state
+                .fuzzy_search
+                .move_query_cursor(key.code == KeyCode::Right);
             true
         }
         KeyEvent {
-            code: KeyCode::Char('.'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::CONTROL) => {
-            state.fuzzy_search.show_hidden = !state.fuzzy_search.show_hidden;
-            runtime.rebuild_index(state);
-            runtime.run_search_for_mode(state);
-            true
-        }
-        KeyEvent {
-            code: KeyCode::Char('\u{1e}'),
-            modifiers,
-            ..
-        } if modifiers.is_empty() => {
-            state.fuzzy_search.show_hidden = !state.fuzzy_search.show_hidden;
-            runtime.rebuild_index(state);
-            runtime.run_search_for_mode(state);
-            true
-        }
-        KeyEvent {
-            code: KeyCode::F(3),
-            ..
-        } => {
-            state.fuzzy_search.show_ignored = !state.fuzzy_search.show_ignored;
-            runtime.rebuild_index(state);
-            runtime.run_search_for_mode(state);
-            true
-        }
-        KeyEvent {
-            code: KeyCode::Char('g') | KeyCode::Char('G'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::CONTROL) => {
-            state.fuzzy_search.show_ignored = !state.fuzzy_search.show_ignored;
-            runtime.rebuild_index(state);
-            runtime.run_search_for_mode(state);
-            true
-        }
-        KeyEvent {
-            code: KeyCode::Char('\u{7}'),
-            modifiers,
-            ..
-        } if modifiers.is_empty() => {
-            state.fuzzy_search.show_ignored = !state.fuzzy_search.show_ignored;
-            runtime.rebuild_index(state);
-            runtime.run_search_for_mode(state);
-            true
-        }
-        KeyEvent {
-            code: KeyCode::F(5),
-            ..
-        } => {
-            match state.fuzzy_search.mode {
-                SearchMode::Files => {
-                    runtime.rebuild_index(state);
-                    runtime.run_file_query(state);
-                }
-                SearchMode::Content => {
-                    runtime.run_content_query(state);
-                }
-            }
-            true
-        }
-        KeyEvent {
-            code: KeyCode::Char('r') | KeyCode::Char('R'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::CONTROL) => {
-            match state.fuzzy_search.mode {
-                SearchMode::Files => {
-                    runtime.rebuild_index(state);
-                    runtime.run_file_query(state);
-                }
-                SearchMode::Content => {
-                    runtime.run_content_query(state);
-                }
-            }
-            true
-        }
-        KeyEvent {
-            code: KeyCode::Char('\u{12}'),
-            modifiers,
-            ..
-        } if modifiers.is_empty() => {
-            match state.fuzzy_search.mode {
-                SearchMode::Files => {
-                    runtime.rebuild_index(state);
-                    runtime.run_file_query(state);
-                }
-                SearchMode::Content => {
-                    runtime.run_content_query(state);
-                }
-            }
-            true
-        }
-        KeyEvent {
-            code: KeyCode::Backspace,
+            code: KeyCode::Backspace | KeyCode::Delete,
             modifiers,
             ..
         } => {
-            if modifiers.contains(KeyModifiers::CONTROL) {
-                delete_last_word(&mut state.fuzzy_search.query);
-            } else {
-                state.fuzzy_search.query.pop();
+            if state.fuzzy_search.erase_query(
+                key.code == KeyCode::Delete,
+                modifiers.contains(KeyModifiers::CONTROL),
+            ) {
+                runtime.run_search_for_mode(state);
             }
-            runtime.run_search_for_mode(state);
             true
         }
         KeyEvent {
@@ -1198,7 +1142,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if (modifiers.is_empty() || *modifiers == KeyModifiers::SHIFT) && !c.is_control() => {
-            state.fuzzy_search.query.push(*c);
+            state.fuzzy_search.insert_query(c.encode_utf8(&mut [0; 4]));
             runtime.run_search_for_mode(state);
             true
         }
@@ -1213,11 +1157,38 @@ pub(super) fn fuzzy_results_len(state: &AppState) -> usize {
     }
 }
 
-pub(super) fn delete_last_word(query: &mut String) {
-    while query.chars().last().is_some_and(|c| c.is_whitespace()) {
-        query.pop();
+fn search_control(key: &KeyEvent) -> Option<fuzzy_search_popup::Control> {
+    use fuzzy_search_popup::Control::*;
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let plain = key.modifiers.is_empty();
+    match key.code {
+        KeyCode::F(2) => Some(Hidden),
+        KeyCode::F(3) => Some(Ignored),
+        KeyCode::F(5) => Some(Refresh),
+        KeyCode::Char('.') if ctrl => Some(Hidden),
+        KeyCode::Char('g' | 'G') if ctrl => Some(Ignored),
+        KeyCode::Char('r' | 'R') if ctrl => Some(Refresh),
+        KeyCode::Char('\u{1e}') if plain => Some(Hidden),
+        KeyCode::Char('\u{7}') if plain => Some(Ignored),
+        KeyCode::Char('\u{12}') if plain => Some(Refresh),
+        _ => None,
     }
-    while query.chars().last().is_some_and(|c| !c.is_whitespace()) {
-        query.pop();
+}
+
+pub(super) fn apply_search_control(
+    action: fuzzy_search_popup::Control,
+    state: &mut AppState,
+    runtime: &mut FuzzySearchRuntime,
+) {
+    use fuzzy_search_popup::Control::*;
+    match action {
+        Mode(mode) => return runtime.switch_mode(state, mode),
+        Hidden => state.fuzzy_search.show_hidden ^= true,
+        Ignored => state.fuzzy_search.show_ignored ^= true,
+        Refresh => {
+            runtime.preview.clear_cache();
+            state.fuzzy_search.invalidate_paths();
+        }
     }
+    runtime.run_search_for_mode(state);
 }

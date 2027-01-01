@@ -78,6 +78,7 @@ pub(super) fn handle_mouse_event_with_swarm(
                 )
             }
         }
+        _ if state.fuzzy_search.open => true,
         MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
             handle_mouse_drag_with_swarm(swarm, mouse, screen, state, input_state, clipboard, theme)
         }
@@ -148,56 +149,27 @@ fn scroll_fuzzy_search_popup(
     mouse: &MouseEvent,
     screen: Rect,
     state: &mut AppState,
-    fuzzy_runtime: &mut FuzzySearchRuntime,
-    delta: i32,
+    runtime: &mut FuzzySearchRuntime,
 ) {
-    use ratatui::layout::{Constraint, Direction, Layout};
     let area = dynamic_popup_rect(screen, fuzzy_popup_size(screen, state));
-    let list_height = area
-        .height
-        .saturating_sub(6) // outer(2) + header/footer(2) + results block(2)
-        .max(1) as usize;
-    let mut over_preview = false;
-    if point_in_rect(mouse.column, mouse.row, area) {
-        let inner = Rect {
-            x: area.x.saturating_add(1),
-            y: area.y.saturating_add(1),
-            width: area.width.saturating_sub(2),
-            height: area.height.saturating_sub(2),
-        };
-        let body = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Min(1),
-                Constraint::Length(1),
-            ])
-            .split(inner)[1];
-        let halves = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(body);
-        over_preview = point_in_rect(mouse.column, mouse.row, halves[1]);
+    let panes = fuzzy_search_popup::areas(area, state.fuzzy_search.mode);
+    let point = (mouse.column, mouse.row).into();
+    if panes.preview.contains(point) {
+        runtime.preview_scroll_delta = runtime
+            .preview_scroll_delta
+            .saturating_add(pane_scroll_delta(mouse, panes.preview.height));
+    } else if panes.results.contains(point) {
+        let len = fuzzy_results_len(state);
+        let search = &mut state.fuzzy_search;
+        scroll_tree_rows(
+            &mut search.scroll_offset,
+            &mut search.selected,
+            len,
+            panes.results.height,
+            pane_scroll_delta(mouse, panes.results.height),
+        );
+        runtime.request_preview_for_selection(state);
     }
-    if over_preview {
-        fuzzy_runtime.preview_scroll_delta =
-            fuzzy_runtime.preview_scroll_delta.saturating_add(delta);
-        return;
-    }
-    let len = fuzzy_results_len(state);
-    if len == 0 {
-        return;
-    }
-    if delta.is_negative() {
-        state.fuzzy_search.selected = state
-            .fuzzy_search
-            .selected
-            .saturating_sub(delta.unsigned_abs() as usize);
-    } else {
-        state.fuzzy_search.selected = (state.fuzzy_search.selected + delta as usize).min(len - 1);
-    }
-    adjust_fuzzy_scroll(state, list_height);
-    fuzzy_runtime.request_preview_for_selection(state);
 }
 
 fn scroll_artifacts_popup(
@@ -363,7 +335,7 @@ fn handle_scroll_event(
         return true;
     }
     if state.fuzzy_search.open {
-        scroll_fuzzy_search_popup(&mouse, screen, state, fuzzy_runtime, delta);
+        scroll_fuzzy_search_popup(&mouse, screen, state, fuzzy_runtime);
         return true;
     }
     // Match the draw order. A wheel outside the modal must not move a pane beneath it.
@@ -437,56 +409,21 @@ pub(super) fn handle_fuzzy_search_mouse_down(
     state: &mut AppState,
     runtime: &mut FuzzySearchRuntime,
 ) -> bool {
-    use ratatui::layout::{Constraint, Direction, Layout, Rect};
-
     let area = dynamic_popup_rect(screen, fuzzy_popup_size(screen, state));
-    // Modal: ignore clicks outside the popup (and prevent underlying panes from receiving them).
-    if !point_in_rect(mouse.column, mouse.row, area) {
-        return true;
-    }
-
-    let list_height = area
-        .height
-        .saturating_sub(6) // outer(2) + header/footer(2) + results block(2)
-        .max(1) as usize;
-
-    let inner = Rect {
-        x: area.x.saturating_add(1),
-        y: area.y.saturating_add(1),
-        width: area.width.saturating_sub(2),
-        height: area.height.saturating_sub(2),
-    };
-    let body = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
-        .split(inner)[1];
-    let halves = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(body);
-
-    // RESULTS block has its own border.
-    let results_inner = Rect {
-        x: halves[0].x.saturating_add(1),
-        y: halves[0].y.saturating_add(1),
-        width: halves[0].width.saturating_sub(2),
-        height: halves[0].height.saturating_sub(2),
-    };
-    if point_in_rect(mouse.column, mouse.row, results_inner) {
-        let idx_in_view = mouse.row.saturating_sub(results_inner.y) as usize;
-        let target = state.fuzzy_search.scroll_offset.saturating_add(idx_in_view);
-        let len = fuzzy_results_len(state);
-        if len > 0 && target < len {
+    let panes = fuzzy_search_popup::areas(area, state.fuzzy_search.mode);
+    let point = (mouse.column, mouse.row).into();
+    if let Some((action, _)) = panes.controls().find(|(_, rect)| rect.contains(point)) {
+        apply_search_control(action, state, runtime);
+    } else if let Some(byte) = panes.query_hit(&state.fuzzy_search, point) {
+        state.fuzzy_search.query_cursor = Some(byte);
+    } else if panes.results.contains(point) {
+        adjust_fuzzy_scroll(state, usize::from(panes.results.height));
+        let target = state.fuzzy_search.scroll_offset + usize::from(mouse.row - panes.results.y);
+        if target < fuzzy_results_len(state) {
             state.fuzzy_search.selected = target;
-            adjust_fuzzy_scroll(state, list_height);
             runtime.request_preview_for_selection(state);
         }
     }
-
     true
 }
 

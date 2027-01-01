@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crossterm::cursor::SetCursorStyle;
 use nit_core::{
-    AgentOpsTab, AppState, Mode, PaneId, Prompt, SearchMode, TerminalSelectRegion, UiSelectionPane,
+    AgentOpsTab, AppState, Mode, PaneId, Prompt, TerminalSelectRegion, UiSelectionPane,
 };
 use ratatui::{
     style::{Modifier, Style},
@@ -40,7 +40,7 @@ pub(super) fn draw(
     popup_theme: &Theme,
     syntax: &mut SyntaxRuntime,
     system_stats: &SystemStats,
-    fuzzy_preview: Option<&PreviewModel>,
+    fuzzy_preview: Result<Option<&PreviewModel>, &str>,
     fuzzy_preview_scroll_delta: &mut i32,
     terminal_pane: Option<&crate::pty::PtySession>,
     terminal_popup: Option<&crate::pty::PtySession>,
@@ -50,7 +50,8 @@ pub(super) fn draw(
     reader: &mut markdown::Reader,
 ) -> io::Result<FrameResult> {
     let start = Instant::now();
-    let bar_caret = state.agents.artifacts_popup_open
+    let bar_caret = state.fuzzy_search.open
+        || state.agents.artifacts_popup_open
         || state.focus == PaneId::Notes
         || matches!(state.mode, Mode::Insert);
     let cursor_style = if bar_caret {
@@ -318,17 +319,21 @@ pub(super) fn draw(
             let area = multiway_popup::preferred_size(screen);
             multiway_popup::render(f, area, &state.agents, popup_theme);
         }
-        if state.fuzzy_search.open && !state.fuzzy_search.in_tree {
+        let fuzzy_cursor = if state.fuzzy_search.open && !state.fuzzy_search.in_tree {
             let area = dynamic_popup_rect(screen, fuzzy_popup_size(screen, state));
+            let panes = fuzzy_search_popup::areas(area, state.fuzzy_search.mode);
+            adjust_fuzzy_scroll(state, usize::from(panes.results.height.max(1)));
             fuzzy_search_popup::render(
                 f,
                 area,
                 state,
-                popup_theme,
+                theme,
                 fuzzy_preview,
                 fuzzy_preview_scroll_delta,
-            );
-        }
+            )
+        } else {
+            None
+        };
         if let Some(Prompt::ConfirmQuit) = state.prompt {
             let message = "Quit without saving? (Y/N)";
             let area = dynamic_popup_rect(screen, prompt_size(message));
@@ -352,13 +357,6 @@ pub(super) fn draw(
             render_search_prompt(f, area, popup_theme, &message);
             command_cursor = command_prompt_cursor(area, &prompt.input, prompt.cursor);
         }
-        let fuzzy_cursor = if state.fuzzy_search.open && !state.fuzzy_search.in_tree {
-            let area = dynamic_popup_rect(screen, fuzzy_popup_size(screen, state));
-            fuzzy_search_cursor(area, state)
-        } else {
-            None
-        };
-
         // Modal terminal popup: drawn last so it dims and overlays every other
         // pane/overlay; its shell cursor takes precedence below. The live cwd
         // (polled via ShellCwdProbe in the runner) wins over the cwd pinned at
@@ -460,34 +458,6 @@ pub(super) fn command_prompt_cursor(
     let cursor_text: String = input.chars().take(cursor).collect();
     let cursor_width = unicode_width::UnicodeWidthStr::width(cursor_text.as_str());
     let mut col = inner_x.saturating_add((prefix_width + cursor_width) as u16);
-    let max_col = inner_x.saturating_add(inner_width.saturating_sub(1));
-    if col > max_col {
-        col = max_col;
-    }
-    Some((col, inner_y))
-}
-
-pub(super) fn fuzzy_search_cursor(
-    area: ratatui::layout::Rect,
-    state: &AppState,
-) -> Option<(u16, u16)> {
-    if area.width < 3 || area.height < 3 {
-        return None;
-    }
-    let inner_width = area.width.saturating_sub(2);
-    if inner_width == 0 {
-        return None;
-    }
-    let inner_x = area.x.saturating_add(1);
-    let inner_y = area.y.saturating_add(1);
-    let mode = match state.fuzzy_search.mode {
-        SearchMode::Files => "[FILES]",
-        SearchMode::Content => "[CONTENT]",
-    };
-    let prefix_width =
-        unicode_width::UnicodeWidthStr::width(mode) + unicode_width::UnicodeWidthStr::width("  > ");
-    let query_width = unicode_width::UnicodeWidthStr::width(state.fuzzy_search.query.as_str());
-    let mut col = inner_x.saturating_add((prefix_width + query_width) as u16);
     let max_col = inner_x.saturating_add(inner_width.saturating_sub(1));
     if col > max_col {
         col = max_col;
