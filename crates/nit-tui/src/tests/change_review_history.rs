@@ -203,8 +203,10 @@ fn history_list_uses_roster_surface_and_patch_uses_main_canvas() {
 
 #[test]
 fn commit_dates_align_under_their_heading_and_yield_space_on_small_panes() {
-    let state = fixture();
-    for width in [28, 64] {
+    let mut state = fixture();
+    state.change_review.commits[0].date = "2026-11-23 19:17:02".into();
+    state.change_review.commits[1].date = "2026-11-23 19:09:50".into();
+    for width in [28, 53, 54, 64, 73, 74, 100] {
         let output = screen(&state, width, 16);
         let heading = output
             .lines()
@@ -214,14 +216,48 @@ fn commit_dates_align_under_their_heading_and_yield_space_on_small_panes() {
             .lines()
             .find(|line| line.contains("Commit 0"))
             .unwrap();
-        if width == 64 {
+        if width >= 54 {
             let column =
                 |line: &str, label: &str| line[..line.find(label).unwrap()].chars().count();
             assert_eq!(column(heading, "Date"), column(commit, "2026-11-23"));
+            assert!(heading.contains("newest first"));
+            assert_eq!(commit.contains("19:17:02"), width >= 74);
+            if width >= 74 {
+                assert!(output.find("19:17:02").unwrap() < output.find("19:09:50").unwrap());
+            }
         } else {
             assert!(!heading.contains("Date"));
             assert!(!commit.contains("2026-11-23"));
         }
+    }
+}
+
+#[test]
+fn newer_commits_link_returns_to_the_top_from_both_views() {
+    for (width, expanded) in [(32, false), (64, false), (24, true), (86, true)] {
+        let mut state = fixture();
+        let review = &mut state.change_review;
+        review.selected = 7;
+        review.preview_commit = Some(review.commits[7].id.clone());
+        review.scroll = 14;
+        review.history_patch_open = expanded;
+        review.commits[7].subject = "A long subject line covering the width of a small pane".into();
+        let output = screen(&state, width, 17);
+        let (y, row) = output
+            .lines()
+            .enumerate()
+            .find(|(_, row)| row.contains("↑ 7 newer"))
+            .unwrap();
+        assert_eq!(row.contains("Home"), !expanded && width == 64);
+        let x = row[..row.find('↑').unwrap()].chars().count() as u16;
+        let area = Rect::new(0, 0, width, 17);
+        let review = &mut state.change_review;
+        mouse_select(review, area, Position::new(x - 1, y as u16));
+        assert_eq!(review.selected, 7);
+        mouse_select(review, area, Position::new(x, y as u16));
+        assert_eq!((review.selected, review.scroll), (0, 0));
+        assert!(review.refresh && !review.history_patch_open && review.preview_commit.is_none());
+        assert!(!screen(&state, width, 17).contains("↑ 7 newer"));
     }
 }
 

@@ -55,10 +55,21 @@ fn selected_target(review: &ChangeReview) -> Option<Target> {
 
 type WorkerReply = (Result<ChangeReview, String>, HistoryCache);
 
+// An open or scrolled patch belongs to the reader, even on the first row.
+fn follows_head(review: &ChangeReview) -> bool {
+    review.files.is_empty()
+        && review.selected == 0
+        && !review.history_patch_open
+        && review.commit_file == 0
+        && review.scroll == 0
+        && review.horizontal_scroll == 0
+}
+
 #[derive(Default)]
 pub(crate) struct ReviewRuntime {
     pending: Option<Receiver<WorkerReply>>,
     requested: Option<Target>,
+    requested_follow: bool,
     next_refresh: Option<Instant>,
     cache: HistoryCache,
 }
@@ -75,7 +86,10 @@ impl ReviewRuntime {
                 Err(mpsc::TryRecvError::Disconnected) => Err("Git review worker stopped".into()),
             };
             self.pending = None;
-            if self.requested != selected_target(review) {
+            // The reader may have opened the first patch while Git was running.
+            if self.requested != selected_target(review)
+                || self.requested_follow != follows_head(review)
+            {
                 review.refresh = true;
             } else {
                 let mut snapshot = result.unwrap_or_else(|err| ChangeReview {
@@ -118,7 +132,8 @@ impl ReviewRuntime {
         let workspace = workspace.to_path_buf();
         self.requested = selected_target(review);
         let preferred = self.requested.clone();
-        let follow_head = review.files.is_empty() && review.selected == 0;
+        let follow_head = follows_head(review);
+        self.requested_follow = follow_head;
         let mut cache = std::mem::take(&mut self.cache);
         let (tx, rx) = mpsc::channel();
         if self.next_refresh.is_none() && review.files.is_empty() {
@@ -383,14 +398,18 @@ fn populate_history(
         };
     }
     if cache.head != head {
+        // Keep HEAD first and children above their parents, even across a
+        // merge. Display the same clock Git orders by, including after a rebase.
         let output = git(
             &review.root,
             [
                 "log",
                 "--no-show-signature",
+                "--date-order",
+                "--date=format-local:%Y-%m-%d %H:%M:%S",
                 "-z",
                 &format!("-{HISTORY_LIMIT}"),
-                "--format=%H%x00%<(56,trunc)%an%x00%as%x00%<(160,trunc)%s",
+                "--format=%H%x00%<(56,trunc)%an%x00%cd%x00%<(160,trunc)%s",
                 head,
                 "--",
             ],
@@ -605,7 +624,7 @@ mod tests {
         assert_eq!(first.branch, "main");
         assert!(first.upstream.is_none());
         assert_eq!(first.commits[0].author, "Review Tester");
-        assert_eq!(first.commits[0].date.len(), 10);
+        assert_eq!(first.commits[0].date.len(), 19);
         assert!(first.preview.iter().any(|line| line == "+initial"));
         assert_eq!(first.preview_files[&0], "file");
         assert_eq!(first.line_numbers.last(), Some(&(0, 1)));
@@ -617,12 +636,31 @@ mod tests {
         assert_eq!(synced.upstream.as_deref(), Some("tracking"));
         assert!(!synced.upstream_gone);
         assert_eq!((synced.ahead, synced.behind), (0, 0));
-        run(&["commit", "--allow-empty", "-qm", "next"]);
-        let ahead = read(&mut cache);
+        // A cherry-picked change can have a much older author date.
+        run(&[
+            "commit",
+            "--allow-empty",
+            "--date=2001-06-01T00:00:00Z",
+            "-qm",
+            "next",
+        ]);
+        assert!(follows_head(&first));
+        let ahead = read_review(&dir, Some(&preferred), follows_head(&first), &mut cache).unwrap();
+        assert_eq!(ahead.selected, 0);
+        assert_eq!(ahead.preview_commit.as_ref(), Some(&ahead.commits[0].id));
         assert_eq!(ahead.commits[0].subject, "next");
+        assert_eq!(ahead.commits[1], first.commits[0]);
+        assert!(!ahead.commits[0].date.starts_with("2001-"));
         assert_eq!((ahead.ahead, ahead.behind), (1, 0));
-        let older = read_review(&dir, Some(&preferred), false, &mut cache).unwrap();
+        let mut reading = first.clone();
+        reading.scroll = 1;
+        assert!(!follows_head(&reading));
+        reading.scroll = 0;
+        reading.history_patch_open = true;
+        let older =
+            read_review(&dir, Some(&preferred), follows_head(&reading), &mut cache).unwrap();
         assert_eq!(older.selected, 1);
+        assert!(!follows_head(&older));
         assert_eq!(older.preview_commit, first.preview_commit);
         assert_eq!(older.preview, first.preview);
         assert_eq!(older.hunks, first.hunks);

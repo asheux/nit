@@ -153,7 +153,11 @@ Press **Enter** to open the selected file. For a practice project, [compare stag
 
 ### Browse recent commits
 
-When you have no local changes, **Changes** shows up to 24 recent commits. The ahead and behind counts compare your branch with Git's last local record of the branch it tracks.
+When you have no local changes, **Changes** shows up to 24 commits, newest first. Widen the pane to see when each commit landed in your local time.
+
+Leave the first row selected to follow new commits. Open a patch, scroll through it or select an older commit to keep your place. Click **↑ 2 newer** to jump to the latest commit, or press **Home** in the list. The number counts all commits above the one you're reading.
+
+The ahead and behind counts compare your branch with Git's last local record of the branch it tracks.
 
 Press **Enter** or **→** to expand a commit's changes. Press **Esc** or **←** to return. Within a commit, use `,` and `.` for the previous and next file, `<` and `>` to move ten files, or `g` and `G` for the first and last file.
 
