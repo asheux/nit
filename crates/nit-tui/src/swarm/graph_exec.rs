@@ -694,7 +694,8 @@ fn dispatch_wave(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<SwarmDispa
     let hints = super::task_mail::wave_hints(run, &indices);
     let mut dispatches = Vec::with_capacity(indices.len());
     for (idx, hint) in indices.into_iter().zip(hints) {
-        let prompt = dispatch_with_hint(run, idx, &hint);
+        let room = super::input::room(state, &run.tasks[idx].agent_id);
+        let prompt = dispatch_with_hint(run, idx, &hint, room);
         let task = &run.tasks[idx];
         let agent_id = task.agent_id.clone();
         let task_role = task.role.clone();
@@ -768,17 +769,34 @@ pub(super) fn build_task_prompt_for_test(run: &SwarmRun, task: &SwarmTask) -> St
 
 #[cfg(test)]
 pub(super) fn build_task_prompt(run: &SwarmRun, task: &SwarmTask) -> String {
-    render_task_prompt(run, task, 1, &super::task_mail::hint(run, task)).0
+    render_task_prompt(
+        run,
+        task,
+        1,
+        &super::task_mail::hint(run, task),
+        super::input::room(None, &task.agent_id),
+    )
+    .0
+}
+
+#[cfg(test)]
+pub(super) fn dispatch_task_prompt(run: &mut SwarmRun, index: usize) -> String {
+    let room = super::input::room(None, &run.tasks[index].agent_id);
+    dispatch_task_prompt_with_room(run, index, room)
 }
 
 /// Record only local dispatches. Previewing a prompt must not mint a receipt.
-pub(super) fn dispatch_task_prompt(run: &mut SwarmRun, index: usize) -> String {
+pub(super) fn dispatch_task_prompt_with_room(
+    run: &mut SwarmRun,
+    index: usize,
+    room: usize,
+) -> String {
     run.mail.index_tasks(&run.tasks);
     let hint = super::task_mail::hint(run, &run.tasks[index]);
-    dispatch_with_hint(run, index, &hint)
+    dispatch_with_hint(run, index, &hint, room)
 }
 
-fn dispatch_with_hint(run: &mut SwarmRun, index: usize, hint: &str) -> String {
+fn dispatch_with_hint(run: &mut SwarmRun, index: usize, hint: &str, room: usize) -> String {
     super::evidence::start(run, index);
     let task = &run.tasks[index];
     let dispatch = run
@@ -786,7 +804,8 @@ fn dispatch_with_hint(run: &mut SwarmRun, index: usize, hint: &str) -> String {
         .get(&task.id)
         .and_then(|h| h.last())
         .map_or(1, |h| h.dispatch + 1);
-    let (prompt, receipts) = render_task_prompt(run, task, dispatch, hint);
+    let room = room.saturating_sub(run.schedule.guidance_bytes(&task.id));
+    let (prompt, receipts) = render_task_prompt(run, task, dispatch, hint, room);
     if !receipts.is_empty() {
         run.handoffs
             .entry(task.id.clone())
@@ -801,13 +820,14 @@ fn render_task_prompt(
     task: &SwarmTask,
     dispatch: usize,
     hint: &str,
+    room: usize,
 ) -> (String, Vec<SwarmHandoff>) {
     if let Some(mail) = run
         .review_mail
         .as_ref()
         .filter(|mail| mail.is_repair(&task.id))
     {
-        return mail.render(run, task, dispatch);
+        return mail.render(run, task, dispatch, room);
     }
     let mut handoffs = Vec::with_capacity(task.deps.len());
     let (entries, judges) = collect_dependency_payload(run, task, dispatch, &mut handoffs);
@@ -816,6 +836,7 @@ fn render_task_prompt(
         .any(|h| h.mode == HandoffMode::SummarizedViaJudge);
     let payload = (!entries.is_empty() || handoffs.iter().any(|h| !h.mail.is_empty())).then(|| {
         DependencyContext {
+            input_room: room.saturating_sub(hint.len()),
             claims: run
                 .mail
                 .evidence

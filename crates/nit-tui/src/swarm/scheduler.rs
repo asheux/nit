@@ -19,7 +19,8 @@ use super::{normalize_role_label, SwarmRun, SwarmTask, SwarmTaskState as State, 
 pub(super) struct Schedule {
     /// Only runtime-built analysis groups may summarize their direct inputs.
     pub(super) groups: HashSet<String>,
-    pinned: HashSet<String>,
+    /// Pinned task id to reserved bytes of operator guidance.
+    pinned: HashMap<String, usize>,
     decisions: HashMap<String, Vec<ScheduleDecision>>,
     /// Distinct non-planner lanes across committed waves of this task graph.
     /// A fresh schedule on a follow-up starts a new count.
@@ -35,11 +36,19 @@ impl Schedule {
     }
 
     pub(super) fn pin(&mut self, id: &str) {
-        self.pinned.insert(id.into());
+        self.pinned.entry(id.into()).or_default();
+    }
+
+    pub(super) fn reserve_guidance(&mut self, id: &str, bytes: usize) {
+        *self.pinned.entry(id.into()).or_default() += bytes;
+    }
+
+    pub(super) fn guidance_bytes(&self, id: &str) -> usize {
+        self.pinned.get(id).copied().unwrap_or(0)
     }
 
     pub(super) fn pinned(&self, id: &str) -> bool {
-        self.pinned.contains(id)
+        self.pinned.contains_key(id)
     }
 
     pub(super) fn history(&self, id: &str) -> Vec<ScheduleDecision> {

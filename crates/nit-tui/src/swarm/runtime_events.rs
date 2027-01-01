@@ -504,15 +504,18 @@ fn handle_failed_planning(
     message: &str,
 ) -> RunFate {
     tag_last_agent_message_kind(state, agent_id, &run.mission_id, "plan");
-    if message == super::RUNNER_DISCONNECTED {
+    if message == super::RUNNER_DISCONNECTED || nit_core::agent_bus::input_too_long(message) {
         run.report_status = Some("ERROR".into());
         run.report_output = Some(message.into());
-        super::push_system_alert_to_mission(state, &run.mission_id, message.into());
+        let alert = nit_core::agent_bus::provider_failure_reason(message)
+            .map(|why| format!("Planning · {why}. Shorten the request. No tasks started."))
+            .unwrap_or_else(|| message.into());
+        super::push_system_alert_to_mission(state, &run.mission_id, alert);
         update_mission_final(state, &run.mission_id, "ERROR");
         cleanup_swarm_clones_for_mission(state, &run.mission_id);
         return RunFate::Completed;
     }
-    if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
+    if nit_core::agent_bus::is_soft_cancel(message) {
         let notice = format!("Planning cancelled by operator on {agent_id}. No tasks started.");
         run.report_status = Some("ABORTED".into());
         run.report_output = Some(notice.clone());
@@ -1252,7 +1255,9 @@ fn handle_failed_executing(
 ) -> RunFate {
     // A rejected dispatch never reaches TurnStarted, so any paths still
     // attached to the lane belong to an earlier task.
+    let oversized = nit_core::agent_bus::input_too_long(message);
     let agent_has_writes = message != super::RUNNER_DISCONNECTED
+        && message != super::INPUT_TOO_LARGE
         && state
             .genome_turn_modified
             .get(agent_id)
@@ -1276,7 +1281,8 @@ fn handle_failed_executing(
     let retry_keeps_notes = notes.all(|r| r.status == nit_core::followups::Status::Pending);
     let lost = message == crate::codex_runner::MCP_STOP_CONNECTION_LOST
         || message == super::RUNNER_DISCONNECTED;
-    if lost || message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
+    let stopped = lost || nit_core::agent_bus::is_soft_cancel(message);
+    if stopped {
         // A sibling may still be writing remotely. As with a targeted
         // stop, don't silently reopen this lane for another task or retry.
         let Some(active) = active else {
@@ -1317,7 +1323,10 @@ fn handle_failed_executing(
         if run.verifier_agent_id.as_deref() == Some(agent_id) {
             run.verifier_agent_id = None;
         }
-    } else if retry_keeps_notes && try_retry_failed_task(state, run, agent_id, message) {
+    } else if !oversized
+        && retry_keeps_notes
+        && try_retry_failed_task(state, run, agent_id, message)
+    {
         // Another writer may have blocked the handoff while this task was
         // running. Readiness can then skip the retry and finish the graph.
         return advance_execution(state, outcome, run, writes);
@@ -1342,6 +1351,15 @@ fn handle_failed_executing(
                 completed.task_id
             );
             fail_signoff(state, run, &completed.task_id, report);
+        } else if oversized {
+            // Retrying the same input will fail again. Keep independent work
+            // running and never pass a provider rejection off as a result.
+            let reason = nit_core::agent_bus::provider_failure_reason(message).unwrap_or_default();
+            let report = format!(
+                "Task '{}' · {reason}. Dependent work stopped. See Artifacts for earlier results. Shorten the request or split the inputs.",
+                completed.task_id
+            );
+            fail_signoff(state, run, &completed.task_id, report);
         } else if is_provider_rate_limit_failure(message) {
             // A quota banner is not a result. Finish unrelated tasks but
             // don't pass the provider error to a draft or writer as input.
@@ -1362,7 +1380,7 @@ fn handle_failed_executing(
                 completed.task_id
             );
             fail_signoff(state, run, &completed.task_id, report);
-        } else if !lost && message != nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
+        } else if !stopped {
             block_missing_inputs(state, run, &completed.task_id, completed.writes_expected);
         }
         if completed.expected_artifacts_missing {
@@ -1517,6 +1535,17 @@ fn handle_failed_synthesizing(
 ) -> RunFate {
     run.report_status = Some("ERROR".into());
     run.report_output = Some(message.to_string());
+    if nit_core::agent_bus::input_too_long(message) {
+        let done = run
+            .tasks
+            .iter()
+            .filter(|t| t.state == SwarmTaskState::Done)
+            .count();
+        super::push_system_alert_to_mission(state, &run.mission_id, format!(
+            "Team summary input too long. {done} of {} tasks finished. Open Artifacts for their reports and summarize in smaller groups.",
+            run.tasks.len()
+        ));
+    }
     tag_last_agent_message_kind(state, agent_id, &run.mission_id, "synth");
     outcome.artifact_focus = Some(SwarmArtifactFocus::Report {
         mission_id: run.mission_id.clone(),

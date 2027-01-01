@@ -1,7 +1,7 @@
 //! Each live DAG owns its operator receipts. Archived receipts are inspectable,
 //! but a reused task or mission name can never implicitly replay them.
 use super::{
-    graph_exec::{collect_integrate_scope, collect_shard_files, dispatch_task_prompt},
+    graph_exec::{collect_integrate_scope, collect_shard_files, dispatch_task_prompt_with_room},
     push_system_alert_to_mission, timestamp_label, SwarmDispatch, SwarmRuntime, SwarmStage,
     SwarmTaskState,
 };
@@ -448,7 +448,17 @@ impl SwarmRuntime {
         // A saved receipt names a worker. Never move its pending task,
         // or the separate reviewer promised in the confirmation.
         let run = self.runs.get_mut(mid).expect("validated active mission");
-        run.schedule.pin(&receipt.task_id);
+        // Reserve text, attached evidence, and the larger of the two
+        // follow-up envelopes before fitting upstream reports on any retry.
+        let source_bytes = receipt.source.as_ref().map_or(0, |s| {
+            s.path.len()
+                + s.revision.as_ref().map_or(0, |r| r.len())
+                + s.hunk.as_ref().map_or(0, |h| h.len())
+        });
+        run.schedule.reserve_guidance(
+            &receipt.task_id,
+            receipt.text.len() + source_bytes + receipt.id.len() + receipt.task_id.len() + 128,
+        );
         inbox.entries.push(receipt);
         if let Some(tasks) = successor {
             run.schedule.pin(&tasks[1].id);
@@ -632,10 +642,11 @@ impl SwarmRuntime {
             }
         }
         super::evidence::refresh(run);
-        let mut prompt = dispatch_task_prompt(run, index);
+        let previous = format!("\n\nContinue this same task with the operator follow-up. Preserve prior work and return the required final handoff. Previous turn output:\n{}", super::truncate_chars(message, 8000));
+        let room = super::input::room(Some(state), agent).saturating_sub(previous.len());
+        let mut prompt = dispatch_task_prompt_with_room(run, index, room);
         let task = &run.tasks[index];
-        prompt.push_str("\n\nContinue this same task with the operator follow-up. Preserve prior work and return the required final handoff. Previous turn output:\n");
-        prompt.push_str(&super::truncate_chars(message, 8000));
+        prompt.push_str(&previous);
         let dispatch = SwarmDispatch {
             read_only: !task.writes,
             mission_id: mid.into(),

@@ -140,7 +140,9 @@ nit sets `NIT_MCP_AGENT_ID` and the connection address (`NIT_MCP_BACKCHANNEL_SOC
 
 ### Limit how much text each agent receives
 
-By default, nit sets no byte limit on task requests. Set `NIT_PROMPT_TIERS=1` to use the limits below. To limit just one role, set `NIT_PROMPT_BUDGET_<ROLE>` with a role from the table. An explicit role limit works even when tiers are off.
+nit fits shared reports and the team summary request to the receiving model. When its context window is known, nit budgets two bytes per token and reserves 4 KiB for turn instructions. This estimate leaves space for tools and the reply. Codex also has a separate limit of 1,048,576 input characters. When the window is unknown, nit uses that ceiling in bytes, with room for framing. nit keeps your instructions intact.
+
+Role limits are optional. Set `NIT_PROMPT_TIERS=1` to use the limits below. To limit just one role, set `NIT_PROMPT_BUDGET_<ROLE>` with a role from the table. An explicit role limit works even when tiers are off. A higher role limit cannot raise the provider limit.
 
 | Role | Bytes with tiers enabled |
 | --- | ---: |

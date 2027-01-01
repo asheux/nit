@@ -7,7 +7,7 @@ use nit_core::{AgentAlertSeverity, AgentBusEvent, AgentDiagnosticEvent, AgentSta
 
 use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
 use crate::codex_runner::{CodexCommand, CodexRunner};
-use crate::swarm::{is_agent_busy, is_agent_in_flight, SwarmDispatch};
+use crate::swarm::{is_agent_busy, is_agent_in_flight, SwarmDispatch, CODEX_INPUT_BYTES};
 use crate::vitals::VitalsState;
 
 /// Resolve the working directory for a runner dispatch keyed on
@@ -212,6 +212,7 @@ fn rejected_swarm_turn(
     state: &AppState,
     agent_id: &str,
     mission_id: Option<&str>,
+    message: &str,
 ) -> Option<AgentBusEvent> {
     let mid = mission_id?;
     state
@@ -224,7 +225,7 @@ fn rejected_swarm_turn(
             mission_id: Some(mid.into()),
             thread_id: None,
             token_count: None,
-            message: crate::swarm::RUNNER_DISCONNECTED.into(),
+            message: message.into(),
         })
 }
 
@@ -483,11 +484,67 @@ pub(super) fn maybe_dispatch_codex_turn(
         return;
     }
 
-    // Ensure genome context is always included, even when called directly
-    // (e.g. from @new clones, artifacts popup, or queued turn dequeue).
+    // Immediate UI feedback: mark the model as queued and show the loader/breather row.
+    let Some(agent) = state.agents.agents_get_mut(&model) else {
+        return;
+    };
+    // The Codex runner may still be at its global parallel cap, so treat the turn as queued
+    // until we receive `TurnStarted` from the backend. This keeps the roster HB column from
+    // flagging queued turns as stalled (no heartbeats yet).
+    //
+    // Do NOT flip Running → Waiting: when a prior turn is still in flight for
+    // this agent, overwriting status to Waiting causes the ROSTER to show
+    // "WAITING" while the AGENT panel still shows live ELAP/HB/OUT counters
+    // (because active_turns[agent] is unchanged). Preserve Running and Error.
+    if !matches!(agent.status, AgentStatus::Running | AgentStatus::Error) {
+        agent.status = AgentStatus::Waiting;
+    }
+    if matches!(origin, TurnOrigin::Direct) {
+        agent.queue_len = agent.queue_len.saturating_add(1).max(1);
+    } else {
+        agent.queue_len = agent.queue_len.max(1);
+    }
+    agent.heartbeat_age_secs = 0;
+    agent.last_message = "queued".into();
+    // Always reflect the active mission context (including clearing it for non-mission chat).
+    agent.current_mission = mission_id.clone();
+
+    let now = Instant::now();
+    state.agents.active_turns.insert(
+        model.clone(),
+        nit_core::state::AgentTurnState {
+            progress: None,
+            started_at: now,
+            last_heartbeat_at: now,
+            last_output_at: now,
+            stage: Some("queued".into()),
+        },
+    );
+
+    state.agents.mcp.last_error = None;
+    state.agents.note_event();
+    vitals.record_agent_event(now);
+
+    // Both immediate and dequeued swarm turns need a terminal event, even
+    // when the original request alone cannot fit. Codex counts characters.
+    if prompt.len() > CODEX_INPUT_BYTES && prompt.chars().nth(CODEX_INPUT_BYTES).is_some() {
+        if let Some(event) = rejected_swarm_turn(
+            state,
+            &model,
+            mission_id.as_deref(),
+            crate::swarm::INPUT_TOO_LARGE,
+        ) {
+            state.agents.rejected_codex_turns.push(event);
+            return;
+        }
+    }
+
+    // Optional observations must never crowd out the original request.
     let prompt = match build_genome_context(state, &model) {
-        Some(ctx) => format!("{ctx}{prompt}"),
-        None => prompt,
+        Some(ctx) if prompt.len().saturating_add(ctx.len()) <= CODEX_INPUT_BYTES => {
+            format!("{ctx}{prompt}")
+        }
+        _ => prompt,
     };
 
     let session = session_for_lane(&model, session);
@@ -523,7 +580,11 @@ pub(super) fn maybe_dispatch_codex_turn(
         } else {
             state.agents.codex_used_tokens.get(&model).copied()
         };
-        let used_tokens = if let Some(baseline) = baseline_used {
+        // A fresh context contains neither earlier tasks on this lane nor
+        // the rest of the team's transcript.
+        let used_tokens = if resume_thread_id.is_none() {
+            prompt_tokens_est.min(max_tokens)
+        } else if let Some(baseline) = baseline_used {
             baseline.saturating_add(prompt_tokens_est).min(max_tokens)
         } else if let Some(mission_id) = mission_id.as_deref() {
             estimate_codex_context_tokens_for_mission(state, mission_id).min(max_tokens)
@@ -579,47 +640,6 @@ pub(super) fn maybe_dispatch_codex_turn(
         state.agents.codex_context_remaining_pct.remove(&model);
     }
 
-    // Immediate UI feedback: mark the model as queued and show the loader/breather row.
-    let Some(agent) = state.agents.agents_get_mut(&model) else {
-        return;
-    };
-    // The Codex runner may still be at its global parallel cap, so treat the turn as queued
-    // until we receive `TurnStarted` from the backend. This keeps the roster HB column from
-    // flagging queued turns as stalled (no heartbeats yet).
-    //
-    // Do NOT flip Running → Waiting: when a prior turn is still in flight for
-    // this agent, overwriting status to Waiting causes the ROSTER to show
-    // "WAITING" while the AGENT panel still shows live ELAP/HB/OUT counters
-    // (because active_turns[agent] is unchanged). Preserve Running and Error.
-    if !matches!(agent.status, AgentStatus::Running | AgentStatus::Error) {
-        agent.status = AgentStatus::Waiting;
-    }
-    if matches!(origin, TurnOrigin::Direct) {
-        agent.queue_len = agent.queue_len.saturating_add(1).max(1);
-    } else {
-        agent.queue_len = agent.queue_len.max(1);
-    }
-    agent.heartbeat_age_secs = 0;
-    agent.last_message = "queued".into();
-    // Always reflect the active mission context (including clearing it for non-mission chat).
-    agent.current_mission = mission_id.clone();
-
-    let now = Instant::now();
-    state.agents.active_turns.insert(
-        model.clone(),
-        nit_core::state::AgentTurnState {
-            progress: None,
-            started_at: now,
-            last_heartbeat_at: now,
-            last_output_at: now,
-            stage: Some("queued".into()),
-        },
-    );
-
-    state.agents.mcp.last_error = None;
-    state.agents.note_event();
-    vitals.record_agent_event(now);
-
     let reasoning_effort = state
         .agents
         .codex_selected_reasoning_effort
@@ -648,7 +668,12 @@ pub(super) fn maybe_dispatch_codex_turn(
         read_only,
     });
     if !ok {
-        if let Some(event) = rejected_swarm_turn(state, &model, mission_id.as_deref()) {
+        if let Some(event) = rejected_swarm_turn(
+            state,
+            &model,
+            mission_id.as_deref(),
+            crate::swarm::RUNNER_DISCONNECTED,
+        ) {
             state.agents.rejected_codex_turns.push(event);
             return;
         }
@@ -970,7 +995,11 @@ pub(super) fn maybe_dispatch_claude_turn(
         } else {
             state.agents.claude_used_tokens.get(&model).copied()
         };
-        let used_tokens = if let Some(baseline) = baseline_used {
+        // A fresh context contains neither earlier tasks on this lane nor
+        // the rest of the team's transcript.
+        let used_tokens = if resume_session_id.is_none() {
+            prompt_tokens_est.min(max_tokens)
+        } else if let Some(baseline) = baseline_used {
             baseline.saturating_add(prompt_tokens_est).min(max_tokens)
         } else if let Some(mission_id) = mission_id.as_deref() {
             estimate_claude_context_tokens_for_mission(state, mission_id).min(max_tokens)
@@ -1119,7 +1148,12 @@ pub(super) fn maybe_dispatch_claude_turn(
         max_turns,
     });
     if !ok {
-        if let Some(event) = rejected_swarm_turn(state, &model, mission_id.as_deref()) {
+        if let Some(event) = rejected_swarm_turn(
+            state,
+            &model,
+            mission_id.as_deref(),
+            crate::swarm::RUNNER_DISCONNECTED,
+        ) {
             state.agents.rejected_claude_turns.push(event);
             return;
         }
@@ -1217,6 +1251,14 @@ pub(crate) fn augment_dispatch_prompt_with_landscape(
     let Some(section) = build_propose_genome_landscape(state, scope_files, role) else {
         return;
     };
+    if dispatch.prompt.len().saturating_add(section.len()) > CODEX_INPUT_BYTES
+        && state
+            .agents
+            .agents_get(&dispatch.agent_id)
+            .is_some_and(|lane| lane.is_codex())
+    {
+        return;
+    }
     dispatch.prompt.push_str(&section);
 }
 

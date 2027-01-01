@@ -4917,30 +4917,36 @@ fn rejected_planner_does_not_start_fallback_writers() {
 
 #[test]
 fn operator_cancel_during_planning_never_starts_fallback_writers() {
-    let mut state = new_state();
-    let mut runtime = build_active_swarm_run(&mut state, "stop-plan", &["planner", "writer"]);
-    let run = runtime.runs.get_mut("stop-plan").unwrap();
-    run.stage = SwarmStage::Planning;
-    run.tasks.clear();
-    let output = runtime.handle_event(
-        &mut state,
-        &AgentBusEvent::TurnFailed {
-            agent_id: "planner".into(),
-            mission_id: Some("stop-plan".into()),
-            thread_id: None,
-            token_count: None,
-            message: nit_core::OPERATOR_CANCEL_TURN_MESSAGE.into(),
-        },
-    );
-    assert!(output.is_empty());
-    assert!(runtime.mission_was_aborted("stop-plan"));
-    assert!(runtime.completed_runs["stop-plan"].tasks.is_empty());
-    assert_eq!(state.agents.missions[0].status, "ABORTED");
-    assert!(state
-        .agents
-        .messages
-        .iter()
-        .any(|m| m.text.contains("Planning cancelled by operator")));
+    for reason in [
+        nit_core::OPERATOR_CANCEL_TURN_MESSAGE,
+        "Cancelled (MCP stop)",
+        "Cancelled (MCP reconnect)",
+    ] {
+        let mut state = new_state();
+        let mut runtime = build_active_swarm_run(&mut state, "stop-plan", &["planner", "writer"]);
+        let run = runtime.runs.get_mut("stop-plan").unwrap();
+        run.stage = SwarmStage::Planning;
+        run.tasks.clear();
+        let output = runtime.handle_event(
+            &mut state,
+            &AgentBusEvent::TurnFailed {
+                agent_id: "planner".into(),
+                mission_id: Some("stop-plan".into()),
+                thread_id: None,
+                token_count: None,
+                message: reason.into(),
+            },
+        );
+        assert!(output.is_empty());
+        assert!(runtime.mission_was_aborted("stop-plan"));
+        assert!(runtime.completed_runs["stop-plan"].tasks.is_empty());
+        assert_eq!(state.agents.missions[0].status, "ABORTED");
+        assert!(state
+            .agents
+            .messages
+            .iter()
+            .any(|m| m.text.contains("Planning cancelled by operator")));
+    }
 }
 
 #[test]

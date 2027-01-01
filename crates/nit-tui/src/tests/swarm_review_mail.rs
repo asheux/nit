@@ -221,6 +221,90 @@ fn repair_keeps_large_findings_and_suggestions_by_default() {
 }
 
 #[test]
+fn repair_reserves_every_issue_before_spending_context_on_suggestions() {
+    let (mut state, mut runtime) = reviewing(2);
+    state
+        .agents
+        .claude_effective_context_window_tokens
+        .insert(WRITER.into(), 4096);
+    let suggestion = "optional".repeat(350);
+    let first = review(
+        0,
+        json!([{"file":"engine.c","issue":"timer drift","suggestion":suggestion}]),
+        false,
+    );
+    let later = "港".repeat(500);
+    let second = review(1, json!([{"file":"menu.c","issue":later,"line":24}]), false);
+    assert!(runtime.handle_event(&mut state, &first).is_empty());
+    let work = runtime.handle_event(&mut state, &second);
+    assert_eq!(work.len(), 1);
+    let prompt = &work[0].prompt;
+    assert!(prompt.len() <= super::super::input::room(Some(&state), WRITER));
+    assert!(prompt.contains("timer drift") && prompt.contains(&later));
+    assert!(!prompt.contains(&suggestion));
+    let run = &runtime.runs[MID];
+    let receipts = &run.handoffs[&run.tasks.last().unwrap().id];
+    assert_eq!(receipts[0].mode, HandoffMode::Truncated);
+    assert_eq!(receipts[1].mode, HandoffMode::Findings);
+}
+
+#[test]
+fn oversized_review_never_starts_a_blind_repair_or_certifies_a_subset() {
+    for repair in [true, false] {
+        let (mut state, mut runtime) = reviewing(1);
+        if repair {
+            state
+                .agents
+                .claude_effective_context_window_tokens
+                .insert(WRITER.into(), 4096);
+        } else {
+            state
+                .agents
+                .codex_effective_context_window_tokens
+                .insert(reviewer(0), 4096);
+        }
+        let report = review(
+            0,
+            json!([{"file":"engine.c","issue":"港".repeat(2000)}]),
+            false,
+        );
+        let work = runtime.handle_event(&mut state, &report);
+        let warning = if repair {
+            assert!(work.is_empty());
+            "No repairs started"
+        } else {
+            assert_eq!(work.len(), 1);
+            let reply = writer_reply(WRITER, "Updated timer.\n<SWARM_TASK_COMPLETE>");
+            assert!(runtime.handle_event(&mut state, &reply).is_empty());
+            "Repairs remain unverified"
+        };
+        let run = &runtime.completed_runs[MID];
+        assert_eq!(run.report_status.as_deref(), Some("FAILED"));
+        assert!(run.report_output.as_deref().unwrap().contains(warning));
+    }
+}
+
+#[test]
+fn recheck_uses_an_independent_peer_when_the_reporter_cannot_fit_the_findings() {
+    let (mut state, mut runtime) = reviewing(2);
+    state
+        .agents
+        .codex_effective_context_window_tokens
+        .insert(reviewer(0), 4096);
+    let issue = "港".repeat(2000);
+    let report = review(0, json!([{"file":"engine.c","issue":issue}]), false);
+    assert!(runtime.handle_event(&mut state, &report).is_empty());
+    let repair = runtime.handle_event(&mut state, &review(1, json!([]), false));
+    assert_eq!(repair.len(), 1);
+    let reply = writer_reply(WRITER, "Updated timer.\n<SWARM_TASK_COMPLETE>");
+    let check = runtime.handle_event(&mut state, &reply);
+    assert_eq!(check.len(), 1);
+    assert!(check[0].read_only);
+    assert_eq!(check[0].agent_id, reviewer(1));
+    assert!(check[0].prompt.contains(&issue));
+}
+
+#[test]
 fn repair_limits_utf8_bytes_and_keeps_whole_records() {
     const N: usize = 48;
     const LIMIT: usize = 33 * 1024;

@@ -7,6 +7,10 @@ use nit_core::{AgentBusEvent, AgentStatus, MissionPhase};
 /// The runner did not accept this command, so no terminal event will arrive.
 pub(crate) const RUNNER_DISCONNECTED: &str =
     "The agent runner disconnected before accepting this task. No work started on this turn.";
+// UTF-8 bytes conservatively bound the provider's character count. Leave
+// one character for the newline added by the exec transport.
+pub(crate) const CODEX_INPUT_BYTES: usize = 1_048_576 - 1;
+pub(crate) use nit_core::agent_bus::INPUT_TOO_LARGE;
 
 mod artifacts;
 mod budgets;
@@ -27,6 +31,7 @@ mod finished_followup;
 mod followup_route;
 mod gate_retry;
 mod graph_exec;
+mod input;
 pub mod intent;
 mod json;
 pub(crate) mod limits;

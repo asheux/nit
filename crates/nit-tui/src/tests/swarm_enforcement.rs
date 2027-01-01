@@ -981,3 +981,34 @@ fn read_only_replies_preserve_requested_checks_and_project_work() {
         assert!(run_gates_label(run).is_some(), "{prompt}");
     }
 }
+
+#[test]
+fn rejected_input_does_not_replay_writes_launch_checks_or_summarize_an_error() {
+    for error in [
+        INPUT_TOO_LARGE,
+        "Input exceeds the maximum length of 1048576 characters.",
+    ] {
+        let mut state = make_state_for_retry();
+        let mut runtime = test_runtime_with_running_tasks(MID, &[("integ", "integrate")]);
+        let run = runtime.runs.get_mut(MID).unwrap();
+        run.tasks[0].writes = true;
+        run.tasks
+            .push(make_task("next", "s1", Some("review"), vec!["task-00"]));
+        run.gate_bundle = Some(GateBundle::Rust);
+        run.verifier_agent_id = Some("verify".into());
+        let failure = AgentBusEvent::TurnFailed {
+            agent_id: "integ".into(),
+            mission_id: Some(MID.into()),
+            thread_id: None,
+            token_count: None,
+            message: error.into(),
+        };
+        assert!(runtime.handle_event(&mut state, &failure).is_empty());
+        let run = &runtime.completed_runs[MID];
+        assert_eq!(run.tasks[0].retries, 0);
+        assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+        assert_eq!(run.tasks[1].state, SwarmTaskState::Skipped);
+        let report = run.report_output.as_deref().unwrap();
+        assert!(report.contains("1048576") && report.contains("task-00"));
+    }
+}

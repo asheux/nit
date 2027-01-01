@@ -29,6 +29,14 @@ pub(super) struct ReviewMail {
 struct Report {
     source: usize,
     items: Vec<usize>,
+    required: usize,
+}
+
+// Includes instructions, the omission notice and the sign-off contract.
+const REPAIR_FRAMING: usize = 768;
+
+fn required_bytes(reports: &[Report]) -> usize {
+    reports.iter().map(|r| r.required).sum()
 }
 
 fn is_verifier(task: &SwarmTask) -> bool {
@@ -195,6 +203,7 @@ pub(super) fn route_ready(
         }
     }
     let mut by_path = HashMap::new();
+    let mut seen = HashSet::new();
     let mut groups = BTreeMap::<&str, Vec<Report>>::new();
     let mut board = Board::new(&run.mission_id, run.agent_ids.iter().map(String::as_str)).ok();
     for (source, task) in run
@@ -249,11 +258,42 @@ pub(super) fn route_ready(
                     let _ = board.drain_keys(owner);
                 }
             }
-            groups
-                .entry(owner)
-                .or_default()
-                .push(Report { source, items });
+            // Reserve every distinct file, line and issue before allowing a
+            // verbose suggested fix to consume space needed by another report.
+            let required = items
+                .iter()
+                .map(|&i| finding_key(&artifacts.findings[i]))
+                .filter(|&key| seen.insert(key))
+                .map(|(file, line, issue)| {
+                    "\n[] \nIssue: \n".len()
+                        + task.id.len()
+                        + file.len()
+                        + issue.len()
+                        + line.map_or(0, |n| "Line: \n".len() + n.to_string().len())
+                })
+                .sum();
+            groups.entry(owner).or_default().push(Report {
+                source,
+                items,
+                required,
+            });
         }
+    }
+
+    // Do not start a partial editing wave when a provider cannot receive its
+    // assigned issues. Explicit operator budgets still permit whole omissions.
+    if groups.iter().any(|(owner, reports)| {
+        run.root_prompt.trim().len() + REPAIR_FRAMING + required_bytes(reports)
+            > super::input::room(Some(state), owner)
+    }) {
+        let id = mail.repair_id.clone();
+        let warning = "The review findings exceed the repair agent’s input limit. No repairs started. Open Artifacts and split the review into smaller groups.".to_owned();
+        super::mission::push_system_alert_to_mission(state, &run.mission_id, warning.clone());
+        run.report_output = Some(warning);
+        run.tasks[index].state = SwarmTaskState::Failed;
+        run.tasks[index].failed = true;
+        super::delivery::skip_dependents(run, &id);
+        return;
     }
 
     // Keep the original join task. Extra tasks point only at relevant
@@ -372,7 +412,9 @@ fn queue_recheck(run: &mut SwarmRun, state: &mut AppState) {
             && !ineligible.contains(t.agent_id.as_str())
             && roster.contains(t.agent_id.as_str())
     });
-    let reporter = reviewers.min_by_key(|t| !mail.sources.contains(&t.id));
+    let reporter = reviewers
+        .clone()
+        .min_by_key(|t| !mail.sources.contains(&t.id));
     let Some(reporter) = reporter else {
         let warning = "No independent reviewer is available to recheck the repairs.".to_owned();
         super::mission::push_system_alert_to_mission(state, &run.mission_id, warning.clone());
@@ -390,6 +432,22 @@ fn queue_recheck(run: &mut SwarmRun, state: &mut AppState) {
     check.title = "Recheck reported issues".into();
     check.artifacts = vec!["findings".into(), "notes".into()];
     check.task_prompt = "Independently inspect the current workspace against each original finding below and the repair reports. Do not edit. Include evidence in artifacts.notes and all remaining issues in artifacts.findings. Use an empty findings array only if all are resolved. This is the final check. No further repair turn follows.\n".into();
+    // All original issues must reach the independent reviewer. A clean reply
+    // to a subset cannot close the review. Leave room for the dependency header.
+    let mut needed = super::prompts::wrap_task_prompt(
+        &run.root_prompt,
+        run.mission_kind,
+        &check,
+        None,
+        &run.scope_files,
+        &run.spawn_cwd,
+        None,
+        false,
+    )
+    .len()
+        + super::task_mail::hint(run, &check).len()
+        + "\nDependency outputs:\n".len();
+    let mut room = super::input::room(Some(state), &check.agent_id);
     let mut seen = HashSet::new();
     for task in run
         .tasks
@@ -399,6 +457,32 @@ fn queue_recheck(run: &mut SwarmRun, state: &mut AppState) {
         for f in findings(task) {
             let key = finding_key(f);
             if seen.insert(key) {
+                needed += "\n[]  — \n".len()
+                    + task.id.len()
+                    + key.0.len()
+                    + key.2.len()
+                    + key.1.map_or(0, |n| 1 + n.to_string().len());
+                if needed > room {
+                    // Preserve the reporting reviewer when possible. If it
+                    // cannot fit the list, use the largest independent lane.
+                    let fallback = reviewers
+                        .clone()
+                        .map(|t| (t, super::input::room(Some(state), &t.agent_id)))
+                        .filter(|(_, bytes)| *bytes >= needed)
+                        .max_by_key(|(_, bytes)| *bytes);
+                    let Some((reviewer, bytes)) = fallback else {
+                        let warning = "No independent reviewer can fit all findings in one request. Repairs remain unverified. Open Artifacts and split the review into smaller groups.".to_owned();
+                        super::mission::push_system_alert_to_mission(
+                            state,
+                            &run.mission_id,
+                            warning.clone(),
+                        );
+                        run.report_output = Some(warning);
+                        return;
+                    };
+                    check.agent_id.clone_from(&reviewer.agent_id);
+                    room = bytes;
+                }
                 let _ = write!(check.task_prompt, "\n[{}] {}", task.id, key.0);
                 if let Some(line) = key.1 {
                     let _ = write!(check.task_prompt, ":{line}");
@@ -466,16 +550,19 @@ impl ReviewMail {
         run: &SwarmRun,
         task: &SwarmTask,
         dispatch: usize,
+        room: usize,
     ) -> (String, Vec<SwarmHandoff>) {
         let mut preamble = String::new();
         super::prompts::append_task_continuation_preamble(&mut preamble, task);
         let limit = run
             .prompt_budget_defaults
             .effective_budget(Some("integrate"), true, &run.prompt_budgets)
-            .saturating_sub(preamble.len() + run.root_prompt.len() + 768);
+            .min(room)
+            .saturating_sub(preamble.len() + run.root_prompt.trim().len() + REPAIR_FRAMING);
         let mut body = String::new();
         let mut seen = HashSet::new();
         let reports = &self.routes[&task.id];
+        let mut optional = limit.saturating_sub(required_bytes(reports));
         let mut receipts = Vec::with_capacity(reports.len());
         let mut omitted = 0;
         // Plan order makes deduplication independent of provider timing.
@@ -512,7 +599,8 @@ impl ReviewMail {
                     ("Suggested fix", &f.suggestion),
                 ] {
                     if let Some(value) = detail {
-                        if body.len() + label.len() + value.len() + 3 <= limit {
+                        if let Some(rest) = optional.checked_sub(label.len() + value.len() + 3) {
+                            optional = rest;
                             let _ = writeln!(body, "{label}: {value}");
                         } else {
                             limited = true;

@@ -217,6 +217,8 @@ fn delivery_history_is_role_and_workspace_local_and_never_overrides_idle_owner()
 fn stopped_worker_stays_out_and_failure_preserves_other_queues() {
     for failure in [
         nit_core::OPERATOR_CANCEL_TURN_MESSAGE,
+        "Cancelled (MCP stop)",
+        "Cancelled (MCP reconnect)",
         crate::codex_runner::MCP_STOP_CONNECTION_LOST,
         "provider unavailable",
     ] {
@@ -277,6 +279,8 @@ fn stopped_worker_stays_out_and_failure_preserves_other_queues() {
 fn stopping_a_planner_during_review_never_restarts_it_for_synthesis() {
     for failure in [
         nit_core::OPERATOR_CANCEL_TURN_MESSAGE,
+        "Cancelled (MCP stop)",
+        "Cancelled (MCP reconnect)",
         crate::codex_runner::MCP_STOP_CONNECTION_LOST,
     ] {
         let (mut state, mut run) = team(&["a", "b"]);

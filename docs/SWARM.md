@@ -241,6 +241,7 @@ Open `.nit/swarm/<mission-id>/` in the project. Replace `<mission-id>` with the 
 | --- | --- |
 | `run.json` | Task status, reported checks and what nit passed between tasks |
 | `summary.json` | Team summary |
+| `report/final.md` | Final reply or summary failure details |
 | `tasks/<task-id>/output.md` | Full task reply |
 | `tasks/<task-id>/artifacts.json` | Reported files, commands, risks and notes |
 | `gates/report.json` | Results for each check and overall status |
@@ -255,7 +256,9 @@ Agents can read built-in guides for their role, including `swarm-plan`, `swarm-j
 
 ## Control cost and cancel work
 
-nit sends task results without a default byte limit. Your provider still sets a limit on how much text a model can read. Larger requests may cost more or be rejected. **DAG** shows how much text each task received.
+When reports exceed the receiving model’s estimated input budget, nit marks missing evidence and sends excerpts. It preserves short reports where possible, gives priority to verdicts and failures, and keeps the beginning and end of long reports. **DAG** shows how much text each task received. Check the handoffs in `run.json` for the delivery mode and byte count.
+
+If a provider still rejects the input, look for **input too long** in chat. Open **Artifacts** for completed reports and **Agent Ops → Diag** for diagnostics. A rejected task blocks dependent work. Independent tasks can finish. To recover, ask for smaller groups of reports to be summarized separately.
 
 To limit incoming text for one mission, add `budget=integrate:600000` to `@swarm`. This gives the agent combining edits up to 600,000 bytes. You can also [set limits by role](ENVIRONMENT.md#limit-how-much-text-each-agent-receives). Full reports stay on disk.
 

@@ -136,6 +136,7 @@ pub(super) struct DependencyContext<'a> {
     pub handoffs: &'a mut [SwarmHandoff],
     pub entries: Vec<Dependency>,
     pub budget: usize,
+    pub input_room: usize,
 }
 
 const TRUNCATED: &str = "\n[…truncated under prompt budget…]";
@@ -167,11 +168,49 @@ impl DependencyContext<'_> {
                 .iter()
                 .map(|entry| SEP.len() + entry.label.len() + 2)
                 .sum::<usize>();
-        let available = self.budget.saturating_sub(fixed);
-        let before = out.len();
-        super::task_mail::append(out, self.handoffs, &self.claims, available);
-        let fixed = fixed + (out.len() - before);
         let size: usize = self.entries.iter().map(|entry| entry.text.len()).sum();
+        let mail_room = if self.input_room < self.budget {
+            // Thousands of dependency labels can exceed the window even
+            // before the first body. Preserve room for reported failures.
+            let mandatory = out.len() + footer_len;
+            let room = self.input_room.saturating_sub(mandatory);
+            room - (fixed - mandatory + size).min(room / 2)
+        } else {
+            self.budget.saturating_sub(fixed)
+        };
+        let before = out.len();
+        super::task_mail::append(out, self.handoffs, &self.claims, mail_room);
+        let fixed = fixed + (out.len() - before);
+        if (self.input_room < self.budget && fixed + size > self.input_room)
+            || fixed > self.input_room
+        {
+            let room = self.input_room.saturating_sub(out.len() + footer_len);
+            let reports: Vec<_> = self
+                .entries
+                .iter()
+                .map(|entry| super::input::Report {
+                    header: if self.handoffs[entry.index].mode == HandoffMode::Truncated {
+                        format!("{SEP}{} [truncated]\n", entry.label)
+                    } else {
+                        format!("{SEP}{}\n", entry.label)
+                    },
+                    // Exclude the role budget's marker from any second cut.
+                    body: entry.text[..self.handoffs[entry.index].bytes].into(),
+                    priority: entry.role.as_deref() == Some("judge"),
+                })
+                .collect();
+            let sent = super::input::append(out, &reports, room);
+            for (entry, bytes) in self.entries.iter().zip(sent) {
+                let receipt = &mut self.handoffs[entry.index];
+                receipt.bytes = bytes.min(receipt.bytes);
+                if receipt.bytes == 0 {
+                    receipt.mode = HandoffMode::Omitted;
+                } else if bytes < entry.text.trim().len() {
+                    receipt.mode = HandoffMode::Truncated;
+                }
+            }
+            return;
+        }
         if size > self.budget.saturating_sub(fixed) {
             self.compact(task, fixed);
         }
@@ -229,7 +268,8 @@ impl DependencyContext<'_> {
         let room = self
             .budget
             .checked_sub(fixed)
-            .unwrap_or(limit + TRUNCATED.len());
+            .unwrap_or(limit + TRUNCATED.len())
+            .min(self.input_room.saturating_sub(fixed));
         if size > room {
             self.share_remaining(room);
         }
