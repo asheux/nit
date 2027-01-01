@@ -77,18 +77,21 @@ fn list_index_paths_respects_gitignore_and_hidden() {
     write(&tmp.path.join("ignored.txt"), "nope\n");
     write(&tmp.path.join("target/build.log"), "ignored\n");
 
-    let paths = list_index_paths(&tmp.path, false, false).expect("list_index_paths");
+    let paths = list_index_paths(&tmp.path, false, false, Command::new("git"), || false)
+        .expect("list_index_paths");
     assert!(contains_path(&paths, "src/main.rs"));
     assert!(!contains_path(&paths, ".env"));
     assert!(!contains_path(&paths, "ignored.txt"));
     assert!(!contains_path(&paths, "target/build.log"));
 
-    let paths = list_index_paths(&tmp.path, true, false).expect("list_index_paths");
+    let paths = list_index_paths(&tmp.path, true, false, Command::new("git"), || false)
+        .expect("list_index_paths");
     assert!(contains_path(&paths, "src/main.rs"));
     assert!(contains_path(&paths, ".env"));
     assert!(!contains_path(&paths, "ignored.txt"));
 
-    let paths = list_index_paths(&tmp.path, true, true).expect("list_index_paths");
+    let paths = list_index_paths(&tmp.path, true, true, Command::new("git"), || false)
+        .expect("list_index_paths");
     assert!(contains_path(&paths, "src/main.rs"));
     assert!(contains_path(&paths, ".env"));
     assert!(contains_path(&paths, "ignored.txt"));
@@ -106,6 +109,8 @@ fn content_worker_finds_first_match_and_reports_position() {
         &tmp.path.join("src/main.rs"),
         "fn main() {\n    println!(\"hi\");\n}\n",
     );
+
+    write(&tmp.path.join("src/binary.dat"), "main\0main");
 
     let generation = 7u64;
     let active = Arc::new(AtomicU64::new(generation));
@@ -288,4 +293,82 @@ fn posix_backslashes_survive_git_walk_file_search_and_content_search() {
             assert_eq!(row.snippet, content);
         }
     }
+}
+
+#[test]
+fn a_missing_git_executable_falls_back_to_visible_files() {
+    let tmp = TempDir::new("missing-git");
+    write(&tmp.path.join("src/main.rs"), "");
+    write(&tmp.path.join(".hidden/private"), "");
+    write(&tmp.path.join(".git/internal"), "");
+    let git = || Command::new(tmp.path.join("unavailable-git"));
+    let paths = list_index_paths(&tmp.path, false, false, git(), || false).unwrap();
+    assert_eq!(paths, [PathBuf::from("src/main.rs")]);
+    let paths = list_index_paths(&tmp.path, true, false, git(), || false).unwrap();
+    assert_eq!(paths.len(), 2);
+    assert!(contains_path(&paths, ".hidden/private"));
+    assert!(list_index_paths(&tmp.path, true, false, git(), || true)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn stale_requests_cannot_restart_an_old_index_or_content_scan() {
+    let tmp = TempDir::new("latest-search");
+    write(&tmp.path.join("demo.rs"), "needle");
+    let (index_tx, index_rx) = unbounded();
+    let (content_tx, content_rx) = unbounded();
+    for generation in 1..=30 {
+        index_tx
+            .send(IndexCommand::BuildIndex {
+                generation,
+                root: tmp.path.clone(),
+                show_ignored: false,
+                show_hidden: false,
+            })
+            .unwrap();
+        content_tx
+            .send(ContentCommand::Search {
+                generation,
+                root: tmp.path.clone(),
+                query: "needle".into(),
+                show_ignored: false,
+                show_hidden: false,
+            })
+            .unwrap();
+    }
+    index_tx.send(IndexCommand::Shutdown).unwrap();
+    content_tx.send(ContentCommand::Shutdown).unwrap();
+    let (events, out) = unbounded();
+    index_coordinator_loop(index_rx, events, Arc::new(AtomicU64::new(30)));
+    assert!(matches!(
+        out.try_iter().collect::<Vec<_>>().as_slice(),
+        [
+            IndexEvent::Started { generation: 30 },
+            IndexEvent::Batch {
+                generation: 30,
+                total_indexed: 1,
+                ..
+            },
+            IndexEvent::Done {
+                generation: 30,
+                total_files: 1,
+                ..
+            }
+        ]
+    ));
+    let (events, out) = unbounded();
+    content_coordinator_loop(content_rx, events, Arc::new(AtomicU64::new(30)));
+    assert!(matches!(
+        out.try_iter().collect::<Vec<_>>().as_slice(),
+        [
+            ContentEvent::Started { generation: 30 },
+            ContentEvent::MatchBatch { generation: 30, .. },
+            ContentEvent::Done {
+                generation: 30,
+                total_matches: 1,
+                ..
+            }
+        ]
+    ));
 }

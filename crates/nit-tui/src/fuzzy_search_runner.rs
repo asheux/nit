@@ -90,6 +90,7 @@ impl FileIndexRunner {
     }
 
     pub fn shutdown(&mut self) {
+        self.active_generation.store(u64::MAX, Ordering::Relaxed);
         let _ = self.cmd_tx.send(IndexCommand::Shutdown);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -102,33 +103,25 @@ fn index_coordinator_loop(
     event_tx: Sender<IndexEvent>,
     active_generation: Arc<AtomicU64>,
 ) {
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    while let Ok(cmd) = cmd_rx.recv() {
-        match cmd {
-            IndexCommand::BuildIndex {
+    // The sender publishes the newest generation before enqueueing. Run on
+    // this dedicated thread so rapid filter changes never pile up Git jobs.
+    while let Ok(IndexCommand::BuildIndex {
+        generation,
+        root,
+        show_hidden,
+        show_ignored,
+    }) = cmd_rx.recv()
+    {
+        if active_generation.load(Ordering::Relaxed) == generation {
+            run_index_worker(
                 generation,
                 root,
                 show_hidden,
                 show_ignored,
-            } => {
-                active_generation.store(generation, Ordering::Relaxed);
-                let tx = event_tx.clone();
-                let gen = Arc::clone(&active_generation);
-                workers.push(
-                    thread::Builder::new()
-                        .name(format!("nit-search-index-worker-{generation}"))
-                        .spawn(move || {
-                            run_index_worker(generation, root, show_hidden, show_ignored, gen, tx)
-                        })
-                        .expect("spawn index worker"),
-                );
-            }
-            IndexCommand::Shutdown => break,
+                Arc::clone(&active_generation),
+                event_tx.clone(),
+            );
         }
-    }
-    active_generation.store(u64::MAX, Ordering::Relaxed);
-    for handle in workers {
-        let _ = handle.join();
     }
 }
 
@@ -143,7 +136,13 @@ fn run_index_worker(
     let start = Instant::now();
     let _ = event_tx.send(IndexEvent::Started { generation });
 
-    let rel_paths = match list_index_paths(&root, show_hidden, show_ignored) {
+    let rel_paths = match list_index_paths(
+        &root,
+        show_hidden,
+        show_ignored,
+        Command::new("git"),
+        || active_generation.load(Ordering::Relaxed) != generation,
+    ) {
         Ok(v) => v,
         Err(err) => {
             let _ = event_tx.send(IndexEvent::Error {
@@ -195,70 +194,31 @@ fn list_index_paths(
     root: &Path,
     show_hidden: bool,
     show_ignored: bool,
+    mut git: Command,
+    cancelled: impl Fn() -> bool,
 ) -> Result<Vec<PathBuf>, String> {
-    if let Some(mut paths) = git_ls_files(root, show_ignored)? {
-        if !show_hidden {
-            paths.retain(|p| !is_hidden_rel_path(p));
-        }
-        return Ok(paths);
-    }
-    fs_walk_files(root, show_hidden)
-}
-
-fn git_ls_files(root: &Path, show_ignored: bool) -> Result<Option<Vec<PathBuf>>, String> {
-    let mut out = Vec::new();
-    let Some(mut main) = run_git_ls_files(
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
-    )?
-    else {
-        return Ok(None);
-    };
-    out.append(&mut main);
-    if show_ignored {
-        let Some(mut ignored) = run_git_ls_files(
-            root,
-            &[
-                "ls-files",
-                "-z",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-            ],
-        )?
-        else {
-            return Ok(None);
-        };
-        out.append(&mut ignored);
-    }
-    out.sort();
-    out.dedup();
-    Ok(Some(out))
-}
-
-fn run_git_ls_files(root: &Path, args: &[&str]) -> Result<Option<Vec<PathBuf>>, String> {
-    let output = Command::new("git")
-        .arg("-C")
+    // Without --exclude-standard, --others already includes ignored files.
+    git.arg("-C")
         .arg(root)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("git spawn failed: {e}"))?;
-
-    if output.status.code() != Some(0) {
-        return Ok(None);
+        .args(["ls-files", "-z", "--cached", "--others"]);
+    if !show_ignored {
+        git.arg("--exclude-standard");
     }
+    let output = git.stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let output = match output {
+        Ok(output) if output.status.success() => output,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("git spawn failed: {e}"))
+        }
+        // Git may be absent, or this workspace may be outside a repository.
+        _ => return fs_walk_files(root, show_hidden, cancelled),
+    };
 
     let mut files = Vec::new();
     for part in output.stdout.split(|b| *b == 0) {
+        if cancelled() {
+            return Ok(Vec::new());
+        }
         if part.is_empty() {
             continue;
         }
@@ -272,27 +232,45 @@ fn run_git_ls_files(root: &Path, args: &[&str]) -> Result<Option<Vec<PathBuf>>, 
             std::str::from_utf8(part).map_err(|err| err.to_string())?,
         ));
     }
-    Ok(Some(files))
+    if !show_hidden {
+        files.retain(|p| !is_hidden_rel_path(p));
+    }
+    files.sort_unstable();
+    files.dedup();
+    Ok(files)
 }
 
-fn fs_walk_files(root: &Path, show_hidden: bool) -> Result<Vec<PathBuf>, String> {
+fn fs_walk_files(
+    root: &Path,
+    show_hidden: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<PathBuf>, String> {
     let mut stack = vec![root.to_path_buf()];
     let mut out = Vec::new();
     while let Some(dir) = stack.pop() {
-        let read_dir =
-            fs::read_dir(&dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?;
+        if cancelled() {
+            return Ok(Vec::new());
+        }
+        let read_dir = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if dir != root && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Failed to read {}: {e}", dir.display())),
+        };
         for entry in read_dir {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let file_name = entry.file_name();
-            let name = file_name.to_string_lossy();
-            if name == ".git" {
-                continue;
+            if cancelled() {
+                return Ok(Vec::new());
             }
-            if !show_hidden && name.starts_with('.') {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            if name == ".git" || (!show_hidden && name.as_encoded_bytes().starts_with(b".")) {
                 continue;
             }
             let path = entry.path();
-            let ft = entry.file_type().map_err(|e| e.to_string())?;
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.to_string()),
+            };
             if ft.is_dir() {
                 stack.push(path);
             } else if ft.is_file() {
@@ -304,7 +282,7 @@ fn fs_walk_files(root: &Path, show_hidden: bool) -> Result<Vec<PathBuf>, String>
             }
         }
     }
-    out.sort();
+    out.sort_unstable();
     Ok(out)
 }
 
@@ -800,6 +778,7 @@ impl ContentSearchRunner {
     }
 
     pub fn shutdown(&mut self) {
+        self.active_generation.store(u64::MAX, Ordering::Relaxed);
         let _ = self.cmd_tx.send(ContentCommand::Shutdown);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -812,47 +791,27 @@ fn content_coordinator_loop(
     event_tx: Sender<ContentEvent>,
     active_generation: Arc<AtomicU64>,
 ) {
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    while let Ok(first) = cmd_rx.recv() {
-        let mut latest = match first {
-            ContentCommand::Search { .. } => Some(first),
-            ContentCommand::Shutdown => break,
-        };
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                ContentCommand::Search { .. } => latest = Some(cmd),
-                ContentCommand::Shutdown => {
-                    latest = None;
-                    break;
-                }
-            }
+    // A new query interrupts the current scan via active_generation.
+    // Never reset that counter from a stale command on the receiver.
+    while let Ok(ContentCommand::Search {
+        generation,
+        root,
+        query,
+        show_hidden,
+        show_ignored,
+    }) = cmd_rx.recv()
+    {
+        if active_generation.load(Ordering::Relaxed) == generation {
+            run_content_worker(
+                generation,
+                root,
+                query,
+                show_hidden,
+                show_ignored,
+                Arc::clone(&active_generation),
+                event_tx.clone(),
+            );
         }
-        let Some(ContentCommand::Search {
-            generation,
-            root,
-            query,
-            show_hidden,
-            show_ignored,
-        }) = latest
-        else {
-            break;
-        };
-
-        active_generation.store(generation, Ordering::Relaxed);
-        let tx = event_tx.clone();
-        let gen = Arc::clone(&active_generation);
-        workers.push(
-            thread::Builder::new()
-                .name(format!("nit-search-content-worker-{generation}"))
-                .spawn(move || {
-                    run_content_worker(generation, root, query, show_hidden, show_ignored, gen, tx)
-                })
-                .expect("spawn content worker"),
-        );
-    }
-    active_generation.store(u64::MAX, Ordering::Relaxed);
-    for handle in workers {
-        let _ = handle.join();
     }
 }
 
@@ -874,7 +833,13 @@ fn run_content_worker(
         return;
     }
 
-    let rel_paths = match list_index_paths(&root, show_hidden, show_ignored) {
+    let rel_paths = match list_index_paths(
+        &root,
+        show_hidden,
+        show_ignored,
+        Command::new("git"),
+        || active_generation.load(Ordering::Relaxed) != generation,
+    ) {
         Ok(v) => v,
         Err(err) => {
             let _ = event_tx.send(ContentEvent::Error {
@@ -892,9 +857,6 @@ fn run_content_worker(
             break;
         }
         let path = root.join(&rel_path);
-        if file_is_skippable(&path) {
-            continue;
-        }
         scan_file_for_matches(
             &path,
             &path_label(&rel_path),
@@ -930,10 +892,18 @@ fn scan_file_for_matches(
     total_matches: &mut usize,
     event_tx: &Sender<ContentEvent>,
 ) {
+    use std::io::BufRead;
+    if !fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_SEARCH_FILE_BYTES) {
+        return;
+    }
     let Ok(file) = fs::File::open(path) else {
         return;
     };
-    let mut reader = std::io::BufReader::new(file);
+    // Inspect the first buffer without discarding it or reopening the file.
+    let mut reader = std::io::BufReader::with_capacity(BINARY_SNIFF_BYTES, file);
+    if !reader.fill_buf().is_ok_and(|bytes| !bytes.contains(&0)) {
+        return;
+    }
     let mut line = String::new();
     let mut line_no = 0usize;
     loop {
@@ -941,7 +911,7 @@ fn scan_file_for_matches(
             return;
         }
         line.clear();
-        match std::io::BufRead::read_line(&mut reader, &mut line) {
+        match reader.read_line(&mut line) {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
@@ -987,25 +957,6 @@ fn emit_done(
         total_matches,
         duration_ms: start.elapsed().as_millis(),
     });
-}
-
-fn file_is_skippable(path: &Path) -> bool {
-    if fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_SEARCH_FILE_BYTES) {
-        return true;
-    }
-    is_probably_binary(path)
-}
-
-fn is_probably_binary(path: &Path) -> bool {
-    let Ok(file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut reader = std::io::BufReader::new(file);
-    let mut buf = vec![0u8; BINARY_SNIFF_BYTES];
-    let Ok(n) = std::io::Read::read(&mut reader, &mut buf) else {
-        return false;
-    };
-    buf[..n].contains(&0)
 }
 
 fn strip_trailing_newline(line: &mut String) {
