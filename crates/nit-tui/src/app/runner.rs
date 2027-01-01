@@ -1195,13 +1195,13 @@ pub(super) fn run_loop(
         }
         if let Some(message) = state.agents.pending_legacy_notes_alert.take() {
             state.agents.alerts.push(AgentAlert {
-                severity: AgentAlertSeverity::Warn,
+                severity: AgentAlertSeverity::Info,
                 source: "migration".into(),
                 message: message.clone(),
                 at: timestamp_label(state),
             });
             state.agents.diag_events.push(AgentDiagnosticEvent {
-                severity: AgentAlertSeverity::Warn,
+                severity: AgentAlertSeverity::Info,
                 source: "migration".into(),
                 message,
                 at: timestamp_label(state),

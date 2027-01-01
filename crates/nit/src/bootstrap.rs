@@ -134,8 +134,11 @@ fn migrate_legacy_notes(state: &mut AppState) {
         export_legacy_notes_snapshot(&state.workspace_root, state.notes_buffer())
     {
         state.agents.pending_legacy_notes_alert = Some(format!(
-            "Legacy Notes were preserved in {} and are available in Agent Ops > Scratchpad.",
-            snapshot_path.display()
+            "Saved a copy of your notes in {}. Continue editing in Scratchpad.",
+            snapshot_path
+                .strip_prefix(&state.workspace_root)
+                .unwrap_or(&snapshot_path)
+                .display()
         ));
     }
 }
@@ -143,6 +146,27 @@ fn migrate_legacy_notes(state: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_migration_announces_only_a_new_copy_and_preserves_the_first_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(
+            dir.path().to_owned(),
+            nit_core::Buffer::empty("editor", None),
+            nit_core::Buffer::from_str("notes", "First draft", None),
+        );
+        migrate_legacy_notes(&mut state);
+        let notice = state.agents.pending_legacy_notes_alert.take().unwrap();
+        assert!(notice.contains("legacy_notes.md"));
+        assert!(!notice.contains(&*dir.path().to_string_lossy()));
+        *state.notes_buffer_mut() = nit_core::Buffer::from_str("notes", "Revised draft", None);
+        migrate_legacy_notes(&mut state);
+        assert!(state.agents.pending_legacy_notes_alert.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".nit/legacy_notes.md")).unwrap(),
+            "First draft"
+        );
+    }
 
     #[test]
     fn concurrent_turns_accept_positive_native_counts_and_keep_the_alias() {
