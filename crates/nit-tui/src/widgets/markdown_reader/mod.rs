@@ -22,6 +22,8 @@ use ratatui::{
 use super::editor_view::source_block;
 
 pub(crate) const MAX_BYTES: usize = 1024 * 1024;
+// Bound the size of generated rules and table padding in very large terminals.
+const MAX_WIDTH: usize = 512;
 
 struct LinkSpan {
     start: usize,
@@ -39,6 +41,7 @@ struct Row {
     source_breaks: Vec<(usize, usize)>,
     line: Line<'static>,
     heading: bool,
+    code_edge: bool,
 }
 
 // A compact single action when the file name and two tabs won't both fit.
@@ -238,11 +241,12 @@ impl Page {
     fn reflow(&mut self, buffer: &Buffer, area: Rect, theme: &Theme) {
         let was_visible = self.anchor_visible();
         let inner = area.width.saturating_sub(2) as usize;
-        let width = match inner {
-            0..=25 => inner.max(1),
-            26..=56 => inner - 2,
-            _ => (inner - 4).min(92),
-        };
+        // Add a one-cell margin on each side as space becomes available.
+        // Growing the pane must never make the text column narrower.
+        let width = inner
+            .saturating_sub(2)
+            .max(inner.min(25))
+            .clamp(1, MAX_WIDTH);
         self.height = usize::from(area.height.saturating_sub(2)).max(1);
         let key = (buffer.version(), width);
         if self.layout != Some(key) {
@@ -443,6 +447,16 @@ impl Page {
             frame
                 .buffer_mut()
                 .set_line(x, y, &row.line, width.min(inner.width));
+            // Paint only visible edges. Storing trailing spaces on every code
+            // line would also put that padding in the way of text selection.
+            if row.code_edge {
+                frame.buffer_mut().set_string(
+                    x + width - 1,
+                    y,
+                    "│",
+                    Style::default().fg(theme.border),
+                );
+            }
             if let Some(range) = self.highlight(self.top + offset) {
                 let start = range.start.min(usize::from(width)) as u16;
                 let end = range.end.min(usize::from(width)) as u16;

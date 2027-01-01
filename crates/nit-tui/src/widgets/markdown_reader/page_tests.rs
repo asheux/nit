@@ -8,6 +8,75 @@ fn sample(text: &str) -> Buffer {
 }
 
 #[test]
+fn wide_page_uses_the_last_text_cell_for_links_without_touching_the_scrollbar() {
+    let url = "https://example.org";
+    for width in [60, 118, 160, 220, 400] {
+        let area = Rect::new(5, 2, width, 7);
+        let text = format!(
+            "{}[界]({url})\n\n{}",
+            "a".repeat(usize::from(width - 6)),
+            "more\n\n".repeat(12)
+        );
+        let state = nit_core::AppState::new(".".into(), sample(&text), sample(""));
+        let mut page = Page::default();
+        let mut terminal = Terminal::new(TestBackend::new(area.right(), area.bottom())).unwrap();
+        terminal
+            .draw(|f| page.render(f, area, &state, &Theme::default()))
+            .unwrap();
+        let col = area.right() - 4;
+        let y = area.y + 1;
+        let screen = terminal.backend().buffer();
+        assert_eq!(screen.get(area.x + 2, y).symbol(), "a");
+        assert_eq!(screen.get(col, y).symbol(), "界");
+        assert_eq!(screen.get(col + 2, y).symbol(), " ");
+        assert_eq!(screen.get(col + 3, y).symbol(), "█");
+        page.place(page.hit(area, col + 1, y).unwrap());
+        assert_eq!(page.link(), Some(url));
+        assert_eq!(page.cursor(area).unwrap().x, col);
+        assert_eq!(page.hit(area, col + 2, y), None);
+    }
+}
+
+#[test]
+fn nested_code_frames_close_at_the_margin_without_changing_the_copy() {
+    let body = "界 this is a long example with words\n\n  next";
+    let source = format!(
+        "1. Ask\n\n   ~~~text\n   {}\n   ~~~",
+        body.replace('\n', "\n   ")
+    );
+    let state = nit_core::AppState::new(".".into(), sample(&source), sample(""));
+    let mut page = Page::default();
+    let mut terminal = Terminal::new(TestBackend::new(230, 48)).unwrap();
+    for width in [118, 13, 27, 28, 29, 30, 61, 160, 220] {
+        let area = Rect::new(3, 2, width, 46);
+        terminal
+            .draw(|f| page.render(f, area, &state, &Theme::default()))
+            .unwrap();
+        let rect = page.text_rect(area);
+        let right = rect.right() - 1;
+        let left = rect.x + 3;
+        let top = rect.y + 2;
+        let end = rect.y + page.rows.len() as u16 - 1;
+        let screen = terminal.backend().buffer();
+        for (y, a, b) in [(top, "╭", "╮"), (end, "╰", "╯")] {
+            assert_eq!(screen.get(left, y).symbol(), a, "width {width}");
+            assert_eq!(screen.get(right, y).symbol(), b, "width {width}");
+        }
+        for y in (top + 1)..end {
+            assert_eq!(screen.get(left, y).symbol(), "│");
+            assert_eq!(screen.get(right, y).symbol(), "│");
+            assert_eq!(page.hit(area, right, y), None);
+        }
+        page.select_line(3);
+        assert_eq!(page.selected_text().as_deref(), body.lines().next());
+        page.extend((3, 5));
+        page.place((page.rows.len() - 2, usize::MAX));
+        assert_eq!(page.selected_text().as_deref(), Some(body));
+        page.clear_selection();
+    }
+}
+
+#[test]
 fn open_follows_a_caret_inside_a_long_wrapped_paragraph() {
     let mut buffer = sample(&format!("{}last word", "one two three four ".repeat(100)));
     buffer.move_end();

@@ -133,7 +133,7 @@ mod tests {
         assert_eq!(target("test   test test", 5, 2, 1), (0, 13));
         assert_eq!(target("a界e\u{301}z", 10, 0, 2), (0, 1));
         assert_eq!(target("a界e\u{301}z", 10, 0, 4), (0, 4));
-        assert_eq!(target("~~~\n\tabcdef\n~~~", 7, 2, 4), (1, 4));
+        assert_eq!(target("~~~\n\tabcdef\n~~~", 9, 2, 4), (1, 4));
     }
 
     #[test]

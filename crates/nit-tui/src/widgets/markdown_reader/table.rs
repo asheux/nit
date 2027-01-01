@@ -22,7 +22,7 @@ pub(super) fn render(
     if width == 0 || rows.is_empty() {
         return Vec::new();
     }
-    let width = width.min(512);
+    let width = width.min(super::MAX_WIDTH);
     match column_widths(&rows, width) {
         Some(widths) => grid(rows, &widths, align, theme),
         None => stacked(rows, width, theme),
