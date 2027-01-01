@@ -183,6 +183,23 @@ pub(crate) fn frame_interval() -> Duration {
     }
 }
 
+/// The terminal owns the caret. Focus alone doesn't require animation.
+/// Keep polling workers every tick even when only telemetry needs a refresh.
+fn repaint_interval(state: &AppState, swarm: &SwarmRuntime, scanning: bool) -> Duration {
+    if !state.agents.active_turns.is_empty()
+        || !state.agents.queued_codex_turns.is_empty()
+        || !state.agents.queued_claude_turns.is_empty()
+        || swarm.has_active_missions()
+        || scanning
+        || state.genome_computing
+        || gate_monitor_view::verification::animating(state)
+    {
+        TICK_RATE
+    } else {
+        Duration::from_millis(250)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_loop(
     terminal: &mut FrameTerminal,
@@ -390,15 +407,10 @@ pub(super) fn run_loop(
             continue;
         }
 
-        // Poll input with tick fallback (check stashed events from scroll coalescing first).
-        // When a redraw is already pending but the frame cap deferred it, shrink the
-        // wait to the remaining frame budget so the loop wakes at the next frame
-        // boundary instead of busy-spinning. The 1 ms floor avoids degenerate
-        // sub-millisecond timeouts that some terminals reduce to a busy poll.
+        // A shortcut may have requested a frame and continued the loop.
+        // Once due, check the input queue without sleeping before the paint.
         let timeout = if needs_redraw {
-            frame_interval
-                .saturating_sub(last_render.elapsed())
-                .max(Duration::from_millis(1))
+            frame_interval.saturating_sub(last_render.elapsed())
         } else if syntax.awaiting_interactive_result(state.active_editor_buffer_id)
             || syntax.awaiting_interactive_result(state.notes_buffer_id)
         {
@@ -1188,12 +1200,14 @@ pub(super) fn run_loop(
 
         let generation = state.change_review.preview_generation;
         review_runtime.tick(&state.workspace_root, &mut state.change_review);
-        if generation != state.change_review.preview_generation
-            && state
+        if generation != state.change_review.preview_generation {
+            needs_redraw = true;
+            if state
                 .ui_selection
                 .is_some_and(|s| s.pane == nit_core::UiSelectionPane::ChangesPatch)
-        {
-            reset_ui_selection(state, &mut input_state);
+            {
+                reset_ui_selection(state, &mut input_state);
+            }
         }
         let now = Instant::now();
         if state.status != last_status_text {
@@ -1232,6 +1246,7 @@ pub(super) fn run_loop(
         // Drain file watcher notifications — reload any open buffers
         // that changed on disk and route every event through the
         // workspace-scan runtime for genome cache invalidation.
+        let editor_version = state.editor_buffer().version();
         drain_file_watcher(
             state,
             syntax,
@@ -1239,6 +1254,8 @@ pub(super) fn run_loop(
             &mut workspace_scan,
             startup_source.as_mut(),
         );
+        needs_redraw |=
+            state.editor_buffer().version() != editor_version || state.status != last_status_text;
         if startup_source.is_some() && state.verification.session_request.is_some() {
             needs_redraw |= super::startup_proof::review_session(state, &mut startup_proof, enroll);
         }
@@ -1285,40 +1302,10 @@ pub(super) fn run_loop(
         // bus bursts can't repaint faster than the terminal compositor.
         // `needs_redraw` is left true on a deferred redraw so the next
         // iteration wakes at the frame boundary (see input-poll timeout).
-        // In review mode an idle editor only needs periodic telemetry and
-        // watcher updates. Input and bus events still request the next frame.
-        let idle_review = state.focus != PaneId::Notes
-            && !state.terminal_popup.visible
-            && !state.terminal_pane_active
-            && state.agents.active_turns.is_empty()
-            && !workspace_scan.is_scanning();
-        let animating = gate_monitor_view::verification::animating(state);
-        let repaint_interval = if idle_review && !animating {
-            Duration::from_millis(250)
-        } else {
-            TICK_RATE
-        };
-        if (needs_redraw || last_tick.elapsed() >= repaint_interval)
+        if (needs_redraw
+            || last_tick.elapsed() >= repaint_interval(state, &swarm, workspace_scan.is_scanning()))
             && last_render.elapsed() >= frame_interval
         {
-            if let Ok(screen) = terminal.size() {
-                let size = (screen.width, screen.height);
-                if Some(size) != last_screen_size {
-                    let ts = app_start.elapsed();
-                    let last_resize = last_resize_event
-                        .as_ref()
-                        .map(|(t, w, h)| (t.as_millis(), *w, *h));
-                    tracing::info!(
-                        "draw_size ts_ms={} size={:?} prev={:?} last_resize_event={:?} trigger_handled_input={}",
-                        ts.as_millis(),
-                        size,
-                        last_screen_size,
-                        last_resize,
-                        handled_input
-                    );
-                    last_screen_size = Some(size);
-                }
-            }
             system_stats.refresh_if_needed();
             let now = Instant::now();
             let dt = now.saturating_duration_since(last_vitals_sample);
@@ -1416,6 +1403,24 @@ pub(super) fn run_loop(
                 &mut approvals,
                 &mut reader,
             )?;
+            if let FrameResult::Painted(screen) = result {
+                let size = (screen.width, screen.height);
+                if Some(size) != last_screen_size {
+                    let ts = app_start.elapsed();
+                    let last_resize = last_resize_event
+                        .as_ref()
+                        .map(|(t, w, h)| (t.as_millis(), *w, *h));
+                    tracing::info!(
+                        "draw_size ts_ms={} size={:?} prev={:?} last_resize_event={:?} trigger_handled_input={}",
+                        ts.as_millis(),
+                        size,
+                        last_screen_size,
+                        last_resize,
+                        handled_input
+                    );
+                    last_screen_size = Some(size);
+                }
+            }
             needs_redraw = result == FrameResult::Retry;
             last_tick = Instant::now();
         }
@@ -1529,6 +1534,7 @@ fn reconcile_terminal_pane(
         }
         if let Some(session) = terminal_pane.as_ref() {
             let _ = session.resize(terminal_pane_size(terminal, state));
+            return session.take_output_changed();
         }
         false
     } else {
@@ -1558,8 +1564,7 @@ fn terminal_popup_size(terminal: &FrameTerminal) -> crate::pty::PtySize {
 /// Service a pending popup toggle and keep the shell live. Unlike the pane,
 /// closing only HIDES (the session persists, killed at quit), so re-opening
 /// resumes the same shell — unless it exited, in which case a fresh one spawns
-/// in the re-pinned cwd. A visible popup always redraws so live shell output
-/// appears without waiting on a keystroke.
+/// in the re-pinned cwd. The PTY parser marks new output and shell exits.
 fn reconcile_terminal_popup(
     state: &mut AppState,
     popup: &mut Option<crate::pty::PtySession>,
@@ -1585,7 +1590,7 @@ fn reconcile_terminal_popup(
         }
         return true;
     }
-    state.terminal_popup.visible
+    state.terminal_popup.visible && popup.as_ref().is_some_and(|s| s.take_output_changed())
 }
 
 pub(super) fn settle_initial_terminal_size(
@@ -1869,4 +1874,41 @@ fn multiway_status_line(event: &crate::multiway::MultiwayEvent) -> String {
         crate::multiway::MultiwayEvent::Failed(err) => format!("multiway: failed — {err}"),
         crate::multiway::MultiwayEvent::View(_) => String::new(),
     }
+}
+
+#[test]
+fn idle_chat_and_shells_use_the_editor_cadence_until_work_starts() {
+    let mut state = AppState::new(
+        ".".into(),
+        nit_core::Buffer::empty("editor", None),
+        nit_core::Buffer::empty("notes", None),
+    );
+    let swarm = SwarmRuntime::default();
+    let idle = Duration::from_millis(250);
+    state.focus = PaneId::Notes;
+    assert_eq!(repaint_interval(&state, &swarm, false), idle);
+    state.terminal_pane_active = true;
+    assert_eq!(repaint_interval(&state, &swarm, false), idle);
+    state.terminal_pane_active = false;
+    state.terminal_popup.visible = true;
+    assert_eq!(repaint_interval(&state, &swarm, false), idle);
+    state.terminal_popup.visible = false;
+    assert_eq!(repaint_interval(&state, &swarm, true), TICK_RATE);
+
+    state.gate_monitor_sub_view = nit_core::GateMonitorSubView::Verification;
+    state.verification.running_since = Some(Instant::now());
+    assert_eq!(repaint_interval(&state, &swarm, false), TICK_RATE);
+    state.verification.running_since = None;
+    assert_eq!(repaint_interval(&state, &swarm, false), idle);
+    state.agents.active_turns.insert(
+        "worker".into(),
+        nit_core::state::AgentTurnState {
+            started_at: Instant::now(),
+            last_heartbeat_at: Instant::now(),
+            last_output_at: Instant::now(),
+            stage: None,
+            progress: None,
+        },
+    );
+    assert_eq!(repaint_interval(&state, &swarm, false), TICK_RATE);
 }
