@@ -683,7 +683,7 @@ pub fn render(
     let scroll = state.agents.ops_scroll.min(max_scroll);
     state.agents.ops_scroll_limit = Some((state.agents.dock_tab, max_scroll));
     state.agents.ops_scroll = scroll;
-    let visible = rows
+    let mut visible = rows
         .iter()
         .enumerate()
         .skip(scroll)
@@ -693,6 +693,12 @@ pub fn render(
             None => ops_styled_line(state, idx, line, width, theme, roster.as_deref()),
         })
         .collect::<Vec<_>>();
+    // Close a fully visible roster with the same rule as its heading.
+    // Keep the decoration out of scrolling, click targets and copied text.
+    if roster.is_some() && rows.len() < height {
+        let separator = roster_header_offsets(state).table_separator;
+        visible.push(visible[separator].clone());
+    }
     let visible = apply_ui_selection(
         visible,
         state.ui_selection.as_ref(),

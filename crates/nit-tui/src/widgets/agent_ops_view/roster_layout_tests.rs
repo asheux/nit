@@ -53,6 +53,36 @@ fn roster_fills_the_body_below_the_models_and_keeps_selection_distinct() {
     }
     assert_eq!(screen.get(body.x + 5, selected).bg, theme.selection_bg);
     assert_eq!(screen.get(body.x, panels.footer.y).bg, theme.background);
+
+    let header_rule = body.y + roster_header_offsets(&state).table_separator as u16;
+    let last_model = selected + 1;
+    for x in body.left()..body.right() {
+        assert_eq!(screen.get(x, last_model + 1), screen.get(x, header_rule));
+    }
+
+    // A tight viewport must show the last model without scrolling for a rule.
+    let tight = Rect {
+        height: last_model + 3,
+        ..area
+    };
+    term.draw(|f| render(f, tight, &mut state, &SwarmRuntime::default(), &theme))
+        .unwrap();
+    assert_eq!(
+        state.agents.ops_scroll_limit,
+        Some((AgentOpsTab::Roster, 0))
+    );
+    assert_eq!(
+        term.backend().buffer().get(body.x + 5, last_model).symbol(),
+        "b"
+    );
+
+    state.agents.roster_expanded_backend_kinds.clear();
+    term.draw(|f| render(f, tight, &mut state, &SwarmRuntime::default(), &theme))
+        .unwrap();
+    let screen = term.backend().buffer();
+    for x in body.left()..body.right() {
+        assert_eq!(screen.get(x, selected), screen.get(x, header_rule));
+    }
 }
 
 #[test]
