@@ -40,10 +40,12 @@ pub(super) struct PreviewKey {
 
 impl FuzzySearchRuntime {
     pub(super) fn new(theme: &Theme, highlight: nit_core::HighlightConfig) -> Self {
+        let indexer = FileIndexRunner::spawn();
+        let content = ContentSearchRunner::spawn(&indexer);
         Self {
-            indexer: FileIndexRunner::spawn(),
+            indexer,
             fuzzy: FuzzyMatcherRunner::spawn(),
-            content: ContentSearchRunner::spawn(),
+            content,
             preview: PreviewRunner::spawn(theme.clone(), highlight),
             index_gen: 0,
             file_gen: 0,
@@ -59,9 +61,10 @@ impl FuzzySearchRuntime {
     }
 
     pub(super) fn shutdown(&mut self) {
+        self.content.cancel();
         self.indexer.shutdown();
-        self.fuzzy.shutdown();
         self.content.shutdown();
+        self.fuzzy.shutdown();
         self.preview.shutdown();
     }
 

@@ -1,4 +1,4 @@
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,18 +11,33 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use nit_core::{SearchResultFile, SearchResultMatch};
 
 const INDEX_BATCH_SIZE: usize = 400;
-const MAX_FILE_RESULTS: usize = 2000;
+pub(crate) const MAX_FILE_RESULTS: usize = 2000;
 const MATCH_BATCH_SIZE: usize = 48;
-const MAX_MATCH_RESULTS: usize = 2000;
+pub(crate) const MAX_MATCH_RESULTS: usize = 2000;
 const MAX_SEARCH_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const CONTENT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+// Also bound stamp and map overhead in projects with many tiny files.
+const CONTENT_CACHE_FILES: usize = 8192;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const SNIPPET_MAX_CHARS: usize = 180;
 
 #[derive(Clone, Debug)]
 pub struct IndexedFile {
-    pub rel_path: PathBuf,
+    pub rel_path: Arc<Path>,
     pub rel_lower: String,
 }
+
+// Both search modes see exactly the same sorted path set. The content
+// worker requests a snapshot through the index queue so a query sent
+// during an F5 rebuild waits for that build without blocking the UI.
+pub struct PathSnapshot {
+    root: PathBuf,
+    show_hidden: bool,
+    show_ignored: bool,
+    paths: Vec<Arc<Path>>,
+}
+
+type Snapshot = Result<Arc<PathSnapshot>, String>;
 
 pub enum IndexCommand {
     BuildIndex {
@@ -31,6 +46,7 @@ pub enum IndexCommand {
         show_hidden: bool,
         show_ignored: bool,
     },
+    Snapshot(Sender<Snapshot>),
     Shutdown,
 }
 
@@ -105,22 +121,30 @@ fn index_coordinator_loop(
 ) {
     // The sender publishes the newest generation before enqueueing. Run on
     // this dedicated thread so rapid filter changes never pile up Git jobs.
-    while let Ok(IndexCommand::BuildIndex {
-        generation,
-        root,
-        show_hidden,
-        show_ignored,
-    }) = cmd_rx.recv()
-    {
-        if active_generation.load(Ordering::Relaxed) == generation {
-            run_index_worker(
+    let mut snapshot = Err("File index is not ready".to_string());
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            IndexCommand::BuildIndex {
                 generation,
                 root,
                 show_hidden,
                 show_ignored,
-                Arc::clone(&active_generation),
-                event_tx.clone(),
-            );
+            } => {
+                if active_generation.load(Ordering::Relaxed) == generation {
+                    snapshot = run_index_worker(
+                        generation,
+                        root,
+                        show_hidden,
+                        show_ignored,
+                        Arc::clone(&active_generation),
+                        event_tx.clone(),
+                    );
+                }
+            }
+            IndexCommand::Snapshot(tx) => {
+                let _ = tx.send(snapshot.clone());
+            }
+            IndexCommand::Shutdown => return,
         }
     }
 }
@@ -132,7 +156,7 @@ fn run_index_worker(
     show_ignored: bool,
     active_generation: Arc<AtomicU64>,
     event_tx: Sender<IndexEvent>,
-) {
+) -> Snapshot {
     let start = Instant::now();
     let _ = event_tx.send(IndexEvent::Started { generation });
 
@@ -147,22 +171,25 @@ fn run_index_worker(
         Err(err) => {
             let _ = event_tx.send(IndexEvent::Error {
                 generation,
-                message: err,
+                message: err.clone(),
             });
-            return;
+            return Err(err);
         }
     };
 
+    let mut paths = Vec::with_capacity(rel_paths.len());
     let mut batch: Vec<IndexedFile> = Vec::with_capacity(INDEX_BATCH_SIZE);
     let mut total = 0usize;
     for rel_path in rel_paths {
         if active_generation.load(Ordering::Relaxed) != generation {
-            break;
+            return Err("Index superseded".into());
         }
+        let rel_path: Arc<Path> = rel_path.into();
         batch.push(IndexedFile {
             rel_lower: path_label(&rel_path).to_ascii_lowercase(),
-            rel_path,
+            rel_path: Arc::clone(&rel_path),
         });
+        paths.push(rel_path);
         total += 1;
         if batch.len() >= INDEX_BATCH_SIZE {
             let files = std::mem::take(&mut batch);
@@ -188,6 +215,12 @@ fn run_index_worker(
         total_files: total,
         duration_ms: start.elapsed().as_millis(),
     });
+    Ok(Arc::new(PathSnapshot {
+        root,
+        show_hidden,
+        show_ignored,
+        paths,
+    }))
 }
 
 fn list_index_paths(
@@ -337,29 +370,44 @@ pub struct FuzzyMatcherRunner {
     cmd_tx: Sender<FuzzyCommand>,
     pub events: Receiver<FuzzyEvent>,
     handle: Option<JoinHandle<()>>,
+    active_query: Arc<AtomicU64>,
 }
 
 impl FuzzyMatcherRunner {
     pub fn spawn() -> Self {
         let (cmd_tx, cmd_rx) = unbounded();
         let (event_tx, event_rx) = unbounded();
+        let active_query = Arc::new(AtomicU64::new(0));
+        let generation = Arc::clone(&active_query);
         let handle = thread::Builder::new()
             .name("nit-search-fuzzy".into())
-            .spawn(move || fuzzy_loop(cmd_rx, event_tx))
+            .spawn(move || fuzzy_loop(cmd_rx, event_tx, &generation))
             .expect("spawn fuzzy matcher");
         Self {
             cmd_tx,
             events: event_rx,
             handle: Some(handle),
+            active_query,
         }
     }
 
     pub fn send(&self, cmd: FuzzyCommand) {
+        // Interrupt an expensive score pass immediately. Index batches
+        // belong to the current query and must not cancel it.
+        match &cmd {
+            FuzzyCommand::Query { generation, .. } => {
+                self.active_query.store(*generation, Ordering::Relaxed)
+            }
+            FuzzyCommand::ResetIndex { .. } | FuzzyCommand::Shutdown => {
+                self.active_query.store(0, Ordering::Relaxed)
+            }
+            _ => {}
+        }
         let _ = self.cmd_tx.send(cmd);
     }
 
     pub fn shutdown(&mut self) {
-        let _ = self.cmd_tx.send(FuzzyCommand::Shutdown);
+        self.send(FuzzyCommand::Shutdown);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -416,7 +464,11 @@ enum FuzzyDispatch {
     Shutdown,
 }
 
-fn fuzzy_loop(cmd_rx: Receiver<FuzzyCommand>, event_tx: Sender<FuzzyEvent>) {
+fn fuzzy_loop(
+    cmd_rx: Receiver<FuzzyCommand>,
+    event_tx: Sender<FuzzyEvent>,
+    active_query: &AtomicU64,
+) {
     let mut state = FuzzyState::default();
 
     while let Ok(cmd) = cmd_rx.recv() {
@@ -437,16 +489,16 @@ fn fuzzy_loop(cmd_rx: Receiver<FuzzyCommand>, event_tx: Sender<FuzzyEvent>) {
             }
         }
 
-        let query_blank = normalize_fuzzy_query(&state.query).is_empty();
-        if query_blank
-            && flags.index_changed
-            && state.streamed < MAX_FILE_RESULTS
-            && state.query_generation != 0
+        if state.query_generation == 0
+            || active_query.load(Ordering::Relaxed) != state.query_generation
         {
-            stream_unmatched_tail(&mut state, &event_tx);
+            continue;
         }
-
+        let query_blank = state.query.bytes().all(|byte| byte.is_ascii_whitespace());
         if !flags.recompute {
+            if query_blank && flags.index_changed && state.streamed < MAX_FILE_RESULTS {
+                stream_unmatched_tail(&mut state, &event_tx);
+            }
             continue;
         }
 
@@ -456,7 +508,7 @@ fn fuzzy_loop(cmd_rx: Receiver<FuzzyCommand>, event_tx: Sender<FuzzyEvent>) {
             continue;
         }
 
-        replace_with_fuzzy_matches(&state, &event_tx, start);
+        replace_with_fuzzy_matches(&state, &event_tx, start, active_query);
     }
 }
 
@@ -502,9 +554,18 @@ pub(crate) fn normalize_fuzzy_query(query: &str) -> Vec<u8> {
         .collect()
 }
 
-fn replace_with_fuzzy_matches(state: &FuzzyState, event_tx: &Sender<FuzzyEvent>, start: Instant) {
+fn replace_with_fuzzy_matches(
+    state: &FuzzyState,
+    event_tx: &Sender<FuzzyEvent>,
+    start: Instant,
+    active_query: &AtomicU64,
+) {
+    let cancelled = || active_query.load(Ordering::Relaxed) != state.query_generation;
     let needle = normalize_fuzzy_query(&state.query);
-    let (heap, total_matches) = score_candidates(&state.index, &needle);
+    let (heap, total_matches) = score_candidates(&state.index, &needle, cancelled);
+    if cancelled() {
+        return;
+    }
     let candidates = sort_candidates(heap, &state.index);
     let results = candidates
         .into_iter()
@@ -539,12 +600,16 @@ fn build_unmatched_results(items: &[IndexedFile], root: &Path) -> Vec<SearchResu
 fn score_candidates(
     index: &[IndexedFile],
     needle_lc: &[u8],
+    cancelled: impl Fn() -> bool,
 ) -> (BinaryHeap<std::cmp::Reverse<Candidate>>, usize) {
     let mut total_matches = 0usize;
     let mut heap: BinaryHeap<std::cmp::Reverse<Candidate>> = BinaryHeap::new();
     // Reuse one scratch buffer for misses and candidates below the cutoff.
     let mut indices = Vec::new();
     for (idx, item) in index.iter().enumerate() {
+        if idx % 256 == 0 && cancelled() {
+            break;
+        }
         let Some(score) = score_path(&item.rel_lower, needle_lc, &mut indices) else {
             continue;
         };
@@ -588,9 +653,11 @@ fn apply_fuzzy_command(
             state.root = root;
             state.index.clear();
             state.query.clear();
-            state.query_generation = generation;
+            // An index generation is never a query generation. Results
+            // wait for an explicit query so a reset can't replace a live list.
+            state.query_generation = 0;
             state.streamed = 0;
-            flags.recompute = true;
+            flags.recompute = false;
         }
         FuzzyCommand::IndexBatch { generation, files } => {
             if generation == state.index_generation {
@@ -705,6 +772,7 @@ fn score_chars<T: Eq>(
 }
 
 pub enum ContentCommand {
+    Cancel,
     Search {
         generation: u64,
         root: PathBuf,
@@ -742,14 +810,15 @@ pub struct ContentSearchRunner {
 }
 
 impl ContentSearchRunner {
-    pub fn spawn() -> Self {
+    pub fn spawn(indexer: &FileIndexRunner) -> Self {
+        let index_tx = indexer.cmd_tx.clone();
         let (cmd_tx, cmd_rx) = unbounded();
         let (event_tx, event_rx) = unbounded();
         let active_generation = Arc::new(AtomicU64::new(0));
         let gen = Arc::clone(&active_generation);
         let handle = thread::Builder::new()
             .name("nit-search-content".into())
-            .spawn(move || content_coordinator_loop(cmd_rx, event_tx, gen))
+            .spawn(move || content_coordinator_loop(cmd_rx, event_tx, gen, index_tx))
             .expect("spawn content coordinator");
         Self {
             cmd_tx,
@@ -777,6 +846,11 @@ impl ContentSearchRunner {
         });
     }
 
+    pub fn cancel(&self) {
+        self.active_generation.store(0, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(ContentCommand::Cancel);
+    }
+
     pub fn shutdown(&mut self) {
         self.active_generation.store(u64::MAX, Ordering::Relaxed);
         let _ = self.cmd_tx.send(ContentCommand::Shutdown);
@@ -790,158 +864,263 @@ fn content_coordinator_loop(
     cmd_rx: Receiver<ContentCommand>,
     event_tx: Sender<ContentEvent>,
     active_generation: Arc<AtomicU64>,
+    index_tx: Sender<IndexCommand>,
 ) {
-    // A new query interrupts the current scan via active_generation.
-    // Never reset that counter from a stale command on the receiver.
-    while let Ok(ContentCommand::Search {
-        generation,
-        root,
-        query,
-        show_hidden,
-        show_ignored,
-    }) = cmd_rx.recv()
-    {
-        if active_generation.load(Ordering::Relaxed) == generation {
-            run_content_worker(
-                generation,
-                root,
-                query,
-                show_hidden,
-                show_ignored,
-                Arc::clone(&active_generation),
-                event_tx.clone(),
-            );
-        }
-    }
-}
-
-fn run_content_worker(
-    generation: u64,
-    root: PathBuf,
-    query: String,
-    show_hidden: bool,
-    show_ignored: bool,
-    active_generation: Arc<AtomicU64>,
-    event_tx: Sender<ContentEvent>,
-) {
-    let start = Instant::now();
-    let _ = event_tx.send(ContentEvent::Started { generation });
-
-    let needle = query.trim().to_string();
-    if needle.is_empty() {
-        emit_done(&event_tx, generation, 0, start);
-        return;
-    }
-
-    let rel_paths = match list_index_paths(
-        &root,
-        show_hidden,
-        show_ignored,
-        Command::new("git"),
-        || active_generation.load(Ordering::Relaxed) != generation,
-    ) {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = event_tx.send(ContentEvent::Error {
-                generation,
-                message: err,
-            });
-            return;
-        }
-    };
-
-    let mut batch: Vec<SearchResultMatch> = Vec::with_capacity(MATCH_BATCH_SIZE);
-    let mut total_matches = 0usize;
-    for rel_path in rel_paths {
-        if active_generation.load(Ordering::Relaxed) != generation {
-            break;
-        }
-        let path = root.join(&rel_path);
-        scan_file_for_matches(
-            &path,
-            &path_label(&rel_path),
-            &needle,
+    let mut cache = ContentCache::default();
+    while let Ok(cmd) = cmd_rx.recv() {
+        let ContentCommand::Search {
             generation,
-            &active_generation,
-            &mut batch,
-            &mut total_matches,
-            &event_tx,
-        );
-        if total_matches >= MAX_MATCH_RESULTS {
-            break;
-        }
-    }
-
-    if !batch.is_empty() {
-        let _ = event_tx.send(ContentEvent::MatchBatch {
-            generation,
-            results: batch,
-        });
-    }
-    emit_done(&event_tx, generation, total_matches, start);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan_file_for_matches(
-    path: &Path,
-    rel_path: &str,
-    needle: &str,
-    generation: u64,
-    active_generation: &Arc<AtomicU64>,
-    batch: &mut Vec<SearchResultMatch>,
-    total_matches: &mut usize,
-    event_tx: &Sender<ContentEvent>,
-) {
-    use std::io::BufRead;
-    if !fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_SEARCH_FILE_BYTES) {
-        return;
-    }
-    let Ok(file) = fs::File::open(path) else {
-        return;
-    };
-    // Inspect the first buffer without discarding it or reopening the file.
-    let mut reader = std::io::BufReader::with_capacity(BINARY_SNIFF_BYTES, file);
-    if !reader.fill_buf().is_ok_and(|bytes| !bytes.contains(&0)) {
-        return;
-    }
-    let mut line = String::new();
-    let mut line_no = 0usize;
-    loop {
-        if active_generation.load(Ordering::Relaxed) != generation {
-            return;
-        }
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-        line_no += 1;
-        strip_trailing_newline(&mut line);
-        let Some(byte_idx) = line.find(needle) else {
+            root,
+            query,
+            show_hidden,
+            show_ignored,
+        } = cmd
+        else {
+            if matches!(cmd, ContentCommand::Shutdown) {
+                return;
+            }
+            cache = ContentCache::default();
             continue;
         };
-        let start_char = line[..byte_idx].chars().count();
-        let match_len = needle.chars().count().max(1);
-        let (snippet, match_start) = build_snippet(&line, start_char, match_len);
-        batch.push(SearchResultMatch {
-            rel_path: rel_path.to_string(),
-            abs_path: path.to_path_buf(),
-            line: line_no,
-            col: start_char + 1,
-            snippet,
-            match_start,
-            match_len,
-        });
-        *total_matches += 1;
-        if *total_matches >= MAX_MATCH_RESULTS {
+        let cancelled = || active_generation.load(Ordering::Relaxed) != generation;
+        if cancelled() {
+            continue;
+        }
+        let needle = query.trim();
+        let start = Instant::now();
+        if needle.is_empty() || needle.contains('\n') {
+            emit_done(&event_tx, generation, 0, start);
+            continue;
+        }
+        let _ = event_tx.send(ContentEvent::Started { generation });
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if index_tx.send(IndexCommand::Snapshot(tx)).is_err() {
             return;
         }
-        if batch.len() >= MATCH_BATCH_SIZE {
-            let _ = event_tx.send(ContentEvent::MatchBatch {
-                generation,
-                results: std::mem::take(batch),
+        let Ok(snapshot) = rx.recv() else {
+            return;
+        };
+        if cancelled() {
+            continue;
+        }
+        let index = match snapshot {
+            Ok(index)
+                if index.root == root
+                    && index.show_hidden == show_hidden
+                    && index.show_ignored == show_ignored =>
+            {
+                index
+            }
+            Ok(_) => continue, // Superseded by a filter or workspace change.
+            Err(message) => {
+                let _ = event_tx.send(ContentEvent::Error {
+                    generation,
+                    message,
+                });
+                continue;
+            }
+        };
+        let mut scan = ContentScan {
+            generation,
+            needle,
+            match_len: needle.chars().count(),
+            batch: Vec::with_capacity(MATCH_BATCH_SIZE),
+            total: 0,
+            events: &event_tx,
+            active: &active_generation,
+        };
+        scan.run(index, &mut cache);
+        if !cancelled() {
+            scan.flush();
+            emit_done(&event_tx, generation, scan.total, start);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    change: (u64, i64, i64),
+}
+
+impl Stamp {
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            change: (meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+// Keep hot text only while searching this index. Check each stamp on every
+// query. F5 also replaces the snapshot, including on coarse-mtime filesystems.
+#[derive(Default)]
+struct ContentCache {
+    index: Option<Arc<PathSnapshot>>,
+    files: HashMap<usize, (Stamp, Box<str>)>,
+    bytes: usize,
+    scratch: Vec<u8>,
+}
+
+impl ContentCache {
+    fn text(&mut self, idx: usize, path: &Path) -> Option<&str> {
+        use std::io::Read;
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
+            return None;
+        }
+        let stamp = Stamp::from_metadata(&meta);
+        if self
+            .files
+            .get(&idx)
+            .is_some_and(|(seen, _)| Some(seen) == stamp.as_ref())
+        {
+            return Some(&self.files[&idx].1);
+        }
+        if let Some((_, old)) = self.files.remove(&idx) {
+            self.bytes -= old.len();
+        }
+        let mut file = fs::File::open(path).ok()?;
+        self.scratch.clear();
+        self.scratch
+            .reserve((meta.len() as usize).min(BINARY_SNIFF_BYTES) + 1);
+        (&mut file)
+            .take(BINARY_SNIFF_BYTES as u64)
+            .read_to_end(&mut self.scratch)
+            .ok()?;
+        if self.scratch.contains(&0) {
+            return None;
+        }
+        if self.scratch.len() == BINARY_SNIFF_BYTES {
+            self.scratch
+                .reserve_exact((meta.len() as usize).saturating_sub(BINARY_SNIFF_BYTES) + 1);
+            file.take(MAX_SEARCH_FILE_BYTES + 1 - BINARY_SNIFF_BYTES as u64)
+                .read_to_end(&mut self.scratch)
+                .ok()?;
+        }
+        if self.scratch.len() as u64 > MAX_SEARCH_FILE_BYTES {
+            return None;
+        }
+        let text = std::str::from_utf8(&self.scratch).ok()?;
+        if let Some(stamp) = stamp.filter(|_| {
+            self.files.len() < CONTENT_CACHE_FILES && self.bytes + text.len() <= CONTENT_CACHE_BYTES
+        }) {
+            self.bytes += text.len();
+            self.files.insert(idx, (stamp, text.into()));
+        }
+        Some(text)
+    }
+}
+
+struct ContentScan<'a> {
+    generation: u64,
+    needle: &'a str,
+    match_len: usize,
+    total: usize,
+    batch: Vec<SearchResultMatch>,
+    active: &'a AtomicU64,
+    events: &'a Sender<ContentEvent>,
+}
+
+impl ContentScan<'_> {
+    fn cancelled(&self) -> bool {
+        self.active.load(Ordering::Relaxed) != self.generation
+    }
+
+    fn run(&mut self, index: Arc<PathSnapshot>, cache: &mut ContentCache) {
+        if !cache
+            .index
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, &index))
+        {
+            *cache = ContentCache {
+                index: Some(Arc::clone(&index)),
+                ..Default::default()
+            };
+        }
+        let Ok(root) = index.root.canonicalize() else {
+            return;
+        };
+        let mut last_parent = None;
+        let mut within_root = false;
+        for (idx, rel) in index.paths.iter().enumerate() {
+            if self.cancelled() || self.total >= MAX_MATCH_RESULTS {
+                break;
+            }
+            let path = index.root.join(rel);
+            // Git can list tracked paths beneath a directory replaced
+            // by a symlink. Check the parent once per group of siblings.
+            if last_parent != rel.parent() {
+                last_parent = rel.parent();
+                within_root = path
+                    .parent()
+                    .is_some_and(|dir| dir.canonicalize().is_ok_and(|p| p.starts_with(&root)));
+            }
+            if !within_root {
+                continue;
+            }
+            if let Some(text) = cache.text(idx, &path) {
+                self.scan_text(&path, rel, text);
+            }
+        }
+    }
+
+    fn scan_text(&mut self, path: &Path, rel: &Path, mut text: &str) {
+        // Jump directly to hits. Misses do not need a line iterator or
+        // UTF-8 column counts. Each result still denotes one matching line.
+        let mut line = 1;
+        while let Some(hit) = text.find(self.needle) {
+            if self.cancelled() || self.total >= MAX_MATCH_RESULTS {
+                return;
+            }
+            let before = &text[..hit];
+            line += before.bytes().filter(|&b| b == b'\n').count();
+            let begin = before.rfind('\n').map_or(0, |offset| offset + 1);
+            let end = text[hit..]
+                .find('\n')
+                .map_or(text.len(), |offset| hit + offset);
+            let row = &text[begin..end];
+            let col = text[begin..hit].chars().count();
+            let (snippet, match_start) = build_snippet(
+                row.strip_suffix('\r').unwrap_or(row),
+                hit - begin,
+                col,
+                self.match_len,
+            );
+            self.batch.push(SearchResultMatch {
+                rel_path: path_label(rel),
+                abs_path: path.to_path_buf(),
+                line,
+                col: col + 1,
+                snippet,
+                match_start,
+                match_len: self.match_len,
             });
-            batch.reserve(MATCH_BATCH_SIZE);
+            self.total += 1;
+            if self.batch.len() >= MATCH_BATCH_SIZE || self.total == 1 {
+                self.flush();
+            }
+            if end == text.len() {
+                break;
+            }
+            text = &text[end + 1..];
+            line += 1;
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.batch.is_empty() {
+            let _ = self.events.send(ContentEvent::MatchBatch {
+                generation: self.generation,
+                results: std::mem::take(&mut self.batch),
+            });
+            self.batch.reserve(MATCH_BATCH_SIZE);
         }
     }
 }
@@ -959,56 +1138,35 @@ fn emit_done(
     });
 }
 
-fn strip_trailing_newline(line: &mut String) {
-    if line.ends_with('\n') {
-        line.pop();
-        if line.ends_with('\r') {
-            line.pop();
-        }
+fn build_snippet(line: &str, hit: usize, col: usize, match_len: usize) -> (String, usize) {
+    if line.len() <= SNIPPET_MAX_CHARS || line.chars().nth(SNIPPET_MAX_CHARS).is_none() {
+        return (line.to_string(), col);
     }
-}
-
-fn build_snippet(line: &str, match_start: usize, match_len: usize) -> (String, usize) {
-    let total_chars = line.chars().count();
-    if total_chars <= SNIPPET_MAX_CHARS {
-        return (line.to_string(), match_start);
-    }
-    let before = SNIPPET_MAX_CHARS / 3;
-    let after = SNIPPET_MAX_CHARS
-        .saturating_sub(before)
-        .saturating_sub(match_len);
-    let start_char = match_start.saturating_sub(before);
-    let end_char = (match_start + match_len + after).min(total_chars);
-    let mut snippet = slice_by_char(line, start_char, end_char);
-    let mut adj_start = match_start.saturating_sub(start_char);
-    if start_char > 0 {
-        snippet.insert(0, '…');
-        adj_start += 1;
-    }
-    if end_char < total_chars {
+    // Work outwards from the known byte offset. A hit at the end of a
+    // minified file should not require walking the whole prefix again.
+    let context = (SNIPPET_MAX_CHARS / 3).min(SNIPPET_MAX_CHARS.saturating_sub(match_len));
+    let start = if context == 0 {
+        hit
+    } else {
+        line[..hit]
+            .char_indices()
+            .rev()
+            .nth(context - 1)
+            .map_or(0, |(i, _)| i)
+    };
+    let end = line[start..]
+        .char_indices()
+        .nth(SNIPPET_MAX_CHARS)
+        .map_or(line.len(), |(i, _)| start + i);
+    let mut snippet = String::with_capacity(end - start + 6);
+    if start > 0 {
         snippet.push('…');
     }
-    (snippet, adj_start)
-}
-
-fn slice_by_char(input: &str, start: usize, end: usize) -> String {
-    if start >= end {
-        return String::new();
+    snippet.push_str(&line[start..end]);
+    if end < line.len() {
+        snippet.push('…');
     }
-    let mut start_byte = None;
-    let mut end_byte = None;
-    for (count, (idx, _)) in input.char_indices().enumerate() {
-        if count == start {
-            start_byte = Some(idx);
-        }
-        if count == end {
-            end_byte = Some(idx);
-            break;
-        }
-    }
-    let start_byte = start_byte.unwrap_or(input.len());
-    let end_byte = end_byte.unwrap_or(input.len());
-    input[start_byte..end_byte].to_string()
+    (snippet, col.min(context) + usize::from(start > 0))
 }
 
 #[cfg(test)]
