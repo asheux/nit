@@ -52,7 +52,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "ansi", "env-filter", "time"] }
 unicode-segmentation = "1.10"
-unicode-width = "0.1"
+unicode-width = "0.2"
 # VT/ANSI parser feeding the terminal pane/popup cell grid (pairs with
 # `portable-pty`). Without it, shell escape sequences render as garbage.
 vt100 = "0.16"
