@@ -122,21 +122,22 @@ fn drain_event_inner(
     }
     swarm.chat_steers.event(state, &event);
     record_agent_bus_vitals(vitals, &event);
-    let terminal_agent = match &event {
-        AgentBusEvent::TurnCompleted { agent_id, .. }
-        | AgentBusEvent::TurnFailed { agent_id, .. } => Some(agent_id.as_str()),
+    let terminal = match &event {
+        AgentBusEvent::TurnCompleted {
+            agent_id,
+            mission_id,
+            ..
+        }
+        | AgentBusEvent::TurnFailed {
+            agent_id,
+            mission_id,
+            ..
+        } => Some((agent_id.as_str(), mission_id)),
         _ => None,
     };
-    let finished = terminal_agent.is_some();
-    // A rejected dispatch never started. Its lane may still have the previous
-    // turn's changed paths until the next TurnStarted clears them.
-    let rejected = matches!(&event, AgentBusEvent::TurnFailed { message, .. }
-        if message == crate::swarm::RUNNER_DISCONNECTED);
-    // Applying a terminal removes the active turn. Ignore duplicate or
-    // unstarted terminals so they cannot replay a previous batch.
-    let verify_agent = terminal_agent.filter(|agent| {
-        !rejected && state.verification.enabled && state.agents.active_turns.contains_key(*agent)
-    });
+    // Applying the terminal consumes active_turns. Capture ownership first,
+    // before a queued follow-up can reserve the same lane.
+    let started = terminal.filter(|(agent, _)| started_turn(state, agent, &event));
     let pinned_popup_ref = snapshot_pinned_popup_ref(state, swarm, &event);
     let pending = pending_clear(&event);
 
@@ -148,14 +149,14 @@ fn drain_event_inner(
     let cancelled = match &event {
         AgentBusEvent::TurnFailed {
             agent_id, message, ..
-        } if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE => {
+        } if nit_core::agent_bus::is_soft_cancel(message) => {
             if let Some(genome) = genome_worker {
                 genome.cancellations.cancel(agent_id);
                 state.genome_eval_batches.remove(agent_id);
                 state.genome_turn_active.remove(agent_id);
             }
             if let Some(gate) = compile_gate {
-                gate.cancellations.cancel(agent_id);
+                gate.cancel(agent_id);
             }
             true
         }
@@ -163,10 +164,11 @@ fn drain_event_inner(
     };
 
     // Take a copy before a follow-up or clone cleanup can reuse the lane.
-    if let Some(agent) = verify_agent.filter(|_| !cancelled) {
+    let completed = started.filter(|_| !cancelled);
+    if let Some((agent, _)) = completed.filter(|_| state.verification.enabled) {
         capture_verification_turn(state, agent);
     }
-    if let Some(agent) = terminal_agent {
+    if let Some((agent, _)) = terminal {
         state.verification.turn_hints.remove(agent);
         state.verification.turn_observations.remove(agent);
     }
@@ -184,20 +186,31 @@ fn drain_event_inner(
         augment_dispatch_prompt_with_landscape(state, swarm, &mut dispatch);
         dispatch_swarm_prompt(state, vitals, Some(codex), Some(claude), dispatch);
     }
-
     drain_shadow_outcome(state, vitals, codex, claude, shadow, &event);
 
-    if finished {
+    if terminal.is_some() {
         maybe_dispatch_next_queued_codex_turn(state, vitals, Some(codex));
         maybe_dispatch_next_queued_claude_turn(state, vitals, Some(claude));
         cleanup_chat_clone_for_finished_event(state, &event);
     }
-    if finished && !cancelled && !rejected {
+    // A failed writer can leave real edits behind. Keep checking them.
+    if let Some((agent, mission)) = completed.filter(|(agent, _)| {
+        state
+            .genome_turn_modified
+            .get(*agent)
+            .is_some_and(|files| !files.is_empty())
+    }) {
         if let Some(genome) = genome_worker {
-            maybe_dispatch_genome_evals(state, genome, &event);
+            dispatch_turn_genome_evals(state, genome, agent, mission);
         }
-        if let Some(gate) = compile_gate {
-            maybe_dispatch_compile_check_on_event(state, swarm, gate, &event);
+        // Cargo can execute build scripts outside the provider sandbox.
+        // Inferred teams must never trigger it.
+        if let Some(gate) = compile_gate.filter(|_| {
+            !mission
+                .as_deref()
+                .is_some_and(|mid| swarm.is_inferred_mission(mid))
+        }) {
+            super::compile_gate::maybe_dispatch_compile_check(state, gate, agent, mission);
         }
     }
 
@@ -375,71 +388,16 @@ fn cleanup_chat_clone_for_finished_event(state: &mut AppState, event: &AgentBusE
     }
 }
 
-// Failed-but-wrote runs still queue genome work: integrators routinely
-// hit max-turns or exit non-zero after the real edits already landed,
-// and the next review needs to see those changes.
-fn maybe_dispatch_genome_evals(state: &mut AppState, genome: &GenomeWorker, event: &AgentBusEvent) {
-    match event {
-        AgentBusEvent::TurnCompleted {
-            agent_id,
-            mission_id,
-            ..
-        } => {
-            dispatch_turn_genome_evals(state, genome, agent_id, mission_id);
-        }
-        AgentBusEvent::TurnFailed {
-            agent_id,
-            mission_id,
-            ..
-        } if state
-            .genome_turn_modified
-            .get(agent_id)
-            .is_some_and(|s| !s.is_empty()) =>
-        {
-            dispatch_turn_genome_evals(state, genome, agent_id, mission_id);
-        }
-        _ => {}
-    }
-}
-
-// Compile-gate trigger: same shape as `maybe_dispatch_genome_evals`.
-// Fires on integrate-role TurnCompleted / TurnFailed when the agent
-// has at least one tracked file in `genome_turn_modified`. Failure
-// turns are gated too because a writer that hit max_turns mid-edit
-// still left a half-applied diff that needs to compile.
-fn maybe_dispatch_compile_check_on_event(
-    state: &AppState,
-    swarm: &SwarmRuntime,
-    gate: &CompileGateWorker,
-    event: &AgentBusEvent,
-) {
-    let (agent_id, mission_id) = match event {
-        AgentBusEvent::TurnCompleted {
-            agent_id,
-            mission_id,
-            ..
-        } => (agent_id, mission_id),
-        AgentBusEvent::TurnFailed {
-            agent_id,
-            mission_id,
-            ..
-        } if state
-            .genome_turn_modified
-            .get(agent_id)
-            .is_some_and(|s| !s.is_empty()) =>
-        {
-            (agent_id, mission_id)
-        }
-        _ => return,
-    };
-    // cargo check can run a repository build script outside the provider sandbox.
-    if mission_id
-        .as_deref()
-        .is_some_and(|mid| swarm.is_inferred_mission(mid))
-    {
-        return;
-    }
-    super::compile_gate::maybe_dispatch_compile_check(state, gate, agent_id, mission_id);
+// A lane reserved for a queued or rejected turn can still hold the
+// previous writer's edits until TurnStarted clears them.
+fn started_turn(state: &AppState, agent: &str, event: &AgentBusEvent) -> bool {
+    !matches!(event, AgentBusEvent::TurnFailed { message, .. }
+        if message == crate::swarm::RUNNER_DISCONNECTED || message == crate::swarm::INPUT_TOO_LARGE)
+        && state
+            .agents
+            .active_turns
+            .get(agent)
+            .is_some_and(|turn| turn.stage.as_deref() != Some("queued"))
 }
 
 #[cfg(test)]

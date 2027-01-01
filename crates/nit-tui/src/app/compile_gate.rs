@@ -3,10 +3,9 @@
 //! addressed at the file's writer, not the agent that triggered the
 //! check.
 //!
-//! Trigger path: `event_drain::maybe_dispatch_compile_check` fires on
-//! integrate-role `TurnCompleted` events when (a) the workspace is a
-//! Cargo workspace and (b) the agent touched `crates/<name>/...`
-//! files. Each touched crate is sent through the worker.
+//! After a writer finishes, event_drain submits one advisory Cargo
+//! check for affected crates. It checks default features independently
+//! of a swarm's all-features verifier.
 //!
 //! Drain path: `drain_compile_results` runs every frame next to
 //! `drain_genome_results`. For each error the worker returns, we look
@@ -41,11 +40,8 @@ pub(super) const COMPILE_GATE_RETRY_LIMIT: u8 = 3;
 
 const ENV_DISABLE: &str = "NIT_NO_COMPILE_GATE";
 
-/// Fired from `event_drain::maybe_dispatch_genome_evals`'s sibling
-/// path on integrate-role `TurnCompleted`. Spawns a `cargo check`
-/// thread for every Rust crate the agent touched. No-op when the
-/// gate is disabled (`NIT_NO_COMPILE_GATE`), the workspace isn't a
-/// Cargo workspace, or the agent touched zero `crates/*/` files.
+/// Check all affected packages in one invocation, including partial edits
+/// from a failed turn. Explicit gate commands are handled by the swarm.
 pub(super) fn maybe_dispatch_compile_check(
     state: &AppState,
     gate: &CompileGateWorker,
@@ -55,15 +51,12 @@ pub(super) fn maybe_dispatch_compile_check(
     if std::env::var_os(ENV_DISABLE).is_some() {
         return;
     }
-    let workspace = state.workspace_root.as_path();
-    if !crate::swarm::is_cargo_workspace(workspace) {
-        return;
-    }
     let Some(paths) = state.genome_turn_modified.get(agent_id) else {
         return;
     };
+    let workspace = state.workspace_root.as_path();
     let crates = crates_for_paths(paths.iter().map(|p| p.as_path()), workspace);
-    if crates.is_empty() {
+    if crates.is_empty() || !crate::swarm::is_cargo_workspace(workspace) {
         return;
     }
     let _ = gate.check(
@@ -208,34 +201,31 @@ fn resolve_writer_for_path(state: &AppState, rel_path: &str) -> Option<String> {
 /// both accepted. Returns a sorted, deduped list.
 fn crates_for_paths<'a>(paths: impl Iterator<Item = &'a Path>, workspace: &Path) -> Vec<String> {
     use std::collections::BTreeSet;
-    let mut set: BTreeSet<String> = BTreeSet::new();
-    for p in paths {
-        let rel = p.strip_prefix(workspace).unwrap_or(p);
-        let Some(crate_rel) = rel.strip_prefix("crates/").ok().or_else(|| {
-            rel.components().next().and_then(|c| {
-                (c.as_os_str() == "crates").then(|| Path::new(rel).strip_prefix("crates").ok())?
-            })
-        }) else {
-            // Path didn't start with crates/ — skip. Touches outside
-            // the workspace tree (e.g. docs/) are not Rust code.
-            let s = rel.to_string_lossy();
-            let Some(after) = s.strip_prefix("crates/") else {
-                continue;
-            };
-            let Some(name) = after.split('/').next() else {
-                continue;
-            };
-            if !name.is_empty() {
-                set.insert(name.to_string());
-            }
+    use std::path::Component;
+
+    let mut set = BTreeSet::new();
+    for path in paths {
+        let relative = path.strip_prefix(workspace).unwrap_or(path);
+        let Ok(in_crates) = relative.strip_prefix("crates") else {
             continue;
         };
-        if let Some(name) = crate_rel.components().next() {
-            let s = name.as_os_str().to_string_lossy().into_owned();
-            if !s.is_empty() {
-                set.insert(s);
-            }
+        let Some(Component::Normal(package)) = in_crates.components().next() else {
+            continue;
+        };
+        // Only omit known documentation. A build script may rely on
+        // manifests, schemas, data or files with no extension at all.
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["md", "markdown", "mdx", "rst", "adoc", "asciidoc"]
+                    .iter()
+                    .any(|doc| ext.eq_ignore_ascii_case(doc))
+            })
+        {
+            continue;
         }
+        set.insert(package.to_string_lossy().into_owned());
     }
     set.into_iter().collect()
 }
@@ -562,6 +552,27 @@ mod tests {
         ];
         let crates = crates_for_paths(paths.iter().map(|p| p.as_path()), &workspace);
         assert!(crates.is_empty());
+    }
+
+    #[test]
+    fn documentation_does_not_start_a_check_or_expand_its_package_scope() {
+        let workspace = Path::new("/w");
+        let docs = [
+            Path::new("/w/crates/first/README.md"),
+            Path::new("crates/second/docs/reference.MD"),
+            Path::new("crates/third/guide.rst"),
+        ];
+        assert!(crates_for_paths(docs.into_iter(), workspace).is_empty());
+        let changes = [
+            Path::new("crates/second/Cargo.toml"),
+            Path::new("crates/second/src/lib.rs"),
+            Path::new("/w/crates/fourth/build.rs"),
+            Path::new("crates/fifth/data/schema.json"),
+        ];
+        assert_eq!(
+            crates_for_paths(docs.into_iter().chain(changes), workspace),
+            ["fifth", "fourth", "second"]
+        );
     }
 
     #[test]

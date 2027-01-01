@@ -42,6 +42,16 @@ fn observe(state: &mut AppState, agent: &str, observation: ProofObservation) {
 }
 
 fn finish(state: &mut AppState, agent: &str, failure: Option<&str>) {
+    finish_with_workers(state, agent, failure, None, None);
+}
+
+fn finish_with_workers(
+    state: &mut AppState,
+    agent: &str,
+    failure: Option<&str>,
+    genome: Option<&GenomeWorker>,
+    gate: Option<&CompileGateWorker>,
+) {
     let event = match failure {
         Some(message) => AgentBusEvent::TurnFailed {
             agent_id: agent.into(),
@@ -67,10 +77,43 @@ fn finish(state: &mut AppState, agent: &str, failure: Option<&str>) {
         &claude,
         &mut SwarmRuntime::default(),
         &mut ShadowRuntime::default(),
-        None,
-        None,
+        genome,
+        gate,
         event,
     );
+}
+
+#[test]
+fn advisory_checks_only_consume_edits_once_and_keep_partial_failures() {
+    let (dir, mut state) = workspace();
+    state.verification.enabled = false;
+    state.settings.genome.genome_context_enabled = true;
+    let genome = GenomeWorker::new();
+    let gate = CompileGateWorker::new();
+    let finish = |state: &mut AppState, error| {
+        finish_with_workers(state, "writer", error, Some(&genome), Some(&gate));
+    };
+    let file = dir.path().join("crates/parser/src/lib.rs");
+    start(&mut state, "writer");
+    let mut queued = state.agents.active_turns["writer"].clone();
+    write(&mut state, "writer", &file);
+    finish(&mut state, Some("turn limit"));
+    let batch = state.genome_eval_batches["writer"].submission_epoch;
+    finish(&mut state, Some("turn limit"));
+    finish(&mut state, None);
+    assert_eq!(state.genome_eval_batches["writer"].submission_epoch, batch);
+
+    // The next queued dispatch has reserved this lane but never started.
+    queued.stage = Some("queued".into());
+    state.agents.active_turns.insert("writer".into(), queued);
+    finish(&mut state, Some("runner stopped before startup"));
+    assert_eq!(state.genome_eval_batches["writer"].submission_epoch, batch);
+
+    start(&mut state, "writer");
+    write(&mut state, "writer", file);
+    finish(&mut state, Some("Cancelled (MCP reconnect)"));
+    assert!(state.genome_eval_batches.is_empty());
+    assert!(gate.cancellations.cancelled_since("writer", 0));
 }
 
 #[test]
