@@ -145,6 +145,9 @@ pub fn render_buffer(
             (buffer.is_markdown() && buffer.bytes_len() <= super::markdown_reader::MAX_BYTES)
                 .then_some(false),
         )
+    } else if pane_id == PaneId::JobOutput {
+        // Scratchpad sits inside the shared Agent Ops frame.
+        Block::default()
     } else {
         let color = if focused {
             theme.title_focused
@@ -217,20 +220,20 @@ pub fn render_buffer(
         .style(Style::default().bg(content_bg).fg(theme.foreground))
         .block(block);
     frame.render_widget(paragraph, area);
-    if pane_id == PaneId::Editor {
+    if matches!(pane_id, PaneId::Editor | PaneId::JobOutput) {
         let (offset, max) = scroll_position(buffer, &line_data);
         super::scroll_indicator::draw_border(frame, inner, offset, max, theme);
     }
 
     if show_cursor && focused {
         let (col, row) = cursor?;
-        let inner_width = usize::from(area.width.saturating_sub(2)).saturating_sub(gutter_width);
-        if col >= inner_width || row >= usize::from(area.height.saturating_sub(2)) {
+        let inner_width = usize::from(inner.width).saturating_sub(gutter_width);
+        if col >= inner_width || row >= usize::from(inner.height) {
             return None;
         }
         Some(CursorPlacement {
-            x: area.x + 1 + gutter_width as u16 + col as u16,
-            y: area.y + 1 + row as u16,
+            x: inner.x + gutter_width as u16 + col as u16,
+            y: inner.y + row as u16,
         })
     } else {
         None

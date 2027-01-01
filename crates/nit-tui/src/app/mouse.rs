@@ -321,14 +321,13 @@ fn scroll_main_layout_panes(
             scroll_buffer(state.notes_buffer_mut(), delta);
         } else {
             let text_area = job_output_text_area(layout.job);
-            let text_width = text_area.width as usize;
-            let lines =
-                agent_ops_view::current_lines_for_width_with_swarm(state, Some(swarm), text_width);
-            let height = text_area.height as usize;
-            let max_scroll = lines.len().saturating_sub(height);
-            let mut scroll = state.agents.ops_scroll;
-            bump_scroll(&mut scroll, delta);
-            state.agents.ops_scroll = scroll.min(max_scroll);
+            let max = agent_ops_view::scroll_limit(
+                state,
+                swarm,
+                text_area.width.into(),
+                text_area.height.into(),
+            );
+            bump_scroll_clamped(&mut state.agents.ops_scroll, delta, max);
         }
         return true;
     }
@@ -1226,28 +1225,19 @@ pub(super) fn handle_mouse_down_with_swarm(
         reset_ui_selection(state, input_state);
         state.focus = PaneId::JobOutput;
         let rel_col = mouse.column.saturating_sub(agent_ops_tabs_area.x) as usize;
-        if let Some(tab) = agent_ops_view::tab_at_column(
+        if let Some(tab) = agent_ops_view::tab_at(
             rel_col,
-            agent_ops_tabs_area.width as usize,
+            usize::from(mouse.row - agent_ops_tabs_area.y),
+            agent_ops_tabs_area,
             state.agents.dock_tab,
         ) {
-            if state.agents.dock_tab != tab {
-                state.agents.dock_tab = tab;
-                state.agents.roster_tree_selected = None;
-                state.agents.ops_scroll = 0;
-            }
-            state.mode = if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                Mode::Insert
-            } else {
-                Mode::Normal
-            };
-            state.agents.note_event();
+            select_agent_ops_tab(state, tab);
         }
         input_state.mouse_select_anchor = None;
         return true;
     }
     let scratchpad_area = agent_ops_scratchpad_editor_area(layout.job);
-    if point_in_rect(mouse.column, mouse.row, scratchpad_area)
+    if point_in_rect(mouse.column, mouse.row, job_output_text_area(layout.job))
         && state.agents.dock_tab == AgentOpsTab::Scratchpad
     {
         set_buffer_cursor_from_mouse(
@@ -1606,9 +1596,8 @@ pub(super) fn apply_agent_ops_click_selection(
         }
         AgentOpsTab::Evidence => {
             if let Some(card_idx) = agent_ops_view::artifacts_card_index_for_line(lines, line_idx) {
-                state.agents.artifacts_selected = card_idx;
-                state.agents.artifacts_popup_open = true;
-                state.agents.artifacts_popup_scroll = 0;
+                let fold = agent_ops_view::artifact_disclosure_hit(&lines[line_idx], col);
+                activate_artifact(state, card_idx, fold);
             }
         }
         AgentOpsTab::Patch

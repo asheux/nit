@@ -78,6 +78,40 @@ pub(super) fn handle_agent_station_key_with_clipboard(
     }
 }
 
+pub(super) fn activate_artifact(state: &mut AppState, idx: usize, fold: bool) {
+    state.agents.artifacts_selected = idx;
+    if fold {
+        if !state.agents.artifacts_collapsed_prompts.remove(&idx) {
+            state.agents.artifacts_collapsed_prompts.insert(idx);
+        }
+    } else {
+        state.agents.artifacts_popup_open = true;
+        state.agents.artifacts_popup_scroll = 0;
+    }
+}
+
+pub(super) fn select_agent_ops_tab(state: &mut AppState, tab: AgentOpsTab) {
+    if state.agents.dock_tab != tab {
+        state.agents.dock_tab = tab;
+        state.agents.roster_tree_selected = None;
+        state.agents.ops_scroll = 0;
+        state.agents.ops_scroll_limit = None;
+        if state
+            .ui_selection
+            .as_ref()
+            .is_some_and(|s| s.pane == UiSelectionPane::JobOutput)
+        {
+            state.ui_selection = None;
+        }
+    }
+    state.mode = if tab == AgentOpsTab::Scratchpad {
+        Mode::Insert
+    } else {
+        Mode::Normal
+    };
+    state.agents.note_event();
+}
+
 pub(super) fn handle_agent_ops_key(
     key: KeyEvent,
     state: &mut AppState,
@@ -87,72 +121,23 @@ pub(super) fn handle_agent_ops_key(
     swarm: &mut SwarmRuntime,
     shadow: &mut crate::shadow::ShadowRuntime,
 ) -> bool {
-    if state.agents.dock_tab == AgentOpsTab::Scratchpad {
+    let tab = state.agents.dock_tab;
+    let editing = tab == AgentOpsTab::Scratchpad && state.mode == Mode::Insert;
+    let target = match key.code {
+        KeyCode::BackTab => Some(tab.prev()),
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => Some(tab.prev()),
+        KeyCode::Tab => Some(tab.next()),
+        KeyCode::Left if !editing => Some(tab.prev()),
+        KeyCode::Right if !editing => Some(tab.next()),
+        _ => None,
+    };
+    if let Some(next) = target {
+        select_agent_ops_tab(state, next);
+        vitals.record_agent_event(Instant::now());
+        return true;
+    }
+    if tab == AgentOpsTab::Scratchpad {
         match key {
-            KeyEvent {
-                code: KeyCode::Tab,
-                modifiers: KeyModifiers::SHIFT,
-                ..
-            } => {
-                state.agents.dock_tab = state.agents.dock_tab.prev();
-                state.agents.roster_tree_selected = None;
-                state.agents.ops_scroll = 0;
-                state.mode = if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                    Mode::Insert
-                } else {
-                    Mode::Normal
-                };
-                state.agents.note_event();
-                vitals.record_agent_event(Instant::now());
-                return true;
-            }
-            KeyEvent {
-                code: KeyCode::Tab, ..
-            } => {
-                state.agents.dock_tab = state.agents.dock_tab.next();
-                state.agents.roster_tree_selected = None;
-                state.agents.ops_scroll = 0;
-                state.mode = if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                    Mode::Insert
-                } else {
-                    Mode::Normal
-                };
-                state.agents.note_event();
-                vitals.record_agent_event(Instant::now());
-                return true;
-            }
-            KeyEvent {
-                code: KeyCode::Left,
-                ..
-            } if state.mode != Mode::Insert => {
-                state.agents.dock_tab = state.agents.dock_tab.prev();
-                state.agents.roster_tree_selected = None;
-                state.agents.ops_scroll = 0;
-                state.mode = if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                    Mode::Insert
-                } else {
-                    Mode::Normal
-                };
-                state.agents.note_event();
-                vitals.record_agent_event(Instant::now());
-                return true;
-            }
-            KeyEvent {
-                code: KeyCode::Right,
-                ..
-            } if state.mode != Mode::Insert => {
-                state.agents.dock_tab = state.agents.dock_tab.next();
-                state.agents.roster_tree_selected = None;
-                state.agents.ops_scroll = 0;
-                state.mode = if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                    Mode::Insert
-                } else {
-                    Mode::Normal
-                };
-                state.agents.note_event();
-                vitals.record_agent_event(Instant::now());
-                return true;
-            }
             KeyEvent {
                 code: KeyCode::Char(_),
                 modifiers,
@@ -369,54 +354,6 @@ pub(super) fn handle_agent_ops_key(
             }
         }
         KeyEvent {
-            code: KeyCode::Tab,
-            modifiers: KeyModifiers::SHIFT,
-            ..
-        } => {
-            state.agents.dock_tab = state.agents.dock_tab.prev();
-            state.agents.roster_tree_selected = None;
-            state.agents.ops_scroll = 0;
-            if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                state.mode = Mode::Insert;
-            }
-            changed = true;
-        }
-        KeyEvent {
-            code: KeyCode::Tab, ..
-        } => {
-            state.agents.dock_tab = state.agents.dock_tab.next();
-            state.agents.roster_tree_selected = None;
-            state.agents.ops_scroll = 0;
-            if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                state.mode = Mode::Insert;
-            }
-            changed = true;
-        }
-        KeyEvent {
-            code: KeyCode::Left,
-            ..
-        } => {
-            state.agents.dock_tab = state.agents.dock_tab.prev();
-            state.agents.roster_tree_selected = None;
-            state.agents.ops_scroll = 0;
-            if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                state.mode = Mode::Insert;
-            }
-            changed = true;
-        }
-        KeyEvent {
-            code: KeyCode::Right,
-            ..
-        } => {
-            state.agents.dock_tab = state.agents.dock_tab.next();
-            state.agents.roster_tree_selected = None;
-            state.agents.ops_scroll = 0;
-            if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                state.mode = Mode::Insert;
-            }
-            changed = true;
-        }
-        KeyEvent {
             code: KeyCode::Up, ..
         }
         | KeyEvent {
@@ -515,32 +452,13 @@ pub(super) fn handle_agent_ops_key(
             modifiers: KeyModifiers::NONE,
             ..
         } if state.agents.dock_tab == AgentOpsTab::Evidence => {
-            // Check if the selected card is a PROMPT — toggle collapse.
-            let selected_card_kind = {
-                let text_width = state.agents.ops_viewport_width.max(32);
-                let widths = agent_ops_view::artifact_list_widths(text_width);
-                let preview_chars = widths
-                    .get(3)
-                    .copied()
-                    .unwrap_or(120)
-                    .saturating_sub(1)
-                    .max(10);
-                let cards =
-                    agent_ops_view::artifact_cards_for_context(state, Some(swarm), preview_chars);
-                let sel = state
-                    .agents
-                    .artifacts_selected
-                    .min(cards.len().saturating_sub(1));
-                cards.get(sel).map(|c| c.kind.to_string())
-            };
-            if selected_card_kind.as_deref() == Some("PROMPT") {
-                let idx = state.agents.artifacts_selected;
-                if !state.agents.artifacts_collapsed_prompts.remove(&idx) {
-                    state.agents.artifacts_collapsed_prompts.insert(idx);
-                }
-            } else {
-                state.agents.artifacts_popup_open = true;
-                state.agents.artifacts_popup_scroll = 0;
+            let cards = agent_ops_view::artifact_cards_for_context(state, Some(swarm), 0);
+            let idx = state
+                .agents
+                .artifacts_selected
+                .min(cards.len().saturating_sub(1));
+            if let Some(card) = cards.get(idx) {
+                activate_artifact(state, idx, card.kind == "PROMPT");
             }
             changed = true;
         }
@@ -938,27 +856,21 @@ pub(super) fn move_agent_ops_selection(
             true
         }
         AgentOpsTab::Evidence => {
-            let text_width = state.agents.ops_viewport_width.max(32).max(1);
-            let lines =
-                agent_ops_view::current_lines_for_width_with_swarm(state, Some(swarm), text_width);
-            let count = agent_ops_view::artifacts_card_count(&lines);
-            if count == 0 {
+            let cards = agent_ops_view::artifact_cards_for_context(state, Some(swarm), 0);
+            let Some((next, line_idx)) =
+                agent_ops_view::artifact_selection_step(state, &cards, delta)
+            else {
                 return false;
-            }
-            let max = count.saturating_sub(1) as i32;
-            let next = (state.agents.artifacts_selected as i32 + delta).clamp(0, max) as usize;
+            };
             if next == state.agents.artifacts_selected {
                 return false;
             }
             state.agents.artifacts_selected = next;
-
-            if let Some(line_idx) = agent_ops_view::artifacts_card_line_for_index(&lines, next) {
-                let height = state.agents.ops_viewport_height.max(1);
-                if line_idx < state.agents.ops_scroll {
-                    state.agents.ops_scroll = line_idx;
-                } else if line_idx >= state.agents.ops_scroll.saturating_add(height) {
-                    state.agents.ops_scroll = line_idx.saturating_sub(height.saturating_sub(1));
-                }
+            let height = state.agents.ops_viewport_height.max(1);
+            if line_idx < state.agents.ops_scroll {
+                state.agents.ops_scroll = line_idx;
+            } else if line_idx >= state.agents.ops_scroll.saturating_add(height) {
+                state.agents.ops_scroll = line_idx.saturating_sub(height.saturating_sub(1));
             }
             true
         }
@@ -972,6 +884,7 @@ pub(super) fn move_agent_ops_selection(
                 return false;
             }
             state.agents.alert_selected = next;
+            agent_ops_view::position_alert(state);
             true
         }
         AgentOpsTab::Mcp
@@ -980,10 +893,8 @@ pub(super) fn move_agent_ops_selection(
         | AgentOpsTab::Dag
         | AgentOpsTab::Scratchpad => {
             let text_width = state.agents.ops_viewport_width.max(1);
-            let lines =
-                agent_ops_view::current_lines_for_width_with_swarm(state, Some(swarm), text_width);
             let height = state.agents.ops_viewport_height.max(1);
-            let max_scroll = lines.len().saturating_sub(height);
+            let max_scroll = agent_ops_view::scroll_limit(state, swarm, text_width, height);
             bump_scroll_clamped(&mut state.agents.ops_scroll, delta, max_scroll);
             true
         }

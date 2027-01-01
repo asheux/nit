@@ -991,7 +991,7 @@ fn narrow_roster_cycles_when_the_choices_cannot_fit() {
 // on, a Mood row, a Mode row, and a Live view / Graph button row slot in after
 // Mission, and the column hit-tests map to the option drawn under the cursor.
 
-fn roster_state(multiway_enabled: bool) -> AppState {
+pub(super) fn roster_state(multiway_enabled: bool) -> AppState {
     let mut state = AppState::new(
         std::env::temp_dir(),
         Buffer::empty("x", None),
@@ -1757,42 +1757,18 @@ fn parse_roster_truncation_disabled_handles_common_inputs() {
 }
 
 #[test]
-fn tab_strip_keeps_selection_and_mouse_targets_inside_the_pane() {
-    use super::{tab_at_column, tab_line, OPS_TABS};
-    for active in OPS_TABS {
-        for width in 0..=76 {
-            let rendered = tab_line(active, width, &Theme::default());
-            assert!(rendered.width() <= width);
-            let mut x = 0;
-            let mut selected = false;
-            for span in rendered.spans {
-                let target = tab_at_column(x, width, active);
-                if span.style.add_modifier.contains(Modifier::UNDERLINED) {
-                    selected = true;
-                    assert_eq!(target, Some(active));
-                    if width >= active.label().len() {
-                        assert_eq!(span.content, active.label());
-                    }
-                }
-                if let Some(tab) = OPS_TABS.iter().find(|tab| tab.label() == span.content) {
-                    assert_eq!(target, Some(*tab));
-                    assert_eq!(tab_at_column(x + span.width() - 1, width, active), target);
-                }
-                x += span.width();
-            }
-            assert_eq!(selected, width > 0);
-            assert_eq!(tab_at_column(x, width, active), None);
-        }
-    }
-    let width = 40;
-    let first = tab_line(AgentOpsTab::Roster, width, &Theme::default());
-    assert!(first.to_string().ends_with('›'));
-    let next = tab_at_column(first.width() - 1, width, AgentOpsTab::Roster).unwrap();
-    assert!(!first.to_string().contains(next.label()));
-    let last = tab_line(AgentOpsTab::Scratchpad, width, &Theme::default());
-    assert!(last.to_string().starts_with('‹'));
-    let previous = tab_at_column(0, width, AgentOpsTab::Scratchpad).unwrap();
-    assert!(last.to_string().contains(previous.next().label()));
+fn ops_columns_and_word_wrap_respect_terminal_cells() {
+    use super::{fit_left, fit_right, split_marker_and_columns, wrap_cell_text};
+    let mark = "a\u{301}";
+    let row = format!(">{} {}", fit_left("水a", 4), fit_right(mark, 3));
+    let (marker, cols) = split_marker_and_columns(&row, &[4, 3]).unwrap();
+    assert_eq!(marker, ">");
+    assert_eq!(cols, ["水a ".to_owned(), format!("  {mark}")]);
+    assert_eq!(fit_left("水水水", 4), "水… ");
+    assert_eq!(wrap_cell_text("水水 水界", 4), ["水水", "水界"]);
+    assert_eq!(wrap_cell_text("one two three", 7), ["one two", "three"]);
+    assert_eq!(wrap_cell_text("水a", 1), ["…", "a"]);
+    assert_eq!(wrap_cell_text(&format!("{mark}bc"), 1), [mark, "b", "c"]);
 }
 
 #[test]

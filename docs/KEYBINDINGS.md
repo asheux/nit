@@ -211,11 +211,13 @@ To read the guide in a shell, run the command shown at the top of the guide.
 
 ### Choose an agent
 
-1. Open **Agent Ops**. Use **←** and **→** to switch tabs and **↑** and **↓** or `k` and `j` to select a row.
+1. Open **Agent Ops**. Click a tab or press **Tab** to go forward and **Shift+Tab** to go back. In a narrow pane, look for a second row of tabs or click the arrows at the ends of the row.
 2. In **Roster**, press `l` to expand a model or `h` to collapse it. On a standard launch, the Codex group starts expanded.
 3. Use **Space** or **Enter** to choose a role or how much time the model spends reasoning. On a model row, **Space** changes its priority and **Enter** opens its chat.
 
-For a [team of agents](SWARM.md), keys `1` through `3` select the lab, parallel, and bulk team setups. Keys `4` through `7` select auto, general, research, and computational research.
+Use **↑** and **↓** or `k` and `j` to move between rows. **←** and **→** switch tabs except while typing in **Scratchpad**, where they move the caret.
+
+For a [team of agents](SWARM.md), click a **Template** or **Mission** option in **Roster**. Keys `1` through `3` select lab, parallel and bulk. Keys `4` through `7` select auto, general, research and computational research.
 
 ### Address a message
 
@@ -267,7 +269,7 @@ For a team, check which task nit selects for a message such as `Review the error
 - A public progress message appears under the agent’s name as it arrives. Some agents send only a final answer. Press **Ctrl+O** to read each worker’s last update after it finishes. These updates stay in memory until you close nit.
 - In direct chat, the final reply replaces the live text. nit marks live updates it shortens at 16 KiB (16,384 bytes).
 - nit counts edits from the agent's file reports. A change on disk could come from another editor.
-- Click **Artifacts** beside a reply to read the original. In the **Artifacts** tab, click a result or press **Enter**. Scroll with **↑** and **↓** or `k` and `j`. Press **Esc** or `q` to close.
+- Click **Artifacts** beside a reply to read the original. In the **Artifacts** tab, click a prompt’s triangle or press **Enter** on the prompt to hide or show its replies. Item numbers stay the same. Click a result or press **Enter** on it to read the full text. Press **Esc** or `q` to close it, or `r` in the list to browse saved runs.
 
 ### Stop work or reconnect
 

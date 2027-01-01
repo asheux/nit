@@ -207,6 +207,9 @@ pub struct AgentsState {
     pub global_archive_opened_entry: Option<GlobalArchiveEntry>,
     #[serde(skip)]
     pub ops_scroll: usize,
+    /// Bound from the last painted Agent Ops tab and viewport.
+    #[serde(skip)]
+    pub ops_scroll_limit: Option<(AgentOpsTab, usize)>,
     #[serde(skip)]
     pub ops_viewport_width: usize,
     #[serde(skip)]
@@ -594,6 +597,7 @@ impl Default for AgentsState {
             global_archive_filtered: Vec::new(),
             global_archive_opened_entry: None,
             ops_scroll: 0,
+            ops_scroll_limit: None,
             ops_viewport_width: 0,
             ops_viewport_height: 0,
             compact_roster_anchor: None,

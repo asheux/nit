@@ -1,4 +1,4 @@
-use crate::widgets::fuzzy_search_popup;
+use crate::widgets::{agent_ops_view, fuzzy_search_popup};
 use nit_core::AppState;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::widgets::{Block, Borders};
@@ -38,38 +38,23 @@ pub(super) fn point_in_rect(x: u16, y: u16, rect: Rect) -> bool {
 }
 
 pub(super) fn job_output_text_area(area: Rect) -> Rect {
-    let inner = Block::default().borders(Borders::ALL).inner(area);
-    // Agent Ops layout: tabs + spacer + body + footer hints.
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-    chunks[2]
+    agent_ops_view::areas(area).body
 }
 
 pub(super) fn agent_ops_tab_bar_area(area: Rect) -> Rect {
-    let inner = Block::default().borders(Borders::ALL).inner(area);
-    Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: inner.height.min(1),
-    }
+    agent_ops_view::areas(area).tabs
 }
 
 pub(super) fn agent_ops_scratchpad_editor_area(area: Rect) -> Rect {
-    let inner = Block::default().borders(Borders::ALL).inner(area);
-    // Agent Ops Scratchpad layout: tabs + editor body.
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(inner);
-    chunks[1]
+    // Mouse mapping and drag auto-scroll expect a one-cell frame around
+    // the viewport. Scratchpad shares the outer frame with the other tabs.
+    let body = job_output_text_area(area);
+    Rect::new(
+        area.x,
+        body.y.saturating_sub(1),
+        area.width,
+        body.height.saturating_add(2),
+    )
 }
 
 pub(super) fn popup_text_area(area: Rect) -> Rect {

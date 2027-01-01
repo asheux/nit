@@ -170,35 +170,104 @@ fn agent_ops_tabs_are_clickable() {
     let mut input_state = InputState::new();
     let mut clipboard = None;
     let theme = Theme::default();
-    let screen = ratatui::layout::Rect {
-        x: 0,
-        y: 0,
-        width: 200,
-        height: 42,
-    };
-    let layout = layout::split(screen);
-    let tabs_area = agent_ops_tab_bar_area(layout.job);
-    let missions_start = "ROSTER".len() + 2; // two spaces between tabs
-    let click = MouseEvent {
-        kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: tabs_area
-            .x
-            .saturating_add(missions_start as u16)
-            .saturating_add(1),
-        row: tabs_area.y,
-        modifiers: KeyModifiers::NONE,
-    };
+    use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+    for width in [160, 200, 247, 320] {
+        let screen = Rect::new(0, 0, width, 42);
+        let tabs_area = agent_ops_tab_bar_area(layout::split(screen).job);
+        let mut terminal = Terminal::new(TestBackend::new(width, screen.height)).unwrap();
+        for (name, target) in [
+            ("Missions", AgentOpsTab::Missions),
+            ("MCP", AgentOpsTab::Mcp),
+            ("Scratchpad", AgentOpsTab::Scratchpad),
+            ("Roster", AgentOpsTab::Roster),
+        ] {
+            terminal
+                .draw(|f| agent_ops_view::render_tab_bar(f, tabs_area, &state, &theme))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let (column, row) = (tabs_area.top()..tabs_area.bottom())
+                .find_map(|y| {
+                    let text: String = (tabs_area.left()..tabs_area.right())
+                        .map(|x| buffer.get(x, y).symbol())
+                        .collect();
+                    text.find(name).map(|x| (tabs_area.left() + x as u16, y))
+                })
+                .unwrap_or_else(|| panic!("missing {name} at width {width}"));
+            let click = MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert!(handle_mouse_down(
+                click,
+                screen,
+                &mut state,
+                &mut input_state,
+                &mut clipboard,
+                &theme
+            ));
+            assert_eq!(state.focus, PaneId::JobOutput);
+            assert_eq!(state.agents.dock_tab, target);
+        }
+    }
+}
 
-    assert!(handle_mouse_down(
-        click,
-        screen,
-        &mut state,
-        &mut input_state,
-        &mut clipboard,
-        &theme
-    ));
-    assert_eq!(state.focus, PaneId::JobOutput);
-    assert_eq!(state.agents.dock_tab, AgentOpsTab::Missions);
+#[test]
+fn reverse_tab_enters_scratchpad_and_still_allows_cursor_keys() {
+    let mut state = state_for_test();
+    state.focus = PaneId::JobOutput;
+    state.agents.dock_tab = AgentOpsTab::Roster;
+    state.agents.ops_scroll = 32;
+    let mut vitals = VitalsState::default();
+    let mut swarm = SwarmRuntime::default();
+    let mut press = |state: &mut AppState, code, modifiers| {
+        handle_agent_station_key(
+            KeyEvent::new(code, modifiers),
+            state,
+            &mut vitals,
+            None,
+            None,
+            &mut swarm,
+        )
+    };
+    assert!(press(&mut state, KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(state.agents.dock_tab, AgentOpsTab::Scratchpad);
+    assert_eq!(state.mode, Mode::Insert);
+    assert_eq!(state.agents.ops_scroll, 0);
+    assert!(!press(&mut state, KeyCode::Left, KeyModifiers::NONE));
+    assert!(press(&mut state, KeyCode::Tab, KeyModifiers::SHIFT));
+    assert_eq!(state.agents.dock_tab, AgentOpsTab::Diagnostics);
+    assert_eq!(state.mode, Mode::Normal);
+}
+
+#[test]
+fn scratchpad_click_maps_to_first_character_under_both_tab_layouts() {
+    let mut state = state_for_test();
+    state.focus = PaneId::JobOutput;
+    state.agents.dock_tab = AgentOpsTab::Scratchpad;
+    state.mode = Mode::Insert;
+    nit_core::apply_action(&mut state, Action::InsertChar('a'));
+    for width in [160, 280] {
+        let screen = ratatui::layout::Rect::new(0, 0, width, 52);
+        let body = job_output_text_area(layout::split(screen).job);
+        state.notes_buffer_mut().cursor.col = 1;
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: body.x + 7,
+            row: body.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_mouse_down(
+            click,
+            screen,
+            &mut state,
+            &mut InputState::new(),
+            &mut None,
+            &Theme::default()
+        ));
+        assert_eq!(state.notes_buffer().cursor.col, 0);
+    }
 }
 
 #[test]

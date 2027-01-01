@@ -4,7 +4,7 @@ use nit_core::{
     RosterTreeBranch, RosterTreeSelection, SavedRunHistoryFilter, UiSelectionPane,
 };
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use time::OffsetDateTime;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::SWARM_ROLE_OPTIONS as ROSTER_ROLE_OPTIONS;
 use crate::swarm::{
@@ -414,9 +416,16 @@ fn table_role_label(role: &str) -> String {
 pub fn alert_index_for_body_line(
     state: &AppState,
     width: usize,
-    body_line: usize,
+    mut body_line: usize,
 ) -> Option<usize> {
-    alert_body_meta(state, width, body_line).map(|meta| meta.alert_idx)
+    for (index, alert) in state.agents.alerts.iter().enumerate() {
+        let count = alert_rows(alert, width.max(18)).len();
+        if body_line < count {
+            return Some(index);
+        }
+        body_line -= count;
+    }
+    None
 }
 
 fn roster_shows_backend_notice(state: &AppState, backend: AgentLaneKind) -> bool {
@@ -523,18 +532,18 @@ fn roster_body_meta(state: &AppState, body_line: usize) -> Option<RosterBodyMeta
 
 struct MissionBodyMeta {
     mission_idx: usize,
-    agent_row: Option<usize>,
+    row: usize,
 }
 
 /// Cap on how many `assigned_agents` rows a single mission renders. Beyond
 /// this we render one "(+N more)" row so a 256-agent mission doesn't blow
-/// up the missions tab. Both `mission_body_meta` and `mission_lines_for_state`
+/// up the missions tab. Both `mission_body_meta` and `mission_lines`
 /// must agree on this; use `mission_visible_agent_lines` everywhere.
 const MISSION_VISIBLE_AGENTS_MAX: usize = 8;
 
 fn mission_visible_agent_lines(mission: &nit_core::MissionRecord) -> usize {
     let n = mission.assigned_agents.len();
-    if roster_truncation_disabled() || n <= MISSION_VISIBLE_AGENTS_MAX {
+    if n <= MISSION_VISIBLE_AGENTS_MAX || roster_truncation_disabled() {
         n.max(1)
     } else {
         // First MISSION_VISIBLE_AGENTS_MAX agents + 1 "(+N more)" row.
@@ -546,17 +555,11 @@ fn mission_body_meta(state: &AppState, body_line: usize) -> Option<MissionBodyMe
     let mut cursor = 0usize;
     for (mission_idx, mission) in state.agents.missions.iter().enumerate() {
         let agent_lines = mission_visible_agent_lines(mission);
-        let block_height = agent_lines + 2; // top + bottom border
+        let block_height = agent_lines + 2; // summary + phase and team size
         if body_line < cursor + block_height {
-            let row_in_block = body_line - cursor;
-            let agent_row = if row_in_block == 0 || row_in_block + 1 == block_height {
-                None
-            } else {
-                Some(row_in_block.saturating_sub(1))
-            };
             return Some(MissionBodyMeta {
                 mission_idx,
-                agent_row,
+                row: body_line - cursor,
             });
         }
         cursor += block_height;
@@ -564,29 +567,24 @@ fn mission_body_meta(state: &AppState, body_line: usize) -> Option<MissionBodyMe
     None
 }
 
-struct AlertBodyMeta {
-    alert_idx: usize,
-    wrap_row: usize,
-}
-
-fn alert_body_meta(state: &AppState, width: usize, body_line: usize) -> Option<AlertBodyMeta> {
-    let usable = width.max(32);
-    let cols_total = usable.saturating_sub(1);
-    let widths = allocate_columns(cols_total, &[4, 4, 5, 12], &[5, 8, 10, 26], 3);
-    let msg_w = *widths.get(3).unwrap_or(&0);
-
-    let mut cursor = 0usize;
-    for (alert_idx, alert) in state.agents.alerts.iter().enumerate() {
-        let wrap_rows = wrap_cell_text(&alert.message, msg_w).len().max(1);
-        if body_line < cursor + wrap_rows {
-            return Some(AlertBodyMeta {
-                alert_idx,
-                wrap_row: body_line.saturating_sub(cursor),
-            });
-        }
-        cursor += wrap_rows;
-    }
-    None
+/// Follow keyboard selection only. Wheel scrolling can still inspect other rows.
+pub(crate) fn position_alert(state: &mut AppState) {
+    let agents = &mut state.agents;
+    let Some(selected) = agents.alerts.get(agents.alert_selected) else {
+        return;
+    };
+    let width = agents.ops_viewport_width.max(18);
+    let height = agents.ops_viewport_height.max(1);
+    let top = 2 + agents
+        .alerts
+        .iter()
+        .take(agents.alert_selected)
+        .map(|alert| alert_rows(alert, width).len())
+        .sum::<usize>();
+    let visible = alert_rows(selected, width).len().min(height);
+    agents.ops_scroll = agents
+        .ops_scroll
+        .clamp((top + visible).saturating_sub(height), top);
 }
 
 pub(crate) fn position_mission(state: &mut AppState, height: usize) {
@@ -598,8 +596,8 @@ pub(crate) fn position_mission(state: &mut AppState, height: usize) {
         agents.mission_scroll_anchor = None;
         return;
     }
-    // The mission ID is on its first agent row, below two headers and a border.
-    let row = 3 + agents.missions[..agents.mission_selected]
+    // Each mission starts with its ID, below the two table header rows.
+    let row = 2 + agents.missions[..agents.mission_selected]
         .iter()
         .map(|m| mission_visible_agent_lines(m) + 2)
         .sum::<usize>();
@@ -607,7 +605,7 @@ pub(crate) fn position_mission(state: &mut AppState, height: usize) {
     if agents.mission_scroll_anchor.replace(anchor) != Some(anchor) {
         agents.ops_scroll = agents
             .ops_scroll
-            .clamp((row + 1).saturating_sub(height), row);
+            .clamp((row + height.min(2)).saturating_sub(height), row);
     }
 }
 
@@ -650,13 +648,17 @@ fn position_compact_roster(state: &mut AppState, rows: &[String], height: usize)
         .min(max_scroll);
 }
 
-pub fn render(
+mod navigation;
+use navigation::footer_line;
+pub(crate) use navigation::{areas, tab_at};
+pub use navigation::{render_tab_bar, tab_at_column};
+
+pub(crate) fn render_frame(
     frame: &mut Frame,
     area: Rect,
     state: &mut AppState,
-    swarm: &SwarmRuntime,
     theme: &Theme,
-) {
+) -> Rect {
     let focused = state.focus == PaneId::JobOutput;
     let border_style = if focused {
         Style::default().fg(theme.border_focused)
@@ -679,26 +681,54 @@ pub fn render(
         ))
         .border_style(border_style)
         .style(Style::default().bg(theme.background));
-    let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.width < 4 || inner.height < 3 {
+    let panels = areas(area);
+    state.agents.ops_viewport_width = usize::from(panels.body.width);
+    state.agents.ops_viewport_height = usize::from(panels.body.height);
+    state.agents.ops_scroll_limit = None;
+    render_tab_bar(frame, panels.tabs, state, theme);
+    if !panels.footer.is_empty() {
+        let footer = footer_line(state, panels.footer.width.into(), theme);
+        frame.render_widget(Paragraph::new(footer), panels.footer);
+    }
+    panels.body
+}
+
+/// Key repeats and wheel events scroll the document the user can see. Only
+/// reconstruct it before the first frame or if the tab or viewport changed.
+pub(crate) fn scroll_limit(
+    state: &AppState,
+    swarm: &SwarmRuntime,
+    width: usize,
+    height: usize,
+) -> usize {
+    let agents = &state.agents;
+    if let Some((tab, max)) = agents.ops_scroll_limit {
+        if tab == agents.dock_tab
+            && width == agents.ops_viewport_width
+            && height == agents.ops_viewport_height
+        {
+            return max;
+        }
+    }
+    current_lines_for_width_with_swarm(state, Some(swarm), width)
+        .len()
+        .saturating_sub(height)
+}
+
+pub fn render(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    swarm: &SwarmRuntime,
+    theme: &Theme,
+) {
+    let body = render_frame(frame, area, state, theme);
+    if body.is_empty() {
         return;
     }
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // tabs
-            Constraint::Length(1), // spacer below tabs
-            Constraint::Min(1),    // body
-            Constraint::Length(1), // footer hints
-        ])
-        .split(inner);
-
-    render_tab_bar(frame, chunks[0], state, theme);
-    render_tab_spacer(frame, chunks[1], theme);
-
     // Compose the setup rows once. Do not rescan all lanes per visible row.
-    let width = chunks[2].width as usize;
+    let width = body.width as usize;
     let mut setup = Vec::new();
     let rows = if state.agents.dock_tab == AgentOpsTab::Roster {
         setup = roster_header::setup(state, width, theme);
@@ -706,11 +736,13 @@ pub fn render(
     } else {
         current_lines_for_width_with_swarm(state, Some(swarm), width)
     };
-    let height = chunks[2].height as usize;
+    let height = body.height as usize;
     position_compact_roster(state, &rows, height);
     position_mission(state, height);
     let max_scroll = rows.len().saturating_sub(height);
     let scroll = state.agents.ops_scroll.min(max_scroll);
+    state.agents.ops_scroll_limit = Some((state.agents.dock_tab, max_scroll));
+    state.agents.ops_scroll = scroll;
     let visible = rows
         .iter()
         .enumerate()
@@ -728,255 +760,15 @@ pub fn render(
         theme.selection_bg,
         scroll,
     );
-    // The roster view uses a table-like presentation; give the whole body area the same base
-    // background so the Backends header + roster table feel cohesive.
-    let body_bg = match state.agents.dock_tab {
-        AgentOpsTab::Roster => ops_table_bg(theme),
-        _ => theme.background,
-    };
     let visible: Vec<Line<'static>> = visible
         .into_iter()
         .map(crate::widgets::tab_expand::expand_tabs_in_line)
         .collect();
     frame.render_widget(
-        Paragraph::new(visible).style(Style::default().bg(body_bg)),
-        chunks[2],
+        Paragraph::new(visible).style(Style::default().bg(ops_table_bg(theme))),
+        body,
     );
-
-    render_footer(frame, chunks[3], state, theme);
-}
-
-pub fn render_tab_bar(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    let tabs = tab_line(state.agents.dock_tab, area.width as usize, theme);
-    frame.render_widget(Paragraph::new(tabs), area);
-}
-
-fn render_tab_spacer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    // Provide breathing room between the tab labels and the body content.
-    frame.render_widget(
-        Paragraph::new(Line::from("")).style(Style::default().bg(theme.background)),
-        area,
-    );
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    if area.width < 2 || area.height == 0 {
-        return;
-    }
-    let line = footer_line(state, area.width as usize, theme);
-    frame.render_widget(Paragraph::new(line), area);
-}
-
-fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line<'static> {
-    let label_style = theme.status_idle_style();
-    let key_style = Style::default()
-        .fg(theme.title)
-        .add_modifier(Modifier::BOLD);
-    if state.agents.dock_tab == AgentOpsTab::Roster {
-        let mut spans = Vec::new();
-        let mut used = 0;
-        for (key, label) in [
-            ("j/k", " move"),
-            ("Space", " set"),
-            ("Enter", " chat"),
-            ("Tab", " tabs"),
-            ("h/l", " size"),
-            ("c", " reset"),
-        ] {
-            let gap = if used == 0 { 0 } else { 2 };
-            let cells = gap + key.len() + label.len();
-            if used + cells > width {
-                continue;
-            }
-            if gap > 0 {
-                spans.push(Span::raw("  "));
-            }
-            spans.push(Span::styled(key, key_style));
-            spans.push(Span::styled(label, label_style));
-            used += cells;
-        }
-        return Line::from(spans);
-    }
-    let sep_style = label_style;
-
-    let mut spans: Vec<Span<'static>> = vec![Span::styled("Keys: ", label_style)];
-
-    // Always present: tab/selection/enter semantics.
-    spans.push(Span::styled("Tab", key_style));
-    spans.push(Span::styled(" tabs", label_style));
-    spans.push(Span::styled("  ", sep_style));
-    spans.push(Span::styled("j/k", key_style));
-    spans.push(Span::styled(" move", label_style));
-    spans.push(Span::styled("  ", sep_style));
-
-    match state.agents.dock_tab {
-        AgentOpsTab::Roster => unreachable!(),
-        AgentOpsTab::Missions => {
-            spans.push(Span::styled("n", key_style));
-            spans.push(Span::styled(" new", label_style));
-            spans.push(Span::styled("  ", sep_style));
-            spans.push(Span::styled("Enter", key_style));
-            spans.push(Span::styled(" chat", label_style));
-        }
-        AgentOpsTab::Evidence => {
-            spans.push(Span::styled("Enter", key_style));
-            spans.push(Span::styled(" open", label_style));
-            spans.push(Span::styled("  ", sep_style));
-            spans.push(Span::styled("Esc", key_style));
-            spans.push(Span::styled(" close", label_style));
-        }
-        AgentOpsTab::Mcp => {
-            spans.push(Span::styled("r", key_style));
-            spans.push(Span::styled(" reconnect", label_style));
-            spans.push(Span::styled("  ", sep_style));
-            spans.push(Span::styled("s", key_style));
-            spans.push(Span::styled(" start", label_style));
-            spans.push(Span::styled("  ", sep_style));
-            spans.push(Span::styled("x", key_style));
-            spans.push(Span::styled(" stop", label_style));
-        }
-        AgentOpsTab::Alerts => {
-            spans.push(Span::styled("Enter", key_style));
-            spans.push(Span::styled(" chat", label_style));
-        }
-        AgentOpsTab::Dag | AgentOpsTab::Diagnostics => {
-            spans.push(Span::styled("j/k", key_style));
-            spans.push(Span::styled(" scroll", label_style));
-        }
-        AgentOpsTab::Scratchpad => {
-            spans.push(Span::styled("Enter", key_style));
-            spans.push(Span::styled(" chat", label_style));
-        }
-        // Patch is legacy/hidden; render it like Diagnostics.
-        AgentOpsTab::Patch => {
-            spans.push(Span::styled("j/k", key_style));
-            spans.push(Span::styled(" scroll", label_style));
-        }
-    }
-
-    Line::from(spans)
-}
-
-const OPS_TABS: [AgentOpsTab; 8] = [
-    AgentOpsTab::Roster,
-    AgentOpsTab::Missions,
-    AgentOpsTab::Dag,
-    AgentOpsTab::Evidence,
-    AgentOpsTab::Mcp,
-    AgentOpsTab::Alerts,
-    AgentOpsTab::Diagnostics,
-    AgentOpsTab::Scratchpad,
-];
-
-struct TabPart {
-    text: &'static str,
-    target: Option<AgentOpsTab>,
-    active: bool,
-}
-
-fn tab_parts(active: AgentOpsTab, width: usize) -> Vec<TabPart> {
-    if width == 0 {
-        return Vec::new();
-    }
-    let active = if active == AgentOpsTab::Patch {
-        AgentOpsTab::Diagnostics
-    } else {
-        active
-    };
-    let selected = OPS_TABS.iter().position(|&tab| tab == active).unwrap();
-    let mut first = selected;
-    let mut end = selected + 1;
-    let mut used = active.label().len();
-    // At exceptionally small widths, retain a unique, complete tab identifier.
-    let names = ["1", "2", "3", "4", "5", "6", "7", "8"];
-    let active_label = if used > width {
-        used = 1;
-        names[selected]
-    } else {
-        active.label()
-    };
-    while first > 0 {
-        let next = used + 2 + OPS_TABS[first - 1].label().len();
-        if next + usize::from(first > 1) * 2 + usize::from(end < OPS_TABS.len()) * 2 > width {
-            break;
-        }
-        first -= 1;
-        used = next;
-    }
-    while end < OPS_TABS.len() {
-        let next = used + 2 + OPS_TABS[end].label().len();
-        if next + usize::from(first > 0) * 2 + usize::from(end + 1 < OPS_TABS.len()) * 2 > width {
-            break;
-        }
-        used = next;
-        end += 1;
-    }
-    let mut parts = Vec::new();
-    let mut spare = width - used;
-    if first > 0 && spare > 0 {
-        let arrow = if spare >= 2 { "‹ " } else { "‹" };
-        parts.push(TabPart {
-            text: arrow,
-            target: Some(OPS_TABS[first - 1]),
-            active: false,
-        });
-        spare -= arrow.chars().count();
-    }
-    for (i, &tab) in OPS_TABS[first..end].iter().enumerate() {
-        if i > 0 {
-            parts.push(TabPart {
-                text: "  ",
-                target: None,
-                active: false,
-            });
-        }
-        parts.push(TabPart {
-            text: if tab == active {
-                active_label
-            } else {
-                tab.label()
-            },
-            target: Some(tab),
-            active: tab == active,
-        });
-    }
-    if end < OPS_TABS.len() && spare > 0 {
-        parts.push(TabPart {
-            text: if spare >= 2 { " ›" } else { "›" },
-            target: Some(OPS_TABS[end]),
-            active: false,
-        });
-    }
-    parts
-}
-
-fn tab_line(active: AgentOpsTab, width: usize, theme: &Theme) -> Line<'static> {
-    Line::from(
-        tab_parts(active, width)
-            .into_iter()
-            .map(|part| {
-                let style = if part.active {
-                    Style::default()
-                        .fg(theme.title_focused)
-                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-                } else {
-                    theme.status_idle_style()
-                };
-                Span::styled(part.text, style)
-            })
-            .collect::<Vec<_>>(),
-    )
-}
-
-pub fn tab_at_column(col: usize, width: usize, active: AgentOpsTab) -> Option<AgentOpsTab> {
-    let mut end = 0;
-    for part in tab_parts(active, width) {
-        end += part.text.chars().count();
-        if col < end {
-            return part.target;
-        }
-    }
-    None
+    super::scroll_indicator::draw_border(frame, body, scroll, max_scroll, theme);
 }
 
 pub fn current_lines(state: &AppState) -> Vec<String> {
@@ -992,7 +784,7 @@ pub fn current_lines_for_width_with_swarm(
     swarm: Option<&SwarmRuntime>,
     width: usize,
 ) -> Vec<String> {
-    let usable = width.max(32);
+    let usable = width.max(18);
     match state.agents.dock_tab {
         AgentOpsTab::Roster => {
             let setup = roster_header::setup(state, width, &Theme::default());
@@ -1314,13 +1106,13 @@ fn roster_lines(
     out.push(String::new());
     out.push(format!(
         " {} {} {} {} {}",
-        fit_left(if compact { "MODEL" } else { "PRI+ROLE" }, widths[0]),
-        fit_left(if compact { "STAT" } else { "STATUS" }, widths[1]),
+        fit_left(if compact { "Model" } else { "Model / role" }, widths[0]),
+        fit_left(if compact { "Stat" } else { "Status" }, widths[1]),
         fit_right("HB", widths[2]),
         fit_right("Q", widths[3]),
-        fit_left("MISSION", widths[4]),
+        fit_left("Mission", widths[4]),
     ));
-    out.push("─".repeat(width.min(240)));
+    out.push(work_divider(width.min(240)));
 
     let show_roles = matches!(
         state
@@ -1332,7 +1124,7 @@ fn roster_lines(
     );
     if state.agents.agents.is_empty() {
         out.push(" No agents available.".into());
-        out.push("─".repeat(width.min(240)));
+        out.push(work_divider(width.min(240)));
         return out;
     }
 
@@ -1600,206 +1392,151 @@ fn roster_lines(
             }
         }
     }
-    out.push("─".repeat(width.min(240)));
+    out.push(work_divider(width.min(240)));
     out
+}
+
+#[cfg(test)]
+#[path = "agent_ops_view/work_tests.rs"]
+mod work_tests;
+
+fn mission_status_width(mission: &nit_core::MissionRecord, width: usize) -> usize {
+    mission.status.width().max(6).min(width.saturating_sub(10))
 }
 
 fn mission_lines(state: &AppState, width: usize) -> Vec<String> {
-    let cols_total = width.saturating_sub(1);
-    // Put AGENTS last so it soaks up extra width.
-    let widths = allocate_columns(cols_total, &[6, 6, 3, 6, 8], &[12, 8, 5, 12, 18], 4);
     let mut out = vec![
-        format!(
-            " {} {} {} {} {}",
-            fit_left("MISSION", widths[0]),
-            fit_left("PHASE", widths[1]),
-            fit_left("SWM", widths[2]),
-            fit_left("STATUS", widths[3]),
-            fit_left("AGENTS", widths[4]),
-        ),
-        "─".repeat(width.min(240)),
+        format!("  {} Status", fit_left("Mission", width.saturating_sub(9))),
+        work_divider(width),
     ];
     if state.agents.missions.is_empty() {
-        out.push(" No missions yet. Press n to create one.".into());
+        work_wrapped(
+            &mut out,
+            " ",
+            "No missions yet. Press n to create one.",
+            width,
+        );
         return out;
     }
+    let cursor = cursor_glyph();
+    let branch = arrow_glyph();
+    let sep = if branch == ARROW_PRIMARY {
+        " · "
+    } else {
+        " / "
+    };
     for (idx, mission) in state.agents.missions.iter().enumerate() {
-        let empty0 = fit_left("", widths[0]);
-        let empty1 = fit_left("", widths[1]);
-        let empty2 = fit_left("", widths[2]);
-        let empty3 = fit_left("", widths[3]);
-
+        let marker = if idx == state.agents.mission_selected {
+            cursor
+        } else {
+            ' '
+        };
+        // Reserve status before fitting the title, so a long prompt cannot hide a failure.
+        let status_w = mission_status_width(mission, width);
+        let left_w = width.saturating_sub(status_w + 3);
+        let id_w = mission.id.width().min(left_w);
+        let title_w = left_w - id_w;
+        let title = if title_w >= 6 {
+            fit_left(
+                &format!(
+                    "  {}",
+                    mission
+                        .title
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .replace('\t', " ")
+                ),
+                title_w,
+            )
+        } else {
+            " ".repeat(title_w)
+        };
         out.push(format!(
-            " {} {} {} {} {}",
-            empty0,
-            empty1,
-            empty2,
-            empty3,
-            agent_pane_top(widths[4]),
+            "{marker} {}{title} {}",
+            fit_left(&mission.id, id_w),
+            fit_right(&mission.status, status_w)
         ));
-        let agent_lines = mission_visible_agent_lines(mission);
-        let total_agents = mission.assigned_agents.len();
-        // With truncation disabled, mission_visible_agent_lines returns
-        // total_agents, so every row maps to a real assigned agent — the
-        // "(+N more)" overflow indicator must stay off in that case.
-        let overflow_row_idx =
-            if !roster_truncation_disabled() && total_agents > MISSION_VISIBLE_AGENTS_MAX {
-                Some(MISSION_VISIBLE_AGENTS_MAX)
-            } else {
-                None
-            };
-        for agent_idx in 0..agent_lines {
-            let marker = if idx == state.agents.mission_selected {
-                if agent_idx == 0 {
-                    cursor_glyph()
-                } else {
-                    arrow_glyph()
-                }
-            } else {
-                arrow_glyph()
-            };
-            let agent_label = if Some(agent_idx) == overflow_row_idx {
-                let hidden = total_agents - MISSION_VISIBLE_AGENTS_MAX;
-                format!("(+{hidden} more)")
-            } else {
-                mission
-                    .assigned_agents
-                    .get(agent_idx)
-                    .map(|s| {
-                        swarm_clone_display_label(s.as_str(), None).unwrap_or_else(|| s.clone())
-                    })
-                    .unwrap_or_else(|| "--".into())
-            };
-            if agent_idx == 0 {
-                out.push(format!(
-                    "{marker}{} {} {} {} {}",
-                    fit_left(&mission.id, widths[0]),
-                    fit_left(mission.phase.label(), widths[1]),
-                    fit_left(if mission.swarm { "yes" } else { "no" }, widths[2]),
-                    fit_left(&mission.status, widths[3]),
-                    agent_pane_mid(&agent_label, widths[4]),
-                ));
-            } else {
-                out.push(format!(
-                    "{marker}{} {} {} {} {}",
-                    empty0,
-                    empty1,
-                    empty2,
-                    empty3,
-                    agent_pane_mid(&agent_label, widths[4]),
-                ));
+        let total = mission.assigned_agents.len();
+        let kind = if mission.swarm { "Swarm" } else { "Single" };
+        let mut detail = format!("  {}{sep}{kind}", mission.phase.label());
+        if total > 0 {
+            let count = format!("{sep}{total} agent{}", if total == 1 { "" } else { "s" });
+            if detail.width() + count.width() <= width {
+                detail.push_str(&count);
             }
         }
-        out.push(format!(
-            " {} {} {} {} {}",
-            empty0,
-            empty1,
-            empty2,
-            empty3,
-            agent_pane_bottom(widths[4]),
-        ));
+        out.push(detail);
+
+        let visible = mission_visible_agent_lines(mission);
+        let overflow = total > MISSION_VISIBLE_AGENTS_MAX && !roster_truncation_disabled();
+        for row in 0..visible {
+            let owner = if overflow && row == MISSION_VISIBLE_AGENTS_MAX {
+                format!("+{} more", total - MISSION_VISIBLE_AGENTS_MAX)
+            } else if let Some(agent) = mission.assigned_agents.get(row) {
+                compact_agent_display_id(agent)
+            } else {
+                "Unassigned".into()
+            };
+            out.push(format!(
+                "  {branch} {}",
+                fit_left(&owner, width.saturating_sub(4)).trim_end()
+            ));
+        }
     }
     out
 }
 
-fn agent_pane_inner_width(col_width: usize) -> usize {
-    col_width.saturating_sub(2)
+fn work_divider(width: usize) -> String {
+    if std::env::var_os("NIT_ASCII_FALLBACK").is_some() {
+        "-"
+    } else {
+        "─"
+    }
+    .repeat(width)
 }
 
-fn agent_pane_top(col_width: usize) -> String {
-    if col_width == 0 {
-        return String::new();
-    }
-    if col_width == 1 {
-        return "│".into();
-    }
-    let inner = agent_pane_inner_width(col_width);
-    let mut out = String::with_capacity(col_width);
-    out.push('┌');
-    out.push_str(&"─".repeat(inner));
-    out.push('┐');
-    out
-}
-
-fn agent_pane_bottom(col_width: usize) -> String {
-    if col_width == 0 {
-        return String::new();
-    }
-    if col_width == 1 {
-        return "│".into();
-    }
-    let inner = agent_pane_inner_width(col_width);
-    let mut out = String::with_capacity(col_width);
-    out.push('└');
-    out.push_str(&"─".repeat(inner));
-    out.push('┘');
-    out
-}
-
-fn agent_pane_mid(text: &str, col_width: usize) -> String {
-    if col_width == 0 {
-        return String::new();
-    }
-    if col_width == 1 {
-        return "│".into();
-    }
-    let inner = agent_pane_inner_width(col_width);
-    let mut out = String::with_capacity(col_width);
-    out.push('│');
-    out.push_str(&fit_left(text, inner));
-    out.push('│');
-    out
-}
+#[cfg(test)]
+mod activity_tests;
 
 fn mcp_lines(state: &AppState, width: usize) -> Vec<String> {
     let mcp = &state.agents.mcp;
-    let key_w = 11usize.min(width.saturating_sub(4));
-    // One leading spacer + one spacer between KEY and VALUE.
-    let value_w = width.saturating_sub(key_w + 2).max(1);
-    let latency = mcp
-        .latency_ms
-        .map(|ms| format!("{ms}ms"))
-        .unwrap_or_else(|| "--".into());
-    let mut out = vec![
-        format!(" {} {}", fit_left("KEY", key_w), fit_left("VALUE", value_w)),
-        "─".repeat(width.min(240)),
-    ];
-    push_wrapped_kv(
-        &mut out,
-        key_w,
-        value_w,
-        "STATE",
-        mcp_state_label(mcp.state),
-        false,
-    );
-    push_wrapped_kv(&mut out, key_w, value_w, "ENDPOINT", &mcp.endpoint, false);
-    push_wrapped_kv(&mut out, key_w, value_w, "LATENCY", &latency, false);
-    if let Some(err) = mcp.last_error.as_deref() {
-        let err = format_mcp_error_for_display(err);
-        push_wrapped_kv(&mut out, key_w, value_w, "LAST ERR", &err, true);
+    let mut out = vec![" MCP connection".into(), work_divider(width)];
+    let ascii = std::env::var_os("NIT_ASCII_FALLBACK").is_some();
+    let (symbol, status) = match mcp.state {
+        McpConnectionState::Connected => ("●", "Connected"),
+        McpConnectionState::Connecting => ("◌", "Connecting"),
+        McpConnectionState::Disconnected => ("○", "Disconnected"),
+        McpConnectionState::Error => ("!", "Error"),
+    };
+    let symbol = if ascii && symbol != "!" { "*" } else { symbol };
+    out.push(format!(" {symbol} {status}"));
+    let latency = mcp.latency_ms.map(|ms| format!("{ms} ms"));
+    for (label, value) in [
+        ("Endpoint", mcp.endpoint.as_str()),
+        (
+            "Latency",
+            latency.as_deref().unwrap_or(if ascii { "-" } else { "—" }),
+        ),
+    ] {
+        let value = if value.is_empty() { "Unknown" } else { value };
+        // In narrow panes, let paths use the whole line below their label.
+        if width < 28 {
+            out.push(format!(" {label}"));
+            push_activity_text(&mut out, "   ", value, width);
+        } else {
+            push_activity_text(&mut out, &format!(" {label:<10}"), value, width);
+        }
     }
-    out.push(String::new());
-    out.push(" [r] reconnect   [s] start   [x] stop".into());
+    if let Some(err) = mcp.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
+        out.push(String::new());
+        out.push(" Last error".into());
+        let prefix = if ascii { " | " } else { " │ " };
+        for row in activity_wrap(&format_mcp_error_for_display(err), width.saturating_sub(3)) {
+            out.push(format!("{prefix}{row}"));
+        }
+    }
     out
-}
-
-fn push_wrapped_kv(
-    out: &mut Vec<String>,
-    key_w: usize,
-    value_w: usize,
-    key: &str,
-    value: &str,
-    repeat_key: bool,
-) {
-    let chunks = wrap_cell_text(value, value_w);
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let key_cell = if idx == 0 || repeat_key { key } else { "" };
-        out.push(format!(
-            " {} {}",
-            fit_left(key_cell, key_w),
-            fit_left(chunk, value_w)
-        ));
-    }
 }
 
 fn format_mcp_error_for_display(raw: &str) -> String {
@@ -1815,371 +1552,270 @@ fn format_mcp_error_for_display(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn mcp_state_label(state: McpConnectionState) -> &'static str {
-    state.label()
+fn alert_rows(alert: &nit_core::AgentAlert, width: usize) -> Vec<String> {
+    event_rows(
+        alert.severity,
+        &alert.at,
+        &alert.source,
+        &alert.message,
+        width,
+    )
+}
+
+// One marker cell is reserved for every event. Stack long metadata above
+// the message instead of truncating a source or squeezing text to one column.
+fn event_rows(
+    severity: AgentAlertSeverity,
+    at: &str,
+    source: &str,
+    message: &str,
+    width: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let heading = format!(" {:<5} {at:<8} {source:<10} ", severity.label());
+    if heading.width() + 20 <= width && !heading.contains(['\t', '\n', '\r']) {
+        push_activity_text(&mut out, &heading, message, width);
+    } else {
+        let meta = format!("{:<5} {at}  {source}", severity.label());
+        push_activity_text(&mut out, " ", &meta, width);
+        push_activity_text(&mut out, "   ", message, width);
+    }
+    out
 }
 
 fn alert_lines(state: &AppState, width: usize) -> Vec<String> {
-    let cols_total = width.saturating_sub(1);
-    let widths = allocate_columns(cols_total, &[4, 4, 5, 12], &[5, 8, 10, 26], 3);
-    let mut out = vec![
-        format!(
-            " {} {} {} {}",
-            fit_left("SEV", widths[0]),
-            fit_left("TIME", widths[1]),
-            fit_left("SOURCE", widths[2]),
-            fit_left("MESSAGE", widths[3]),
-        ),
-        "─".repeat(width.min(240)),
-    ];
-    if state.agents.alerts.is_empty() {
+    let alerts = &state.agents.alerts;
+    let mut out = vec![format!(" Alerts ({})", alerts.len()), work_divider(width)];
+    if alerts.is_empty() {
         out.push(" No alerts.".into());
         return out;
     }
-    for (idx, alert) in state.agents.alerts.iter().enumerate() {
-        let sev = alert_severity_label(alert.severity);
-        let chunks = wrap_cell_text(&alert.message, widths[3]);
-        for (row, chunk) in chunks.iter().enumerate() {
-            let selected = idx == state.agents.alert_selected;
-            let marker = if row == 0 && selected {
-                cursor_glyph()
-            } else if row == 0 {
-                arrow_glyph()
-            } else {
-                ' '
+    let cursor = cursor_glyph();
+    let arrow = arrow_glyph();
+    let rail = if cursor == CURSOR_FALLBACK {
+        '|'
+    } else {
+        '│'
+    };
+    for (idx, alert) in alerts.iter().enumerate() {
+        let selected = idx == state.agents.alert_selected;
+        for (row, mut text) in alert_rows(alert, width).into_iter().enumerate() {
+            let marker = match (row == 0, selected) {
+                (true, true) => cursor,
+                (true, false) => arrow,
+                (false, true) => rail,
+                (false, false) => ' ',
             };
-            let (sev_cell, time_cell, src_cell) = if row == 0 {
-                (sev, alert.at.as_str(), alert.source.as_str())
-            } else {
-                ("", "", "")
-            };
-            out.push(format!(
-                "{marker}{} {} {} {}",
-                fit_left(sev_cell, widths[0]),
-                fit_left(time_cell, widths[1]),
-                fit_left(src_cell, widths[2]),
-                fit_left(chunk, widths[3]),
-            ));
+            text.replace_range(..1, marker.encode_utf8(&mut [0; 4]));
+            out.push(text);
         }
     }
     out
 }
 
 fn dag_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize) -> Vec<String> {
-    let width = width.max(32);
-    let mut out = vec![" DAG".into(), "─".repeat(width.min(240))];
-    let Some(mission_id) = state.agents.selected_context_mission() else {
-        out.push(" No mission selected.".into());
-        return out;
+    let empty = |message: &str| {
+        let mut out = vec![" Task dependencies".into(), work_divider(width)];
+        work_wrapped(&mut out, " ", message, width);
+        out
     };
-    if let Some(mission) = state
+    let Some(mission_id) = state.agents.selected_context_mission() else {
+        return empty("Select a swarm in Missions to see its tasks.");
+    };
+    if state
         .agents
         .missions
         .iter()
-        .find(|mission| mission.id == mission_id)
+        .any(|m| m.id == mission_id && !m.swarm)
     {
-        if !mission.swarm {
-            out.push(format!(" Mission {mission_id} is not a swarm."));
-            return out;
-        }
+        return empty(&format!("Mission {mission_id} runs without a swarm."));
     }
     let Some(swarm) = swarm else {
-        out.push(" Swarm runtime unavailable.".into());
-        return out;
+        return empty("Swarm runtime unavailable.");
     };
     let Some(dashboard) = swarm.swarm_dashboard(state, mission_id) else {
-        out.push(" No DAG data for this mission yet.".into());
-        return out;
+        return empty("No tasks for this mission yet.");
     };
     dag_lines_for_dashboard(&dashboard, width)
 }
 
-fn dag_task_widths(cols_total: usize) -> Vec<usize> {
-    allocate_columns(cols_total, &[9, 7, 10], &[10, 7, 24], 2)
-}
-
-fn dag_gate_widths(cols_total: usize) -> Vec<usize> {
-    allocate_columns(cols_total, &[4, 6, 10], &[10, 8, 24], 2)
-}
-
+// This format is shared with Artifacts. Pack complete fields first, then reflow
+// long values without clipping or dropping a field in a narrow pane.
 fn dag_kv_block_lines(pairs: &[(&str, String)], width: usize) -> Vec<String> {
-    let width = width.max(32);
-    let indent = " ";
-    let indent_len = indent.chars().count();
-    let sep = " | ";
-    let sep_len = sep.chars().count();
-    let max_seg_len = width.saturating_sub(indent_len);
-
-    let mut segments: Vec<String> = Vec::new();
+    let width = width.max(18);
+    let mut out = Vec::new();
+    let mut row = String::new();
+    let mut used = 0;
     for (label, value) in pairs {
-        let label = label.trim();
-        let value = value.trim();
-        let segment = format!("{label}: {value}");
-        if segment.chars().count() <= max_seg_len {
-            segments.push(segment);
+        let field = format!("{}: {}", label.trim(), value.trim());
+        let cells = field.width();
+        if !row.is_empty() && used + 3 + cells > width {
+            out.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        if cells >= width {
+            work_wrapped(&mut out, " ", &field, width);
             continue;
         }
-
-        let prefix = format!("{label}: ");
-        let avail = max_seg_len.saturating_sub(prefix.chars().count());
-        if avail == 0 {
-            segments.push(format!("{label}:"));
-            continue;
-        }
-        for chunk in wrap_cell_text(value, avail) {
-            segments.push(format!("{label}: {chunk}"));
-        }
+        let prefix = if row.is_empty() { " " } else { " | " };
+        row.push_str(prefix);
+        row.push_str(&field);
+        used += prefix.len() + cells;
     }
-
-    let mut out: Vec<String> = Vec::new();
-    let mut current: Vec<String> = Vec::new();
-    let mut current_len = indent_len;
-
-    for segment in segments {
-        let seg_len = segment.chars().count();
-        if current.is_empty() {
-            current.push(segment);
-            current_len = indent_len.saturating_add(seg_len);
-            continue;
-        }
-
-        if current_len.saturating_add(sep_len).saturating_add(seg_len) <= width {
-            current.push(segment);
-            current_len = current_len.saturating_add(sep_len).saturating_add(seg_len);
-            continue;
-        }
-
-        out.push(format!("{indent}{}", current.join(sep)));
-        current.clear();
-        current.push(segment);
-        current_len = indent_len.saturating_add(seg_len);
-    }
-
-    if !current.is_empty() {
-        out.push(format!("{indent}{}", current.join(sep)));
-    }
-    if out.is_empty() {
-        out.push(indent.to_string());
+    if !row.is_empty() {
+        out.push(row);
     }
     out
 }
 
+fn work_wrapped(out: &mut Vec<String>, indent: &str, value: &str, width: usize) {
+    out.extend(
+        wrap_cell_text(value, width.saturating_sub(indent.len()))
+            .into_iter()
+            .map(|chunk| format!("{indent}{chunk}")),
+    );
+}
+
+// Right-align status on the first row. Continuations and details can reclaim
+// the entire pane instead of repeating empty ID and state columns.
+fn dag_entry(out: &mut Vec<String>, label: &str, status: &str, width: usize, marker: char) {
+    let content = width.saturating_sub(10);
+    let mut chunks = wrap_cell_text(label, content).into_iter();
+    let first = chunks.next().unwrap_or_default();
+    out.push(format!(
+        "{marker} {} {}",
+        fit_left(&first, content),
+        fit_right(status, 7)
+    ));
+    out.extend(chunks.map(|chunk| format!("  {chunk}")));
+}
+
 fn dag_lines_for_dashboard(dashboard: &SwarmDashboardView, width: usize) -> Vec<String> {
-    let width = width.max(32);
-    let cols_total = width.saturating_sub(1);
+    let width = width.max(18);
     let total = dashboard.tasks.len();
-    let pending_work = dashboard.pending > 0 && dashboard.running == 0 && dashboard.queued == 0;
     let status_word = match dashboard.phase.as_str() {
-        "PLAN" => "PLAN",
-        "VERIFY" => "VERIFY",
-        "SYNTH" => "SYNTH",
-        _ => {
-            if total == 0 {
-                "EMPTY"
-            } else if dashboard.failed > 0 {
-                "FAILED"
-            } else if dashboard.running > 0 {
-                "RUNNING"
-            } else if dashboard.queued > 0 {
-                "QUEUED"
-            } else if pending_work {
-                "PENDING"
-            } else if dashboard.done + dashboard.skipped == total {
-                "DONE"
-            } else {
-                "IDLE"
-            }
-        }
+        "PLAN" | "VERIFY" | "SYNTH" | "PROOF" => dashboard.phase.as_str(),
+        _ if total == 0 => "EMPTY",
+        _ if dashboard.failed > 0 => "FAILED",
+        _ if dashboard.running > 0 => "RUNNING",
+        _ if dashboard.queued > 0 => "QUEUED",
+        _ if dashboard.pending > 0 => "PENDING",
+        _ if dashboard.done + dashboard.skipped == total => "DONE",
+        _ => "IDLE",
     };
+    let mut out = vec![" Task dependencies".into(), work_divider(width)];
+    let mut fields = vec![
+        ("Status", status_word.to_string()),
+        ("Mission", dashboard.mission_id.clone()),
+        ("Template", dashboard.template.clone()),
+    ];
+    if dashboard.phase != status_word {
+        fields.push(("Phase", dashboard.phase.clone()));
+    }
+    out.extend(dag_kv_block_lines(&fields, width));
 
-    let mut out = vec![" DAG".into(), "─".repeat(width.min(240))];
-    out.extend(dag_kv_block_lines(
-        &[
-            ("Status", status_word.to_string()),
-            ("Mission", dashboard.mission_id.clone()),
-            ("Template", dashboard.template.clone()),
-            ("Phase", dashboard.phase.clone()),
-        ],
-        width,
-    ));
-
-    out.extend(dag_kv_block_lines(
-        &[
-            ("Done", format!("{}/{}", dashboard.done, total)),
-            ("Fail", dashboard.failed.to_string()),
-            ("Run", dashboard.running.to_string()),
-            ("Queue", dashboard.queued.to_string()),
-            ("Pending", dashboard.pending.to_string()),
-            ("Skip", dashboard.skipped.to_string()),
-        ],
-        width,
-    ));
-
+    let mut counts = vec![("Done", format!("{}/{}", dashboard.done, total))];
+    for (key, value) in [
+        ("Failed", dashboard.failed),
+        ("Running", dashboard.running),
+        ("Queued", dashboard.queued),
+        ("Pending", dashboard.pending),
+        ("Skipped", dashboard.skipped),
+    ] {
+        if value > 0 {
+            counts.push((key, value.to_string()));
+        }
+    }
+    out.extend(dag_kv_block_lines(&counts, width));
     if let Some(bundle) = dashboard.gate_bundle.as_deref() {
         out.extend(dag_kv_block_lines(&[("Gate", bundle.to_string())], width));
     }
-
-    let task_widths = dag_task_widths(cols_total);
-    let empty_id = fit_left("", task_widths[0]);
-    let empty_state = fit_left("", task_widths[1]);
-    out.push(format!(
-        " {} {} {}",
-        fit_left("ID", task_widths[0]),
-        fit_left("STATE", task_widths[1]),
-        fit_left("TITLE", task_widths[2]),
-    ));
-    out.push("─".repeat(width.min(240)));
-
+    out.push(work_divider(width));
     if dashboard.tasks.is_empty() {
-        if dashboard.phase == "PLAN" {
-            let line = "Planning: waiting for planner output";
-            out.push(format!(
-                " {} {} {}",
-                empty_id,
-                empty_state,
-                fit_left(line, task_widths[2]),
-            ));
+        let message = if dashboard.phase == "PLAN" {
+            "Waiting for the planner to assign tasks."
         } else {
-            out.push(format!(
-                " {} {} {}",
-                empty_id,
-                empty_state,
-                fit_left("No tasks.", task_widths[2]),
-            ));
-        }
-    } else {
-        for task in dashboard.tasks.iter() {
-            let blocked = if task.blocked_on.is_empty() {
-                "-".to_string()
-            } else {
-                task.blocked_on.join(",")
-            };
-            let deps = if task.deps.is_empty() {
-                "-".to_string()
-            } else {
-                task.deps.join(",")
-            };
-            let role = task
-                .role
-                .as_deref()
-                .map(table_role_label)
-                .unwrap_or_else(|| "-".into());
-            let writer = if task.writes { "yes" } else { "no" };
-            let out_present = if task.output_present { "yes" } else { "no" };
-            let done_when = task
-                .done_when
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("-");
-
-            let title_chunks = wrap_cell_text(task.title.as_str(), task_widths[2]);
-            for (idx, chunk) in title_chunks.iter().enumerate() {
-                let (id_cell, state_cell) = if idx == 0 {
-                    (task.id.as_str(), task.state.as_str())
-                } else {
-                    ("", "")
-                };
-                let marker = if idx == 0 { arrow_glyph() } else { ' ' };
-                out.push(format!(
-                    "{marker} {} {} {}",
-                    fit_left(id_cell, task_widths[0]),
-                    fit_left(state_cell, task_widths[1]),
-                    fit_left(chunk, task_widths[2]),
-                ));
-            }
-
-            let owner = compact_agent_display_id(&task.agent_id);
-            let details_1 = format!("agent: {owner}  role: {role}");
-            let details_1_chunks = wrap_cell_text(&details_1, task_widths[2].saturating_sub(2));
-            for chunk in details_1_chunks {
-                let line = format!("{} {chunk}", arrow_glyph());
-                out.push(format!(
-                    " {} {} {}",
-                    empty_id,
-                    empty_state,
-                    fit_left(&line, task_widths[2]),
-                ));
-            }
-
-            let details_2 = format!(
-                "deps: {deps}  block: {blocked}  writer: {writer}  out: {out_present}  \
-done_when: {done_when}"
-            );
-            let details_2_chunks = wrap_cell_text(&details_2, task_widths[2].saturating_sub(2));
-            for chunk in details_2_chunks {
-                let line = format!("{} {chunk}", arrow_glyph());
-                out.push(format!(
-                    " {} {} {}",
-                    empty_id,
-                    empty_state,
-                    fit_left(&line, task_widths[2]),
-                ));
-            }
-        }
+            "No tasks."
+        };
+        work_wrapped(&mut out, " ", message, width);
     }
 
+    let marker = arrow_glyph();
+    let sep = if marker == ARROW_PRIMARY {
+        " · "
+    } else {
+        " / "
+    };
+    for task in &dashboard.tasks {
+        // Stack the title if the ID and status would leave only a sliver for it.
+        if task.id.width() + sep.width() + 10 + 12 > width {
+            dag_entry(&mut out, &task.id, &task.state, width, marker);
+            work_wrapped(&mut out, "  ", &task.title, width);
+        } else {
+            let label = format!("{}{sep}{}", task.id, task.title);
+            dag_entry(&mut out, &label, &task.state, width, marker);
+        }
+        let mut details = format!("agent: {}", compact_agent_display_id(&task.agent_id));
+        if let Some(role) = task.role.as_deref() {
+            details.push_str(&format!("{sep}role: {}", table_role_label(role)));
+        }
+        work_wrapped(&mut out, "    ", &details, width);
+        if !task.deps.is_empty() {
+            work_wrapped(
+                &mut out,
+                "    ",
+                &format!("deps: {}", task.deps.join(", ")),
+                width,
+            );
+        }
+        if !task.blocked_on.is_empty() {
+            work_wrapped(
+                &mut out,
+                "    ",
+                &format!("blocked by: {}", task.blocked_on.join(", ")),
+                width,
+            );
+        }
+        let writer = if task.writes { "yes" } else { "no" };
+        let output = if task.output_present { "yes" } else { "no" };
+        work_wrapped(
+            &mut out,
+            "    ",
+            &format!("writer: {writer}{sep}output: {output}"),
+            width,
+        );
+        if let Some(done) = task
+            .done_when
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            work_wrapped(&mut out, "    ", &format!("done when: {done}"), width);
+        }
+    }
     if !dashboard.gates.is_empty() {
-        out.push("─".repeat(width.min(240)));
-        let gate_widths = dag_gate_widths(cols_total);
-        out.push(format!(
-            " {} {} {}",
-            fit_left("GATE", gate_widths[0]),
-            fit_left("STATUS", gate_widths[1]),
-            fit_left("COMMAND", gate_widths[2]),
-        ));
-        for gate in dashboard.gates.iter() {
-            // Always render the raw command first so the user can see/copy it even when notes are
-            // long. Notes are rendered on separate continuation lines.
-            let cmd_width = gate_widths[2];
-            let wrap_width = if cmd_width > 2 {
-                cmd_width.saturating_sub(2)
-            } else {
-                cmd_width
-            };
-            let mut chunks = wrap_cell_text(gate.command.as_str(), wrap_width);
-            if chunks.len() > 1 {
-                let cont_len = chunks.len().saturating_sub(1);
-                for chunk in chunks.iter_mut().take(cont_len) {
-                    if cmd_width > 2 {
-                        chunk.push_str(" \\");
-                    } else {
-                        chunk.push('\\');
-                    }
-                }
+        out.push(work_divider(width));
+        out.push(" Checks".into());
+        for gate in &dashboard.gates {
+            dag_entry(&mut out, &gate.name, &gate.status, width, marker);
+            // Keep the raw command before notes and reserve space for a continuation.
+            let mut chunks = wrap_cell_text(&gate.command, width - 4)
+                .into_iter()
+                .peekable();
+            while let Some(chunk) = chunks.next() {
+                let continuation = if chunks.peek().is_some() { " \\" } else { "" };
+                out.push(format!("  {chunk}{continuation}"));
             }
-            for (idx, chunk) in chunks.iter().enumerate() {
-                let gate_cell = if idx == 0 { gate.name.as_str() } else { "" };
-                out.push(format!(
-                    " {} {} {}",
-                    fit_left(gate_cell, gate_widths[0]),
-                    fit_left(gate.status.as_str(), gate_widths[1]),
-                    fit_left(chunk, gate_widths[2]),
-                ));
-            }
-
-            let Some(notes) = gate
+            if let Some(notes) = gate
                 .notes
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-
-            let note_chunks = wrap_cell_text(notes, gate_widths[2].saturating_sub(2));
-            for chunk in note_chunks {
-                let line = format!("{} {chunk}", arrow_glyph());
-                out.push(format!(
-                    " {} {} {}",
-                    fit_left("", gate_widths[0]),
-                    fit_left(gate.status.as_str(), gate_widths[1]),
-                    fit_left(&line, gate_widths[2]),
-                ));
+            {
+                work_wrapped(&mut out, "    ", notes, width);
             }
         }
     }
-
     out
 }
 
@@ -2234,6 +1870,10 @@ fn push_wrapped_detail(out: &mut Vec<String>, label: &str, value: &str, width: u
 }
 
 fn summarize_text_preview(text: &str, max_chars: usize) -> String {
+    // Keyboard navigation only needs references, not the reply bodies.
+    if max_chars == 0 {
+        return String::new();
+    }
     // A card needs only the visible prefix, even when a reply spans many pages.
     let mut preview = String::new();
     let mut remaining = max_chars;
@@ -3361,37 +3001,14 @@ fn fit_artifact_callsigns(widths: &mut [usize], cards: &[ArtifactCard]) {
 }
 
 fn artifact_columns(values: [&str; 4], widths: &[usize]) -> String {
-    use unicode_segmentation::UnicodeSegmentation;
-    use unicode_width::UnicodeWidthStr;
-
     let mut row = String::new();
     for (value, &width) in values.into_iter().zip(widths) {
-        if width == 0 {
-            continue;
-        }
-        if !row.is_empty() {
-            row.push(' ');
-        }
-        if value.is_ascii() {
-            row.push_str(&fit_left(value, width));
-            continue;
-        }
-        let mut remaining = width;
-        let truncated = value.width() > width;
-        if truncated {
-            remaining -= 1;
-        }
-        for grapheme in value.graphemes(true) {
-            if grapheme.width() > remaining {
-                break;
+        if width > 0 {
+            if !row.is_empty() {
+                row.push(' ');
             }
-            row.push_str(grapheme);
-            remaining -= grapheme.width();
+            row.push_str(&fit_left(value, width));
         }
-        if truncated {
-            row.push('…');
-        }
-        row.extend(std::iter::repeat_n(' ', remaining));
     }
     row
 }
@@ -3402,7 +3019,7 @@ fn artifact_card_row(
     selected: bool,
     collapsed: bool,
 ) -> String {
-    let marker = if selected { '>' } else { ' ' };
+    let marker = if selected { cursor_glyph() } else { ' ' };
     let glyph = match card.kind {
         "PROMPT" if collapsed => tree_closed_glyph(),
         "PROMPT" => tree_open_glyph(),
@@ -4943,7 +4560,10 @@ pub fn artifact_cards_for_context(
     swarm: Option<&SwarmRuntime>,
     preview_chars: usize,
 ) -> Vec<ArtifactCard> {
-    let view = state.agents.selected_context_mission().and_then(|id| swarm?.swarm_persistence(id));
+    let view = state
+        .agents
+        .selected_context_mission()
+        .and_then(|id| swarm?.swarm_persistence(id));
     artifact_cards_for_snapshot(state, view.as_ref(), preview_chars)
 }
 
@@ -5066,176 +4686,178 @@ fn artifact_cards_for_snapshot(
     Vec::new()
 }
 
+#[cfg(test)]
+mod report_tests;
+
 fn artifacts_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize) -> Vec<String> {
-    let width = width.max(32);
-    let mut out = vec![" ARTIFACTS".into(), "─".repeat(width.min(240))];
-
-    let mut widths = artifact_list_widths(width);
-    let preview_chars = widths
-        .get(3)
-        .copied()
-        .unwrap_or(120)
-        .saturating_sub(1)
-        .max(10);
-
-    let cards = if let Some(mission_id) = state.agents.selected_context_mission() {
-        if let Some(view) = swarm.and_then(|runtime| runtime.swarm_persistence(mission_id)) {
-            append_swarm_summary_lines(&mut out, &view, width);
-        } else {
-            append_mission_provenance_lines(&mut out, state, mission_id, width);
-        }
-        artifact_cards_for_context(state, swarm, preview_chars)
-    } else if let Some(agent_id) = state.agents.selected_context_agent() {
-        append_ad_hoc_agent_lines(&mut out, state, agent_id, width);
-        artifact_cards_for_context(state, swarm, preview_chars)
+    let width = width.clamp(18, 240);
+    let rule = if std::env::var_os("NIT_ASCII_FALLBACK").is_some() {
+        "-"
     } else {
-        out.push(" No mission or agent selected.".into());
-        return out;
+        "─"
     };
+    let mission = state.agents.selected_context_mission();
+    let agent = state.agents.selected_context_agent();
+    // Reuse one snapshot for both rows and summary. A persistence view
+    // includes all task outputs, including the full report.
+    let view = mission.and_then(|id| swarm?.swarm_persistence(id));
+    let cards = artifact_cards_for_snapshot(state, view.as_ref(), width);
+    let mut out = Vec::with_capacity(cards.len() + 12);
+    let title = if cards.is_empty() {
+        " Artifacts".into()
+    } else {
+        format!(" Artifacts  {}", cards.len())
+    };
+    out.push(title);
+    out.push(rule.repeat(width));
 
-    out.push("─".repeat(width.min(240)));
-    out.push(" Items".into());
     if cards.is_empty() {
-        out.push(" No artifacts captured yet.".into());
-        return out;
-    }
-    let selected_idx = state
-        .agents
-        .artifacts_selected
-        .min(cards.len().saturating_sub(1));
-
-    fit_artifact_callsigns(&mut widths, &cards);
-    // Render in tree style: prompts are roots, everything else is a child.
-    // REPORT/VERIFY are global (outside the tree). Prompt groups are collapsible.
-    let has_prompt = cards.iter().any(|c| c.kind == "PROMPT");
-    let is_global = |kind: &str| matches!(kind, "REPORT" | "VERIFY");
-    for (idx, card) in cards.iter().enumerate() {
-        // Collapsed is per-iteration: only the current PROMPT card can set it.
-        let mut collapsed = false;
-        if card.kind == "PROMPT" {
-            collapsed = state.agents.artifacts_collapsed_prompts.contains(&idx);
-            // Count children for the collapse indicator.
-            let child_count = cards[idx + 1..]
-                .iter()
-                .take_while(|c| c.kind != "PROMPT" && !is_global(c.kind))
-                .count();
-            let suffix = if collapsed {
-                format!(" [{child_count} hidden]")
-            } else {
-                String::new()
-            };
-            let mut row = artifact_card_row(card, widths.as_slice(), idx == selected_idx, false);
-            if !suffix.is_empty() {
-                // Trim trailing spaces and append.
-                row = row.trim_end().to_string();
-                row.push_str(&suffix);
-            }
-            out.push(row);
-        } else if is_global(card.kind) {
-            // Global cards are always visible, not under any prompt.
-            out.push(artifact_card_row(
-                card,
-                widths.as_slice(),
-                idx == selected_idx,
-                false,
-            ));
+        out.push(" No artifacts yet".into());
+        let hint = if mission.is_none() && agent.is_none() {
+            "Choose an agent in Roster or a mission in Missions."
         } else {
-            // Child card — skip if parent prompt is collapsed.
-            if collapsed {
-                continue;
-            }
-            let is_child = has_prompt;
-            out.push(artifact_card_row(
-                card,
-                widths.as_slice(),
-                idx == selected_idx,
-                is_child,
-            ));
+            "Press R to browse saved runs."
+        };
+        out.extend(
+            wrap_cell_text(hint, width - 2)
+                .into_iter()
+                .map(|line| format!(" {line}")),
+        );
+        if mission.is_none()
+            && !agent.is_some_and(|id| {
+                state.agents.codex_thread_ids.contains_key(id)
+                    || state.agents.claude_session_ids.contains_key(id)
+            })
+        {
+            return out;
         }
+    } else {
+        // Keep the interactive list above the often long provenance paths.
+        append_artifact_rows(&mut out, state, cards, width);
     }
-
+    out.push(rule.repeat(width));
+    if let Some(view) = &view {
+        append_swarm_summary_lines(&mut out, view, width);
+    } else if let Some(id) = mission {
+        append_mission_provenance_lines(&mut out, state, id, width);
+    } else if let Some(id) = agent {
+        append_ad_hoc_agent_lines(&mut out, state, id, width);
+    }
     out
 }
 
-// Root: `{' '|'>'}{→|➜|>}{' '}...`. Child: `{' '|'>'}{' '}{' '}{↳|➜}{' '}...`.
-fn is_artifacts_card_row(line: &str) -> bool {
-    is_artifacts_root_card_row(line) || is_artifacts_child_card_row(line)
+fn append_artifact_rows(
+    out: &mut Vec<String>,
+    state: &AppState,
+    mut cards: Vec<ArtifactCard>,
+    width: usize,
+) {
+    // The number remains the original one-based card index across folds.
+    // This lets clicks and keyboard selection address the same popup.
+    let digits = cards.len().to_string().len();
+    let mut widths = artifact_list_widths(width.saturating_sub(digits + 1));
+    fit_artifact_callsigns(&mut widths, &cards);
+    let heading = artifact_columns(["Item", "Detail", "Owner", "Preview"], &widths);
+    out.push(format!("{:>digits$}    {heading}", "#"));
+    let selected = state
+        .agents
+        .artifacts_selected
+        .min(cards.len().saturating_sub(1));
+    for (idx, hidden) in visible_artifacts(state, &cards) {
+        if hidden > 0 {
+            cards[idx].preview = format!("{hidden} hidden  {}", cards[idx].preview);
+        }
+        let row = artifact_card_row(&cards[idx], &widths, idx == selected, hidden > 0);
+        out.push(format!("{:>digits$} {row}", idx + 1));
+    }
 }
 
-fn is_artifacts_root_card_row(line: &str) -> bool {
-    let mut chars = line.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if first != ' ' && first != '>' {
-        return false;
+// The same index drives drawing and movement. Never fold the global
+// verification, patch and report rows under the final prompt.
+fn visible_artifacts(state: &AppState, cards: &[ArtifactCard]) -> Vec<(usize, usize)> {
+    let mut visible = Vec::with_capacity(cards.len());
+    let mut idx = 0;
+    while idx < cards.len() {
+        let mut next = idx + 1;
+        if cards[idx].kind == "PROMPT" && state.agents.artifacts_collapsed_prompts.contains(&idx) {
+            while cards
+                .get(next)
+                .is_some_and(|c| matches!(c.kind, "PLAN" | "TASK" | "REPLY" | "SYNTH"))
+            {
+                next += 1;
+            }
+            // A direct link from chat can select a folded reply.
+            if (idx + 1..next).contains(&state.agents.artifacts_selected) {
+                next = idx + 1;
+            }
+        }
+        visible.push((idx, next - idx - 1));
+        idx = next;
     }
-    let Some(second) = chars.next() else {
-        return false;
-    };
-    if second == PROMPT_GLYPH || second == CURSOR_PRIMARY || second == '>' {
-        return chars.next() == Some(' ');
-    }
-    false
+    visible
 }
 
-fn is_artifacts_child_card_row(line: &str) -> bool {
-    let mut chars = line.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if first != ' ' && first != '>' {
-        return false;
+fn artifact_row(line: &str) -> Option<(usize, &str)> {
+    let (number, row) = line.trim_start().split_once(' ')?;
+    let idx = number.parse::<usize>().ok()?.checked_sub(1)?;
+    let mut chars = row.chars();
+    if !matches!(chars.next(), Some(CURSOR_PRIMARY | CURSOR_FALLBACK | ' '))
+        || !matches!(
+            chars.next(),
+            Some('▸' | '▾' | '↳' | '◆' | '>' | 'v' | '-' | '*')
+        )
+        || chars.next() != Some(' ')
+    {
+        return None;
     }
-    // Child rows: two spaces then glyph then space.
-    if chars.next() != Some(' ') {
-        return false;
-    }
-    if chars.next() != Some(' ') {
-        return false;
-    }
-    let Some(glyph) = chars.next() else {
-        return false;
-    };
-    if glyph == '↳' || glyph == CURSOR_PRIMARY {
-        return chars.next() == Some(' ');
-    }
-    false
+    Some((idx, row))
 }
 
 pub fn artifacts_card_index_for_line(lines: &[String], line_idx: usize) -> Option<usize> {
-    let mut card_idx = 0usize;
-    for (idx, line) in lines.iter().enumerate() {
-        if !is_artifacts_card_row(line) {
-            continue;
-        }
-        if idx == line_idx {
-            return Some(card_idx);
-        }
-        card_idx = card_idx.saturating_add(1);
-    }
-    None
+    artifact_row(lines.get(line_idx)?).map(|(idx, _)| idx)
+}
+
+/// The disclosure glyph folds a prompt. Clicking its text still opens the original.
+pub(crate) fn artifact_disclosure_hit(line: &str, col: usize) -> bool {
+    let Some((_, row)) = artifact_row(line) else {
+        return false;
+    };
+    let marker = line.len() - row.len();
+    col == marker + 1
+        && matches!(
+            row.chars().nth(1),
+            Some(
+                TREE_CLOSED_PRIMARY | TREE_OPEN_PRIMARY | TREE_CLOSED_FALLBACK | TREE_OPEN_FALLBACK
+            )
+        )
 }
 
 pub fn artifacts_card_line_for_index(lines: &[String], card_idx: usize) -> Option<usize> {
-    let mut cursor = 0usize;
-    for (idx, line) in lines.iter().enumerate() {
-        if !is_artifacts_card_row(line) {
-            continue;
-        }
-        if cursor == card_idx {
-            return Some(idx);
-        }
-        cursor = cursor.saturating_add(1);
-    }
-    None
+    lines
+        .iter()
+        .position(|line| artifact_row(line).is_some_and(|(idx, _)| idx == card_idx))
 }
 
 pub fn artifacts_card_count(lines: &[String]) -> usize {
     lines
         .iter()
-        .filter(|line| is_artifacts_card_row(line.as_str()))
+        .filter(|line| artifact_row(line).is_some())
         .count()
+}
+
+pub(crate) fn artifact_selection_step(
+    state: &AppState,
+    cards: &[ArtifactCard],
+    delta: i32,
+) -> Option<(usize, usize)> {
+    let rows = visible_artifacts(state, cards);
+    let last = rows.len().checked_sub(1)?;
+    let current = rows
+        .partition_point(|(idx, _)| *idx < state.agents.artifacts_selected)
+        .min(last);
+    let target = current.saturating_add_signed(delta as isize).min(last);
+    // Heading, divider and column labels precede the first artifact.
+    Some((rows[target].0, target + 3))
 }
 
 #[derive(Clone, Debug)]
@@ -5873,91 +5495,66 @@ pub fn artifacts_popup_strings(
 }
 
 fn diagnostics_lines(state: &AppState, width: usize) -> Vec<String> {
-    let usable = width.max(32);
-    let mut out = vec![" DIAG".into(), "─".repeat(usable.min(240))];
-    let (errors, warns, infos) = state.agents.diag_events.iter().fold(
-        (0usize, 0usize, 0usize),
-        |(errors, warns, infos), event| match event.severity {
-            AgentAlertSeverity::Error => (errors + 1, warns, infos),
-            AgentAlertSeverity::Warn => (errors, warns + 1, infos),
-            AgentAlertSeverity::Info => (errors, warns, infos + 1),
-        },
-    );
-    let issues = state
-        .agents
-        .diag_events
-        .iter()
-        .filter(|event| {
-            matches!(
-                event.severity,
-                AgentAlertSeverity::Error | AgentAlertSeverity::Warn
-            )
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    out.push(" Summary".into());
-    if let Some(path) = diagnostics_log_file_path(state) {
-        push_wrapped_kv_line(&mut out, "log", path.as_str(), usable);
+    const LIMIT: usize = 12;
+    let mut out = vec![" Summary".into(), work_divider(width)];
+    let mut counts = [0usize; 3];
+    let mut recent = Vec::with_capacity(LIMIT);
+    for event in state.agents.diag_events.iter().rev() {
+        let index = match event.severity {
+            AgentAlertSeverity::Error => 0,
+            AgentAlertSeverity::Warn => 1,
+            AgentAlertSeverity::Info => 2,
+        };
+        counts[index] += 1;
+        if index < 2 && recent.len() < LIMIT {
+            recent.push(event);
+        }
     }
-    push_wrapped_kv_line(
-        &mut out,
-        "diagnostics",
-        &format!("{errors} error  {warns} warn  {infos} info"),
-        usable,
-    );
-    if let Some(issue) = issues.last() {
-        push_wrapped_kv_line(
-            &mut out,
-            "latest_issue",
-            &format_diagnostic_event(issue),
-            usable,
-        );
-    } else {
-        push_wrapped_kv_line(&mut out, "latest_issue", "none", usable);
+    let [errors, warns, infos] = counts;
+    let mut counts_row = String::new();
+    for label in [
+        format!("{errors} error"),
+        format!("{warns} warn"),
+        format!("{infos} info"),
+    ] {
+        if !counts_row.is_empty() && counts_row.len() + 2 + label.len() > width {
+            out.push(std::mem::take(&mut counts_row));
+        }
+        counts_row.push_str(if counts_row.is_empty() { " " } else { "  " });
+        counts_row.push_str(&label);
+    }
+    out.push(counts_row);
+    if let Some(path) = diagnostics_log_file_path(state) {
+        push_activity_text(&mut out, " Log  ", path, width);
     }
     out.push(String::new());
     out.push(" Recent issues".into());
-    if issues.is_empty() {
-        push_wrapped_prefixed_line(&mut out, " · ", "   ", "none", usable);
-    } else {
-        let recent = if issues.len() > 12 {
-            &issues[issues.len().saturating_sub(12)..]
-        } else {
-            issues.as_slice()
-        };
-        for event in recent {
-            push_wrapped_diagnostic_event(&mut out, event, usable);
-        }
+    if recent.is_empty() {
+        push_activity_text(&mut out, " ", "No warnings or errors.", width);
+    }
+    for event in recent {
+        out.extend(event_rows(
+            event.severity,
+            &event.at,
+            &event.source,
+            &event.message,
+            width,
+        ));
     }
 
-    let mut logs = state.logs.iter().cloned().collect::<Vec<_>>();
-    if logs.len() > 12 {
-        logs = logs.split_off(logs.len() - 12);
-    }
-    if !logs.is_empty() {
+    if !state.logs.is_empty() {
         out.push(String::new());
-        out.push(" Runtime log tail".into());
-        for line in logs {
-            push_wrapped_prefixed_line(
-                &mut out,
-                " · ",
-                "   ",
-                &compact_runtime_log_line(&line),
-                usable,
-            );
+        out.push(" Runtime log".into());
+        let prefix = if std::env::var_os("NIT_ASCII_FALLBACK").is_some() {
+            " - "
+        } else {
+            " · "
+        };
+        for line in state.logs.iter().rev().take(LIMIT) {
+            push_activity_text(&mut out, prefix, &compact_runtime_log_line(line), width);
         }
     }
     out
-}
-
-fn format_diagnostic_event(event: &nit_core::AgentDiagnosticEvent) -> String {
-    format!(
-        "{} {} {} {}",
-        event.at,
-        event.severity.label(),
-        event.source,
-        event.message
-    )
 }
 
 fn compact_runtime_log_line(line: &str) -> String {
@@ -5986,85 +5583,41 @@ fn compact_runtime_log_line(line: &str) -> String {
     format!("{time} {level} {target} {message}")
 }
 
-fn diagnostics_log_file_path(state: &AppState) -> Option<String> {
-    let marker = "Log file:";
-    let mut candidate: Option<String> = None;
-    for line in state.logs.iter() {
-        if let Some((_, path)) = line.split_once(marker) {
-            let path = path.trim();
-            if !path.is_empty() {
-                candidate = Some(path.to_string());
-            }
-        }
+fn diagnostics_log_file_path(state: &AppState) -> Option<&str> {
+    state.logs.iter().rev().find_map(|line| {
+        let (_, path) = line.split_once("Log file:")?;
+        let path = path.trim();
+        (!path.is_empty()).then_some(path)
+    })
+}
+
+fn activity_wrap(text: &str, width: usize) -> Vec<String> {
+    // Expand tabs before wrapping so the final render pass cannot move a
+    // message or an endpoint past the edge of the pane.
+    if text.contains('\t') {
+        wrap_cell_text(&text.replace('\t', "    "), width)
+    } else {
+        wrap_cell_text(text, width)
     }
-    candidate
 }
 
-fn push_wrapped_kv_line(out: &mut Vec<String>, label: &str, value: &str, width: usize) {
-    let prefix = format!(" {:<11} ", format!("{label}:"));
-    push_wrapped_prefixed_line(out, &prefix, &" ".repeat(prefix.len()), value, width);
-}
-
-fn push_wrapped_diagnostic_event(
-    out: &mut Vec<String>,
-    event: &nit_core::AgentDiagnosticEvent,
-    width: usize,
-) {
-    let prefix = format!(
-        " {:<5} {:<7} {:<10} ",
-        event.severity.label(),
-        event.at,
-        event.source
-    );
-    push_wrapped_prefixed_line(
-        out,
-        &prefix,
-        &" ".repeat(prefix.len()),
-        &event.message,
-        width,
-    );
-}
-
-fn push_wrapped_prefixed_line(
-    out: &mut Vec<String>,
-    first_prefix: &str,
-    continuation_prefix: &str,
-    value: &str,
-    width: usize,
-) {
-    let available = width.saturating_sub(first_prefix.chars().count()).max(1);
-    let wrapped = wrap_cell_text(value, available);
-    for (idx, line) in wrapped.into_iter().enumerate() {
-        let prefix = if idx == 0 {
-            first_prefix
-        } else {
-            continuation_prefix
-        };
-        out.push(format!("{prefix}{line}"));
+fn push_activity_text(out: &mut Vec<String>, prefix: &str, value: &str, width: usize) {
+    let inset = prefix.width();
+    let mut rows = activity_wrap(value, width.saturating_sub(inset)).into_iter();
+    out.push(format!("{prefix}{}", rows.next().unwrap_or_default()));
+    for row in rows {
+        out.push(format!("{:inset$}{row}", ""));
     }
 }
 
 fn scratchpad_lines(state: &AppState, width: usize) -> Vec<String> {
-    let mut out = vec![
-        " SCRATCHPAD".into(),
-        "─".repeat(width.min(240)),
-        " (legacy NOTES content)".into(),
-    ];
-    for line_idx in 0..state.notes_buffer().lines_len() {
-        let mut line = state.notes_buffer().line_as_string(line_idx);
-        if line.ends_with('\n') {
-            line.pop();
-        }
-        out.push(fit_left(&line, width.saturating_sub(1)));
-    }
-    if state.notes_buffer().lines_len() == 0 {
-        out.push(" <empty>".into());
+    let mut out = vec![" Scratchpad".into(), work_divider(width)];
+    let notes = state.notes_buffer();
+    for index in 0..notes.lines_len() {
+        let line = notes.line_as_string(index);
+        out.extend(activity_wrap(line.trim_end_matches(['\n', '\r']), width));
     }
     out
-}
-
-fn alert_severity_label(severity: AgentAlertSeverity) -> &'static str {
-    severity.label()
 }
 
 fn ops_styled_line(
@@ -6079,16 +5632,14 @@ fn ops_styled_line(
     if line_idx == 0 {
         return Line::from(Span::styled(
             line.to_string(),
-            Style::default().fg(theme.title),
+            theme.status_idle_style().add_modifier(Modifier::BOLD),
         ));
     }
-    // Most tabs render a title row followed by a divider row. The roster tab uses a backend row on
-    // line 1, so only apply the divider styling when the line is actually a divider.
-    if line_idx == 1 && !line.is_empty() && line.chars().all(|c| c == '─') {
-        return Line::from(Span::styled(line.to_string(), theme.status_idle_style()));
+    if line_idx == 1 && !line.is_empty() && line.chars().all(|c| matches!(c, '─' | '-')) {
+        return Line::styled(line.to_string(), Style::default().fg(theme.border));
     }
 
-    let usable = width.max(32);
+    let usable = width.max(18);
     match state.agents.dock_tab {
         AgentOpsTab::Roster => roster_styled_line(state, line_idx, line, width, theme),
         AgentOpsTab::Missions => mission_styled_line(state, line_idx, line, usable, theme),
@@ -6116,112 +5667,66 @@ fn artifacts_styled_line(
     if line.is_empty() {
         return Line::from("");
     }
-    if line.chars().all(|ch| ch == '─') {
-        return Line::from(Span::styled(line.to_string(), theme.status_idle_style()));
-    }
-    if matches!(line, " Items") {
+    if line.chars().all(|ch| matches!(ch, '─' | '-')) {
         return Line::from(Span::styled(
-            line.to_string(),
-            Style::default()
-                .fg(theme.title_focused)
-                .add_modifier(Modifier::BOLD),
+            line.to_owned(),
+            Style::default().fg(theme.border),
         ));
     }
-    if is_artifacts_card_row(line) {
-        let selected = line.starts_with('>');
-        let is_child = is_artifacts_child_card_row(line);
-        let is_root = is_artifacts_root_card_row(line);
-        // Identify global cards (REPORT/VERIFY) by the kind column
-        // (3 chars in: marker + glyph + space).
-        let after_glyph: String = if is_root {
-            line.chars().skip(3).collect()
+    if line.trim_start().starts_with("#    ") || line == " No artifacts yet" {
+        return Line::from(Span::styled(
+            line.to_owned(),
+            theme.status_idle_style().add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some((_, row)) = artifact_row(line) {
+        let selected = row.starts_with([CURSOR_PRIMARY, CURSOR_FALLBACK]);
+        let base = if selected {
+            Style::default().bg(theme.selection_bg)
         } else {
-            String::new()
-        };
-        let is_report = is_root && after_glyph.starts_with("REPORT");
-        let is_verify = is_root && after_glyph.starts_with("VERIFY");
-
-        let verify_fg = if is_verify {
-            if line.contains("FAIL") {
-                theme.error
-            } else if line.contains("PASS") {
-                theme.title_focused
-            } else {
-                theme.warning
-            }
-        } else {
-            theme.foreground
-        };
-
-        let style = if is_report {
-            let bg = if selected {
-                theme.selection_bg
-            } else {
-                theme.list_background()
-            };
             Style::default()
-                .fg(theme.accent)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD)
-        } else if is_verify {
-            let bg = if selected {
-                theme.selection_bg
-            } else {
-                theme.list_background()
-            };
-            Style::default()
-                .fg(verify_fg)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD)
-        } else if selected {
-            Style::default().fg(theme.foreground).bg(theme.selection_bg)
-        } else if is_child {
-            // Agent artifact rows: subtle background to distinguish from prompt.
-            Style::default().fg(theme.foreground).bg(dim_bg_towards(
-                theme.cursor_line_bg,
-                theme.background,
-                60,
-            ))
-        } else {
-            // Prompt rows: dimmed cyan + bold.
-            Style::default()
-                .fg(Color::Rgb(100, 190, 200))
-                .add_modifier(Modifier::BOLD)
         };
-        return Line::from(Span::styled(line.to_string(), style));
+        let mut cells = row.chars();
+        cells.nth(2);
+        let content = cells.as_str();
+        let (kind, rest) = content.split_once(' ').unwrap_or((content, ""));
+        let marker = &line[..line.len() - content.len()];
+        let color = match kind {
+            "PROMPT" | "REPORT" => theme.accent,
+            "VERIFY" => match rest.split_whitespace().next() {
+                Some("FAIL") => theme.error,
+                Some("PASS") => theme.success,
+                _ => theme.warning,
+            },
+            "PATCH" => theme.warning,
+            _ => theme.hl.link,
+        };
+        return Line::from(vec![
+            Span::styled(
+                marker.to_owned(),
+                base.fg(if selected { theme.accent } else { theme.muted }),
+            ),
+            Span::styled(kind.to_owned(), base.fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(content[kind.len()..].to_owned(), base.fg(theme.foreground)),
+        ]);
     }
 
-    let selected = line.starts_with('>');
-    let base = if selected {
-        Style::default().fg(theme.foreground).bg(theme.selection_bg)
-    } else {
-        Style::default().fg(theme.foreground)
-    };
-
-    let trimmed = line.trim_start();
-    if trimmed.contains(':') {
+    if line.contains(':') {
+        let base = Style::default().fg(theme.foreground);
         let label_style = base.fg(theme.muted);
         let mut spans = Vec::new();
-        let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
-        if leading_spaces > 0 {
-            spans.push(Span::styled(" ".repeat(leading_spaces), base));
-        }
-        let segments = trimmed.split('|').collect::<Vec<_>>();
-        for (idx, seg) in segments.iter().enumerate() {
-            let (label, value) = seg
-                .split_once(':')
-                .map(|(l, v)| (l.trim(), v.trim()))
-                .unwrap_or((seg.trim(), ""));
-            spans.push(Span::styled(format!("{label}:"), label_style));
-            if !value.is_empty() {
-                spans.push(Span::styled(" ".to_string(), base));
+        for (idx, segment) in line.split(" | ").enumerate() {
+            if idx > 0 {
+                spans.push(Span::styled(" | ", label_style));
+            }
+            if let Some((label, value)) = segment.split_once(':') {
+                spans.push(Span::styled(format!("{label}:"), label_style));
                 spans.push(Span::styled(
-                    value.to_string(),
+                    value.to_owned(),
                     artifact_kv_value_style(label, value, base, usable, theme),
                 ));
-            }
-            if idx + 1 < segments.len() {
-                spans.push(Span::styled(" | ".to_string(), label_style));
+            } else {
+                spans.push(Span::styled(segment.to_owned(), base));
             }
         }
         return Line::from(spans);
@@ -6274,415 +5779,176 @@ fn artifact_kv_value_style(
 }
 
 fn diagnostics_styled_line(line: &str, theme: &Theme) -> Line<'static> {
-    if line.is_empty() {
-        return Line::from("");
-    }
-    if matches!(line, " Summary" | " Recent issues" | " Runtime log tail") {
-        return Line::from(Span::styled(
-            line.to_string(),
-            Style::default()
-                .fg(theme.title_focused)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if let Some((label, value)) = line
-        .trim_start_matches(' ')
-        .split_once(' ')
-        .filter(|(label, _)| label.ends_with(':'))
-    {
-        let label_text = format!(" {label} ");
-        let label_span = Span::styled(label_text, theme.status_idle_style());
-        if label.eq_ignore_ascii_case("latest_issue:") {
-            let value = value.trim_start();
-            if value.eq_ignore_ascii_case("none") {
-                return Line::from(vec![
-                    label_span,
-                    Span::styled(value.to_string(), Style::default().fg(theme.border)),
-                ]);
-            }
-            let mut parts = value.splitn(4, ' ');
-            let sev = parts.next().unwrap_or_default();
-            let at = parts.next().unwrap_or_default();
-            let source = parts.next().unwrap_or_default();
-            let message = parts.next().unwrap_or_default();
-            let sev_color = if sev.eq_ignore_ascii_case("ERROR") {
-                theme.error
-            } else if sev.eq_ignore_ascii_case("WARN") {
-                theme.warning
-            } else {
-                theme.title
-            };
-            return Line::from(vec![
-                label_span,
-                Span::styled(
-                    format!("{sev} "),
-                    Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("{at} "), theme.status_idle_style()),
-                Span::styled(
-                    format!("{source} "),
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(message.to_string(), Style::default().fg(sev_color)),
-            ]);
-        }
-        if label.eq_ignore_ascii_case("log:") {
-            return Line::from(vec![
-                label_span,
-                Span::styled(
-                    value.to_string(),
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]);
-        }
-        return Line::from(vec![
-            label_span,
-            Span::styled(value.to_string(), Style::default().fg(theme.foreground)),
-        ]);
-    }
-    if let Some(rest) = line.strip_prefix(" ERROR ") {
-        return diagnostics_severity_line(" ERROR ", rest, theme.error, theme);
-    }
-    if let Some(rest) = line.strip_prefix(" WARN  ") {
-        return diagnostics_severity_line(" WARN  ", rest, theme.warning, theme);
-    }
-    if let Some(rest) = line.strip_prefix(" INFO  ") {
-        return diagnostics_severity_line(" INFO  ", rest, theme.title, theme);
-    }
-    if let Some(rest) = line.strip_prefix(" · ") {
-        return diagnostics_runtime_line(rest, theme);
-    }
-    if line.starts_with("   ") {
-        return Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.foreground),
-        ));
-    }
-    Line::from(Span::styled(
-        line.to_string(),
-        Style::default().fg(theme.foreground),
-    ))
-}
-
-fn diagnostics_severity_line(
-    prefix: &str,
-    rest: &str,
-    severity_color: Color,
-    theme: &Theme,
-) -> Line<'static> {
-    let mut parts = rest.splitn(3, ' ');
-    let at = parts.next().unwrap_or_default();
-    let source = parts.next().unwrap_or_default();
-    let message = parts.next().unwrap_or_default();
-    Line::from(vec![
-        Span::styled(prefix.to_string(), Style::default().fg(severity_color)),
-        Span::styled(format!("{at} "), theme.status_idle_style()),
-        Span::styled(
-            format!("{source} "),
+    if matches!(line, " Recent issues" | " Runtime log") {
+        return Line::styled(
+            line.to_owned(),
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(message.to_string(), Style::default().fg(severity_color)),
-    ])
+        );
+    }
+    if let Some(path) = line.strip_prefix(" Log  ") {
+        return Line::from(vec![
+            Span::styled(" Log  ", theme.status_idle_style()),
+            Span::styled(path.to_owned(), Style::default().fg(theme.hl.link)),
+        ]);
+    }
+    for prefix in [" · ", " - "] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return event_line(prefix, rest, true, theme);
+        }
+    }
+    if line.starts_with(" ERROR ") || line.starts_with(" WARN ") {
+        return event_line(" ", &line[1..], false, theme);
+    }
+    if line.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+        let mut spans = Vec::new();
+        for (i, count) in line.split("  ").enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("  "));
+            }
+            let color = if count.trim_start().starts_with("0 ") {
+                theme.muted
+            } else if count.ends_with(" error") {
+                theme.error
+            } else if count.ends_with(" warn") {
+                theme.warning
+            } else {
+                theme.foreground
+            };
+            spans.push(Span::styled(count.to_owned(), Style::default().fg(color)));
+        }
+        return Line::from(spans);
+    }
+    Line::styled(line.to_owned(), Style::default().fg(theme.foreground))
 }
 
-fn diagnostics_runtime_line(rest: &str, theme: &Theme) -> Line<'static> {
-    let mut parts = rest.splitn(4, ' ');
-    let time = parts.next().unwrap_or_default();
-    let level = parts.next().unwrap_or_default();
-    let target = parts.next().unwrap_or_default();
-    let message = parts.next().unwrap_or_default();
-    let level_color = if level.eq_ignore_ascii_case("ERROR") {
-        theme.error
-    } else if level.eq_ignore_ascii_case("WARN") {
-        theme.warning
+// Keep the exact whitespace in the selectable line even for a partial
+// timestamp, source, or unstructured log message.
+fn event_line(marker: &str, mut rest: &str, runtime: bool, theme: &Theme) -> Line<'static> {
+    let selected = matches!(
+        marker.chars().next(),
+        Some(CURSOR_PRIMARY | CURSOR_FALLBACK | '│' | '|')
+    );
+    let marker_style = if selected {
+        Style::default().fg(theme.accent)
     } else {
-        theme.title
+        theme.status_idle_style()
     };
-    Line::from(vec![
-        Span::styled(" · ", theme.status_idle_style()),
-        Span::styled(format!("{time} "), theme.status_idle_style()),
-        Span::styled(
-            format!("{level} "),
-            Style::default()
-                .fg(level_color)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!("{target} "), Style::default().fg(theme.accent)),
-        Span::styled(message.to_string(), Style::default().fg(theme.foreground)),
-    ])
+    let mut spans = vec![Span::styled(marker.to_owned(), marker_style)];
+    if !rest.starts_with(' ') && !matches!(marker, "│" | "|") {
+        // Runtime logs put time before severity. Alerts put severity first.
+        for field in 0..3 {
+            if rest.is_empty() {
+                break;
+            }
+            let end = rest.find(' ').unwrap_or(rest.len());
+            let next = rest[end..].trim_start_matches(' ');
+            let token = &rest[..rest.len() - next.len()];
+            let style = if field == 2 {
+                Style::default().fg(theme.hl.link)
+            } else if field == usize::from(runtime) {
+                let color = match &rest[..end] {
+                    "ERROR" => theme.error,
+                    "WARN" => theme.warning,
+                    _ => theme.accent,
+                };
+                Style::default().fg(color).add_modifier(Modifier::BOLD)
+            } else {
+                theme.status_idle_style()
+            };
+            spans.push(Span::styled(token.to_owned(), style));
+            rest = next;
+        }
+    }
+    spans.push(Span::styled(
+        rest.to_owned(),
+        Style::default().fg(theme.foreground),
+    ));
+    let mut row = Line::from(spans);
+    if selected {
+        row = row.style(Style::default().bg(theme.selection_bg));
+    }
+    row
 }
 
 pub(crate) fn ops_table_bg(theme: &Theme) -> Color {
     theme.list_background()
 }
 
-fn dag_table_bg(theme: &Theme) -> Color {
-    ops_table_bg(theme)
+fn dag_state_style(state: &str, theme: &Theme) -> Style {
+    let color = match state.trim() {
+        "Failed" | "FAILED" | "FAIL" | "ERROR" => theme.error,
+        "Done" | "DONE" | "PASS" => theme.success,
+        "Pending" | "PENDING" | "Queued" | "QUEUED" => theme.warning,
+        "Running" | "RUNNING" | "PLAN" | "SYNTH" | "PROOF" | "VERIFY" => theme.accent,
+        _ => theme.muted,
+    };
+    Style::default().fg(color)
 }
 
-fn dag_state_style(state: &str, base: Style, theme: &Theme) -> Style {
-    let state = state.trim();
-    if state.eq_ignore_ascii_case("running") {
-        base.fg(theme.title_focused)
-    } else if state.eq_ignore_ascii_case("queued") || state.eq_ignore_ascii_case("pending") {
-        base.fg(theme.accent)
-    } else if state.eq_ignore_ascii_case("failed") || state.eq_ignore_ascii_case("fail") {
-        base.fg(theme.error)
-    } else if state.eq_ignore_ascii_case("done")
-        || state.eq_ignore_ascii_case("skipped")
-        || state.eq_ignore_ascii_case("skip")
-    {
-        base.fg(theme.muted)
-    } else if state.eq_ignore_ascii_case("plan")
-        || state.eq_ignore_ascii_case("verify")
-        || state.eq_ignore_ascii_case("synth")
-    {
-        base.fg(theme.accent).add_modifier(Modifier::BOLD)
-    } else if state.eq_ignore_ascii_case("idle") || state.eq_ignore_ascii_case("empty") {
-        base.fg(theme.muted)
-    } else {
-        base.fg(theme.foreground)
+fn dag_styled_line(_line_idx: usize, line: &str, width: usize, theme: &Theme) -> Line<'static> {
+    let muted = theme.status_idle_style();
+    let ink = Style::default().fg(theme.foreground);
+    let bright = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    if line.starts_with("↳ ") || line.starts_with("- ") {
+        let (label, status) = split_at_cells(line, width.saturating_sub(7));
+        let split = label
+            .find(" · ")
+            .or_else(|| label.find(" / "))
+            .unwrap_or(label.len());
+        let (id, title) = label.split_at(split);
+        return Line::from(vec![
+            Span::styled(id.to_owned(), bright),
+            Span::styled(title.to_owned(), ink),
+            Span::styled(status.to_owned(), dag_state_style(status, theme)),
+        ]);
     }
-}
-
-fn dag_gate_status_style(status: &str, base: Style, theme: &Theme) -> Style {
-    match status {
-        "PASS" => base.fg(theme.title_focused),
-        "FAIL" => base.fg(theme.error),
-        "PENDING" => base.fg(theme.muted),
-        _ => base.fg(theme.foreground),
-    }
-}
-
-fn dag_styled_line(_line_idx: usize, line: &str, usable: usize, theme: &Theme) -> Line<'static> {
-    let cols_total = usable.saturating_sub(1);
-    let bg = dag_table_bg(theme);
-    let base = Style::default().bg(bg);
-    let header_style = base.fg(theme.muted);
-    let row_style = base.fg(theme.foreground);
-    let dim_row_style = base.fg(theme.muted);
-
-    let trimmed = line.trim_start();
-    let kv_label = trimmed.split_once(':').map(|(label, _)| label.trim());
-    if kv_label.is_some_and(|label| {
-        label.eq_ignore_ascii_case("status")
-            || label.eq_ignore_ascii_case("mission")
-            || label.eq_ignore_ascii_case("template")
-            || label.eq_ignore_ascii_case("phase")
-    }) {
-        let label_style = base.fg(theme.muted);
-        let mut spans = Vec::new();
-        spans.push(Span::styled(" ", row_style));
-        let segments = trimmed.split('|').collect::<Vec<_>>();
-        for (idx, seg) in segments.iter().enumerate() {
-            let (label, value) = seg
-                .split_once(':')
-                .map(|(l, v)| (l.trim(), v.trim()))
-                .unwrap_or((seg.trim(), ""));
-            spans.push(Span::styled(format!("{label}:"), label_style));
-            if !value.is_empty() {
-                spans.push(Span::styled(" ", row_style));
-                let value_style = if label.eq_ignore_ascii_case("status") {
-                    dag_state_style(value, row_style, theme)
-                } else if label.eq_ignore_ascii_case("phase") {
-                    row_style.fg(theme.accent).add_modifier(Modifier::BOLD)
-                } else {
-                    row_style
-                };
-                spans.push(Span::styled(value.to_string(), value_style));
-            }
-            if idx + 1 < segments.len() {
-                spans.push(Span::styled(" | ", label_style));
-            }
-        }
-        return Line::from(spans);
-    }
-
-    if kv_label.is_some_and(|label| {
-        label.eq_ignore_ascii_case("done")
-            || label.eq_ignore_ascii_case("fail")
-            || label.eq_ignore_ascii_case("run")
-            || label.eq_ignore_ascii_case("queue")
-            || label.eq_ignore_ascii_case("pending")
-            || label.eq_ignore_ascii_case("skip")
-    }) {
-        let label_style = base.fg(theme.muted);
-        let mut spans = Vec::new();
-        spans.push(Span::styled(" ", row_style));
-        let segments = trimmed.split('|').collect::<Vec<_>>();
-        for (idx, seg) in segments.iter().enumerate() {
-            let (label, value) = seg
-                .split_once(':')
-                .map(|(l, v)| (l.trim(), v.trim()))
-                .unwrap_or((seg.trim(), ""));
-            let value_style = if label.eq_ignore_ascii_case("fail") {
-                row_style.fg(theme.error)
-            } else if label.eq_ignore_ascii_case("run") {
-                row_style.fg(theme.title_focused)
-            } else if label.eq_ignore_ascii_case("queue") || label.eq_ignore_ascii_case("pending") {
-                row_style.fg(theme.accent)
-            } else if label.eq_ignore_ascii_case("done") {
-                row_style.fg(theme.title)
-            } else if label.eq_ignore_ascii_case("skip") {
-                row_style.fg(theme.muted)
-            } else {
-                row_style
-            };
-            spans.push(Span::styled(format!("{label}:"), label_style));
-            if !value.is_empty() {
-                spans.push(Span::styled(" ", row_style));
-                spans.push(Span::styled(value.to_string(), value_style));
-            }
-            if idx + 1 < segments.len() {
-                spans.push(Span::styled(" | ", label_style));
-            }
-        }
-        return Line::from(spans);
-    }
-
-    if trimmed.starts_with("Gate:") {
-        let label_style = base.fg(theme.muted);
-        let value = trimmed.strip_prefix("Gate:").unwrap_or(trimmed).trim();
-        let spans = vec![
-            Span::styled(" ", row_style),
-            Span::styled("Gate:", label_style),
-            Span::styled(" ", row_style),
-            Span::styled(value.to_string(), row_style.fg(theme.title_focused)),
-        ];
-        return Line::from(spans);
-    }
-
-    if trimmed.starts_with("Swarm DAG") || trimmed.starts_with("Gate bundle:") {
+    if line.starts_with(['─', '-']) {
         return Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.foreground),
+            line.to_owned(),
+            Style::default().fg(theme.border),
         ));
     }
-    if line.starts_with('─') {
-        return Line::from(Span::styled(line.to_string(), dim_row_style));
-    }
-
-    if trimmed.starts_with("ID") {
-        let widths = dag_task_widths(cols_total);
-        let Some((marker, cols)) = split_marker_and_columns(line, &widths) else {
-            return Line::from(Span::styled(line.to_string(), header_style));
-        };
-        let mut spans = Vec::with_capacity(cols.len().saturating_mul(2) + 1);
-        spans.push(Span::styled(marker, header_style));
-        for (idx, col) in cols.into_iter().enumerate() {
-            spans.push(Span::styled(col, header_style));
-            if idx + 1 < widths.len() {
-                spans.push(Span::styled(" ", header_style));
-            }
-        }
-        return Line::from(spans);
-    }
-
-    if trimmed.starts_with("GATE") {
-        let widths = dag_gate_widths(cols_total);
-        let Some((marker, cols)) = split_marker_and_columns(line, &widths) else {
-            return Line::from(Span::styled(line.to_string(), header_style));
-        };
-        let mut spans = Vec::with_capacity(cols.len().saturating_mul(2) + 1);
-        spans.push(Span::styled(marker, header_style));
-        for (idx, col) in cols.into_iter().enumerate() {
-            spans.push(Span::styled(col, header_style));
-            if idx + 1 < widths.len() {
-                spans.push(Span::styled(" ", header_style));
-            }
-        }
-        return Line::from(spans);
-    }
-
-    // Gate rows: GATE | STATUS | COMMAND
-    let gate_widths = dag_gate_widths(cols_total);
-    if let Some((marker, cols)) = split_marker_and_columns(line, &gate_widths) {
-        let status = cols.get(1).map(|s| s.trim()).unwrap_or_default();
-        if matches!(status, "PENDING" | "PASS" | "FAIL") {
-            let gate_style = row_style.fg(theme.title_focused);
-            let status_style = dag_gate_status_style(status, row_style, theme);
-            let cmd_style = if cols.first().map(|s| s.trim().is_empty()).unwrap_or(false) {
-                row_style.fg(theme.muted)
-            } else {
-                row_style
-            };
-            let space_style = row_style;
-            let mut spans = Vec::with_capacity(8);
-            spans.push(Span::styled(marker, row_style));
-            spans.push(Span::styled(
-                cols.first().cloned().unwrap_or_default(),
-                gate_style,
-            ));
-            spans.push(Span::styled(" ", space_style));
-            spans.push(Span::styled(
-                cols.get(1).cloned().unwrap_or_default(),
-                status_style,
-            ));
-            spans.push(Span::styled(" ", space_style));
-            spans.push(Span::styled(
-                cols.get(2).cloned().unwrap_or_default(),
-                cmd_style,
-            ));
-            return Line::from(spans);
-        }
-    }
-
-    // Task cards: ID | STATE | TITLE (variable-height; details lines have empty ID/STATE).
-    if trimmed.starts_with("No ")
-        || trimmed.starts_with("Mission ")
-        || trimmed.starts_with("Swarm runtime")
-        || trimmed.starts_with("No DAG data")
-        || trimmed.starts_with("Planning:")
-        || trimmed.starts_with("No tasks.")
-    {
-        return Line::from(Span::styled(line.to_string(), dim_row_style));
-    }
-
-    let task_widths = dag_task_widths(cols_total);
-    let Some((marker, cols)) = split_marker_and_columns(line, &task_widths) else {
+    if line == " Checks" {
         return Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.foreground),
+            line.to_owned(),
+            muted.add_modifier(Modifier::BOLD),
         ));
-    };
-    let id_cell = cols.first().cloned().unwrap_or_default();
-    let state_cell = cols.get(1).cloned().unwrap_or_default();
-    let title_cell = cols.get(2).cloned().unwrap_or_default();
+    }
+    if line.starts_with("    ") {
+        let style = if line.trim_start().starts_with("blocked by:") {
+            Style::default().fg(theme.warning)
+        } else {
+            muted
+        };
+        return Line::from(Span::styled(line.to_owned(), style));
+    }
+    if line.starts_with("  ") {
+        return Line::from(Span::styled(line.to_owned(), ink));
+    }
 
-    let is_details = id_cell.trim().is_empty()
-        && state_cell.trim().is_empty()
-        && title_cell.trim_start().starts_with(arrow_glyph());
-    let marker_style = row_style.fg(theme.muted);
-    let id_style = if is_details {
-        dim_row_style
-    } else {
-        row_style.fg(theme.title_focused)
-    };
-    let state_style = if is_details {
-        dim_row_style
-    } else {
-        dag_state_style(state_cell.trim(), row_style, theme)
-    };
-    let title_style = if is_details {
-        row_style.fg(theme.muted)
-    } else {
-        row_style
-    };
-    let space_style = row_style;
-
-    let mut spans = Vec::with_capacity(10);
-    spans.push(Span::styled(marker, marker_style));
-    spans.push(Span::styled(id_cell, id_style));
-    spans.push(Span::styled(" ", space_style));
-    spans.push(Span::styled(state_cell, state_style));
-    spans.push(Span::styled(" ", space_style));
-    spans.push(Span::styled(title_cell, title_style));
+    let mut spans = Vec::new();
+    for (idx, field) in line.split(" | ").enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(" | ", Style::default().fg(theme.border)));
+        }
+        let Some((key, value)) = field.split_once(": ") else {
+            spans.push(Span::styled(field.to_owned(), muted));
+            continue;
+        };
+        let style = match key.trim() {
+            "Status" => dag_state_style(value, theme),
+            "Done" => ink.add_modifier(Modifier::BOLD),
+            "Failed" => ink.fg(theme.error),
+            "Running" | "Phase" => ink.fg(theme.accent),
+            _ => ink,
+        };
+        spans.push(Span::styled(format!("{key}: "), muted));
+        spans.push(Span::styled(value.to_owned(), style));
+    }
     Line::from(spans)
 }
 
@@ -6792,44 +6058,51 @@ fn queue_len_style(queue_len: usize, theme: &Theme) -> Style {
     }
 }
 
-fn alert_severity_style(severity: AgentAlertSeverity, theme: &Theme) -> Style {
-    match severity {
-        AgentAlertSeverity::Info => Style::default().fg(theme.title_focused),
-        AgentAlertSeverity::Warn => Style::default().fg(theme.warning),
-        AgentAlertSeverity::Error => Style::default().fg(theme.error),
-    }
-}
-
 fn mcp_state_style(state: McpConnectionState, theme: &Theme) -> Style {
     match state {
-        McpConnectionState::Connected => Style::default().fg(theme.title_focused),
-        McpConnectionState::Connecting => Style::default().fg(theme.hl.operator),
+        McpConnectionState::Connected => theme.status_ok_style(),
+        McpConnectionState::Connecting => theme.status_warn_style(),
         McpConnectionState::Disconnected => theme.status_idle_style(),
         McpConnectionState::Error => Style::default().fg(theme.error),
     }
 }
 
-fn take_chars(text: &str, start: usize, len: usize) -> String {
-    text.chars().skip(start).take(len).collect()
+/// A table column counts terminal cells. Avoid walking the rest of a long
+/// message on every wrap, including when most of its text is ASCII.
+fn split_at_cells(text: &str, cells: usize) -> (&str, &str) {
+    let end = cells.min(text.len());
+    // Include the next byte to catch combining marks following an ASCII base.
+    if text.as_bytes()[..(end + 1).min(text.len())].is_ascii() {
+        return text.split_at(end);
+    }
+    let mut left = cells;
+    for (idx, glyph) in text.grapheme_indices(true) {
+        let Some(rest) = left.checked_sub(glyph.width()) else {
+            return text.split_at(idx);
+        };
+        left = rest;
+    }
+    (text, "")
+}
+
+fn take_cells(text: &str, start: usize, len: usize) -> String {
+    split_at_cells(split_at_cells(text, start).1, len)
+        .0
+        .to_string()
 }
 
 fn split_marker_and_columns(line: &str, widths: &[usize]) -> Option<(String, Vec<String>)> {
     if widths.is_empty() {
         return None;
     }
-    let mut pos = 0usize;
-    let marker = take_chars(line, pos, 1);
-    pos = pos.saturating_add(1);
+    let (marker, mut rest) = split_at_cells(line, 1);
     let mut cols = Vec::with_capacity(widths.len());
-    for (idx, w) in widths.iter().enumerate() {
-        cols.push(take_chars(line, pos, *w));
-        pos = pos.saturating_add(*w);
-        if idx + 1 < widths.len() {
-            // Single spacer between fixed-width columns.
-            pos = pos.saturating_add(1);
-        }
+    for &width in widths {
+        let (column, tail) = split_at_cells(rest, width);
+        cols.push(column.to_owned());
+        rest = tail.strip_prefix(' ').unwrap_or(tail);
     }
-    Some((marker, cols))
+    Some((marker.to_string(), cols))
 }
 
 fn roster_styled_line(
@@ -6873,19 +6146,18 @@ fn roster_styled_line(
     if line_idx == offsets.table_header {
         return Line::from(Span::styled(
             line.to_string(),
+            theme
+                .status_idle_style()
+                .bg(table_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if line_idx == offsets.table_separator
+        || (!line.is_empty() && line.chars().all(|c| matches!(c, '─' | '-')))
+    {
+        return Line::from(Span::styled(
+            line.to_string(),
             Style::default().fg(theme.border).bg(table_bg),
-        ));
-    }
-    if line_idx == offsets.table_separator {
-        return Line::from(Span::styled(
-            line.to_string(),
-            theme.status_idle_style().bg(table_bg),
-        ));
-    }
-    if !line.is_empty() && line.chars().all(|c| c == '─') {
-        return Line::from(Span::styled(
-            line.to_string(),
-            theme.status_idle_style().bg(table_bg),
         ));
     }
     let body_line = line_idx.saturating_sub(roster_body_offset(state));
@@ -6936,7 +6208,7 @@ fn roster_styled_line(
             );
             Line::from(vec![
                 Span::styled(marker, marker_style),
-                Span::styled(take_chars(line, 1, usable.saturating_sub(1)), backend_style),
+                Span::styled(take_cells(line, 1, usable.saturating_sub(1)), backend_style),
             ])
         }
         RosterBodyNode::Agent => {
@@ -7022,8 +6294,8 @@ fn roster_styled_line(
                 && (col0.starts_with("[x] ") || col0.starts_with("[ ] "))
             {
                 let checked = state.agents.swarm_priority_agent_ids.contains(&agent.id);
-                let prefix = take_chars(&col0, 0, 4);
-                let rest = take_chars(&col0, 4, col0.chars().count().saturating_sub(4));
+                let prefix = take_cells(&col0, 0, 4);
+                let rest = take_cells(&col0, 4, col0.width().saturating_sub(4));
                 let base_prefix_style = if checked {
                     Style::default().fg(theme.warning).bg(table_bg)
                 } else {
@@ -7220,16 +6492,16 @@ fn mission_phase_style(phase: nit_core::MissionPhase, theme: &Theme) -> Style {
 
 fn mission_status_style(status: &str, theme: &Theme) -> Style {
     let upper = status.to_ascii_uppercase();
-    if upper.contains("ERROR") || upper.contains("FAILED") {
+    if upper.contains("ERROR") || upper.contains("FAILED") || upper.contains("ABORTED") {
         Style::default().fg(theme.error)
     } else if upper.contains("WARN") {
         Style::default().fg(theme.warning)
-    } else if upper.contains("RUNNING")
-        || upper.contains("ACTIVE")
-        || upper.contains("APPLIED")
-        || upper.contains("DONE")
-        || upper.contains("COMPLETE")
-    {
+    } else if matches!(
+        upper.as_str(),
+        "APPLIED" | "DONE" | "COMPLETE" | "COMPLETED"
+    ) {
+        Style::default().fg(theme.success)
+    } else if matches!(upper.as_str(), "RUNNING" | "ACTIVE") || upper.starts_with("EXEC ") {
         Style::default().fg(theme.title_focused)
     } else {
         Style::default().fg(theme.foreground)
@@ -7240,266 +6512,117 @@ fn mission_styled_line(
     state: &AppState,
     line_idx: usize,
     line: &str,
-    usable: usize,
+    width: usize,
     theme: &Theme,
 ) -> Line<'static> {
-    if state.agents.missions.is_empty() {
-        return Line::from(Span::styled(line.to_string(), theme.status_idle_style()));
-    }
-    let body_idx = line_idx.saturating_sub(2);
-    let Some(meta) = mission_body_meta(state, body_idx) else {
-        return Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.foreground),
-        ));
+    let Some(meta) = mission_body_meta(state, line_idx.saturating_sub(2)) else {
+        return Line::from(Span::styled(line.to_owned(), theme.status_idle_style()));
     };
-    let Some(mission) = state.agents.missions.get(meta.mission_idx) else {
-        return Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.foreground),
-        ));
-    };
-    let cols_total = usable.saturating_sub(1);
-    // Must match `mission_lines()`.
-    let widths = allocate_columns(cols_total, &[6, 6, 3, 6, 8], &[12, 8, 5, 12, 18], 4);
-    let Some((marker, cols)) = split_marker_and_columns(line, &widths) else {
-        return Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.foreground),
-        ));
-    };
+    let mission = &state.agents.missions[meta.mission_idx];
     let selected = meta.mission_idx == state.agents.mission_selected;
-    let striped = !selected && meta.mission_idx % 2 == 1;
-
-    let marker_style = if selected && meta.agent_row == Some(0) {
-        striped_row_style(Style::default().fg(theme.accent), selected, striped, theme)
-    } else {
-        striped_row_style(theme.status_idle_style(), selected, striped, theme)
-    };
-    let muted_style = striped_row_style(theme.status_idle_style(), selected, striped, theme);
-    let is_primary_line = meta.agent_row == Some(0);
-    let id_style = if is_primary_line {
-        striped_row_style(
-            Style::default().fg(theme.foreground),
-            selected,
-            striped,
-            theme,
-        )
-    } else {
-        muted_style
-    };
-    let phase_style = if is_primary_line {
-        striped_row_style(
-            mission_phase_style(mission.phase, theme),
-            selected,
-            striped,
-            theme,
-        )
-    } else {
-        muted_style
-    };
-    let swarm_style = if is_primary_line {
-        striped_row_style(
-            if mission.swarm {
-                Style::default().fg(theme.accent)
+    let muted = theme.status_idle_style();
+    match meta.row {
+        0 => {
+            let (summary, status) =
+                split_at_cells(line, width - mission_status_width(mission, width));
+            let (id, title) = split_at_cells(summary, 2 + mission.id.width());
+            let style = |s| striped_row_style(s, selected, meta.mission_idx % 2 == 1, theme);
+            Line::from(vec![
+                Span::styled(
+                    id.to_owned(),
+                    style(
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ),
+                Span::styled(
+                    title.to_owned(),
+                    style(Style::default().fg(theme.foreground)),
+                ),
+                Span::styled(
+                    status.to_owned(),
+                    style(mission_status_style(&mission.status, theme)),
+                ),
+            ])
+        }
+        1 => {
+            let (phase, detail) = split_at_cells(line, 2 + mission.phase.label().len());
+            Line::from(vec![
+                Span::styled(phase.to_owned(), mission_phase_style(mission.phase, theme)),
+                Span::styled(detail.to_owned(), muted),
+            ])
+        }
+        _ => {
+            let (branch, name) = split_at_cells(line, 4);
+            let color = if mission.assigned_agents.is_empty() || name.starts_with('+') {
+                theme.muted
             } else {
-                theme.status_idle_style()
-            },
-            selected,
-            striped,
-            theme,
-        )
-    } else {
-        muted_style
-    };
-    let status_style = if is_primary_line {
-        striped_row_style(
-            mission_status_style(&mission.status, theme),
-            selected,
-            striped,
-            theme,
-        )
-    } else {
-        muted_style
-    };
-    let space_style = striped_row_style(Style::default(), selected, striped, theme);
-
-    let agent_edges = striped_row_style(theme.status_idle_style(), selected, striped, theme);
-    let agent_assigned = striped_row_style(
-        Style::default().fg(theme.title_focused),
-        selected,
-        striped,
-        theme,
-    );
-    let agent_missing = striped_row_style(theme.status_idle_style(), selected, striped, theme);
-
-    let mut spans = Vec::with_capacity(20);
-    spans.push(Span::styled(marker, marker_style));
-    spans.push(Span::styled(
-        cols.first().cloned().unwrap_or_default(),
-        id_style,
-    ));
-    spans.push(Span::styled(" ", space_style));
-    spans.push(Span::styled(
-        cols.get(1).cloned().unwrap_or_default(),
-        phase_style,
-    ));
-    spans.push(Span::styled(" ", space_style));
-    spans.push(Span::styled(
-        cols.get(2).cloned().unwrap_or_default(),
-        swarm_style,
-    ));
-    spans.push(Span::styled(" ", space_style));
-    spans.push(Span::styled(
-        cols.get(3).cloned().unwrap_or_default(),
-        status_style,
-    ));
-    spans.push(Span::styled(" ", space_style));
-
-    let agents_col = cols.get(4).cloned().unwrap_or_default();
-    match meta.agent_row {
-        None => spans.push(Span::styled(agents_col, agent_edges)),
-        Some(agent_row) => {
-            let assigned = mission.assigned_agents.get(agent_row).is_some();
-            let inner = agent_pane_inner_width(widths[4]);
-            spans.push(Span::styled(take_chars(&agents_col, 0, 1), agent_edges));
-            spans.push(Span::styled(
-                take_chars(&agents_col, 1, inner),
-                if assigned {
-                    agent_assigned
-                } else {
-                    agent_missing
-                },
-            ));
-            spans.push(Span::styled(
-                take_chars(&agents_col, widths[4].saturating_sub(1), 1),
-                agent_edges,
-            ));
+                theme.foreground
+            };
+            Line::from(vec![
+                Span::styled(branch.to_owned(), Style::default().fg(theme.border)),
+                Span::styled(name.to_owned(), Style::default().fg(color)),
+            ])
         }
     }
-    Line::from(spans)
 }
 
 fn mcp_styled_line(
     state: &AppState,
     line_idx: usize,
     line: &str,
-    usable: usize,
+    _usable: usize,
     theme: &Theme,
 ) -> Line<'static> {
-    let _ = line_idx; // line indices aren't stable (LAST ERR is conditional); parse by content.
-    let mcp = &state.agents.mcp;
-    let key_w = 11usize.min(usable.saturating_sub(4));
-    let value_w = usable.saturating_sub(key_w + 2).max(1);
-    if line.is_empty() {
-        return Line::from(Span::styled(String::new(), Style::default()));
+    if line_idx == 2 {
+        return Line::styled(
+            line.to_owned(),
+            mcp_state_style(state.agents.mcp.state, theme).add_modifier(Modifier::BOLD),
+        );
     }
-    if line.starts_with(" [") {
-        return Line::from(Span::styled(line.to_string(), theme.status_idle_style()));
+    if line == " Last error" {
+        return Line::styled(
+            line.to_owned(),
+            Style::default()
+                .fg(theme.error)
+                .add_modifier(Modifier::BOLD),
+        );
     }
-    if line.starts_with(' ') {
-        let key = take_chars(line, 1, key_w);
-        let value = take_chars(line, 2 + key_w, value_w);
-        if key.trim().is_empty() && value.trim().is_empty() {
-            return Line::from(Span::styled(String::new(), Style::default()));
+    for (label, color) in [
+        (" Endpoint", theme.hl.link),
+        (" Latency", theme.foreground),
+        (" │ ", theme.error),
+        (" | ", theme.error),
+    ] {
+        if let Some(value) = line.strip_prefix(label) {
+            let style = if label.ends_with(' ') {
+                Style::default().fg(theme.error)
+            } else {
+                theme.status_idle_style()
+            };
+            return Line::from(vec![
+                Span::styled(label, style),
+                Span::styled(value.to_owned(), Style::default().fg(color)),
+            ]);
         }
-        let key_style = theme.status_idle_style();
-        let value_style = if key.trim() == "STATE" {
-            mcp_state_style(mcp.state, theme)
-        } else if key.trim() == "LATENCY" {
-            Style::default().fg(theme.accent)
-        } else if key.trim() == "LAST ERR" {
-            Style::default().fg(theme.error)
-        } else {
-            Style::default().fg(theme.foreground)
-        };
-        return Line::from(vec![
-            Span::styled(" ", Style::default()),
-            Span::styled(key, key_style),
-            Span::styled(" ", Style::default()),
-            Span::styled(value, value_style),
-        ]);
     }
-    Line::from(Span::styled(
-        line.to_string(),
-        Style::default().fg(theme.foreground),
-    ))
+    Line::styled(line.to_owned(), Style::default().fg(theme.foreground))
 }
 
 fn alert_styled_line(
     state: &AppState,
-    line_idx: usize,
+    _line_idx: usize,
     line: &str,
-    usable: usize,
+    _usable: usize,
     theme: &Theme,
 ) -> Line<'static> {
     if state.agents.alerts.is_empty() {
-        return Line::from(Span::styled(line.to_string(), theme.status_idle_style()));
+        return Line::styled(line.to_owned(), theme.status_idle_style());
     }
-    let body_line = line_idx.saturating_sub(2);
-    let Some(meta) = alert_body_meta(state, usable, body_line) else {
-        return Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.foreground),
-        ));
-    };
-    let Some(alert) = state.agents.alerts.get(meta.alert_idx) else {
-        return Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.foreground),
-        ));
-    };
-    let cols_total = usable.saturating_sub(1);
-    let widths = allocate_columns(cols_total, &[4, 4, 5, 12], &[5, 8, 10, 26], 3);
-    let Some((marker, cols)) = split_marker_and_columns(line, &widths) else {
-        return Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.foreground),
-        ));
-    };
-    let selected = meta.alert_idx == state.agents.alert_selected;
-
-    let marker_style = if selected {
-        selected_row_style(Style::default().fg(theme.accent), true, theme)
-    } else {
-        theme.status_idle_style()
-    };
-    let sev_style = if meta.wrap_row == 0 {
-        selected_row_style(alert_severity_style(alert.severity, theme), selected, theme)
-    } else {
-        selected_row_style(theme.status_idle_style(), selected, theme)
-    };
-    let time_style = selected_row_style(theme.status_idle_style(), selected, theme);
-    let src_style = if meta.wrap_row == 0 {
-        selected_row_style(Style::default().fg(theme.title), selected, theme)
-    } else {
-        selected_row_style(theme.status_idle_style(), selected, theme)
-    };
-    let msg_style = selected_row_style(Style::default().fg(theme.foreground), selected, theme);
-    let space_style = selected_row_style(Style::default(), selected, theme);
-
-    let mut spans = Vec::with_capacity(12);
-    spans.push(Span::styled(marker, marker_style));
-    spans.push(Span::styled(
-        cols.first().cloned().unwrap_or_default(),
-        sev_style,
-    ));
-    spans.push(Span::styled(" ", space_style));
-    spans.push(Span::styled(
-        cols.get(1).cloned().unwrap_or_default(),
-        time_style,
-    ));
-    spans.push(Span::styled(" ", space_style));
-    spans.push(Span::styled(
-        cols.get(2).cloned().unwrap_or_default(),
-        src_style,
-    ));
-    spans.push(Span::styled(" ", space_style));
-    spans.push(Span::styled(
-        cols.get(3).cloned().unwrap_or_default(),
-        msg_style,
-    ));
-    Line::from(spans)
+    let end = line.chars().next().map_or(0, char::len_utf8);
+    let (marker, rest) = line.split_at(end);
+    event_line(marker, rest, false, theme)
 }
 
 fn ops_line_style(line_idx: usize, line: &str, theme: &Theme) -> Style {
@@ -7597,24 +6720,23 @@ fn fit(text: &str, width: usize, right_align: bool) -> String {
     if width == 0 {
         return String::new();
     }
-    let len = text.chars().count();
-    if len == width {
-        return text.to_string();
-    }
-    if len > width {
-        if width == 1 {
-            return "…".into();
-        }
-        let mut out = text.chars().take(width - 1).collect::<String>();
-        out.push('…');
-        return out;
-    }
-    let pad = " ".repeat(width - len);
-    if right_align {
-        format!("{pad}{text}")
+    let (prefix, tail) = split_at_cells(text, width);
+    let (body, suffix) = if tail.is_empty() {
+        (prefix, "")
     } else {
-        format!("{text}{pad}")
+        (split_at_cells(prefix, width - 1).0, "…")
+    };
+    let pad = width - body.width() - suffix.width();
+    let mut out = String::with_capacity(body.len() + suffix.len() + pad);
+    if right_align {
+        out.extend(std::iter::repeat_n(' ', pad));
     }
+    out.push_str(body);
+    out.push_str(suffix);
+    if !right_align {
+        out.extend(std::iter::repeat_n(' ', pad));
+    }
+    out
 }
 
 fn roster_column_widths(width: usize) -> Vec<usize> {
@@ -7648,59 +6770,39 @@ fn wrap_cell_text(text: &str, width: usize) -> Vec<String> {
     if width == 0 {
         return vec![String::new()];
     }
-
-    let mut out: Vec<String> = Vec::new();
-    let text = text.trim_end_matches(['\n', '\r']);
-    for segment in text.split('\n') {
+    let mut out = Vec::new();
+    for segment in text.trim_end_matches(['\n', '\r']).split('\n') {
         let mut remaining = segment.trim_end_matches('\r');
         if remaining.is_empty() {
             out.push(String::new());
-            continue;
         }
-
-        loop {
-            let len_chars = remaining.chars().count();
-            if len_chars <= width {
-                out.push(remaining.to_string());
+        while !remaining.is_empty() {
+            let (prefix, tail) = split_at_cells(remaining, width);
+            if tail.is_empty() {
+                out.push(prefix.to_owned());
                 break;
             }
-
-            let (prefix, rest) = split_at_chars(remaining, width);
-            let Some((ws_idx, _)) = prefix.char_indices().rfind(|(_, ch)| ch.is_whitespace())
-            else {
-                out.push(prefix.to_string());
-                remaining = rest;
-                continue;
-            };
-
-            if ws_idx == 0 {
-                out.push(prefix.to_string());
-                remaining = rest.trim_start();
+            if prefix.is_empty() {
+                // A wide glyph in a one-cell column cannot be split.
+                let glyph = remaining.graphemes(true).next().unwrap();
+                out.push("…".to_owned());
+                remaining = &remaining[glyph.len()..];
                 continue;
             }
-
-            let (line, tail) = remaining.split_at(ws_idx);
-            out.push(line.trim_end().to_string());
-            remaining = tail.trim_start();
+            let split = if tail.starts_with(char::is_whitespace) {
+                prefix.len()
+            } else {
+                prefix
+                    .rfind(char::is_whitespace)
+                    .filter(|i| *i > 0)
+                    .unwrap_or(prefix.len())
+            };
+            let (row, rest) = remaining.split_at(split);
+            out.push(row.trim_end().to_owned());
+            remaining = rest.trim_start();
         }
     }
-
-    if out.is_empty() {
-        out.push(String::new());
-    }
     out
-}
-
-fn split_at_chars(text: &str, count: usize) -> (&str, &str) {
-    if count == 0 {
-        return ("", text);
-    }
-    let idx = text
-        .char_indices()
-        .nth(count)
-        .map(|(idx, _)| idx)
-        .unwrap_or(text.len());
-    (&text[..idx], &text[idx..])
 }
 
 #[cfg(test)]

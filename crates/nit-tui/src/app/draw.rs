@@ -215,44 +215,14 @@ pub(super) fn draw(
             }
             _ => agent_console_view::render(f, layout.notes, state, swarm, panel_theme),
         };
-        {
-            let text_area = job_output_text_area(layout.job);
-            state.agents.ops_viewport_width = text_area.width.max(1) as usize;
-            state.agents.ops_viewport_height = text_area.height.max(1) as usize;
-        }
         let job_cursor = if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-            let focused = state.focus == PaneId::JobOutput;
-            let border_style = if focused {
-                Style::default().fg(theme.border_focused)
-            } else {
-                Style::default().fg(theme.border)
-            };
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .title("AGENT OPS")
-                .border_style(border_style)
-                .style(Style::default().bg(panel_theme.background));
-            f.render_widget(block.clone(), layout.job);
-            let outer_inner = block.inner(layout.job);
-            if outer_inner.width >= 4 && outer_inner.height >= 3 {
-                let outer_chunks = ratatui::layout::Layout::default()
-                    .direction(ratatui::layout::Direction::Vertical)
-                    .constraints([
-                        ratatui::layout::Constraint::Length(1),
-                        ratatui::layout::Constraint::Min(1),
-                    ])
-                    .split(outer_inner);
-                agent_ops_view::render_tab_bar(f, outer_chunks[0], state, panel_theme);
-                let scratchpad_area = outer_chunks[1];
-
+            let scratchpad_area = agent_ops_view::render_frame(f, layout.job, state, panel_theme);
+            if !scratchpad_area.is_empty() {
                 let notes_total = state.notes_buffer().lines_len().max(1);
                 let notes_line_width = notes_total.to_string().len().max(3) as u16;
                 let notes_gutter = notes_line_width + 4;
-                let notes_text_width = scratchpad_area
-                    .width
-                    .saturating_sub(2)
-                    .saturating_sub(notes_gutter);
-                let notes_height = scratchpad_area.height.saturating_sub(2) as usize;
+                let notes_text_width = scratchpad_area.width.saturating_sub(notes_gutter);
+                let notes_height = scratchpad_area.height as usize;
                 let notes_width = notes_text_width as usize;
                 state
                     .notes_buffer_mut()
