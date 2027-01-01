@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "nit"
-version = "0.2.28"
+version = "0.2.29"
 dependencies = [
  "anyhow",
  "clap",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "nit-verify"
-version = "0.2.28"
+version = "0.2.29"
 dependencies = [
  "anyhow",
  "blake3",
