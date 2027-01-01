@@ -87,7 +87,7 @@ These steps leave your project files in place.
 | Variable | Default | What you can change |
 | --- | --- | --- |
 | `NIT_TUI_FPS` | About 60 frames per second | Choose 15 to 120 frames per second for the editor and grid. Other values use the default. |
-| `NIT_TERMINAL_STYLE` | `auto` | Match the terminal to nit while the editor is open. Use `keep-tab` to preserve an iTerm2 tab color or `off` to leave the terminal title and colors alone. |
+| `NIT_TERMINAL_STYLE` | `auto` | Set the current session’s title and supported colors while nit is open. Use `keep-tab` to preserve an iTerm2 tab color or `off` to leave the terminal title and colors alone. |
 | `NO_COLOR` | Unset | Any nonempty value disables ANSI colors and leaves the terminal palette and tab color alone. Underlining, emphasis and the workspace title still work. |
 | `NIT_TREE_ICONS` | Portable symbols | Set to `nerd` for file and folder icons in NITTree and its search results. Select a Nerd Font v3 in your terminal first. |
 | `NIT_ASCII_FALLBACK` | Unset | Set to `1` to use simpler symbols in **Agent Ops**. |
@@ -99,11 +99,13 @@ These steps leave your project files in place.
 
 On supported terminals, nit saves the title, shows `nit · project` using only the workspace folder name, then restores the title on exit. A workspace named `nit` shows just `nit`.
 
-- **[iTerm2 3.6 and later](https://iterm2.com/3.6/documentation-escape-codes.html)** also follows the theme’s background, text, selection and tab colors. On exit, nit restores the palette and returns the tab to its default color. If you set a custom tab color, start with `NIT_TERMINAL_STYLE=keep-tab nit .` to keep it.
+- **[iTerm2 3.6 and later](https://iterm2.com/3.6/documentation-escape-codes.html)** applies nit’s background, text and selection colors to the current session and tints its tab. On exit, nit restores those session colors and resets the tab to its default color. If you set a custom tab color, start with `NIT_TERMINAL_STYLE=keep-tab nit .` to keep it.
 - **[kitty](https://sw.kovidgoyal.net/kitty/color-stack/) and [xterm patch 357 or later](https://invisible-island.net/xterm/xterm.log.html#xterm_357)** also follow the theme’s background and text colors. nit restores both on exit.
 - **Ghostty, Alacritty, VTE 0.56 and later, older xterm and older iTerm2** get the temporary title only.
 
 nit skips these changes inside tmux, GNU Screen and Zellij, with redirected output, or when it cannot identify a supported terminal. The editor theme still applies inside nit. Terminal profiles stay unchanged.
+
+**iTerm2 on macOS** controls the [window title bar](https://github.com/gnachman/iTerm2/blob/v3.6.10/sources/PseudoTerminal.m#L7716-L7788) and the [strip behind the tabs](https://github.com/gnachman/iTerm2/blob/v3.6.10/ThirdParty/PSMTabBarControl/source/PSMTahoeTabStyle.swift#L1605-L1622). nit can’t recolor either for a single window. To hide the title bar for the current window, choose **Window → Window Style → No Title Bar**. The tab strip can still appear. Choose **Normal** in the same menu to restore the title bar.
 
 **Windows Terminal** controls the tab bar. To open a [dedicated tab](https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments#new-tab-command) in the current folder with the default nit panel color, run this in PowerShell with `nit` on your PATH.
 
