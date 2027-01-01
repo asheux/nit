@@ -34,11 +34,11 @@ Shortcuts are case-sensitive. For `gg`, press lowercase **g** twice. To run a co
 | Include or hide hidden files | **F2** or **Ctrl+.** |
 | Include or hide ignored files | **F3** or **Ctrl+G** |
 | Rebuild the file list and refresh previews | **F5** or **Ctrl+R** |
-| Scroll the preview | **Ctrl+↑** and **Ctrl+↓** or **Ctrl+Y** and **Ctrl+E** move one line. **Ctrl+U** and **Ctrl+D** move half a page. |
+| Scroll the preview | **Ctrl+↑** and **Ctrl+↓** or **Ctrl+Y** and **Ctrl+E** move one visible row. **Ctrl+U** and **Ctrl+D** move half a page. |
 
 Scroll over the results or preview to move just that pane. Hold **Shift** or **Ctrl** for larger steps. In a narrow window, the preview moves below the list. If space runs out, the list takes priority.
 
-**Files** shows up to 2,000 ranked paths. **Content** searches saved UTF-8 files up to 5 MiB for literal, case-sensitive text and lists the first 2,000 matching lines. The position in the preview header gives the line and column of the first match on that line. Previews show up to 240 lines and include unsaved edits, so they can differ from the saved matches.
+**Files** shows up to 2,000 ranked paths. **Content** searches saved UTF-8 files up to 5 MiB for literal, case-sensitive text and lists the first 2,000 matching lines. Matches from the same file share a label. Each row still opens its own line. Long preview lines wrap at word boundaries where possible. A **↳** marks a continuation. The preview header shows the line and column of the first match on the selected line. Previews show up to 240 lines and include unsaved edits, so they can differ from the saved matches.
 
 ### Browse and organize files
 

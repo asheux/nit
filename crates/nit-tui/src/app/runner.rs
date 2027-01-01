@@ -1416,7 +1416,7 @@ pub(super) fn run_loop(
                     .preview_error
                     .as_deref()
                     .map_or(Ok(fuzzy_runtime.preview_model.as_ref()), Err),
-                &mut fuzzy_runtime.preview_scroll_delta,
+                &mut fuzzy_runtime.preview_view,
                 terminal_pane.as_ref(),
                 terminal_popup_session.as_ref(),
                 popup_live_cwd.as_deref(),

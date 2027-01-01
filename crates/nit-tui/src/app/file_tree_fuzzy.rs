@@ -941,8 +941,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta =
-                runtime.preview_scroll_delta.saturating_sub(preview_page);
+            runtime.preview_view.scroll(-preview_page);
             true
         }
         KeyEvent {
@@ -950,8 +949,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.is_empty() => {
-            runtime.preview_scroll_delta =
-                runtime.preview_scroll_delta.saturating_sub(preview_page);
+            runtime.preview_view.scroll(-preview_page);
             true
         }
         KeyEvent {
@@ -959,8 +957,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta =
-                runtime.preview_scroll_delta.saturating_sub(preview_page);
+            runtime.preview_view.scroll(-preview_page);
             true
         }
         KeyEvent {
@@ -968,8 +965,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta =
-                runtime.preview_scroll_delta.saturating_add(preview_page);
+            runtime.preview_view.scroll(preview_page);
             true
         }
         KeyEvent {
@@ -977,8 +973,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.is_empty() => {
-            runtime.preview_scroll_delta =
-                runtime.preview_scroll_delta.saturating_add(preview_page);
+            runtime.preview_view.scroll(preview_page);
             true
         }
         KeyEvent {
@@ -986,8 +981,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta =
-                runtime.preview_scroll_delta.saturating_add(preview_page);
+            runtime.preview_view.scroll(preview_page);
             true
         }
         KeyEvent {
@@ -995,7 +989,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta = runtime.preview_scroll_delta.saturating_sub(1);
+            runtime.preview_view.scroll(-1);
             true
         }
         KeyEvent {
@@ -1003,7 +997,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.is_empty() => {
-            runtime.preview_scroll_delta = runtime.preview_scroll_delta.saturating_sub(1);
+            runtime.preview_view.scroll(-1);
             true
         }
         KeyEvent {
@@ -1011,7 +1005,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta = runtime.preview_scroll_delta.saturating_sub(1);
+            runtime.preview_view.scroll(-1);
             true
         }
         KeyEvent {
@@ -1019,7 +1013,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta = runtime.preview_scroll_delta.saturating_add(1);
+            runtime.preview_view.scroll(1);
             true
         }
         KeyEvent {
@@ -1027,7 +1021,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.is_empty() => {
-            runtime.preview_scroll_delta = runtime.preview_scroll_delta.saturating_add(1);
+            runtime.preview_view.scroll(1);
             true
         }
         KeyEvent {
@@ -1035,7 +1029,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta = runtime.preview_scroll_delta.saturating_add(1);
+            runtime.preview_view.scroll(1);
             true
         }
         KeyEvent {

@@ -171,3 +171,18 @@ fn cancellation_abandons_skipped_source_and_row_styling() {
     assert!(read_lines(content.as_bytes(), 400, "", &|| true).is_err());
     assert!(stylize_lines(&[content], &[], "line", &Theme::default(), &|| true).is_none());
 }
+
+#[test]
+fn deep_excerpt_preserves_unicode_context_and_the_entire_match_within_budget() {
+    let prefix = "界e\u{301}".repeat(1000);
+    for query in ["needle".to_owned(), "x".repeat(PREVIEW_MAX_LINE_BYTES - 11)] {
+        let text = format!("{prefix}{query} end");
+        let excerpt = line_excerpt(text.as_bytes(), &query).unwrap();
+        assert!(excerpt.len() <= PREVIEW_MAX_LINE_BYTES);
+        assert!(excerpt.contains(&query));
+        assert!(excerpt.starts_with("…界") || excerpt.starts_with("…e\u{301}"));
+        if query == "needle" {
+            assert!(excerpt.contains(&"界e\u{301}".repeat(64)));
+        }
+    }
+}

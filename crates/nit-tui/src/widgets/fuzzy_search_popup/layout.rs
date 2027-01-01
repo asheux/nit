@@ -56,7 +56,7 @@ pub(crate) fn areas(area: Rect, mode: SearchMode) -> Areas {
     };
     let (mut results, mut preview) =
         if body.width >= 94 && body.height >= 2 {
-            let pct = if mode == SearchMode::Files { 39 } else { 49 };
+            let pct = if mode == SearchMode::Files { 39 } else { 43 };
             let left = ((u32::from(body.width) * pct / 100) as u16)
                 .min(if mode == SearchMode::Files { 72 } else { 100 });
             (

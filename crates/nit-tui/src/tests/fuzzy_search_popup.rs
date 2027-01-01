@@ -1,5 +1,5 @@
 use super::*;
-use nit_core::SearchResultFile;
+use nit_core::{SearchResultFile, SearchResultMatch};
 use ratatui::{backend::TestBackend, Terminal};
 
 #[test]
@@ -74,16 +74,29 @@ fn screen(
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|f| {
-            let _ = render(f, f.size(), state, &Theme::default(), preview, &mut 0);
+            let _ = render(
+                f,
+                f.size(),
+                state,
+                &Theme::default(),
+                preview,
+                &mut PreviewView::default(),
+            );
         })
         .unwrap();
     terminal.backend().buffer().clone()
 }
 
 fn row_text(buf: &Buffer, row: Rect) -> String {
-    (row.x..row.right())
-        .map(|x| buf.get(x, row.y).symbol())
-        .collect()
+    let mut text = String::new();
+    let mut x = row.x;
+    while x < row.right() {
+        let symbol = buf.get(x, row.y).symbol();
+        text.push_str(symbol);
+        // Ratatui leaves a placeholder in the second cell of a wide glyph.
+        x += symbol.width().max(1) as u16;
+    }
+    text
 }
 
 #[test]
@@ -201,11 +214,11 @@ fn narrow_snippets_and_previews_keep_the_actual_hit_in_view() {
     };
     let buf = screen(&state, 110, 25, Ok(Some(&model)));
     let panes = areas(buf.area, SearchMode::Content);
-    assert!(row_text(&buf, panes.results).contains("main.rs:72"));
+    assert!(row_text(&buf, panes.results).contains("main.rs  72"));
     assert!(row_text(&buf, panes.results).contains("needle"));
-    assert!(row_text(&buf, panes.preview).contains("needle"));
+    assert!((panes.preview.y..panes.preview.bottom())
+        .any(|y| { row_text(&buf, Rect { y, ..panes.preview }).contains("needle") }));
     assert!(row_text(&buf, panes.preview_header).contains("72:101"));
-    assert_eq!(split_match("e\u{301}x", 1, 1), ("", "e\u{301}", "x"));
 }
 
 #[test]
@@ -222,4 +235,100 @@ fn clicking_a_scrolled_query_keeps_wide_graphemes_and_right_context() {
     let (col, _) = render_query(&mut buf, &panes, &s, &Theme::default()).unwrap();
     assert_eq!(buf.get(col, y).symbol(), "界");
     assert_eq!(buf.get(col + 2, y).symbol(), "a");
+}
+
+fn preview_rows(
+    view: &mut PreviewView,
+    model: &PreviewModel,
+    columns: u16,
+    rows: u16,
+) -> Vec<String> {
+    // One digit, three gutter cells, a space before the scrollbar, and the thumb.
+    let mut term = Terminal::new(TestBackend::new(columns + 6, rows)).unwrap();
+    term.draw(|frame| {
+        view.render(
+            frame,
+            Rect::new(0, 0, columns + 5, rows),
+            model,
+            SearchMode::Content,
+            &Theme::default(),
+        );
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    (0..rows)
+        .map(|y| {
+            row_text(buf, Rect::new(0, y, columns + 5, 1))
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn preview_wraps_across_styles_and_scrolls_by_display_row() {
+    let model = PreviewModel {
+        path: "docs.md".into(),
+        start_line: 1,
+        anchor_line: 0,
+        truncated: false,
+        lines: vec![
+            Line::from(vec![
+                Span::raw("Read the "),
+                Span::styled("we", Style::default().bg(Theme::default().selection_bg)),
+                Span::raw("bsite here"),
+            ]),
+            Line::from("next"),
+            Line::from("last"),
+        ]
+        .into(),
+    };
+    let mut view = PreviewView::default();
+    assert_eq!(
+        preview_rows(&mut view, &model, 12, 4),
+        [" 1  Read the", " ↳  website here", " 2  next", " 3  last"]
+    );
+    view.scroll(1);
+    assert_eq!(
+        preview_rows(&mut view, &model, 12, 3),
+        [" 1  website here", " 2  next", " 3  last"]
+    );
+    view.reset_scroll();
+    assert_eq!(
+        preview_rows(&mut view, &model, 8, 4),
+        [" 1  Read the", " ↳  website", " ↳  here", " 2  next"]
+    );
+    // A preview upgrade or a stale-file refresh must invalidate the index.
+    let refreshed = PreviewModel {
+        lines: vec![Line::from("fresh")].into(),
+        ..model
+    };
+    assert_eq!(preview_rows(&mut view, &refreshed, 8, 2), [" 1  fresh", ""]);
+}
+
+#[test]
+fn preview_follows_a_late_match_and_preserves_adjacent_wide_clusters() {
+    let model = PreviewModel {
+        path: "long.txt".into(),
+        start_line: 1,
+        anchor_line: 0,
+        truncated: false,
+        lines: vec![Line::from(vec![
+            Span::raw("x".repeat(398)),
+            Span::styled("needle", Style::default().bg(Theme::default().selection_bg)),
+            Span::raw("界e\u{301}"),
+        ])]
+        .into(),
+    };
+    let mut view = PreviewView::default();
+    let rows = preview_rows(&mut view, &model, 10, 3);
+    assert!(rows[0].starts_with(" 1  x"));
+    assert_eq!(rows[2], " ↳  needle界e\u{301}");
+    view.scroll(i32::MIN);
+    assert_eq!(
+        preview_rows(&mut view, &model, 10, 2),
+        [" 1  xxxxxxxxxx", " ↳  xxxxxxxxxx"]
+    );
+    view.scroll(i32::MAX);
+    assert_eq!(preview_rows(&mut view, &model, 10, 3), rows);
 }

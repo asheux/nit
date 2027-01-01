@@ -155,9 +155,9 @@ fn scroll_fuzzy_search_popup(
     let panes = fuzzy_search_popup::areas(area, state.fuzzy_search.mode);
     let point = (mouse.column, mouse.row).into();
     if panes.preview.contains(point) {
-        runtime.preview_scroll_delta = runtime
-            .preview_scroll_delta
-            .saturating_add(pane_scroll_delta(mouse, panes.preview.height));
+        runtime
+            .preview_view
+            .scroll(pane_scroll_delta(mouse, panes.preview.height));
     } else if panes.results.contains(point) {
         let len = fuzzy_results_len(state);
         let search = &mut state.fuzzy_search;

@@ -543,10 +543,16 @@ fn line_excerpt(buf: &[u8], query: &str) -> io::Result<String> {
             .find(query)
             .filter(|pos| pos + query.len() > PREVIEW_MAX_LINE_BYTES)
         {
-            start = pos.saturating_sub(64);
-            while !text.is_char_boundary(start) {
-                start += 1;
-            }
+            // Keep preceding context for the wrapped preview, including
+            // wide text, while reserving room for the hit and ellipsis.
+            let room = PREVIEW_MAX_LINE_BYTES.saturating_sub(query.len() + '…'.len_utf8());
+            start = text[..pos]
+                .grapheme_indices(true)
+                .rev()
+                .take(160)
+                .take_while(|(byte, _)| pos - byte <= room)
+                .last()
+                .map_or(pos, |(byte, _)| byte);
             if start > 0 {
                 result.push('…');
             }

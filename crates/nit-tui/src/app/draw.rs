@@ -41,7 +41,7 @@ pub(super) fn draw(
     syntax: &mut SyntaxRuntime,
     system_stats: &SystemStats,
     fuzzy_preview: Result<Option<&PreviewModel>, &str>,
-    fuzzy_preview_scroll_delta: &mut i32,
+    fuzzy_preview_view: &mut fuzzy_search_popup::PreviewView,
     terminal_pane: Option<&crate::pty::PtySession>,
     terminal_popup: Option<&crate::pty::PtySession>,
     terminal_popup_live_cwd: Option<&std::path::Path>,
@@ -323,14 +323,7 @@ pub(super) fn draw(
             let area = dynamic_popup_rect(screen, fuzzy_popup_size(screen, state));
             let panes = fuzzy_search_popup::areas(area, state.fuzzy_search.mode);
             adjust_fuzzy_scroll(state, usize::from(panes.results.height.max(1)));
-            fuzzy_search_popup::render(
-                f,
-                area,
-                state,
-                theme,
-                fuzzy_preview,
-                fuzzy_preview_scroll_delta,
-            )
+            fuzzy_search_popup::render(f, area, state, theme, fuzzy_preview, fuzzy_preview_view)
         } else {
             None
         };

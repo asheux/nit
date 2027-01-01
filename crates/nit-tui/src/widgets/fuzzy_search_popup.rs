@@ -1,5 +1,5 @@
 //! Project search and preview share one frame. Only visible rows are painted.
-use nit_core::{AppState, FuzzySearchState, SearchMode, SearchResultMatch};
+use nit_core::{AppState, FuzzySearchState, SearchMode};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -17,9 +17,12 @@ use crate::fuzzy_preview_runner::PreviewModel;
 use crate::theme::Theme;
 
 mod layout;
+mod preview;
+mod results;
 pub use layout::preferred_size;
 use layout::Areas;
 pub(crate) use layout::{areas, Control};
+pub(crate) use preview::PreviewView;
 
 pub(crate) fn render(
     frame: &mut Frame,
@@ -27,7 +30,7 @@ pub(crate) fn render(
     state: &AppState,
     theme: &Theme,
     preview: Result<Option<&PreviewModel>, &str>,
-    preview_scroll_delta: &mut i32,
+    preview_view: &mut PreviewView,
 ) -> Option<(u16, u16)> {
     if area.width < 3 || area.height < 3 {
         return None;
@@ -115,22 +118,7 @@ pub(crate) fn render(
         } else if search.mode == SearchMode::Files {
             render_file_results(frame, rows, state, theme, true);
         } else {
-            for (i, item) in search
-                .match_results
-                .iter()
-                .skip(search.scroll_offset)
-                .take(rows.height.into())
-                .enumerate()
-            {
-                let row = Rect::new(rows.x, rows.y + i as u16, rows.width, 1);
-                match_row(
-                    frame.buffer_mut(),
-                    row,
-                    item,
-                    search.scroll_offset + i == search.selected,
-                    theme,
-                );
-            }
+            results::render(frame.buffer_mut(), rows, search, theme);
         }
         if panes.preview.x > rows.x {
             for y in panes.results_header.y..rows.bottom() {
@@ -183,14 +171,9 @@ pub(crate) fn render(
                 theme,
             ),
             (_, Ok(None)) => notice(frame.buffer_mut(), panes.preview, "Loading preview…", theme),
-            (_, Ok(Some(model))) => render_preview(
-                frame,
-                panes.preview,
-                model,
-                search.mode,
-                preview_scroll_delta,
-                theme,
-            ),
+            (_, Ok(Some(model))) => {
+                preview_view.render(frame, panes.preview, model, search.mode, theme)
+            }
         }
     }
     render_footer(frame.buffer_mut(), &panes, theme);
@@ -422,143 +405,6 @@ fn render_footer(buf: &mut Buffer, panes: &Areas, theme: &Theme) {
             )
             .0 + 3;
     }
-}
-
-fn match_row(buf: &mut Buffer, row: Rect, item: &SearchResultMatch, selected: bool, theme: &Theme) {
-    let mut x = row.x;
-    if selected {
-        buf.set_style(row, Style::default().bg(theme.selection_bg));
-    }
-    if row.width >= 8 {
-        if selected {
-            buf.set_string(x, row.y, "▸", bold(theme.accent));
-        }
-        x += 2;
-    }
-    // Keep the line number and a useful excerpt even on deeply nested paths.
-    if row.width >= 20 {
-        let location = format!(":{}", item.line);
-        let column = (row.width * 2 / 5).min(34);
-        let room = usize::from(column).saturating_sub(location.len());
-        let name = tail(&display_name(&item.rel_path), room);
-        buf.set_stringn(
-            x,
-            row.y,
-            format!("{name}{location}"),
-            column as usize,
-            Style::default().fg(theme.muted),
-        );
-        x += column + 2;
-    }
-    let width = usize::from(row.right() - x);
-    let text = display_name(&item.snippet);
-    let (before, hit, after) = split_match(&text, item.match_start, item.match_len);
-    let room = width.saturating_sub(hit.width());
-    let before = tail(
-        before,
-        if before.width() > room {
-            room / 2
-        } else {
-            room
-        },
-    );
-    let hit_style = bold(theme.accent).add_modifier(Modifier::UNDERLINED);
-    let line = Line::from(vec![
-        Span::raw(before),
-        Span::styled(hit, hit_style),
-        Span::raw(after),
-    ]);
-    buf.set_line(x, row.y, &line, width as u16);
-}
-
-// Search offsets count Unicode scalar values. Never divide a displayed
-// grapheme when a match starts or ends at a combining mark.
-fn split_match(text: &str, start: usize, len: usize) -> (&str, &str, &str) {
-    let end = start.saturating_add(len);
-    let (mut index, mut from) = (0, text.len());
-    for (byte, cluster) in text.grapheme_indices(true) {
-        if index >= end {
-            return (
-                &text[..from.min(byte)],
-                &text[from.min(byte)..byte],
-                &text[byte..],
-            );
-        }
-        index += cluster.chars().count();
-        if index > start && from == text.len() {
-            from = byte;
-        }
-    }
-    (&text[..from], &text[from..], "")
-}
-
-fn render_preview(
-    frame: &mut Frame,
-    area: Rect,
-    model: &PreviewModel,
-    mode: SearchMode,
-    delta: &mut i32,
-    theme: &Theme,
-) {
-    let height = usize::from(area.height);
-    let max = model.lines.len().saturating_sub(height);
-    let base = model.anchor_line.saturating_sub(height / 3).min(max);
-    let scroll = base.saturating_add_signed(*delta as isize).min(max);
-    *delta = scroll as i32 - base as i32;
-    let end = (scroll + height).min(model.lines.len());
-    let digits = model
-        .start_line
-        .saturating_add(end.saturating_sub(1))
-        .to_string()
-        .len();
-    let gutter = (digits as u16 + 3).min(area.width);
-    let buf = frame.buffer_mut();
-    for (i, line) in model.lines[scroll..end].iter().enumerate() {
-        let y = area.y + i as u16;
-        let active = mode == SearchMode::Content && scroll + i == model.anchor_line;
-        let style = if active {
-            buf.set_style(
-                Rect::new(area.x, y, area.width, 1),
-                Style::default().bg(theme.cursor_line_bg),
-            );
-            bold(theme.accent)
-        } else {
-            Style::default().fg(theme.border_focused)
-        };
-        let number = model.start_line + scroll + i;
-        buf.set_stringn(
-            area.x,
-            y,
-            format!(" {number:>digits$}"),
-            gutter as usize,
-            style,
-        );
-        let x = area.x + gutter;
-        let width = area.width - gutter;
-        if active {
-            // A match deep in a long line should still be visible.
-            if let Some(first) = line
-                .spans
-                .iter()
-                .position(|s| s.style.bg == Some(theme.selection_bg))
-            {
-                let prefix: usize = line.spans[..first].iter().map(Span::width).sum();
-                if prefix + line.spans[first].width() > width as usize {
-                    buf.set_stringn(x, y, "…", width as usize, style);
-                    let mut at = x + 1;
-                    for span in &line.spans[first..] {
-                        if at >= area.right() {
-                            break;
-                        }
-                        at = buf.set_span(at, y, span, area.right() - at).0;
-                    }
-                    continue;
-                }
-            }
-        }
-        buf.set_line(x, y, line, width);
-    }
-    scroll_indicator::draw_border(frame, area, scroll, max, theme);
 }
 
 #[cfg(test)]

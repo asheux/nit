@@ -27,7 +27,7 @@ pub(super) struct FuzzySearchRuntime {
     pub(super) preview_model: Option<PreviewModel>,
     pub(super) preview_error: Option<String>,
     pub(super) last_preview_key: Option<PreviewKey>,
-    pub(super) preview_scroll_delta: i32,
+    pub(super) preview_view: fuzzy_search_popup::PreviewView,
     pub(super) last_open: bool,
     pub(super) pending_frame: Option<Instant>,
 }
@@ -58,7 +58,7 @@ impl FuzzySearchRuntime {
             preview_model: None,
             preview_error: None,
             last_preview_key: None,
-            preview_scroll_delta: 0,
+            preview_view: Default::default(),
             last_open: false,
             pending_frame: None,
         }
@@ -90,6 +90,7 @@ impl FuzzySearchRuntime {
         // ignored, drain status flags, and quickly cancel content search.
         self.file_gen = self.file_gen.wrapping_add(1);
         self.invalidate_preview();
+        self.preview_view = Default::default();
         self.pending_frame = None;
         self.fuzzy.send(FuzzyCommand::Query {
             generation: 0,
@@ -134,7 +135,7 @@ impl FuzzySearchRuntime {
         state.fuzzy_search.indexing = true;
         state.fuzzy_search.status_msg = "Indexing…".into();
         self.preview_model = None;
-        self.preview_scroll_delta = 0;
+        self.preview_view.reset_scroll();
 
         self.fuzzy.send(FuzzyCommand::ResetIndex {
             generation: self.index_gen,
@@ -242,7 +243,7 @@ impl FuzzySearchRuntime {
         self.preview_model = None;
         self.preview_error = None;
         self.last_preview_key = None;
-        self.preview_scroll_delta = 0;
+        self.preview_view.reset_scroll();
     }
 
     pub(super) fn request_preview_for_selection(&mut self, state: &AppState) {
