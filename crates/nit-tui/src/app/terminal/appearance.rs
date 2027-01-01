@@ -32,7 +32,7 @@ impl Style {
             return None;
         }
         // TERM=xterm-256color alone does not guarantee a title stack.
-        match env("TERM_PROGRAM").as_str() {
+        let style = match env("TERM_PROGRAM").as_str() {
             "iTerm.app" => {
                 let version = env("TERM_PROGRAM_VERSION");
                 let mut parts = version.split('.').map(|s| s.parse::<u32>().unwrap_or(0));
@@ -71,7 +71,12 @@ impl Style {
                 })
             }
             _ => None,
-        }
+        }?;
+        Some(if env("NO_COLOR").is_empty() {
+            style
+        } else {
+            Self::Title
+        })
     }
 }
 
@@ -208,6 +213,11 @@ mod tests {
         assert_eq!(detect(&[("VTE_VERSION", "5600")]), Some(Style::Title));
         assert_eq!(detect(&[("TERM", "alacritty")]), Some(Style::Title));
         assert_eq!(detect(&[("TERM", "xterm-kitty")]), Some(Style::Kitty));
+        assert_eq!(
+            detect(&[("TERM", "xterm-kitty"), ("NO_COLOR", "1")]),
+            Some(Style::Title)
+        );
+        assert_eq!(detect(&[("TERM", "unknown"), ("NO_COLOR", "1")]), None);
     }
 
     #[test]

@@ -57,25 +57,14 @@ impl TerminalState {
             let _ = disable_raw_mode();
         }
         if self.alternate_screen {
-            // macOS Terminal.app does not restore the saved main screen on
-            // `LeaveAlternateScreen` — it dumps the alt-screen render
-            // history into scrollback, leaving the entire TUI grid visible
-            // above the shell prompt after exit. Clearing the visible area
-            // (`ClearType::All` → `\x1b[2J`) before leaving zeroes the
-            // current frame, but the per-frame draw history is what gets
-            // appended; on a long-running session that's the entire UI
-            // worth of redraws. After `LeaveAlternateScreen` we issue
-            // `ClearType::Purge` (`\x1b[3J`) to wipe scrollback so the
-            // dumped history doesn't survive the handoff. Other terminals
-            // (iTerm2, Kitty, WezTerm) restore main correctly and ignore
-            // both clears, so this is safe to always emit.
+            // Clear only nit's alternate screen. After the switch, cursor
+            // moves and scrollback erases would affect the user's shell.
             let _ = execute!(stdout, MoveTo(0, 0), TerminalClear(ClearType::All));
             let _ = execute!(
                 stdout,
                 crossterm::terminal::EnableLineWrap,
                 LeaveAlternateScreen
             );
-            let _ = execute!(stdout, TerminalClear(ClearType::Purge), MoveTo(0, 0));
         }
         self.active = false;
     }

@@ -143,6 +143,8 @@ def exercise(binary, work, multipane):
     assert len(frames) >= 4, len(frames)
     assert all(END in part for part in frames)
     assert capture.rfind(BEGIN) < capture.index(b"\x1b[?1049l"), "draw after restoring shell"
+    restored = capture.split(b"\x1b[?1049l", 1)[1]
+    assert b"\x1b[3J" not in restored and b"\x1b[1;1H" not in restored
     assert b"\x1b[?7h" in frames[-1].split(END)[-1]
     assert repaints[-1][1] == FINAL, repaints[-3:]
     mode = "Multipane" if multipane else "Station"
