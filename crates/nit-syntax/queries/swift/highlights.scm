@@ -1,5 +1,5 @@
 ; Swift highlights (editor-grade, full token taxonomy)
-; Node names and anonymous tokens verified against tree-sitter-swift 0.7.2
+; Node names and anonymous tokens verified against tree-sitter-swift 0.7.4
 ; (src/node-types.json) and mirrored from its upstream queries/highlights.scm.
 ; Generic captures come first; specific overrides come last so they win
 ; (tree-sitter precedence: later patterns override earlier for the same node).
@@ -67,7 +67,7 @@
 
 (boolean_literal) @boolean
 
-"nil" @constant.builtin
+(nil_literal) @constant.builtin
 (special_literal) @constant.builtin
 (wildcard_pattern) @constant.builtin
 

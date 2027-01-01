@@ -26,8 +26,8 @@ nit-utils = { path = "../nit-utils" }
 # the same tree-sitter 0.25 ABI as nit-syntax. Editor-only grammars such
 # as Dockerfile and Wolfram do not participate in genome analysis.
 tree-sitter = "0.25"
-tree-sitter-bash = "0.23"
-tree-sitter-css = "0.23"
+tree-sitter-bash = "0.25"
+tree-sitter-css = "0.25"
 tree-sitter-html = "0.23"
 tree-sitter-javascript = "0.23"
 tree-sitter-json = "0.24"
@@ -55,7 +55,7 @@ tree-sitter-sequel = "0.3"
 tree-sitter-zig = "1.1"
 tree-sitter-make = "1.1"
 tree-sitter-lean4.workspace = true
-tree-sitter-swift = "0.7"
+tree-sitter-swift = "0.7.4"
 # AWK has no crates.io grammar; it is vendored at `vendor/tree-sitter-awk`
 # (see nit-syntax's Cargo.toml).
 tree-sitter-awk = { path = "../../vendor/tree-sitter-awk" }

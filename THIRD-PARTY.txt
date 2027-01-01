@@ -13,7 +13,7 @@ anstyle-1.0.13  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/anstyle/1.0
 anstyle-parse-0.2.7  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/anstyle-parse/0.2.7/download
 anstyle-query-1.1.5  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/anstyle-query/1.1.5/download
 anstyle-wincon-3.0.11  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/anstyle-wincon/3.0.11/download
-anyhow-1.0.104  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/anyhow/1.0.104/download
+anyhow-1.0.105  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/anyhow/1.0.105/download
 arboard-3.6.1  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/arboard/3.6.1/download
 arrayref-0.3.9  (BSD-2-Clause)  https://crates.io/api/v1/crates/arrayref/0.3.9/download
 arrayvec-0.7.6  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/arrayvec/0.7.6/download
@@ -43,14 +43,14 @@ core-foundation-0.9.4  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/core
 core-foundation-sys-0.8.7  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/core-foundation-sys/0.8.7/download
 core-graphics-types-0.1.3  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/core-graphics-types/0.1.3/download
 crc32fast-1.5.0  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/crc32fast/1.5.0/download
-crossbeam-channel-0.5.15  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/crossbeam-channel/0.5.15/download
+crossbeam-channel-0.5.17  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/crossbeam-channel/0.5.17/download
 crossbeam-deque-0.8.6  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/crossbeam-deque/0.8.6/download
 crossbeam-epoch-0.9.21  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/crossbeam-epoch/0.9.21/download
 crossbeam-utils-0.8.21  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/crossbeam-utils/0.8.21/download
 crossterm-0.27.0  (MIT)  https://crates.io/api/v1/crates/crossterm/0.27.0/download
 crossterm_winapi-0.9.1  (MIT)  https://crates.io/api/v1/crates/crossterm_winapi/0.9.1/download
 crunchy-0.2.4  (MIT)  https://crates.io/api/v1/crates/crunchy/0.2.4/download
-ctrlc-3.5.2  (MIT/Apache-2.0)  https://crates.io/api/v1/crates/ctrlc/3.5.2/download
+ctrlc-3.5.4  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/ctrlc/3.5.4/download
 deranged-0.5.5  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/deranged/0.5.5/download
 directories-5.0.1  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/directories/5.0.1/download
 dirs-sys-0.4.1  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/dirs-sys/0.4.1/download
@@ -66,7 +66,7 @@ fax_derive-0.2.0  (MIT)  https://crates.io/api/v1/crates/fax_derive/0.2.0/downlo
 fdeflate-0.3.7  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/fdeflate/0.3.7/download
 filedescriptor-0.8.3  (MIT)  https://crates.io/api/v1/crates/filedescriptor/0.8.3/download
 find-msvc-tools-0.1.9  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/find-msvc-tools/0.1.9/download
-flate2-1.1.8  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/flate2/1.1.8/download
+flate2-1.1.11  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/flate2/1.1.11/download
 foldhash-0.1.5  (Zlib)  https://crates.io/api/v1/crates/foldhash/0.1.5/download
 foldhash-0.2.0  (Zlib)  https://crates.io/api/v1/crates/foldhash/0.2.0/download
 foreign-types-0.5.0  (MIT/Apache-2.0)  https://crates.io/api/v1/crates/foreign-types/0.5.0/download
@@ -85,7 +85,7 @@ itertools-0.12.1  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/itertools
 itertools-0.13.0  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/itertools/0.13.0/download
 itoa-1.0.17  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/itoa/1.0.17/download
 lazy_static-1.5.0  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/lazy_static/1.5.0/download
-libc-0.2.182  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/libc/0.2.182/download
+libc-0.2.192  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/libc/0.2.192/download
 libredox-0.1.12  (MIT)  https://crates.io/api/v1/crates/libredox/0.1.12/download
 linux-raw-sys-0.12.1  (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)  https://crates.io/api/v1/crates/linux-raw-sys/0.12.1/download
 lock_api-0.4.14  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/lock_api/0.4.14/download
@@ -96,6 +96,7 @@ matchers-0.2.0  (MIT)  https://crates.io/api/v1/crates/matchers/0.2.0/download
 memchr-2.7.6  (Unlicense OR MIT)  https://crates.io/api/v1/crates/memchr/2.7.6/download
 metal-0.27.0  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/metal/0.27.0/download
 miniz_oxide-0.8.9  (MIT OR Zlib OR Apache-2.0)  https://crates.io/api/v1/crates/miniz_oxide/0.8.9/download
+miniz_oxide-0.9.1  (MIT OR Zlib OR Apache-2.0)  https://crates.io/api/v1/crates/miniz_oxide/0.9.1/download
 mio-0.8.11  (MIT)  https://crates.io/api/v1/crates/mio/0.8.11/download
 moxcms-0.7.11  (BSD-3-Clause OR Apache-2.0)  https://crates.io/api/v1/crates/moxcms/0.7.11/download
 nix-0.28.0  (MIT)  https://crates.io/api/v1/crates/nix/0.28.0/download
@@ -139,13 +140,13 @@ regex-automata-0.4.13  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/rege
 regex-syntax-0.8.8  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/regex-syntax/0.8.8/download
 rlimit-0.10.2  (MIT)  https://crates.io/api/v1/crates/rlimit/0.10.2/download
 ropey-1.6.1  (MIT)  https://crates.io/api/v1/crates/ropey/1.6.1/download
-rustix-1.1.6  (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)  https://crates.io/api/v1/crates/rustix/1.1.6/download
+rustix-1.1.7  (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)  https://crates.io/api/v1/crates/rustix/1.1.7/download
 rustversion-1.0.22  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/rustversion/1.0.22/download
 ryu-1.0.22  (Apache-2.0 OR BSL-1.0)  https://crates.io/api/v1/crates/ryu/1.0.22/download
 scopeguard-1.2.0  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/scopeguard/1.2.0/download
-serde-1.0.228  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/serde/1.0.228/download
-serde_core-1.0.228  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/serde_core/1.0.228/download
-serde_derive-1.0.228  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/serde_derive/1.0.228/download
+serde-1.0.230  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/serde/1.0.230/download
+serde_core-1.0.230  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/serde_core/1.0.230/download
+serde_derive-1.0.230  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/serde_derive/1.0.230/download
 serde_json-1.0.157  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/serde_json/1.0.157/download
 serde_spanned-0.6.9  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/serde_spanned/0.6.9/download
 serial2-0.2.37  (BSD-2-Clause OR Apache-2.0)  https://crates.io/api/v1/crates/serial2/0.2.37/download
@@ -166,6 +167,7 @@ strsim-0.11.1  (MIT)  https://crates.io/api/v1/crates/strsim/0.11.1/download
 strum-0.26.3  (MIT)  https://crates.io/api/v1/crates/strum/0.26.3/download
 strum_macros-0.26.4  (MIT)  https://crates.io/api/v1/crates/strum_macros/0.26.4/download
 syn-2.0.114  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/syn/2.0.114/download
+syn-3.0.12  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/syn/3.0.12/download
 sysinfo-0.29.11  (MIT)  https://crates.io/api/v1/crates/sysinfo/0.29.11/download
 tempfile-3.27.0  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/tempfile/3.27.0/download
 thiserror-1.0.69  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/thiserror/1.0.69/download
@@ -181,19 +183,19 @@ toml-0.8.23  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/toml/0.8.23/do
 toml_datetime-0.6.11  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/toml_datetime/0.6.11/download
 toml_edit-0.22.27  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/toml_edit/0.22.27/download
 toml_write-0.1.2  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/toml_write/0.1.2/download
-tracing-0.1.44  (MIT)  https://crates.io/api/v1/crates/tracing/0.1.44/download
-tracing-attributes-0.1.31  (MIT)  https://crates.io/api/v1/crates/tracing-attributes/0.1.31/download
+tracing-0.1.45  (MIT)  https://crates.io/api/v1/crates/tracing/0.1.45/download
+tracing-attributes-0.1.32  (MIT)  https://crates.io/api/v1/crates/tracing-attributes/0.1.32/download
 tracing-core-0.1.36  (MIT)  https://crates.io/api/v1/crates/tracing-core/0.1.36/download
 tracing-log-0.2.0  (MIT)  https://crates.io/api/v1/crates/tracing-log/0.2.0/download
-tracing-subscriber-0.3.22  (MIT)  https://crates.io/api/v1/crates/tracing-subscriber/0.3.22/download
+tracing-subscriber-0.3.24  (MIT)  https://crates.io/api/v1/crates/tracing-subscriber/0.3.24/download
 tree-sitter-0.25.10  (MIT)  https://crates.io/api/v1/crates/tree-sitter/0.25.10/download
 tree-sitter-awk-0.7.2  (MIT)  vendor/tree-sitter-awk
-tree-sitter-bash-0.23.3  (MIT)  https://crates.io/api/v1/crates/tree-sitter-bash/0.23.3/download
+tree-sitter-bash-0.25.1  (MIT)  https://crates.io/api/v1/crates/tree-sitter-bash/0.25.1/download
 tree-sitter-c-0.24.2  (MIT)  https://crates.io/api/v1/crates/tree-sitter-c/0.24.2/download
 tree-sitter-c-sharp-0.25.1  (MIT)  https://crates.io/api/v1/crates/tree-sitter-c-sharp/0.25.1/download
 tree-sitter-containerfile-0.9.2  (MIT)  https://crates.io/api/v1/crates/tree-sitter-containerfile/0.9.2/download
 tree-sitter-cpp-0.23.4  (MIT)  https://crates.io/api/v1/crates/tree-sitter-cpp/0.23.4/download
-tree-sitter-css-0.23.2  (MIT)  https://crates.io/api/v1/crates/tree-sitter-css/0.23.2/download
+tree-sitter-css-0.25.0  (MIT)  https://crates.io/api/v1/crates/tree-sitter-css/0.25.0/download
 tree-sitter-elixir-0.3.5  (Apache-2.0)  https://crates.io/api/v1/crates/tree-sitter-elixir/0.3.5/download
 tree-sitter-go-0.25.0  (MIT)  https://crates.io/api/v1/crates/tree-sitter-go/0.25.0/download
 tree-sitter-haskell-0.23.1  (MIT)  https://crates.io/api/v1/crates/tree-sitter-haskell/0.23.1/download
@@ -214,8 +216,8 @@ tree-sitter-php-0.24.2  (MIT)  https://crates.io/api/v1/crates/tree-sitter-php/0
 tree-sitter-python-0.23.6  (MIT)  https://crates.io/api/v1/crates/tree-sitter-python/0.23.6/download
 tree-sitter-ruby-0.23.1  (MIT)  https://crates.io/api/v1/crates/tree-sitter-ruby/0.23.1/download
 tree-sitter-rust-0.24.2  (MIT)  https://crates.io/api/v1/crates/tree-sitter-rust/0.24.2/download
-tree-sitter-sequel-0.3.11  (MIT)  https://crates.io/api/v1/crates/tree-sitter-sequel/0.3.11/download
-tree-sitter-swift-0.7.2  (MIT)  https://crates.io/api/v1/crates/tree-sitter-swift/0.7.2/download
+tree-sitter-sequel-0.3.13  (MIT)  https://crates.io/api/v1/crates/tree-sitter-sequel/0.3.13/download
+tree-sitter-swift-0.7.4  (MIT)  https://crates.io/api/v1/crates/tree-sitter-swift/0.7.4/download
 tree-sitter-toml-ng-0.7.0  (MIT)  https://crates.io/api/v1/crates/tree-sitter-toml-ng/0.7.0/download
 tree-sitter-typescript-0.23.2  (MIT)  https://crates.io/api/v1/crates/tree-sitter-typescript/0.23.2/download
 tree-sitter-wolfram-0.0.1  (MIT)  vendor/tree-sitter-wolfram
@@ -264,6 +266,7 @@ x11rb-protocol-0.13.2  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/x11r
 xattr-1.6.1  (MIT OR Apache-2.0)  https://crates.io/api/v1/crates/xattr/1.6.1/download
 zerocopy-0.8.33  (BSD-2-Clause OR Apache-2.0 OR MIT)  https://crates.io/api/v1/crates/zerocopy/0.8.33/download
 zerocopy-derive-0.8.33  (BSD-2-Clause OR Apache-2.0 OR MIT)  https://crates.io/api/v1/crates/zerocopy-derive/0.8.33/download
+zlib-rs-0.6.10  (Zlib)  https://crates.io/api/v1/crates/zlib-rs/0.6.10/download
 zmij-1.0.16  (MIT)  https://crates.io/api/v1/crates/zmij/1.0.16/download
 zune-core-0.4.12  (MIT OR Apache-2.0 OR Zlib)  https://crates.io/api/v1/crates/zune-core/0.4.12/download
 zune-jpeg-0.4.21  (MIT OR Apache-2.0 OR Zlib)  https://crates.io/api/v1/crates/zune-jpeg/0.4.21/download
@@ -492,8 +495,8 @@ limitations under the License.
 --- 3 ---
 adler2-2.0.1/LICENSE-MIT
 allocator-api2-0.2.21/LICENSE-MIT
-anyhow-1.0.104/LICENSE-MIT
-ctrlc-3.5.2/LICENSE-MIT
+anyhow-1.0.105/LICENSE-MIT
+ctrlc-3.5.4/LICENSE-MIT
 fastrand-2.5.0/LICENSE-MIT
 itoa-1.0.17/LICENSE-MIT
 linux-raw-sys-0.12.1/LICENSE-MIT
@@ -502,13 +505,14 @@ paste-1.0.15/LICENSE-MIT
 pin-project-lite-0.2.19/LICENSE-MIT
 proc-macro2-1.0.106/LICENSE-MIT
 quote-1.0.44/LICENSE-MIT
-rustix-1.1.6/LICENSE-MIT
+rustix-1.1.7/LICENSE-MIT
 rustversion-1.0.22/LICENSE-MIT
-serde-1.0.228/LICENSE-MIT
-serde_core-1.0.228/LICENSE-MIT
-serde_derive-1.0.228/LICENSE-MIT
+serde-1.0.230/LICENSE-MIT
+serde_core-1.0.230/LICENSE-MIT
+serde_derive-1.0.230/LICENSE-MIT
 serde_json-1.0.157/LICENSE-MIT
 syn-2.0.114/LICENSE-MIT
+syn-3.0.12/LICENSE-MIT
 thiserror-1.0.69/LICENSE-MIT
 thiserror-2.0.18/LICENSE-MIT
 thiserror-impl-1.0.69/LICENSE-MIT
@@ -608,20 +612,21 @@ For more information, please refer to <http://unlicense.org/>
 
 --- 7 ---
 allocator-api2-0.2.21/LICENSE-APACHE
-anyhow-1.0.104/LICENSE-APACHE
+anyhow-1.0.105/LICENSE-APACHE
 constant_time_eq-0.3.1/LICENSE-APACHE
 itoa-1.0.17/LICENSE-APACHE
-libc-0.2.182/LICENSE-APACHE
+libc-0.2.192/LICENSE-APACHE
 paste-1.0.15/LICENSE-APACHE
 proc-macro2-1.0.106/LICENSE-APACHE
 quote-1.0.44/LICENSE-APACHE
 rustversion-1.0.22/LICENSE-APACHE
 ryu-1.0.22/LICENSE-APACHE
-serde-1.0.228/LICENSE-APACHE
-serde_core-1.0.228/LICENSE-APACHE
-serde_derive-1.0.228/LICENSE-APACHE
+serde-1.0.230/LICENSE-APACHE
+serde_core-1.0.230/LICENSE-APACHE
+serde_derive-1.0.230/LICENSE-APACHE
 serde_json-1.0.157/LICENSE-APACHE
 syn-2.0.114/LICENSE-APACHE
+syn-3.0.12/LICENSE-APACHE
 thiserror-1.0.69/LICENSE-APACHE
 thiserror-2.0.18/LICENSE-APACHE
 thiserror-impl-1.0.69/LICENSE-APACHE
@@ -1080,6 +1085,7 @@ fdeflate-0.3.7/LICENSE-APACHE
 half-2.7.1/LICENSE-APACHE
 image-0.25.9/LICENSE-APACHE
 miniz_oxide-0.8.9/LICENSE-APACHE.md
+miniz_oxide-0.9.1/LICENSE-APACHE.md
 pin-project-lite-0.2.19/LICENSE-APACHE
 time-0.3.47/LICENSE-Apache
 time-core-0.1.8/LICENSE-Apache
@@ -1328,7 +1334,7 @@ cfg-if-1.0.4/LICENSE-APACHE
 core-foundation-0.9.4/LICENSE-APACHE
 core-foundation-sys-0.8.7/LICENSE-APACHE
 core-graphics-types-0.1.3/LICENSE-APACHE
-crossbeam-channel-0.5.15/LICENSE-APACHE
+crossbeam-channel-0.5.17/LICENSE-APACHE
 crossbeam-deque-0.8.6/LICENSE-APACHE
 crossbeam-epoch-0.9.21/LICENSE-APACHE
 crossbeam-utils-0.8.21/LICENSE-APACHE
@@ -1337,7 +1343,7 @@ equivalent-1.0.2/LICENSE-APACHE
 errno-0.3.14/LICENSE-APACHE
 fastrand-2.5.0/LICENSE-APACHE
 find-msvc-tools-0.1.9/LICENSE-APACHE
-flate2-1.1.8/LICENSE-APACHE
+flate2-1.1.11/LICENSE-APACHE
 gethostname-1.1.0/LICENSE
 hashbrown-0.15.5/LICENSE-APACHE
 hashbrown-0.16.1/LICENSE-APACHE
@@ -1361,7 +1367,7 @@ rayon-core-1.13.0/LICENSE-APACHE
 regex-1.12.2/LICENSE-APACHE
 regex-automata-0.4.13/LICENSE-APACHE
 regex-syntax-0.8.8/LICENSE-APACHE
-rustix-1.1.6/LICENSE-APACHE
+rustix-1.1.7/LICENSE-APACHE
 scopeguard-1.2.0/LICENSE-APACHE
 signal-hook-0.3.18/LICENSE-APACHE
 signal-hook-mio-0.2.5/LICENSE-APACHE
@@ -2750,7 +2756,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --- 33 ---
-crossbeam-channel-0.5.15/LICENSE-MIT
+crossbeam-channel-0.5.17/LICENSE-MIT
 crossbeam-deque-0.8.6/LICENSE-MIT
 crossbeam-epoch-0.9.21/LICENSE-MIT
 crossbeam-utils-0.8.21/LICENSE-MIT
@@ -2784,7 +2790,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --- 34 ---
-crossbeam-channel-0.5.15/LICENSE-THIRD-PARTY
+crossbeam-channel-0.5.17/LICENSE-THIRD-PARTY
 
 ===============================================================================
 
@@ -3432,7 +3438,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --- 37 ---
-ctrlc-3.5.2/LICENSE-APACHE
+ctrlc-3.5.4/LICENSE-APACHE
 
 Apache License
                         Version 2.0, January 2004
@@ -4498,9 +4504,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --- 51 ---
-flate2-1.1.8/LICENSE-MIT
+flate2-1.1.11/LICENSE-MIT
 
-Copyright (c) 2014-2025 Alex Crichton
+Copyright (c) 2014-2026 Alex Crichton
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -4958,7 +4964,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --- 61 ---
-libc-0.2.182/LICENSE-MIT
+libc-0.2.192/LICENSE-MIT
 
 Copyright (c) The Rust Project Developers
 
@@ -5046,7 +5052,7 @@ at your option.
 
 --- 64 ---
 linux-raw-sys-0.12.1/LICENSE-Apache-2.0_WITH_LLVM-exception
-rustix-1.1.6/LICENSE-Apache-2.0_WITH_LLVM-exception
+rustix-1.1.7/LICENSE-Apache-2.0_WITH_LLVM-exception
 wasi-0.11.1+wasi-snapshot-preview1/LICENSE-Apache-2.0_WITH_LLVM-exception
 
 Apache License
@@ -5350,6 +5356,7 @@ SOFTWARE.
 
 --- 68 ---
 miniz_oxide-0.8.9/LICENSE
+miniz_oxide-0.9.1/LICENSE
 
 MIT License
 
@@ -5379,6 +5386,7 @@ SOFTWARE.
 
 --- 69 ---
 miniz_oxide-0.8.9/LICENSE-MIT.md
+miniz_oxide-0.9.1/LICENSE-MIT.md
 
 MIT License
 
@@ -5407,6 +5415,7 @@ SOFTWARE.
 
 --- 70 ---
 miniz_oxide-0.8.9/LICENSE-ZLIB.md
+miniz_oxide-0.9.1/LICENSE-ZLIB.md
 
 Copyright 2013-2014 RAD Game Tools and Valve Software
 Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
@@ -7115,7 +7124,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --- 94 ---
-rustix-1.1.6/COPYRIGHT
+rustix-1.1.7/COPYRIGHT
 
 Short version for non-lawyers:
 
@@ -8079,11 +8088,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --- 118 ---
-tracing-0.1.44/LICENSE
-tracing-attributes-0.1.31/LICENSE
+tracing-0.1.45/LICENSE
+tracing-attributes-0.1.32/LICENSE
 tracing-core-0.1.36/LICENSE
 tracing-log-0.2.0/LICENSE
-tracing-subscriber-0.3.22/LICENSE
+tracing-subscriber-0.3.24/LICENSE
 
 Copyright (c) 2019 Tokio Contributors
 
@@ -8580,6 +8589,31 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --- 122 ---
+tree-sitter-bash-0.25.1/LICENSE
+
+The MIT License (MIT)
+
+Copyright (c) 2017 Max Brunsfeld
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- 123 ---
 tree-sitter-c-0.24.2/LICENSE
 tree-sitter-go-0.25.0/LICENSE
 
@@ -8605,7 +8639,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 123 ---
+--- 124 ---
 tree-sitter-c-sharp-0.25.1/LICENSE
 
 The MIT License (MIT)
@@ -8630,7 +8664,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 124 ---
+--- 125 ---
 tree-sitter-containerfile-0.9.2/LICENSE
 
 MIT License
@@ -8655,7 +8689,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 125 ---
+--- 126 ---
 tree-sitter-containerfile-0.9.2/LICENSE-MIT-CamdenCheek
 
 The MIT License (MIT)
@@ -8680,7 +8714,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 126 ---
+--- 127 ---
+tree-sitter-css-0.25.0/LICENSE
 tree-sitter-language-0.1.7/LICENSE
 tree-sitter-lean4-0.3.0/src/tree_sitter/LICENSE
 
@@ -8706,7 +8741,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 127 ---
+--- 128 ---
 tree-sitter-lean4-0.3.0/LICENSE
 
 MIT License
@@ -8731,7 +8766,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 128 ---
+--- 129 ---
 tree-sitter-ocaml-0.25.0/LICENSE
 
 MIT License
@@ -8756,7 +8791,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 129 ---
+--- 130 ---
 tree-sitter-php-0.24.2/LICENSE
 
 The MIT License (MIT)
@@ -8782,7 +8817,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 130 ---
+--- 131 ---
 tree-sitter-rust-0.24.2/LICENSE
 
 The MIT License (MIT)
@@ -8807,8 +8842,33 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 131 ---
-tree-sitter-swift-0.7.2/LICENSE
+--- 132 ---
+tree-sitter-sequel-0.3.13/LICENSE
+
+MIT License
+
+Copyright (c) 2021 Derek Stride
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- 133 ---
+tree-sitter-swift-0.7.4/LICENSE
 
 MIT License
 
@@ -8832,9 +8892,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 132 ---
-tree-sitter-swift-0.7.2/node_modules/isexe/LICENSE
-tree-sitter-swift-0.7.2/node_modules/which/LICENSE
+--- 134 ---
+tree-sitter-swift-0.7.4/node_modules/isexe/LICENSE
+tree-sitter-swift-0.7.4/node_modules/which/LICENSE
 
 The ISC License
 
@@ -8852,8 +8912,8 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
 IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
---- 133 ---
-tree-sitter-swift-0.7.2/node_modules/node-gyp-build/LICENSE
+--- 135 ---
+tree-sitter-swift-0.7.4/node_modules/node-gyp-build/LICENSE
 
 The MIT License (MIT)
 
@@ -8877,8 +8937,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- 134 ---
-tree-sitter-swift-0.7.2/node_modules/tree-sitter-cli/LICENSE
+--- 136 ---
+tree-sitter-swift-0.7.4/node_modules/tree-sitter-cli/LICENSE
 
 The MIT License (MIT)
 
@@ -8902,7 +8962,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 135 ---
+--- 137 ---
 tree-sitter-wolfram-0.0.1/LICENSE
 
 MIT License
@@ -8927,7 +8987,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 136 ---
+--- 138 ---
 tree-sitter-yaml-0.7.2/LICENSE
 
 Copyright (c) 2024 tree-sitter-grammars contributors
@@ -8951,7 +9011,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 137 ---
+--- 139 ---
 unicase-2.10.0/LICENSE-MIT
 
 Copyright (c) 2014-2026 Sean McArthur
@@ -8974,7 +9034,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- 138 ---
+--- 140 ---
 unicode-ident-1.0.22/LICENSE-UNICODE
 
 UNICODE LICENSE V3
@@ -9017,7 +9077,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
---- 139 ---
+--- 141 ---
 unicode-segmentation-1.12.0/COPYRIGHT
 unicode-truncate-1.1.0/COPYRIGHT
 unicode-width-0.1.14/COPYRIGHT
@@ -9031,7 +9091,7 @@ at your option. All files in the project carrying such
 notice may not be copied, modified, or distributed except
 according to those terms.
 
---- 140 ---
+--- 142 ---
 unicode-truncate-1.1.0/LICENSE-MIT
 
 Copyright (c) 2019 Aetf <aetf at unlimitedcodeworks dot xyz>
@@ -9060,7 +9120,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- 141 ---
+--- 143 ---
 utf8parse-0.2.2/LICENSE-MIT
 vte-0.15.0/LICENSE-MIT
 
@@ -9090,7 +9150,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- 142 ---
+--- 144 ---
 vt100-0.16.2/LICENSE
 
 The MIT License (MIT)
@@ -9115,7 +9175,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 143 ---
+--- 145 ---
 weezl-0.1.12/LICENSE-MIT
 
 The MIT License (MIT)
@@ -9140,7 +9200,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 144 ---
+--- 146 ---
 winapi-0.3.9/LICENSE-MIT
 
 Copyright (c) 2015-2018 The winapi-rs Developers
@@ -9163,7 +9223,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- 145 ---
+--- 147 ---
 windows-link-0.2.1/license-apache-2.0
 windows-sys-0.48.0/license-apache-2.0
 windows-sys-0.60.2/license-apache-2.0
@@ -9388,7 +9448,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- 146 ---
+--- 148 ---
 windows-link-0.2.1/license-mit
 windows-sys-0.48.0/license-mit
 windows-sys-0.60.2/license-mit
@@ -9433,7 +9493,7 @@ MIT License
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
---- 147 ---
+--- 149 ---
 winnow-0.7.14/LICENSE-MIT
 
 Permission is hereby granted, free of charge, to any person obtaining
@@ -9455,7 +9515,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- 148 ---
+--- 150 ---
 winreg-0.10.1/LICENSE
 
 Copyright (c) 2015 Igor Shaula
@@ -9478,7 +9538,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- 149 ---
+--- 151 ---
 x11rb-0.13.2/LICENSE-MIT
 x11rb-protocol-0.13.2/LICENSE-MIT
 
@@ -9508,7 +9568,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- 150 ---
+--- 152 ---
 zerocopy-0.8.33/LICENSE-APACHE
 zerocopy-derive-0.8.33/LICENSE-APACHE
 
@@ -9714,7 +9774,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- 151 ---
+--- 153 ---
 zerocopy-0.8.33/LICENSE-BSD
 zerocopy-derive-0.8.33/LICENSE-BSD
 
@@ -9743,7 +9803,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
---- 152 ---
+--- 154 ---
 zerocopy-0.8.33/LICENSE-MIT
 zerocopy-derive-0.8.33/LICENSE-MIT
 
@@ -9772,6 +9832,29 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+--- 155 ---
+zlib-rs-0.6.10/LICENSE
+
+(C) 2024 Trifecta Tech Foundation
+
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
 
 Additional notices from upstream projects
 
@@ -9956,8 +10039,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Upstream: tree-sitter-bash-0.23.3
-https://raw.githubusercontent.com/tree-sitter/tree-sitter-bash/487734f87fd87118028a65a4599352fa99c9cde8/LICENSE
 Upstream: tree-sitter-typescript-0.23.2
 https://raw.githubusercontent.com/tree-sitter/tree-sitter-typescript/f975a621f4e7f532fe322e13c4f79495e0a7b2e7/LICENSE
 
@@ -9997,31 +10078,6 @@ https://raw.githubusercontent.com/tree-sitter/tree-sitter-json/ee35a6ebefcef0c5c
 The MIT License (MIT)
 
 Copyright (c) 2014 Max Brunsfeld
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-Upstream: tree-sitter-css-0.23.2
-https://raw.githubusercontent.com/tree-sitter/tree-sitter-css/c0d581e32d183a536731ed6c3a72758b27e20411/LICENSE
-
-The MIT License (MIT)
-
-Copyright (c) 2018 Max Brunsfeld
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -10224,31 +10280,6 @@ https://raw.githubusercontent.com/tree-sitter/tree-sitter-ruby/71bd32fb760703576
 The MIT License (MIT)
 
 Copyright (c) 2016 Rob Rix
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-Upstream: tree-sitter-sequel-0.3.11
-https://raw.githubusercontent.com/derekstride/tree-sitter-sql/7b51ecda191d36b92f5a90a8d1bc3faef1c7b8b8/LICENSE
-
-MIT License
-
-Copyright (c) 2021 Derek Stride
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

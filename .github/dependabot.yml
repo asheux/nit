@@ -11,6 +11,9 @@ updates:
     ignore:
       # `time` is pinned via `[patch.crates-io]` to a vendored copy under `vendor/time`.
       - dependency-name: "time"
+      # Both releases require Rust 1.90. nit builds with 1.88.
+      - dependency-name: "tree-sitter-language"
+        versions: ["=0.1.8", "=0.1.9"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

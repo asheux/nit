@@ -176,8 +176,8 @@ fn every_language_paints_representative_tokens_on_open_edit_and_scroll() {
         ),
         (
             "swift",
-            "func review(item: Int) -> Int { return item + 42 }\n",
-            &[("review", Function), ("42", Number)],
+            "func review(item: Int?) -> Int? { return item == 42 ? nil : item }\n",
+            &[("review", Function), ("42", Number), ("nil", Constant)],
         ),
         (
             "dockerfile",
