@@ -19,9 +19,9 @@ use time::OffsetDateTime;
 
 use crate::app::SWARM_ROLE_OPTIONS as ROSTER_ROLE_OPTIONS;
 use crate::swarm::{
-    chat_clone_base_id, clone_callsign, compact_agent_display_id, is_chat_clone_agent_id,
-    normalize_role_label, SwarmDashboardView, SwarmPersistenceView, SwarmRuntime,
-    SwarmTaskArtifacts, SWARM_CLONE_INFIX,
+    chat_clone_base_id, clone_callsign, compact_agent_display_id, is_any_clone_agent_id,
+    is_chat_clone_agent_id, normalize_role_label, SwarmDashboardView, SwarmPersistenceView,
+    SwarmRuntime, SwarmTaskArtifacts, SWARM_CLONE_INFIX,
 };
 use crate::theme::{dim_bg_towards, Theme};
 use crate::widgets::text_selection::apply_ui_selection;
@@ -35,6 +35,7 @@ pub enum RosterBodyNode {
     Backend {
         backend: AgentLaneKind,
     },
+    BackendNotice,
     Agent,
     Branch {
         branch: RosterTreeBranch,
@@ -333,7 +334,8 @@ pub fn roster_role_cell_hit(col: usize, width: usize) -> bool {
 }
 
 const ARROW_PRIMARY: char = '↳';
-const ARROW_FALLBACK: char = '>';
+// Keep unselected rows distinct from the cursor in ASCII terminals too.
+const ARROW_FALLBACK: char = '-';
 const CURSOR_PRIMARY: char = '➜';
 const CURSOR_FALLBACK: char = '>';
 const TREE_CLOSED_PRIMARY: char = '▸';
@@ -638,6 +640,10 @@ pub fn alert_index_for_body_line(
     alert_body_meta(state, width, body_line).map(|meta| meta.alert_idx)
 }
 
+fn roster_shows_backend_notice(state: &AppState, backend: AgentLaneKind) -> bool {
+    backend == AgentLaneKind::Gemini && !state.agents.gemini_models_loading
+}
+
 fn roster_body_meta(state: &AppState, body_line: usize) -> Option<RosterBodyMeta> {
     let show_roles = matches!(
         state
@@ -659,6 +665,15 @@ fn roster_body_meta(state: &AppState, body_line: usize) -> Option<RosterBodyMeta
         if !roster_backend_is_expanded(state, backend) {
             continue;
         }
+        if roster_shows_backend_notice(state, backend) {
+            if body_line == cursor {
+                return Some(RosterBodyMeta {
+                    agent_idx: None,
+                    node: RosterBodyNode::BackendNotice,
+                });
+            }
+            cursor += 1;
+        }
 
         for agent_idx in agent_indices {
             let Some(agent) = state.agents.agents.get(agent_idx) else {
@@ -674,7 +689,7 @@ fn roster_body_meta(state: &AppState, body_line: usize) -> Option<RosterBodyMeta
             cursor = cursor.saturating_add(1);
 
             if agent_idx == state.agents.roster_selected
-                && !is_swarm_clone_agent_id(agent.id.as_str())
+                && !is_any_clone_agent_id(&agent.id)
                 && !state
                     .agents
                     .roster_tree_collapsed_agent_ids
@@ -818,17 +833,17 @@ pub(crate) fn position_mission(state: &mut AppState, height: usize) {
 }
 
 fn position_compact_roster(state: &mut AppState, rows: &[String], height: usize) {
-    if state.agents.dock_tab != AgentOpsTab::Roster {
+    if state.agents.dock_tab != AgentOpsTab::Roster || height == 0 {
+        state.agents.compact_roster_anchor = None;
+        return;
+    }
+    let max_scroll = rows.len().saturating_sub(height);
+    state.agents.ops_scroll = state.agents.ops_scroll.min(max_scroll);
+    if max_scroll == 0 {
         state.agents.compact_roster_anchor = None;
         return;
     }
     let first = roster_body_offset(state);
-    if height >= first + 2 {
-        if state.agents.compact_roster_anchor.take().is_some() {
-            state.agents.ops_scroll = 0;
-        }
-        return;
-    }
     let cursor = cursor_glyph();
     let selected = rows
         .iter()
@@ -837,18 +852,23 @@ fn position_compact_roster(state: &mut AppState, rows: &[String], height: usize)
         .find(|(_, line)| line.starts_with(cursor))
         .map_or(first, |(idx, _)| idx);
     let anchor = (height, selected);
-    if state.agents.compact_roster_anchor.replace(anchor) == Some(anchor) {
+    let previous = state.agents.compact_roster_anchor.replace(anchor);
+    if previous == Some(anchor) {
         return;
     }
-    // Leave the next few model rows visible below a selected group. All setup rows
-    // remain reachable by wheel, with the same document offsets used for clicks.
-    let context = height.min(4);
+    // Short panes need space for models below a group. Larger panes can
+    // show setup again on resize, but still need to follow deep selections.
+    let compact = height < first + 2;
+    if !compact && previous.is_some_and(|(h, _)| h < first + 2) {
+        state.agents.ops_scroll = 0;
+    }
+    let context = if compact { height.min(4) } else { 1 };
     let start = (selected + context).saturating_sub(height);
     state.agents.ops_scroll = state
         .agents
         .ops_scroll
         .clamp(start, selected)
-        .min(rows.len().saturating_sub(height));
+        .min(max_scroll);
 }
 
 pub fn render(
@@ -1606,7 +1626,7 @@ fn roster_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize) ->
         // silent no-op. Show only after probe completes (otherwise the
         // header's loading suffix carries the message). Kept short enough
         // to fit `widths[0]`; styled in warning color downstream.
-        if matches!(backend, AgentLaneKind::Gemini) && !loading_for_backend {
+        if roster_shows_backend_notice(state, backend) {
             out.push(format!(
                 "{}{} {} {} {} {}",
                 ' ',
@@ -1623,8 +1643,7 @@ fn roster_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize) ->
                 continue;
             };
 
-            let is_clone = is_swarm_clone_agent_id(agent.id.as_str())
-                || is_chat_clone_agent_id(agent.id.as_str());
+            let is_clone = is_any_clone_agent_id(&agent.id);
             let agent_selected = selected_row == Some(RosterSelectableRow::Agent { agent_idx });
             let priority_prefix = if agent.supports_swarm_priority() && !is_clone {
                 if state.agents.swarm_priority_agent_ids.contains(&agent.id) {
@@ -7171,20 +7190,6 @@ fn roster_styled_line(
             theme.status_idle_style().bg(table_bg),
         ));
     }
-    // Virtual rows injected by `roster_lines` (display-only info banner under
-    // a non-runtime backend) don't have a `RosterBodyMeta` entry — they're
-    // pure presentation, not selectable. Pattern-match on content and style
-    // with the warning accent so they read as a callout rather than a lane.
-    if line.contains("ⓘ No Gemini") {
-        return Line::from(Span::styled(
-            line.to_string(),
-            Style::default()
-                .fg(theme.warning)
-                .add_modifier(Modifier::ITALIC)
-                .bg(table_bg),
-        ));
-    }
-
     let body_line = line_idx.saturating_sub(roster_body_offset(state));
     let Some(meta) = roster_body_meta(state, body_line) else {
         if state.agents.agents.is_empty() {
@@ -7205,6 +7210,13 @@ fn roster_styled_line(
     };
     let selected_row = roster_selected_row(state);
     match meta.node {
+        RosterBodyNode::BackendNotice => Line::from(Span::styled(
+            line.to_string(),
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::ITALIC)
+                .bg(table_bg),
+        )),
         RosterBodyNode::Backend { backend } => {
             let selected = selected_row == Some(RosterSelectableRow::Backend { backend });
             let marker_style = selected_row_style(
@@ -7245,8 +7257,7 @@ fn roster_styled_line(
 
             let selected = selected_row == Some(RosterSelectableRow::Agent { agent_idx })
                 && state.agents.roster_tree_selected.is_none();
-            let is_clone = is_swarm_clone_agent_id(agent.id.as_str())
-                || is_chat_clone_agent_id(agent.id.as_str());
+            let is_clone = is_any_clone_agent_id(&agent.id);
 
             let marker_style = if selected {
                 selected_row_style(Style::default().fg(theme.accent).bg(table_bg), true, theme)

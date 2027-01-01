@@ -1871,6 +1871,52 @@ fn compact_roster_opens_on_models_and_keeps_setup_scrollable() {
 }
 
 #[test]
+fn roster_follows_models_and_effort_rows_across_resizes_until_scrolled() {
+    let mut state = make_state_with_codex_lanes(12);
+    state.agents.dock_tab = AgentOpsTab::Roster;
+    state.agents.roster_selected_backend = None;
+    state
+        .agents
+        .roster_expanded_backend_kinds
+        .insert(AgentLaneKind::Codex);
+    let first = roster_body_offset(&state);
+    let height = first + 3;
+    for model in (0..12).chain((0..12).rev()) {
+        state.agents.roster_selected = model;
+        let rows = current_lines_for_width(&state, 72);
+        super::position_compact_roster(&mut state, &rows, height);
+        let start = state.agents.ops_scroll;
+        assert!((start..start + height).contains(&(first + model + 1)));
+    }
+    state.agents.roster_selected = 11;
+    state.agents.codex_supported_reasoning_efforts.insert(
+        "codex-11".into(),
+        vec!["low".into(), "medium".into(), "high".into()],
+    );
+    state.agents.roster_tree_selected = Some(nit_core::RosterTreeSelection {
+        branch: nit_core::RosterTreeBranch::Size,
+        leaf_idx: 2,
+    });
+    let rows = current_lines_for_width(&state, 72);
+    let selected = rows.iter().position(|row| row.contains("high")).unwrap();
+    for height in [1, 5, first + 2, first + 6, 3] {
+        super::position_compact_roster(&mut state, &rows, height);
+        let start = state.agents.ops_scroll;
+        assert!((start..start + height).contains(&selected));
+        state.agents.ops_scroll = 0;
+        super::position_compact_roster(&mut state, &rows, height);
+        assert_eq!(state.agents.ops_scroll, 0);
+    }
+    state.agents.roster_tree_selected = None;
+    let rows = current_lines_for_width(&state, 72);
+    super::position_compact_roster(&mut state, &rows, 3);
+    let start = state.agents.ops_scroll;
+    assert!((start..start + 3).contains(&(first + 12)));
+    super::position_compact_roster(&mut state, &rows, rows.len());
+    assert_eq!(state.agents.ops_scroll, 0);
+}
+
+#[test]
 fn archived_replies_keep_their_prompt_and_delivery_receipts_stay_out_of_artifacts() {
     for mission in [None, Some("mission")] {
         let msg = |text, owner: Option<&str>, parent: Option<usize>, kind: Option<&str>| {
@@ -1903,5 +1949,71 @@ fn archived_replies_keep_their_prompt_and_delivery_receipts_stay_out_of_artifact
         assert_eq!(previews(&run), ["first", "late", "second", "fast"]);
         run.prompt_indices_local = false;
         assert_eq!(previews(&run), ["first", "second", "fast", "late"]);
+    }
+}
+
+#[test]
+fn roster_gemini_notice_preserves_model_and_local_hit_targets() {
+    use super::{roster_meta_for_body_line, RosterBodyNode};
+    let mut state = make_state_with_codex_lanes(0);
+    state.agents.dock_tab = AgentOpsTab::Roster;
+    state.agents.agents = vec![
+        idle_lane("gemini-one", "gemini", AgentLaneKind::Gemini),
+        idle_lane("local-one", "mock", AgentLaneKind::Mock),
+    ];
+    state
+        .agents
+        .roster_expanded_backend_kinds
+        .extend([AgentLaneKind::Gemini, AgentLaneKind::Mock]);
+    for loading in [true, false] {
+        state.agents.gemini_models_loading = loading;
+        let lines = current_lines_for_width(&state, 96);
+        let body = &lines[roster_body_offset(&state)..];
+        let model = 1 + usize::from(!loading);
+        if !loading {
+            assert!(body[1].contains("No Gemini runner"));
+            let notice = roster_meta_for_body_line(&state, 1).unwrap();
+            assert_eq!(notice.node, RosterBodyNode::BackendNotice);
+            assert_eq!(notice.agent_idx, None);
+        }
+        assert!(body[model].contains("gemini-one"));
+        assert!(body[model + 1].contains("Local"));
+        assert_eq!(
+            roster_meta_for_body_line(&state, model + 1).unwrap().node,
+            RosterBodyNode::Backend {
+                backend: AgentLaneKind::Mock
+            }
+        );
+        for (row, index) in [(model, 0), (model + 2, 1)] {
+            let meta = roster_meta_for_body_line(&state, row).unwrap();
+            assert_eq!(meta.node, RosterBodyNode::Agent);
+            assert_eq!(meta.agent_idx, Some(index));
+        }
+    }
+}
+
+#[test]
+fn roster_selected_clone_never_inserts_hidden_role_rows() {
+    for clone in ["codex-00#chat-clone-01", "codex-00#swarm-mis-001-clone-01"] {
+        let mut state = make_state_with_codex_lanes(2);
+        state.agents.dock_tab = AgentOpsTab::Roster;
+        state.agents.swarm_default_template = "parallel".into();
+        state
+            .agents
+            .agents
+            .push(idle_lane(clone, "codex", AgentLaneKind::Codex));
+        state.agents.roster_selected = 2;
+        state
+            .agents
+            .roster_expanded_backend_kinds
+            .insert(AgentLaneKind::Codex);
+        let lines = current_lines_for_width(&state, 96);
+        let body = &lines[roster_body_offset(&state)..];
+        assert!(body[3].contains("codex-01"));
+        for (row, index) in [(1, 0), (2, 2), (3, 1)] {
+            let meta = super::roster_meta_for_body_line(&state, row).unwrap();
+            assert_eq!(meta.node, super::RosterBodyNode::Agent);
+            assert_eq!(meta.agent_idx, Some(index));
+        }
     }
 }

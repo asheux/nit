@@ -10,8 +10,8 @@ use nit_core::{
 };
 
 use crate::swarm::{
-    chat_clone_base_id, normalize_role_label, GateReport, GateReportGate, SwarmArtifactFocus,
-    SwarmRuntime, SWARM_CLONE_INFIX,
+    chat_clone_base_id, is_any_clone_agent_id, normalize_role_label, GateReport, GateReportGate,
+    SwarmArtifactFocus, SwarmRuntime,
 };
 use crate::{
     claude_runner::ClaudeRunner,
@@ -663,29 +663,13 @@ pub(crate) fn choose_chat_recipient(state: &mut AppState) {
         state.agents.roster_selected = idx;
         state.agents.roster_selected_backend = None;
         state.agents.roster_tree_selected = None;
-        scroll_to_recipient(state);
+        // Re-entering the picker also reveals an unchanged selection after
+        // a manual scroll. The renderer already has the exact document rows.
+        state.agents.compact_roster_anchor = None;
         state.status = Some("Select a model and press Enter to return to your draft".into());
     } else {
         state.status =
             Some("No chat models. Set up Codex or Claude CLI and launch nit --agents all .".into());
-    }
-}
-
-fn scroll_to_recipient(state: &mut AppState) {
-    let height = state.agents.ops_viewport_height.max(1);
-    let mut line = 0;
-    while let Some(meta) = agent_ops_view::roster_meta_for_body_line(state, line) {
-        if meta.agent_idx == Some(state.agents.roster_selected)
-            && meta.node == agent_ops_view::RosterBodyNode::Agent
-        {
-            let selected = agent_ops_view::roster_body_offset(state) + line;
-            state.agents.ops_scroll = state
-                .agents
-                .ops_scroll
-                .clamp(selected.saturating_sub(height - 1), selected);
-            break;
-        }
-        line += 1;
     }
 }
 
@@ -807,11 +791,10 @@ pub(super) fn move_roster_primary_selection(state: &mut AppState, delta: i32) ->
         }
         agent_ops_view::RosterSelectableRow::Agent { agent_idx } => {
             sync_roster_selected_agent(state, agent_idx);
-            if state.agents.chat_needs_recipient {
-                scroll_to_recipient(state);
-            }
         }
     }
+    // A reordered model can occupy the same row as the previous selection.
+    state.agents.compact_roster_anchor = None;
     true
 }
 
@@ -1040,6 +1023,9 @@ pub(super) fn enter_roster_tree_cursor(state: &mut AppState) -> bool {
         state.agents.roster_tree_selected = None;
         return false;
     };
+    if is_any_clone_agent_id(&agent.id) {
+        return false;
+    }
 
     let show_roles = state
         .agents
@@ -1125,6 +1111,9 @@ pub(super) fn exit_roster_tree_cursor(state: &mut AppState) -> bool {
     let Some(agent) = state.agents.agents.get(state.agents.roster_selected) else {
         return false;
     };
+    if is_any_clone_agent_id(&agent.id) {
+        return false;
+    }
     if state
         .agents
         .roster_tree_collapsed_agent_ids
@@ -1243,7 +1232,7 @@ pub(super) fn toggle_roster_priority(state: &mut AppState) -> bool {
     if !agent.supports_swarm_priority() {
         return false;
     }
-    if agent.id.contains(SWARM_CLONE_INFIX) {
+    if is_any_clone_agent_id(&agent.id) {
         return false;
     }
     if state.agents.swarm_priority_agent_ids.remove(&agent.id) {

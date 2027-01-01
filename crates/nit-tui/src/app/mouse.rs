@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Borders};
 
 use crate::layout;
-use crate::swarm::{SwarmRuntime, SWARM_CLONE_INFIX};
+use crate::swarm::{is_any_clone_agent_id, SwarmRuntime};
 use crate::theme::Theme;
 use crate::widgets::{
     agent_console_view, agent_ops_view, artifacts_history_popup, artifacts_popup, editor_view,
@@ -1486,7 +1486,7 @@ pub(super) fn apply_agent_ops_click_selection(
             if matches!(meta.node, agent_ops_view::RosterBodyNode::Agent) {
                 if let Some(agent) = state.agents.agents.get(agent_idx) {
                     let checkbox_hit = agent.supports_swarm_priority()
-                        && !agent.id.contains(SWARM_CLONE_INFIX)
+                        && !is_any_clone_agent_id(&agent.id)
                         && (1..5).contains(&col);
                     if checkbox_hit {
                         if !state.agents.swarm_priority_agent_ids.remove(&agent.id) {
@@ -1510,6 +1510,9 @@ pub(super) fn apply_agent_ops_click_selection(
             if let Some(agent) = state.agents.agents.get(agent_idx) {
                 match meta.node {
                     agent_ops_view::RosterBodyNode::Agent => {
+                        if is_any_clone_agent_id(&agent.id) {
+                            return;
+                        }
                         let model_hit = agent_ops_view::roster_role_cell_hit(col, text_width);
                         if model_hit && !was_selected {
                             state
@@ -1578,7 +1581,8 @@ pub(super) fn apply_agent_ops_click_selection(
                             Some(nit_core::RosterTreeSelection { branch, leaf_idx });
                         let _ = select_roster_tree_leaf(state);
                     }
-                    agent_ops_view::RosterBodyNode::Backend { .. } => (),
+                    agent_ops_view::RosterBodyNode::Backend { .. }
+                    | agent_ops_view::RosterBodyNode::BackendNotice => (),
                 }
             }
         }
