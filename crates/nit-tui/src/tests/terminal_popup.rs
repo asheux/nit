@@ -21,6 +21,12 @@ fn popup_rect_is_centered_and_55pct_wide() {
 }
 
 #[test]
+fn popup_rect_bounds_the_line_length_on_ultrawide_screens() {
+    let area = popup_rect(Rect::new(0, 0, 400, 70));
+    assert_eq!((area.x, area.width), (120, 160));
+}
+
+#[test]
 fn popup_rect_never_overflows_a_cramped_screen() {
     let screen = Rect::new(0, 0, 12, 5);
     let area = popup_rect(screen);

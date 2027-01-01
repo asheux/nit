@@ -23,9 +23,12 @@ const WIDTH_PCT: u16 = 55;
 const HEIGHT_PCT: u16 = 70;
 
 /// Centered overlay rect at 55% width / 70% height of `screen`, floored so a
-/// cramped terminal still yields a bordered box rather than a sliver.
+/// cramped terminal still yields a bordered box. Cap very wide shells
+/// at the same width as the multiway inspector.
 pub fn popup_rect(screen: Rect) -> Rect {
-    let width = pct(screen.width, WIDTH_PCT).max(20).min(screen.width);
+    let width = pct(screen.width, WIDTH_PCT)
+        .clamp(20, 160)
+        .min(screen.width);
     let height = pct(screen.height, HEIGHT_PCT).max(6).min(screen.height);
     let x = screen.x + screen.width.saturating_sub(width) / 2;
     let y = screen.y + screen.height.saturating_sub(height) / 2;

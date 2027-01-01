@@ -1,29 +1,37 @@
 use crate::widgets::{agent_ops_view, fuzzy_search_popup};
 use nit_core::AppState;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Borders};
 
 pub(super) fn dynamic_popup_rect(screen: Rect, desired: (u16, u16)) -> Rect {
-    let max_w = screen.width.saturating_sub(4).max(10);
-    let max_h = screen.height.saturating_sub(2).max(5);
-    let width = desired.0.min(max_w);
-    let height = desired.1.min(max_h);
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length((screen.height.saturating_sub(height)) / 2),
-            Constraint::Length(height),
-            Constraint::Min(0),
-        ])
-        .split(screen)[1];
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length((screen.width.saturating_sub(width)) / 2),
-            Constraint::Length(width),
-            Constraint::Min(0),
-        ])
-        .split(vertical)[1]
+    // Drawing and hit testing use this on each key and wheel step. A
+    // centered rectangle needs no constraint solver or intermediate layouts.
+    let width = desired
+        .0
+        .min(screen.width.saturating_sub(4).max(10))
+        .min(screen.width);
+    let height = desired
+        .1
+        .min(screen.height.saturating_sub(2).max(5))
+        .min(screen.height);
+    Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+#[test]
+fn centered_popups_stay_inside_their_viewport_even_when_tiny() {
+    for (w, h) in [(292, 71), (101, 35), (80, 24), (8, 4), (0, 0)] {
+        let screen = Rect::new(3, 1, w, h);
+        let area = dynamic_popup_rect(screen, (156, 44));
+        assert_eq!(area.width, 156.min(w.saturating_sub(4).max(10)).min(w));
+        assert!(area.right() <= screen.right() && area.bottom() <= screen.bottom());
+        assert_eq!(area.x - screen.x, (w - area.width) / 2);
+        assert_eq!(area.y - screen.y, (h - area.height) / 2);
+    }
 }
 
 pub(super) fn fuzzy_popup_size(screen: Rect, _state: &AppState) -> (u16, u16) {
