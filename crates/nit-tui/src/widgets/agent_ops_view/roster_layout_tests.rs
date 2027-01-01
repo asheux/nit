@@ -16,6 +16,46 @@ fn lane(id: &str, status: AgentStatus) -> nit_core::AgentLane {
 }
 
 #[test]
+fn roster_fills_the_body_below_the_models_and_keeps_selection_distinct() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut state = super::tests::roster_state(false);
+    state.agents.agents = vec![
+        lane("alpha", AgentStatus::Idle),
+        lane("beta", AgentStatus::Idle),
+    ];
+    state
+        .agents
+        .roster_expanded_backend_kinds
+        .insert(AgentLaneKind::Codex);
+    state.agents.roster_selected_backend = None;
+    state.agents.roster_selected = 0;
+    let theme = Theme {
+        list_background: Color::Rgb(21, 31, 40),
+        ..Theme::default()
+    };
+    let area = Rect::new(0, 0, 73, 32);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| render(f, area, &mut state, &SwarmRuntime::default(), &theme))
+        .unwrap();
+    let screen = term.backend().buffer();
+    let panels = areas(area);
+    let body = panels.body;
+    let selected = body.y + roster_body_offset(&state) as u16 + 1;
+    for y in [body.y, selected + 1, body.bottom() - 1] {
+        for x in body.left()..body.right() {
+            assert_eq!(
+                screen.get(x, y).bg,
+                theme.list_background(),
+                "cell {x}, {y}"
+            );
+        }
+    }
+    assert_eq!(screen.get(body.x + 5, selected).bg, theme.selection_bg);
+    assert_eq!(screen.get(body.x, panels.footer.y).bg, theme.background);
+}
+
+#[test]
 fn roster_promotes_busy_and_failed_families_and_pins_the_selected_workers_parent() {
     let mut state = super::tests::roster_state(false);
     let agents = &mut state.agents;

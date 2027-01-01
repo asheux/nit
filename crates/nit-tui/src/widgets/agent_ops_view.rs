@@ -706,7 +706,7 @@ pub fn render(
         .collect();
     frame.render_widget(
         Paragraph::new(visible).style(Style::default().bg(match state.agents.dock_tab {
-            AgentOpsTab::Mcp => ops_table_bg(theme),
+            AgentOpsTab::Roster | AgentOpsTab::Mcp => ops_table_bg(theme),
             _ => theme.background,
         })),
         body,
