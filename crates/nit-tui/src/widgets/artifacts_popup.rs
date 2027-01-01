@@ -9,7 +9,7 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::swarm::SwarmRuntime;
+use crate::swarm::{compact_agent_display_id, SwarmRuntime};
 use crate::theme::Theme;
 use crate::widgets::agent_console_view;
 use crate::widgets::agent_ops_view;
@@ -487,31 +487,11 @@ pub fn render(
         })
         .collect();
 
-    let input_bg = {
-        let mut bg = agent_console_view::dim_bg_towards(theme.cursor_line_bg, theme.background, 75);
-        if bg == theme.selection_bg {
-            bg = theme.cursor_line_bg;
-        }
-        if bg == theme.selection_bg {
-            bg = theme.background;
-        }
-        bg
-    };
-    frame.render_widget(
-        Paragraph::new(input_visible).style(Style::default().fg(theme.foreground).bg(input_bg)),
-        input_area,
-    );
+    agent_console_view::render_input_text(frame, input_area, input_visible, true, false, theme);
 
-    // Cursor position. Gate on `cursor_visible` so the popup caret
-    // blinks at the same cadence as the chat-pane caret instead of
-    // sitting solid (which the operator perceived as a frozen UI).
     let cursor_in_window = cursor_line_all >= input_window_start
         && cursor_line_all < input_window_start.saturating_add(input_inner_height);
-    if cursor_in_window
-        && input_area.width > 0
-        && input_area.height > 0
-        && agent_console_view::cursor_visible(state)
-    {
+    if cursor_in_window && input_area.width > 0 && input_area.height > 0 {
         let cursor_line_visible = cursor_line_all.saturating_sub(input_window_start);
         let max_col = input_area.width.saturating_sub(1) as usize;
         let col = cursor_col_all.min(max_col) as u16;

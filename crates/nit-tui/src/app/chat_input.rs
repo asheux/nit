@@ -308,8 +308,10 @@ fn dispatch_to_selected_targets(
 
 pub(super) fn reset_chat_input_and_history_nav(state: &mut AppState) {
     state.agents.swarm_draft_target = None;
+    state.agents.composer_selection = None;
     state.agents.chat_input.clear();
     state.agents.chat_input_cursor = 0;
+    state.agents.chat_input_scroll = usize::MAX;
     state.agents.chat_input_selection_anchor = None;
     super::chat_history_reset_nav(state);
 }
@@ -1746,10 +1748,6 @@ pub(crate) fn submit_chat_input_and_dispatch(
         let prompt = text;
         let prompt_msg_idx = state.agents.messages.len();
         if let Some((mid, config)) = team {
-            if crate::swarm::ensure_swarm_agents_for_followup(state, mid, &config).is_empty() {
-                state.status = Some("Cannot restore the swarm roster. Draft kept.".into());
-                return false;
-            }
             record_chat_message(state, channel, &prompt, &raw);
             dispatch_swarm_followup(
                 state,
@@ -1984,7 +1982,6 @@ pub(super) fn record_chat_message(
         mark_ad_hoc_provenance_dirty(state, &agent_id);
     }
     state.agents.messages.push(message);
-    state.agents.swarm_draft_target = None;
     state.agents.diag_events.push(AgentDiagnosticEvent {
         severity: AgentAlertSeverity::Info,
         source: "thread".into(),
@@ -1992,10 +1989,7 @@ pub(super) fn record_chat_message(
         at: timestamp_label(state),
     });
     state.agents.console_scroll = CONSOLE_SCROLL_BOTTOM;
-    state.agents.chat_input.clear();
-    state.agents.chat_input_cursor = 0;
-    state.agents.chat_input_scroll = usize::MAX;
-    state.agents.chat_input_selection_anchor = None;
+    reset_chat_input_and_history_nav(state);
 }
 
 pub(super) fn slice_by_char(input: &str, start: usize, end: usize) -> String {

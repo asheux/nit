@@ -12,15 +12,15 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Paragraph},
     Frame,
 };
 
 use super::breather::build_pane_thread_rows_with_breathers_for_pane;
 use super::{
-    chat_input_display_pos_for_char_idx, compute_pane_layout, dim_bg_towards, format_context_text,
-    highlight_plain_line, resolve_context_pct, resolve_context_used, visible_thread_lines,
-    ChatCursor,
+    chat_input_display_pos_for_char_idx, compute_pane_layout, format_context_text,
+    highlight_plain_line, render_input_text, resolve_context_pct, resolve_context_used,
+    visible_thread_lines, ChatCursor,
 };
 use crate::swarm::SwarmRuntime;
 use crate::theme::Theme;
@@ -249,32 +249,13 @@ pub fn render_pane(
             .style(Style::default().bg(theme.background));
         frame.render_widget(input_block, layout.input_chunk);
     }
-    let input_bg = if focused {
-        let mut bg = dim_bg_towards(theme.cursor_line_bg, theme.background, 75);
-        if bg == theme.selection_bg {
-            bg = theme.cursor_line_bg;
-        }
-        if bg == theme.selection_bg {
-            bg = theme.background;
-        }
-        bg
-    } else {
-        let mut bg = dim_bg_towards(theme.cursor_line_bg, theme.background, 85);
-        if bg == theme.selection_bg {
-            bg = theme.background;
-        }
-        bg
-    };
-    let input_visible = if focused && pane.chat_input.is_empty() {
-        vec![super::mentions::placeholder(layout.input_area.width, theme)]
-    } else {
-        input_visible
-    };
-    frame.render_widget(
-        Paragraph::new(input_visible)
-            .style(Style::default().fg(theme.foreground).bg(input_bg))
-            .wrap(Wrap { trim: false }),
+    render_input_text(
+        frame,
         layout.input_area,
+        input_visible,
+        focused,
+        pane.chat_input.is_empty(),
+        theme,
     );
 
     if super::task_picker::render(frame, &layout, pane.swarm_draft_target.as_ref(), theme) {

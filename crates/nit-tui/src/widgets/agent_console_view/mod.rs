@@ -8,7 +8,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
     Frame,
 };
 use std::time::Duration;
@@ -936,32 +936,13 @@ pub fn render(
             workspace_access::render_switch(frame, area, state, theme);
         }
     }
-    let input_bg = if focused {
-        let mut bg = dim_bg_towards(theme.cursor_line_bg, theme.background, 75);
-        if bg == theme.selection_bg {
-            bg = theme.cursor_line_bg;
-        }
-        if bg == theme.selection_bg {
-            bg = theme.background;
-        }
-        bg
-    } else {
-        let mut bg = dim_bg_towards(theme.cursor_line_bg, theme.background, 85);
-        if bg == theme.selection_bg {
-            bg = theme.background;
-        }
-        bg
-    };
-    let input_visible = if focused && state.agents.chat_input.is_empty() {
-        vec![mentions::placeholder(layout.input_area.width, theme)]
-    } else {
-        input_visible
-    };
-    frame.render_widget(
-        Paragraph::new(input_visible)
-            .style(Style::default().fg(theme.foreground).bg(input_bg))
-            .wrap(Wrap { trim: false }),
+    render_input_text(
+        frame,
         layout.input_area,
+        input_visible,
+        focused,
+        state.agents.chat_input.is_empty(),
+        theme,
     );
 
     if workspace_access::render(frame, inner, layout.input_chunk, state, theme) {
@@ -981,7 +962,7 @@ pub fn render(
     if let Some(menu) = &menu {
         mentions::render(frame, &layout, menu, theme);
     }
-    if focused && (menu.is_some() || cursor_visible(state)) {
+    if focused {
         let cursor_visible_in_window = layout.cursor_line_all >= layout.input_window_start
             && layout.cursor_line_all
                 < layout
@@ -1001,6 +982,63 @@ pub fn render(
         }
     }
     None
+}
+
+pub(super) fn render_input_text(
+    frame: &mut Frame,
+    area: Rect,
+    mut lines: Vec<Line<'static>>,
+    focused: bool,
+    show_placeholder: bool,
+    theme: &Theme,
+) {
+    let dim = if focused { 75 } else { 85 };
+    let mut bg = dim_bg_towards(theme.cursor_line_bg, theme.background, dim);
+    if focused && bg == theme.selection_bg {
+        bg = theme.cursor_line_bg;
+    }
+    if bg == theme.selection_bg {
+        bg = theme.background;
+    }
+    if focused && show_placeholder {
+        lines = vec![mentions::placeholder(area.width, theme)];
+    }
+    // Some terminals advance by the scalar widths of a joined emoji or
+    // variation sequence. Ratatui sees a narrower grapheme and would skip
+    // those extra cells on the next diff. Mark only the at-risk padding
+    // with a different (invisible) foreground so it is erased on shrink.
+    for line in &mut lines {
+        if line.spans.iter().all(|span| span.content.is_ascii()) {
+            continue;
+        }
+        let scalar_width = line
+            .spans
+            .iter()
+            .flat_map(|span| span.content.chars())
+            .filter_map(UnicodeWidthChar::width_cjk)
+            .sum::<usize>();
+        let extra = scalar_width
+            .min(usize::from(area.width))
+            .saturating_sub(line.width());
+        if extra > 0 {
+            let padding = if theme.foreground == Color::Reset {
+                Color::Black
+            } else {
+                Color::Reset
+            };
+            line.push_span(Span::styled(
+                " ".repeat(extra),
+                Style::default().fg(padding),
+            ));
+        }
+    }
+    // Paragraph applies the background but leaves uncovered symbols intact.
+    // Paint only the rows already measured for the caret and selection.
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().fg(theme.foreground).bg(bg)),
+        area,
+    );
 }
 
 pub(super) fn compute_pane_layout(
@@ -1779,7 +1817,10 @@ fn input_positions(input: &str, width: usize) -> impl Iterator<Item = (InputPosi
             } else {
                 g.width()
             };
-            if !newline && pos.cell > 0 && pos.cell + cells > width {
+            // The end marker needs a cell for the caret even on a full row.
+            // A hard newline already advances the row on its own.
+            let required = if g.is_empty() { 1 } else { cells };
+            if !newline && pos.cell > 0 && pos.cell + required > width {
                 pos.line += 1;
                 pos.cell = 0;
                 pos.displayed = 0;
@@ -3930,10 +3971,6 @@ fn agent_seed(agent_id: &str) -> u64 {
 
 pub(super) fn pulse_on(state: &AppState) -> bool {
     (state.metrics.frame_count / 6).is_multiple_of(2)
-}
-
-pub(crate) fn cursor_visible(state: &AppState) -> bool {
-    pulse_on(state)
 }
 
 fn wrap_visual_line(text: &str, width: usize) -> Vec<String> {

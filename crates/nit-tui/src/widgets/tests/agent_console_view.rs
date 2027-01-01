@@ -112,6 +112,154 @@ fn multipane_uses_the_panes_own_template_and_mission_labels() {
 }
 
 #[test]
+fn chat_composer_repaints_after_paste_send_and_resize_during_a_mission() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut state = test_state();
+    state.focus = nit_core::PaneId::Notes;
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    state.agents.selected_mission = Some("mis-001".into());
+    let swarm = test_runtime_with_running_tasks("mis-001", &[("worker", "research")]);
+    let theme = Theme::default();
+    let mut term = Terminal::new(TestBackend::new(80, 22)).unwrap();
+    let area = Rect::new(3, 2, 64, 18);
+    for draft in [
+        "answer briefly",
+        "first\r\n\tcheck this carefully\r\n  only",
+    ] {
+        assert!(crate::app::insert_chat_input_text(&mut state, draft));
+        let text = draft.replace("\r\n", "\n");
+        for width in [area.width, 16, area.width] {
+            let resized = Rect { width, ..area };
+            term.draw(|frame| {
+                let caret = super::render(frame, resized, &mut state, &swarm, &theme).unwrap();
+                assert_eq!(
+                    map_chat_input_point_to_cursor(resized, &state, caret.x, caret.y, false),
+                    Some(text.chars().count())
+                );
+            })
+            .unwrap();
+        }
+        state.agents.chat_input_scroll = 0;
+        state.agents.chat_input_selection_anchor = Some(0);
+        state.agents.chat_prompt_history_draft = Some("previous draft".into());
+        assert_eq!(crate::app::push_chat_message(&mut state).unwrap().1, text);
+        assert!(state.agents.chat_input.is_empty());
+        assert_eq!(state.agents.chat_input_cursor, 0);
+        assert_eq!(state.agents.chat_input_scroll, usize::MAX);
+        assert!(state.agents.chat_input_selection_anchor.is_none());
+        assert!(state.agents.chat_prompt_history_draft.is_none());
+        let input = chat_input_text_area(area, &state).unwrap();
+        assert_eq!(input.height, 1);
+        term.draw(|frame| {
+            let caret = super::render(frame, area, &mut state, &swarm, &theme).unwrap();
+            assert_eq!((caret.x, caret.y), (input.x, input.y));
+        })
+        .unwrap();
+        let row = (input.x..input.right())
+            .map(|x| term.backend().buffer().get(x, input.y).symbol())
+            .collect::<String>();
+        assert_eq!(row.trim_end(), " @ agents, files & actions   / commands");
+    }
+}
+
+#[test]
+fn chat_composer_clears_a_wider_terminal_glyphs_tail_after_send() {
+    use ratatui::{
+        backend::{Backend, CrosstermBackend, TestBackend},
+        buffer::Buffer,
+        Terminal,
+    };
+
+    let mut state = test_state();
+    state.focus = nit_core::PaneId::Notes;
+    let area = Rect::new(0, 0, 82, 18);
+    let theme = Theme::default();
+    let swarm = SwarmRuntime::default();
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let mut vt = vt100::Parser::new(area.height, area.width, 0);
+    let mut previous = Buffer::empty(area);
+    let mut draw = |state: &mut AppState| {
+        let input = chat_input_text_area(area, state).unwrap();
+        let frame = term
+            .draw(|frame| {
+                assert!(super::render(frame, area, state, &swarm, &theme).is_some());
+            })
+            .unwrap();
+        let mut bytes = Vec::new();
+        CrosstermBackend::new(&mut bytes)
+            .draw(previous.diff(frame.buffer).into_iter())
+            .unwrap();
+        previous.clone_from(frame.buffer);
+        vt.process(&bytes);
+        vt.screen()
+            .rows(input.x, input.width)
+            .nth(usize::from(input.y))
+            .unwrap()
+    };
+    let placeholder = draw(&mut state);
+    assert!(placeholder.contains("@ agents"));
+    // vt100 advances two cells per lightning bolt even with a text
+    // variation selector. This pushes the suffix past the placeholder.
+    let draft = format!("{}⚡\u{fe0e}⚡\u{fe0e}only", "b".repeat(34));
+    assert!(crate::app::insert_chat_input_text(&mut state, &draft));
+    assert!(draw(&mut state).contains("only"));
+    assert_eq!(crate::app::push_chat_message(&mut state).unwrap().1, draft);
+    state.metrics.frame_count = 6; // ECG off, focused caret stays visible.
+    assert_eq!(draw(&mut state), placeholder);
+    assert!(crate::app::insert_chat_input_text(&mut state, "ok"));
+    assert_eq!(draw(&mut state).trim_end(), "ok");
+}
+
+#[test]
+fn chat_composer_clears_underlying_cells_but_preserves_text_right_of_the_cursor() {
+    use ratatui::{backend::TestBackend, widgets::Paragraph, Terminal};
+
+    let mut state = test_state();
+    state.focus = nit_core::PaneId::Notes;
+    let swarm = SwarmRuntime::default();
+    let theme = Theme::default();
+    let area = Rect::new(0, 0, 52, 18);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    for (draft, expected) in [("ok", "ok"), ("  ly", "  ly"), ("\n", "")] {
+        state.agents.chat_input = draft.into();
+        state.agents.chat_input_cursor = 0;
+        let input = chat_input_text_area(area, &state).unwrap();
+        term.draw(|frame| {
+            frame.render_widget(Paragraph::new("only\nonly"), input);
+            let caret = super::render(frame, area, &mut state, &swarm, &theme).unwrap();
+            assert_eq!((caret.x, caret.y), (input.x, input.y));
+        })
+        .unwrap();
+        for y in input.y..input.bottom() {
+            let row = (input.x..input.right())
+                .map(|x| term.backend().buffer().get(x, y).symbol())
+                .collect::<String>();
+            assert_eq!(row.trim_end(), expected);
+        }
+        assert_eq!(state.agents.chat_input, draft);
+    }
+}
+
+#[test]
+fn chat_composer_caret_has_a_cell_after_an_exact_width_paste() {
+    for draft in ["123456", "1234海", "1234e\u{301}f", "1\t56"] {
+        let end = draft.chars().count();
+        let (lines, line, col) = wrap_input_with_cursor("", draft, end, 6);
+        assert_eq!((line, col), (1, 0), "{draft:?}");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1], "");
+        assert_eq!(
+            super::chat_input_char_index_for_display_pos(draft, 6, line, col),
+            end
+        );
+        let with_break = format!("{draft}\n");
+        assert_eq!(wrap_input_with_cursor("", &with_break, end + 1, 6).0, lines);
+        assert_eq!(wrap_input_with_cursor("", draft, end, 7).0.len(), 1);
+    }
+}
+
+#[test]
 fn wrapped_tab_uses_the_new_rows_tab_stop_for_caret_selection_and_click() {
     let input = "12345\tX";
     let (lines, row, col) = wrap_input_with_cursor("", input, 6, 6);
