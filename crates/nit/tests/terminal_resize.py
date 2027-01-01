@@ -46,7 +46,7 @@ def repaint_size(frame, labels):
     return size
 
 
-def exercise(binary, work, multipane, samples=0):
+def exercise(binary, work, multipane, samples=0, *, disconnect=False):
     master, slave = pty.openpty()
     capture = bytearray()
     args = ["multipane", "--panes", "2"] if multipane else []
@@ -110,6 +110,22 @@ def exercise(binary, work, multipane, samples=0):
         ) as app:
             try:
                 wait_for_repaint(LARGE, 0)
+                if disconnect:
+                    # start_new_session leaves this child without a controlling
+                    # TTY. Closing the master can cause EOF without SIGHUP.
+                    if not multipane:
+                        os.write(master, b"\x10")
+                        deadline = time.monotonic() + 5
+                        while b"Project search" not in capture:
+                            assert time.monotonic() < deadline, "search did not open"
+                            drain(0.02)
+                    drain(0.1)
+                    os.close(master)
+                    master = None
+                    # A pending frame may report an I/O error on the way out.
+                    assert app.wait(timeout=5) in (0, 1, 130), app.returncode
+                    print("Multipane" if multipane else "Station", "exited on PTY disconnect")
+                    return
                 resize_and_wait(SMALL)
                 resize_and_wait(LARGE)
 
@@ -162,7 +178,8 @@ def exercise(binary, work, multipane, samples=0):
                     app.kill()
     finally:
         os.close(slave)
-        os.close(master)
+        if master is not None:
+            os.close(master)
     assert capture.index(b"\x1b[?7l") < capture.index(BEGIN)
     frames = capture.split(BEGIN)[1:]
     assert len(frames) >= 4, len(frames)
@@ -187,3 +204,5 @@ if __name__ == "__main__":
     for grid in (False, True):
         with tempfile.TemporaryDirectory() as tmp:
             exercise(options.binary.resolve(), Path(tmp), grid, options.samples)
+        with tempfile.TemporaryDirectory() as tmp:
+            exercise(options.binary.resolve(), Path(tmp), grid, disconnect=True)

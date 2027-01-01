@@ -38,7 +38,7 @@ Two details matter when resizing quickly.
 
 The terminal still controls when pixels appear. For example, [iTerm2 can reflow the alternate screen](https://github.com/gnachman/iTerm2/blob/v3.6.10/sources/VT100ScreenMutableState%2BResizing.m#L1226-L1245) before nit learns the new dimensions. You may briefly see the old layout during a drag.
 
-To check both layouts on macOS or Linux, build with `cargo build --locked -p nit` and run `python3 crates/nit/tests/terminal_resize.py target/debug/nit`. The test checks the bytes delivered to a pseudoterminal, including recovery after a rapid shrink and restore.
+To check both layouts on macOS or Linux, build with `cargo build --locked -p nit` and run `python3 crates/nit/tests/terminal_resize.py target/debug/nit`. The test checks recovery after a rapid shrink and restore, then verifies that nit exits when the pseudoterminal closes. A zero-size window stays open. On Unix, nit checks for a terminal hangup even when the host sends no signal.
 
 To measure your machine, add `--samples 100`. The test alternates between 142×44 and 220×72, then reports the median and 95th percentile from the resize request to receipt of the complete frame. It excludes the terminal emulator's display time. To measure a release build, use `cargo build --release --locked -p nit` and pass `target/release/nit` to the same test.
 

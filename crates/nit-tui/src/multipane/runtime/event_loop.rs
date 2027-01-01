@@ -100,6 +100,15 @@ pub fn run_loop(
     let mut ui = crate::app::ui_events::UiEvents::start(&codex.events, &claude.events)?;
     let mut first = None;
     loop {
+        if ui.terminal_gone() {
+            return finalize_session(
+                state,
+                &workspace_root,
+                had_prior_session,
+                &mut terminals,
+                &mut terminal_popup,
+            );
+        }
         needs_redraw |= approvals.changed();
         // Drain any already-buffered input BEFORE the agent-bus drain so
         // wheel / PgUp / Ctrl+Q events don't get queued behind a 100+

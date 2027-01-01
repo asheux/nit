@@ -382,7 +382,7 @@ pub(super) fn run_loop(
     );
     tracing::info!("Nit editor started. Local proof monitoring uses configured checkers.");
     let mut ui = super::ui_events::UiEvents::start(&codex_runner.events, &claude_runner.events)?;
-    while !interrupted.load(Ordering::Acquire) {
+    while !interrupted.load(Ordering::Acquire) && !ui.terminal_gone() {
         // Shortcuts can continue the loop before the regular reconciliation.
         // Change the input target before reading another key or paste.
         if state.terminal_popup.toggle_requested {
