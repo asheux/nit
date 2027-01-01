@@ -177,7 +177,7 @@ fn git_colors_keep_patch_headers_distinct_from_source_and_indices() {
 }
 
 #[test]
-fn history_tints_the_commit_list_and_keeps_the_file_bar_and_patch_dark() {
+fn history_tints_only_file_navigation_and_keeps_the_commit_selection_distinct() {
     let mut state = fixture();
     state.change_review.commit_file_count = 4;
     state
@@ -201,17 +201,14 @@ fn history_tints_the_commit_list_and_keeps_the_file_bar_and_patch_dark() {
             let r = layout(buf.area, &state.change_review);
             if !expanded {
                 assert_eq!(buf.get(r.commits.x, r.commits.y).bg, theme.selection_bg);
-                assert_eq!(
-                    buf.get(r.commits.x, r.commits.y + 1).bg,
-                    theme.list_background()
-                );
+                assert_eq!(buf.get(r.commits.x, r.commits.y + 1).bg, theme.background);
             }
             for (area, background) in [
-                (r.summary, theme.list_background()),
-                (r.tracking, theme.list_background()),
-                (r.heading, theme.list_background()),
-                (r.detail, theme.background),
-                (r.path, theme.background),
+                (r.summary, theme.background),
+                (r.tracking, theme.background),
+                (r.heading, theme.background),
+                (r.detail, theme.list_background()),
+                (r.path, theme.list_background()),
                 (r.patch, theme.background),
                 (r.footer, theme.background),
             ] {

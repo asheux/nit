@@ -151,10 +151,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         return;
     }
     let r = regions(area, review.files.len());
-    frame.buffer_mut().set_style(
-        r.summary.union(r.files),
-        Style::default().bg(theme.list_background()),
-    );
     let muted = theme.status_idle_style();
     let mut conflicts = 0;
     let mut staged = 0;
@@ -253,6 +249,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         );
     }
     if let Some(file) = review.files.get(review.selected) {
+        frame
+            .buffer_mut()
+            .set_style(r.detail, Style::default().bg(theme.list_background()));
         path_title(frame, r.detail, review, &file.path.to_string_lossy(), theme);
     }
     let current = interaction::ready(review);
@@ -489,21 +488,12 @@ mod tests {
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let r = regions(buffer.area, state.change_review.files.len());
-            let list_bottom = if empty {
-                history::layout(buffer.area, &state.change_review)
-                    .commits
-                    .bottom()
-            } else {
-                r.detail.y
-            };
             for y in 0..buffer.area.height {
                 for x in 0..buffer.area.width {
                     let point = Position::new(x, y);
                     let expected = if !empty && r.files.contains(point) && y == r.files.y {
                         theme.selection_bg
-                    } else if (1..list_bottom).contains(&y)
-                        && (1..buffer.area.width - 1).contains(&x)
-                    {
+                    } else if !empty && r.detail.contains(point) {
                         theme.list_background()
                     } else {
                         theme.background

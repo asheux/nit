@@ -247,10 +247,6 @@ pub(super) fn click(review: &mut ChangeReview, area: Rect, point: Position) -> b
 pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let review = &state.change_review;
     let r = layout(area, review);
-    frame.buffer_mut().set_style(
-        r.summary.union(r.commits),
-        Style::default().bg(theme.list_background()),
-    );
     let muted = theme.status_idle_style();
     let title = Style::default()
         .fg(theme.title)
@@ -406,6 +402,10 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         );
     }
     if let Some(commit) = review.commits.get(review.selected) {
+        frame.buffer_mut().set_style(
+            r.detail.union(r.path),
+            Style::default().bg(theme.list_background()),
+        );
         let id: String = commit.id.chars().take(7).collect();
         let files = file_label(review);
         let label = if let Some(label) = files.as_deref() {
