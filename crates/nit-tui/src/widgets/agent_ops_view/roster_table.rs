@@ -119,6 +119,8 @@ fn aligned(left: &str, right: &str, width: usize) -> String {
 }
 
 fn group(state: &AppState, layout: &RosterLayout, backend: AgentLaneKind, width: usize) -> String {
+    let [.., queue, status] = roster_column_widths(width);
+    let width = content_width(width);
     let a = &state.agents;
     let expanded = roster_backend_is_expanded(state, backend);
     let marker = if layout.selected == Some(RosterSelectableRow::Backend { backend }) {
@@ -179,7 +181,8 @@ fn group(state: &AppState, layout: &RosterLayout, backend: AgentLaneKind, width:
             activity.push(format!("{n} {caption}"));
         }
     }
-    if activity.is_empty() {
+    let has_activity = !activity.is_empty();
+    if !has_activity {
         let summary = match backend {
             AgentLaneKind::Gemini => "View only",
             AgentLaneKind::Mock => "Built-in",
@@ -189,7 +192,7 @@ fn group(state: &AppState, layout: &RosterLayout, backend: AgentLaneKind, width:
         activity.push(summary.into());
     }
     // Keep faults visible even on collapsed providers in the smallest panes.
-    let reserved = if c.errors + c.running + c.waiting > 0 {
+    let reserved = if has_activity {
         activity[0].len() + 2
     } else {
         0
@@ -226,6 +229,16 @@ fn group(state: &AppState, layout: &RosterLayout, backend: AgentLaneKind, width:
         }
         summary.push_str(&item);
     }
+    // Align the last activity count with Q, keeping earlier counts compact.
+    // Fall back to the full phrase if a tight row needs every cell.
+    if has_activity && queue > 0 {
+        if let Some((counts, caption)) = summary.rsplit_once(' ') {
+            let count_end = width - status - 1;
+            if label.width() + 2 + counts.len() <= count_end {
+                return format!("{} {caption:>status$}", aligned(&label, counts, count_end));
+            }
+        }
+    }
     aligned(&label, &summary, width)
 }
 
@@ -258,7 +271,7 @@ pub(super) fn roster_lines(
         let Some(agent_idx) = meta.agent_idx else {
             out.push(match meta.node {
                 RosterBodyNode::Backend { backend } => {
-                    padded_row(group(state, layout, backend, content_width(width)), width)
+                    padded_row(group(state, layout, backend, width), width)
                 }
                 _ => fit_left("   No Gemini runner", width),
             });
@@ -437,15 +450,19 @@ pub(super) fn styled(
             // Preserve the padding in the copyable row and color each count separately.
             let mut remaining = summary;
             while !remaining.is_empty() {
+                // A padded gap inside a count and its caption is not a separator.
                 let body = remaining.trim_start();
+                let caption = body
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .trim_start();
+                let (body, color) = match caption.split_whitespace().next() {
+                    Some("error" | "errors") => (caption, theme.error),
+                    Some("waiting") => (caption, theme.warning),
+                    Some("running") => (caption, theme.title_focused),
+                    _ => (body, theme.muted),
+                };
                 let n = body.find("  ").unwrap_or(body.len());
                 let (chunk, tail) = remaining.split_at(remaining.len() - body.len() + n);
-                let color = match chunk.split_whitespace().last() {
-                    Some("error" | "errors") => theme.error,
-                    Some("waiting") => theme.warning,
-                    Some("running") => theme.title_focused,
-                    _ => theme.muted,
-                };
                 spans.push(Span::styled(chunk.to_owned(), group.fg(color)));
                 remaining = tail;
             }

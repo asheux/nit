@@ -205,6 +205,47 @@ fn checked_roster_table(state: &AppState, width: usize) -> Vec<String> {
 }
 
 #[test]
+fn roster_backend_count_uses_the_queue_edge_and_keeps_its_status_color() {
+    let mut state = super::tests::roster_state(false);
+    let theme = Theme::default();
+    let first = roster_body_offset(&state);
+    for (status, count, caption, color) in [
+        (AgentStatus::Running, 1, "running", theme.title_focused),
+        (AgentStatus::Waiting, 12, "waiting", theme.warning),
+        (AgentStatus::Error, 1, "error", theme.error),
+        (AgentStatus::Error, 2, "errors", theme.error),
+    ] {
+        state.agents.agents = (0..count)
+            .map(|i| lane(&format!("agent-{i}"), status))
+            .collect();
+        let number = count.to_string();
+        for width in [47, 58, 59, 65, 66, 71, 96] {
+            let rows = checked_roster_table(&state, width);
+            let header = &rows[first - 2];
+            let group = &rows[first];
+            let before_status = group.trim_end().strip_suffix(caption).unwrap().trim_end();
+            assert!(before_status.ends_with(&number));
+            assert_eq!(
+                before_status.width(),
+                header.find('Q').unwrap() + 1,
+                "{group}"
+            );
+            let styled = roster_styled_line(&state, first, group, width, &theme);
+            let pair = styled
+                .spans
+                .iter()
+                .find(|s| s.content.contains(caption))
+                .unwrap();
+            assert_eq!(
+                pair.content.split_whitespace().next(),
+                Some(number.as_str())
+            );
+            assert_eq!(pair.style.fg, Some(color));
+        }
+    }
+}
+
+#[test]
 fn roster_table_keeps_live_columns_and_copied_rows_aligned_at_every_width() {
     fn end(row: &str, value: &str) -> usize {
         let (before, _) = row
@@ -253,6 +294,7 @@ fn roster_table_keeps_live_columns_and_copied_rows_aligned_at_every_width() {
             let edge = end(&rows[0], "Activity");
             assert_eq!(end(heading, "Status"), edge);
             assert_eq!(end(backend, "running"), edge);
+            assert_eq!(end(backend, "1"), end(heading, "Q"), "width {width}");
             assert_eq!(end(error, "Error"), edge);
         }
         assert_eq!(live.contains("mis-021"), width >= 40, "width {width}");
