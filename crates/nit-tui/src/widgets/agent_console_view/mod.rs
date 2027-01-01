@@ -273,9 +273,10 @@ fn composer_title(
     let mut words = draft.split_whitespace();
     let mut command = words.next();
     if direct_chat && mission.is_none() && command == Some("@agent") {
-        return words
-            .next()
-            .map_or_else(|| "Choose an agent".into(), |id| format!("To {id}"));
+        return words.next().map_or_else(
+            || "Choose an agent".into(),
+            |id| format!("To {}", crate::swarm::compact_agent_display_id(id)),
+        );
     }
     if matches!(command, Some("@queue" | "@q")) {
         command = words.next();
@@ -304,11 +305,20 @@ fn composer_title(
                 swarm.and_then(|swarm| swarm.only_operator_followup_task(mid))
             });
         return match task {
+            Some(id)
+                if command == Some("@agent")
+                    || target.and_then(|t| t.agent_id.as_deref()) == Some(id) =>
+            {
+                format!("To {} · {mid}", crate::swarm::compact_agent_display_id(id))
+            }
             Some(task) => format!("To {task} · {mid}"),
             None => format!("To swarm {mid}"),
         };
     }
-    agent.map_or_else(|| "CHAT BOX".into(), |id| format!("To {id}"))
+    agent.map_or_else(
+        || "CHAT BOX".into(),
+        |id| format!("To {}", crate::swarm::compact_agent_display_id(id)),
+    )
 }
 
 /// Keep the mission setting distinct from the Auto permissions switch.
@@ -1331,7 +1341,7 @@ pub fn artifact_message_index_for_line_with_pane(
     // with our row count.
     let ordered = visible_messages_grouped_for_pane(state, pane_idx, mission, agent);
 
-    let pending = pending_by_message(state, &ordered.anchors);
+    let pending = pending_by_message(state, swarm, &ordered.anchors);
 
     let mut row_cursor = 0usize;
     for (msg_idx, msg) in ordered.messages {
@@ -1367,6 +1377,7 @@ type SteerAnchors = std::collections::HashMap<usize, std::collections::HashMap<S
 /// Share placement across cached chat, individual panes and artifact hit testing.
 fn pending_by_message(
     state: &AppState,
+    swarm: Option<&SwarmRuntime>,
     anchors: &SteerAnchors,
 ) -> std::collections::HashMap<usize, Vec<String>> {
     let mut pending: std::collections::HashMap<usize, Vec<String>> =
@@ -1379,6 +1390,17 @@ fn pending_by_message(
         .iter()
         .chain(state.agents.claude_turn_prompt_idx.iter())
     {
+        // Keep follow-up planning and worker turns together in the live
+        // mission roster, even when they have an individual prompt anchor.
+        if state
+            .agents
+            .messages
+            .get(prompt_idx)
+            .and_then(|msg| msg.mission_id.as_deref())
+            .is_some_and(|mid| swarm.is_some_and(|runtime| runtime.is_active_mission(mid)))
+        {
+            continue;
+        }
         let is_active = state.agents.active_turns.contains_key(agent_id)
             || queued
                 .get_or_insert_with(|| {
@@ -1423,7 +1445,7 @@ fn live_rows(
     history: &AgentConsoleRowsCache,
 ) -> Inserts {
     let mut inserts = Vec::new();
-    let pending = pending_by_message(state, &history.steer_anchors);
+    let pending = pending_by_message(state, swarm, &history.steer_anchors);
     let mut inline_shown = std::collections::HashSet::<&str>::new();
     if !pending.is_empty() {
         for &(pos, msg_idx) in &history.breather_slots {
@@ -2828,45 +2850,22 @@ fn format_indexed_message_rows(
             .collect::<Vec<_>>();
     }
 
-    // Swarm meta is shown in the "Working ..." table footer when in swarm mission context, so
-    // don't also render it as a transcript message.
-    if msg.agent_id.as_deref() == Some("swarm") && msg.text.starts_with("Swarm ") {
-        return Vec::new();
-    }
     // Operator-facing system alerts (clamp warnings, ulimit advisories)
     // always render their full text inline, separate from team updates.
     if msg.kind.as_deref() == Some(crate::swarm::SYSTEM_ALERT_KIND) {
-        let prefix = "\u{21b3} [swarm] ";
-        let continuation = "  [swarm] ";
-        // Reserve column space for the per-line prefix so wrap_visual_line
-        // produces fragments that fit *after* "↳ [swarm] " (or the
-        // continuation indent on subsequent rows). Without this the text
-        // overruns the pane and gets visually clipped at the right edge.
-        let first_avail = width.saturating_sub(UnicodeWidthStr::width(prefix)).max(1);
-        let cont_avail = width
-            .saturating_sub(UnicodeWidthStr::width(continuation))
-            .max(1);
+        let prefix = match width {
+            0..=8 => "",
+            9..=29 => "↳ ",
+            _ => "↳ [swarm] ",
+        };
+        let indent = " ".repeat(prefix.width());
         let mut out = Vec::new();
-        for line in msg.text.split('\n') {
-            let wrapped = wrap_visual_line(line, first_avail);
-            // Re-wrap continuation rows at their own (smaller) width so
-            // the indented "[swarm] ..." lines don't overflow either.
-            let mut iter = wrapped.into_iter();
-            if let Some(first) = iter.next() {
-                out.push(ThreadRow {
-                    text: pad_line_right(&format!("{prefix}{first}"), width),
-                    kind: ThreadRowKind::StatusSubRow,
-                });
-                let rest: String = iter.collect::<Vec<_>>().join(" ");
-                if !rest.is_empty() {
-                    for cont in wrap_visual_line(&rest, cont_avail) {
-                        out.push(ThreadRow {
-                            text: pad_line_right(&format!("{continuation}{cont}"), width),
-                            kind: ThreadRowKind::StatusSubRow,
-                        });
-                    }
-                }
-            }
+        for line in wrap_visual_line(&msg.text, width.saturating_sub(indent.len())) {
+            let lead = if out.is_empty() { prefix } else { &indent };
+            out.push(ThreadRow {
+                text: pad_to_width(&format!("{lead}{line}"), width),
+                kind: ThreadRowKind::StatusSubRow,
+            });
         }
         out.push(ThreadRow {
             text: String::new(),
@@ -2879,7 +2878,8 @@ fn format_indexed_message_rows(
     // already cover each clone's completion. (System alerts above already
     // returned, so this filter only affects routine swarm broadcasts.)
     if msg.agent_id.as_deref() == Some("swarm")
-        && matches!(msg.channel, nit_core::AgentChannel::Broadcast)
+        && (msg.text.starts_with("Swarm ")
+            || matches!(msg.channel, nit_core::AgentChannel::Broadcast))
     {
         return Vec::new();
     }
@@ -2945,7 +2945,7 @@ fn format_indexed_message_rows(
 
 fn agent_identity_badge(state: &AppState, agent_id: &str) -> String {
     let id_full = agent_id.trim();
-    if let Some(label) = compact_swarm_clone_label(id_full) {
+    if let Some(label) = swarm_clone_label(id_full) {
         return truncate_label(&label, AGENT_BADGE_MAX_CHARS);
     }
     if let Some(base_id) = chat_clone_base_id(id_full) {
@@ -2974,51 +2974,14 @@ fn agent_identity_badge(state: &AppState, agent_id: &str) -> String {
     truncate_label(&format!("{role}/{id}"), AGENT_BADGE_MAX_CHARS)
 }
 
-fn compact_swarm_clone_label(agent_id: &str) -> Option<String> {
-    let (_base, rest) = agent_id.split_once(SWARM_CLONE_INFIX)?;
-    let rest = rest.trim();
-    if rest.is_empty() {
-        return None;
-    }
-
-    let first_dash = rest.find('-')?;
-    let second_dash_rel = rest[first_dash.saturating_add(1)..].find('-')?;
-    let second_dash = first_dash.saturating_add(1).saturating_add(second_dash_rel);
-    let (_mission_id, suffix) = rest.split_at(second_dash);
-    let suffix = suffix.trim_start_matches('-').trim();
-    if suffix.is_empty() {
-        return Some(rest.to_string());
-    }
-
-    let parts = suffix
-        .split('-')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    if parts.is_empty() {
-        Some(suffix.to_string())
-    } else {
-        Some(parts.join(" "))
-    }
-}
-
-fn swarm_clone_source_label(agent_id: &str) -> Option<String> {
-    let (base, rest) = agent_id.split_once(SWARM_CLONE_INFIX)?;
-    let base = base.trim();
-    let rest = rest.trim();
-    if base.is_empty() || rest.is_empty() {
-        return None;
-    }
-
-    let first_dash = rest.find('-')?;
-    let second_dash_rel = rest[first_dash.saturating_add(1)..].find('-')?;
-    let second_dash = first_dash.saturating_add(1).saturating_add(second_dash_rel);
-    let (_mission_id, suffix) = rest.split_at(second_dash);
-    let suffix = suffix.trim_start_matches('-').trim();
-    if suffix.is_empty() {
-        return Some(base.to_string());
-    }
-    Some(format!("{base}#{suffix}"))
+/// Saved replies may outlive their worker lanes. Derive both parts from
+/// the original routing ID so a worker keeps its name throughout the chat.
+fn swarm_clone_label(agent_id: &str) -> Option<String> {
+    let name = crate::swarm::clone_callsign(agent_id)?;
+    let base = crate::swarm::resolve_base_agent_id(agent_id);
+    let model =
+        crate::multipane::agent_id::parse_pane_agent_id(base).map_or(base, |(model, _)| model);
+    Some(format!("{name} · {model}"))
 }
 
 // Extract the mission_id from a swarm clone agent ID. Mirrors
@@ -3043,7 +3006,7 @@ fn swarm_clone_mission_id(agent_id: &str) -> Option<&str> {
 
 pub(super) fn agent_roster_label(agent: &AgentLane) -> String {
     let id_full = agent.id.trim();
-    if let Some(label) = swarm_clone_source_label(id_full) {
+    if let Some(label) = swarm_clone_label(id_full) {
         return label;
     }
     if chat_clone_base_id(id_full).is_some() {

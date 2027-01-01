@@ -696,6 +696,101 @@ fn judge_repair_sees_edges_added_by_the_verifier_pass() {
 }
 
 #[test]
+fn parallel_research_writers_become_ready_together_between_judges() {
+    let mut tasks = vec![
+        make_task("survey", "reader", Some("research"), vec![]),
+        make_task("map", "a", Some("judge"), vec!["survey"]),
+        make_task("coverage", "b", Some("judge"), vec![]),
+        make_writer_task("index", "i", Some("integrate"), true),
+        make_task("review", "v", Some("review"), vec!["index"]),
+    ];
+    tasks[3].deps.push("coverage".into());
+    for n in 0..2_000 {
+        let id = format!("topic-{n}");
+        let role = if n % 2 == 0 {
+            "research"
+        } else {
+            "computational-research"
+        };
+        let mut topic = make_writer_task(&id, &id, Some(role), true);
+        topic.deps.push("map".into());
+        tasks[2].deps.push(id);
+        tasks.push(topic);
+    }
+    apply_role_dependency_ordering(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        &Default::default(),
+        SwarmMissionKind::ComputationalResearch,
+        Some("i"),
+        &mut tasks,
+        true,
+    );
+    assert!(ensure_deps_resolve(&mut tasks, SwarmTemplate::Parallel).is_empty());
+    assert!(analyze_swarm_dag(&tasks).is_empty());
+    assert_eq!(tasks[1].deps, ["survey"]);
+    assert!(tasks[3].deps.contains(&"coverage".into()));
+    assert_eq!(tasks[4].deps, ["index"]);
+    assert!(tasks[5..].iter().all(|task| task.deps == ["map"]));
+
+    let mut run = make_run_with_tasks(SwarmTemplate::Parallel, tasks);
+    run.tasks[0].state = SwarmTaskState::Done;
+    run.tasks[1].state = SwarmTaskState::Done;
+    refresh_task_readiness(&mut run);
+    assert!(run.tasks[5..]
+        .iter()
+        .all(|task| task.state == SwarmTaskState::Ready));
+    assert!(run.tasks[2..5]
+        .iter()
+        .all(|task| task.state == SwarmTaskState::Pending));
+    for task in &mut run.tasks[5..] {
+        task.state = SwarmTaskState::Done;
+    }
+    refresh_task_readiness(&mut run);
+    assert_eq!(run.tasks[2].state, SwarmTaskState::Ready);
+    assert_eq!(run.tasks[3].state, SwarmTaskState::Pending);
+}
+
+#[test]
+fn parallel_research_writers_keep_explicit_inputs_and_respect_workspace_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    for strict in [false, true] {
+        if strict {
+            std::fs::create_dir(dir.path().join(".nit")).unwrap();
+            std::fs::write(
+                dir.path().join(".nit/config.toml"),
+                "[swarm.role_deps]\nintegrate = [\"research\"]\n",
+            )
+            .unwrap();
+        }
+        let mut tasks = [
+            make_task("primary", "a", Some("research"), vec![]),
+            make_task("other", "b", Some("research"), vec![]),
+            make_writer_task("article", "c", Some("research"), true),
+            make_writer_task("appendix", "d", Some("research"), true),
+            make_writer_task("notes", "e", Some("research"), true),
+        ];
+        tasks[2].deps.push("primary".into());
+        tasks[3].deps.push("article".into());
+        apply_role_dependency_ordering(
+            dir.path(),
+            &Default::default(),
+            SwarmMissionKind::Research,
+            None,
+            &mut tasks,
+            true,
+        );
+        assert!(analyze_swarm_dag(&tasks).is_empty());
+        assert!(tasks[3].deps.contains(&"article".into()));
+        if strict {
+            assert_eq!(tasks[2].deps, ["primary", "other", "notes"]);
+        } else {
+            assert_eq!(tasks[2].deps, ["primary"]);
+            assert_eq!(tasks[4].deps, ["primary", "other"]);
+        }
+    }
+}
+
+#[test]
 fn role_ordering_handles_a_large_partly_wired_judge_in_plan_order() {
     let mut tasks = vec![make_task("judge", "j", Some("judge"), vec!["r9", "r0"])];
     for index in 0..10_000 {

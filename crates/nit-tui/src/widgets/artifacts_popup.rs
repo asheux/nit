@@ -570,7 +570,8 @@ fn build_message_lines(
     } else {
         "REPLY"
     };
-    let owner = message.agent_id.as_deref().unwrap_or("You");
+    let agent_id = message.agent_id.as_deref().unwrap_or("You");
+    let owner = compact_agent_display_id(agent_id);
     let at = if message.at.trim().is_empty() {
         "--"
     } else {
@@ -608,7 +609,7 @@ fn build_message_lines(
         label_style,
         value_style,
     ));
-    out.push(kv_line("agent:", owner, label_style, value_style));
+    out.push(kv_line("agent:", agent_id, label_style, value_style));
 
     out.push(Line::from(Span::styled(
         rule,
@@ -641,7 +642,11 @@ fn build_persisted_patch_lines(
 
     let mut out = Vec::new();
     out.push(popup_title_line(
-        &format!(" PATCH  {}  {}", patch.agent_id, patch.status),
+        &format!(
+            " PATCH  {}  {}",
+            compact_agent_display_id(&patch.agent_id),
+            patch.status
+        ),
         theme,
     ));
     out.push(popup_rule_line(width, theme));
@@ -706,7 +711,7 @@ fn build_persisted_evidence_lines(
     let value_style = Style::default().fg(theme.foreground);
 
     let mut out = Vec::new();
-    let owner = item.agent_id.as_deref().unwrap_or("system");
+    let owner = compact_agent_display_id(item.agent_id.as_deref().unwrap_or("system"));
     out.push(popup_title_line(&format!(" EVIDENCE  {owner}"), theme));
     out.push(popup_rule_line(width, theme));
     out.push(kv_line("title:", &item.title, label_style, value_style));

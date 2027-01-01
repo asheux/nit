@@ -33,6 +33,10 @@ pub(super) struct SwarmPlanTaskV2 {
     pub(super) artifacts: Vec<String>,
     #[serde(default)]
     pub(super) done_when: Option<String>,
+    // A malformed optional extension must not downgrade a v2 plan to
+    // the v1 parser, which knows nothing about dependencies or roles.
+    #[serde(default)]
+    pub(super) parts: serde_json::Value,
 }
 
 #[derive(serde::Deserialize)]
@@ -50,6 +54,7 @@ pub(super) struct SwarmPlanTaskV1 {
 }
 
 pub(super) struct ParsedSwarmPlan {
+    pub(super) parts: std::collections::HashMap<String, Vec<String>>,
     pub(super) tasks: Vec<SwarmTask>,
     pub(super) synthesis_prompt: Option<String>,
     pub(super) integrator_agent_id: Option<String>,

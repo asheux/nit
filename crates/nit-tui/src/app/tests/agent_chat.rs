@@ -1823,18 +1823,11 @@ fn shared_planner_reopen_keeps_prompt_links_on_their_turns() {
             crate::app::dispatch::turn_workspace(&state, agent, None),
             other.path()
         );
-        let peer = state
-            .agents
-            .missions
-            .iter()
-            .find(|m| m.id == mid)
-            .unwrap()
-            .assigned_agents
-            .iter()
-            .find(|id| id.as_str() != agent)
-            .unwrap();
+        let peer = format!("{agent}#swarm-{mid}-clone-01");
+        assert_eq!(swarm.session_config(&mid).unwrap().size, 2);
+        assert!(state.agents.agents_get(&peer).is_none());
         assert_eq!(
-            crate::app::dispatch::turn_workspace(&state, peer, Some(&mid)),
+            crate::app::dispatch::turn_workspace(&state, &peer, Some(&mid)),
             project
         );
         assert_eq!(

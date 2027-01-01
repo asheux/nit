@@ -451,12 +451,21 @@ impl Serialize for TaskMetadata<'_> {
         let task = self.0;
         let directory = crate::swarm::task_directory(&task.id);
         let encoded = directory != task.id;
-        let mut row = serializer.serialize_struct("TaskMetadata", 13 + usize::from(encoded))?;
+        let callsign = crate::swarm::clone_callsign(&task.agent_id);
+        let mut row = serializer.serialize_struct(
+            "TaskMetadata",
+            13 + usize::from(encoded) + usize::from(callsign.is_some()),
+        )?;
         if encoded {
             row.serialize_field("evidence_dir", directory.as_ref())?;
         }
         row.serialize_field("id", &task.id)?;
         row.serialize_field("agent_id", &task.agent_id)?;
+        // The board can match a visible worker without duplicating the
+        // naming algorithm. Routing and approval still use the exact ID.
+        if let Some(name) = callsign {
+            row.serialize_field("callsign", &name)?;
+        }
         row.serialize_field("role", &task.role)?;
         row.serialize_field("title", &task.title)?;
         row.serialize_field("state", &task.state)?;
@@ -797,6 +806,19 @@ mod snapshot_tests {
             assert!(path.len() <= 255 && !path.contains('/') && !path.starts_with('.'));
         }
         assert!(names.contains("review.1") && names.contains("review_1"));
+    }
+
+    #[test]
+    fn clone_metadata_keeps_the_routing_id_and_the_display_name() {
+        let agent = "gpt#swarm-mis-003-clone-1234";
+        let swarm = crate::swarm::test_runtime_with_running_tasks("mis-003", &[(agent, "review")]);
+        let view = swarm.swarm_persistence("mis-003").unwrap();
+        let row = serde_json::to_value(TaskMetadata(&view.tasks[0])).unwrap();
+        assert_eq!(row["agent_id"], agent);
+        assert_eq!(
+            row["callsign"],
+            crate::swarm::clone_callsign(agent).unwrap()
+        );
     }
 
     #[test]

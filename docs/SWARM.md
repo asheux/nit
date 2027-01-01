@@ -8,7 +8,11 @@ Describe the result you need, who will use it and how to check it. For example, 
 @swarm 4 No edits. Turn notes.md into a five-minute lesson for beginners. Draft the lesson and have someone else check each claim against the notes. Reply in chat.
 ```
 
-The team size includes the planner. Spare workers can help when a new task is ready. [See examples of roles and how nit assigns tasks.](SWARM_SCHEDULING.md#choose-roles-by-the-result)
+The number sets how many agents the team can use, including the planner.
+For example, `@swarm 100` can produce 11 tasks. Seven workers might start
+together while four tasks wait for their results. Chat shows the team size,
+active workers, queued turns and task progress separately.
+[See how nit assigns tasks.](SWARM_SCHEDULING.md#choose-roles-by-the-result)
 
 ## Start from one prompt
 
@@ -104,6 +108,8 @@ The `@swarm` command defaults to four agents including the planner. Add a count 
 - In parallel or bulk, use **Space** to mark workers. When the team has fewer places than available workers, nit chooses idle workers first, then shorter queues. Ties keep roster order.
 - Expand a worker to suggest a role. nit uses the role and workload to suggest who should combine edits. It gives no model or provider priority. In bulk, you can pick the writer yourself. Follow-ups and broadcasts stay with the original team when you change the roster.
 - nit can use multiple copies of a model. `@swarm all` uses the planner and available marked agents. Without marks, it counts the available models and uses that many copies of the selected model.
+- The roster counts all entries for each provider, including idle models. **Workers used** in chat counts each worker once per plan, even if it takes several tasks. **Active** counts workers running now. A task waiting for another result stays off the queue until that result arrives.
+- A new copy appears in the roster when it receives work. Follow names like **Kestrel** or **Arctic Kite** across chat, the roster and the board. In the `@agent` picker, search for `ArcticKite` or `Arctic-Kite` and select the matching row. Each name belongs to one worker in that mission. Check the full agent ID in approval requests.
 - A mission can have more tasks than agents. nit queues extra work and reuses workers as they finish. There is no fixed maximum number of agents or tasks in a standard swarm. Large teams still need enough memory, disk space and model context for their plans.
 - Use `--codex-max-parallel-turns` to choose how many turns each provider can run at once. The default is eight. nit estimates how many turns your computer can support and queues the rest. For example, `nit --codex-max-parallel-turns 2 .` lets a large team work through its queue two turns at a time per provider.
 - A `Template:` line in your message or a parallel or bulk roster choice with at least two Codex agents can also start a team. These choices take priority over automatic selection and use configured project checks.

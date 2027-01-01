@@ -74,11 +74,11 @@ pub(super) fn rows(
     artifact: Option<usize>,
 ) -> Vec<ThreadRow> {
     let src = msg.agent_id.as_deref().unwrap_or("Agent");
-    let agent = state
-        .agents
-        .agents_get(src)
-        .map(|a| a.role.trim())
-        .filter(|role| !role.is_empty())
+    let clone = swarm_clone_label(src);
+    let agent = clone
+        .as_deref()
+        .or_else(|| state.agents.agents_get(src).map(|a| a.role.trim()))
+        .filter(|name| !name.is_empty())
         .unwrap_or(src);
     let elapsed = msg
         .turn
@@ -100,20 +100,19 @@ pub(super) fn rows(
         )];
     }
     if let Some(kind) = work_kind(state, msg) {
-        let name = compact_swarm_clone_label(src).unwrap_or_else(|| agent.to_owned());
         let indent = if width < super::breather::WIDE_TURN {
             ""
         } else {
             "    "
         };
-        let mut rows = vec![header(
-            &format!("{indent}↳ {kind} · {name}"),
-            elapsed.as_deref(),
-            width,
-            artifact,
-        )];
+        let label = if clone.is_some() {
+            format!("{indent}↳ {agent}")
+        } else {
+            format!("{indent}↳ {kind} · {agent}")
+        };
+        let mut rows = vec![header(&label, elapsed.as_deref(), width, artifact)];
         if let Some(note) = msg.turn.as_ref().and_then(|t| t.team_update.as_deref()) {
-            super::progress::append_finished(&mut rows, &name, note, width);
+            super::progress::append_finished(&mut rows, agent, note, width);
         }
         return rows;
     }

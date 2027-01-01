@@ -19,8 +19,9 @@ use time::OffsetDateTime;
 
 use crate::app::SWARM_ROLE_OPTIONS as ROSTER_ROLE_OPTIONS;
 use crate::swarm::{
-    chat_clone_base_id, is_chat_clone_agent_id, normalize_role_label, SwarmDashboardView,
-    SwarmPersistenceView, SwarmRuntime, SwarmTaskArtifacts, SWARM_CLONE_INFIX,
+    chat_clone_base_id, clone_callsign, compact_agent_display_id, is_chat_clone_agent_id,
+    normalize_role_label, SwarmDashboardView, SwarmPersistenceView, SwarmRuntime,
+    SwarmTaskArtifacts, SWARM_CLONE_INFIX,
 };
 use crate::theme::{dim_bg_towards, Theme};
 use crate::widgets::text_selection::apply_ui_selection;
@@ -532,10 +533,7 @@ fn swarm_clone_label_parts(agent_id: &str) -> Option<(&str, &str)> {
         return None;
     }
 
-    let first_dash = rest.find('-')?;
-    let second_dash_rel = rest[first_dash.saturating_add(1)..].find('-')?;
-    let second_dash = first_dash.saturating_add(1).saturating_add(second_dash_rel);
-    let (mission_id, suffix) = rest.split_at(second_dash);
+    let (mission_id, suffix) = rest.split_at(rest.rfind("-clone-")?);
     let mission_id = mission_id.trim();
     let suffix = suffix.trim_start_matches('-').trim();
     if mission_id.is_empty() || suffix.is_empty() {
@@ -599,15 +597,10 @@ fn swarm_clone_display_label(agent_id: &str, role: Option<&str>) -> Option<Strin
         .filter(|role| !role.is_empty())
         .map(normalize_roster_role_hint);
 
-    let Some((_mission_id, suffix)) = swarm_clone_label_parts(agent_id) else {
-        let label = compact_swarm_clone_suffix(rest);
-        return Some(match role {
-            Some(role) => format!("{label} [{role}]"),
-            None => label,
-        });
-    };
-
-    let label = compact_swarm_clone_suffix(suffix);
+    let label = clone_callsign(agent_id).unwrap_or_else(|| {
+        let suffix = swarm_clone_label_parts(agent_id).map_or(rest, |(_, suffix)| suffix);
+        compact_swarm_clone_suffix(suffix)
+    });
     Some(match role {
         Some(role) => format!("{label} [{role}]"),
         None => label,
@@ -1437,9 +1430,8 @@ fn roster_grouped_agent_indices(state: &AppState) -> Vec<(AgentLaneKind, Vec<usi
     out
 }
 
-/// Total agent count per backend group BEFORE the per-group display cap.
-/// Used to render "Codex (12 of 48)" in the roster header so operators can
-/// see how many lanes a busy backend actually has.
+/// Roster entries before the per-backend display cap. These include
+/// idle models and workers from other missions.
 fn roster_backend_total_counts(state: &AppState) -> Vec<(AgentLaneKind, usize)> {
     let mut codex = 0usize;
     let mut claude = 0usize;
@@ -1543,13 +1535,7 @@ fn roster_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize) ->
     for (backend, agent_indices) in roster_grouped_agent_indices(state) {
         let backend_selected = selected_row == Some(RosterSelectableRow::Backend { backend });
         let total = backend_totals.get(&backend).copied().unwrap_or(0);
-        let count_suffix = if total > agent_indices.len() {
-            format!(" ({} of {total})", agent_indices.len())
-        } else if total > 1 {
-            format!(" ({total})")
-        } else {
-            String::new()
-        };
+        let expanded = roster_backend_is_expanded(state, backend);
         // Async-probe state for the loader indicator. Claude + Gemini are
         // the only backends whose model list is fetched via subprocess; the
         // flag stays `true` from `init_agents` until `BackendModelsLoaded`
@@ -1572,37 +1558,45 @@ fn roster_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize) ->
         } else {
             ""
         };
-        let label = format!(
-            "{} {}{count_suffix}{status_suffix}",
-            if roster_backend_is_expanded(state, backend) {
-                tree_open_glyph()
-            } else {
-                tree_closed_glyph()
-            },
-            roster_backend_group_label(backend)
-        );
+        let tree = if expanded {
+            tree_open_glyph()
+        } else {
+            tree_closed_glyph()
+        };
+        let mut label = format!("{tree} {}", roster_backend_group_label(backend));
+        let shown = agent_indices.len();
+        let room = width.saturating_sub(1 + label.chars().count() + status_suffix.chars().count());
+        if expanded && total > shown {
+            let options = [
+                format!(" · {shown} of {total} roster entries shown"),
+                format!(" · {shown} of {total} shown"),
+                format!(" {shown}/{total} shown"),
+                format!(" {shown} shown"),
+            ];
+            if let Some(count) = options.iter().find(|s| s.chars().count() <= room) {
+                label.push_str(count);
+            }
+        } else if total > 1 {
+            let count = format!(" · {total} roster entries");
+            let short = format!(" {total} entries");
+            if count.chars().count() <= room {
+                label.push_str(&count);
+            } else if short.len() <= room {
+                label.push_str(&short);
+            }
+        }
+        label.push_str(status_suffix);
         let marker = if backend_selected {
             cursor_glyph()
         } else {
             ' '
         };
-        if default_only {
-            // Use the empty status columns too, even on compact layouts.
-            out.push(format!(
-                "{marker}{}",
-                fit_left(&label, width.saturating_sub(1))
-            ));
-        } else {
-            out.push(format!(
-                "{marker}{} {} {} {} {}",
-                fit_left(&label, widths[0]),
-                fit_left("", widths[1]),
-                fit_right("", widths[2]),
-                fit_right("", widths[3]),
-                fit_left("", widths[4]),
-            ));
-        }
-        if !roster_backend_is_expanded(state, backend) {
+        // Backend headings have no status columns. Use the whole row.
+        out.push(format!(
+            "{marker}{}",
+            fit_left(&label, width.saturating_sub(1))
+        ));
+        if !expanded {
             continue;
         }
 
@@ -2319,7 +2313,8 @@ fn dag_lines_for_dashboard(dashboard: &SwarmDashboardView, width: usize) -> Vec<
                 ));
             }
 
-            let details_1 = format!("agent: {}  role: {role}", task.agent_id);
+            let owner = compact_agent_display_id(&task.agent_id);
+            let details_1 = format!("agent: {owner}  role: {role}");
             let details_1_chunks = wrap_cell_text(&details_1, task_widths[2].saturating_sub(2));
             for chunk in details_1_chunks {
                 let line = format!("{} {chunk}", arrow_glyph());
@@ -3015,17 +3010,23 @@ fn tokenize_for_bm25(text: &str) -> Vec<String> {
 
 fn build_search_fields(
     kind: &str,
-    owner: &str,
+    agent_id: &str,
     source: &str,
     full_text: &str,
-) -> (String, Vec<String>) {
-    let hay = format!(
+) -> (String, String, Vec<String>) {
+    let owner = compact_agent_display_id(agent_id);
+    let mut hay = format!(
         "{kind} {owner} {source} {}",
         summarize_text_preview(full_text, GLOBAL_ARCHIVE_FULLTEXT_CHARS)
-    )
-    .to_ascii_lowercase();
+    );
+    // The model and exact lane are still searchable after a mission closes.
+    if owner != agent_id {
+        hay.push(' ');
+        hay.push_str(agent_id);
+    }
+    hay.make_ascii_lowercase();
     let tokens = tokenize_for_bm25(&hay);
-    (hay, tokens)
+    (owner, hay, tokens)
 }
 
 fn legacy_planner_reply(msg: &AgentMessage) -> bool {
@@ -3093,13 +3094,10 @@ fn extract_run_entries(
         } else {
             "REPLY"
         };
-        let owner = msg
-            .agent_id
-            .as_deref()
-            .map(crate::swarm::compact_agent_display_id)
-            .unwrap_or_else(|| "You".into());
+        let agent = msg.agent_id.as_deref().unwrap_or("You");
         let preview = summarize_text_preview(&msg.text, GLOBAL_ARCHIVE_PREVIEW_CHARS);
-        let (search_hay, search_tokens) = build_search_fields(kind, &owner, ctx.source, &msg.text);
+        let (owner, search_hay, search_tokens) =
+            build_search_fields(kind, agent, ctx.source, &msg.text);
         out.push(GlobalArchiveEntry {
             kind,
             owner,
@@ -3117,10 +3115,10 @@ fn extract_run_entries(
     }
 
     for (idx, patch) in run.patches.iter().enumerate() {
-        let owner = if patch.agent_id.is_empty() {
-            "system".to_string()
+        let agent = if patch.agent_id.is_empty() {
+            "system"
         } else {
-            crate::swarm::compact_agent_display_id(&patch.agent_id)
+            patch.agent_id.as_str()
         };
         let preview = if !patch.title.is_empty() {
             summarize_text_preview(&patch.title, GLOBAL_ARCHIVE_PREVIEW_CHARS)
@@ -3132,8 +3130,8 @@ fn extract_run_entries(
         } else {
             &patch.summary
         };
-        let (search_hay, search_tokens) =
-            build_search_fields("PATCH", &owner, ctx.source, full_text);
+        let (owner, search_hay, search_tokens) =
+            build_search_fields("PATCH", agent, ctx.source, full_text);
         out.push(GlobalArchiveEntry {
             kind: "PATCH",
             owner,
@@ -3151,14 +3149,10 @@ fn extract_run_entries(
     }
 
     for (idx, item) in run.evidence.iter().enumerate() {
-        let owner = item
-            .agent_id
-            .as_deref()
-            .map(crate::swarm::compact_agent_display_id)
-            .unwrap_or_else(|| "system".into());
+        let agent = item.agent_id.as_deref().unwrap_or("system");
         let preview = summarize_text_preview(&item.title, GLOBAL_ARCHIVE_PREVIEW_CHARS);
-        let (search_hay, search_tokens) =
-            build_search_fields("EVIDENCE", &owner, ctx.source, &item.title);
+        let (owner, search_hay, search_tokens) =
+            build_search_fields("EVIDENCE", agent, ctx.source, &item.title);
         out.push(GlobalArchiveEntry {
             kind: "EVIDENCE",
             owner,
@@ -3567,6 +3561,22 @@ pub fn artifact_list_widths(width: usize) -> Vec<usize> {
     allocate_columns(cols_total, &[6, 6, 8, 12], &[8, 8, 10, 50], 3)
 }
 
+fn fit_artifact_callsigns(widths: &mut [usize], cards: &[ArtifactCard]) {
+    // Keep the columns aligned. Only borrow space from previews when a
+    // multiword owner is present, and preserve the minimum preview width.
+    let longest = cards
+        .iter()
+        .filter_map(|card| clone_callsign(&card.owner))
+        .map(|name| name.len())
+        .max()
+        .unwrap_or(0);
+    let extra = longest
+        .saturating_sub(widths[2])
+        .min(widths[3].saturating_sub(12));
+    widths[2] += extra;
+    widths[3] -= extra;
+}
+
 const PROMPT_GLYPH: char = '→';
 
 fn artifact_card_row(
@@ -3576,6 +3586,8 @@ fn artifact_card_row(
     is_child: bool,
 ) -> String {
     let selected_marker = if selected { '>' } else { ' ' };
+    // The card itself retains the lane ID for replies and selection.
+    let owner = compact_agent_display_id(&card.owner);
     if is_child {
         // Child row: indented with tree connector ↳.
         let glyph = if selected { cursor_glyph() } else { '↳' };
@@ -3584,7 +3596,7 @@ fn artifact_card_row(
             "{selected_marker}  {glyph} {} {} {} {}",
             fit_left(card.kind, *widths.first().unwrap_or(&0)),
             fit_left(card.at.as_str(), *widths.get(1).unwrap_or(&0)),
-            fit_left(card.owner.as_str(), *widths.get(2).unwrap_or(&0)),
+            fit_left(&owner, *widths.get(2).unwrap_or(&0)),
             fit_left(card.preview.as_str(), child_preview_width.saturating_sub(2)),
         )
     } else {
@@ -3598,7 +3610,7 @@ fn artifact_card_row(
             "{selected_marker}{glyph} {} {} {} {}",
             fit_left(card.kind, *widths.first().unwrap_or(&0)),
             fit_left(card.at.as_str(), *widths.get(1).unwrap_or(&0)),
-            fit_left(card.owner.as_str(), *widths.get(2).unwrap_or(&0)),
+            fit_left(&owner, *widths.get(2).unwrap_or(&0)),
             fit_left(card.preview.as_str(), *widths.get(3).unwrap_or(&0)),
         )
     }
@@ -4384,7 +4396,7 @@ fn append_swarm_task_detail_lines(
         "meta",
         &format!(
             "agent={} role={} writer={} output={}",
-            task.agent_id,
+            compact_agent_display_id(&task.agent_id),
             role,
             if task.writes { "yes" } else { "no" },
             if task.output_present { "yes" } else { "no" }
@@ -5270,7 +5282,7 @@ fn artifacts_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize)
     let width = width.max(32);
     let mut out = vec![" ARTIFACTS".into(), "─".repeat(width.min(240))];
 
-    let widths = artifact_list_widths(width);
+    let mut widths = artifact_list_widths(width);
     let preview_chars = widths
         .get(3)
         .copied()
@@ -5304,6 +5316,7 @@ fn artifacts_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize)
         .artifacts_selected
         .min(cards.len().saturating_sub(1));
 
+    fit_artifact_callsigns(&mut widths, &cards);
     // Render in tree style: prompts are roots, everything else is a child.
     // REPORT/VERIFY are global (outside the tree). Prompt groups are collapsible.
     let has_prompt = cards.iter().any(|c| c.kind == "PROMPT");
@@ -5859,7 +5872,7 @@ pub fn artifacts_popup_strings(
     let mut out = vec![format!(
         " {}  {}  {}",
         card.kind,
-        card.owner.as_str(),
+        compact_agent_display_id(&card.owner),
         if card.at.trim().is_empty() {
             "--"
         } else {
@@ -7211,43 +7224,10 @@ fn roster_styled_line(
                 selected,
                 theme,
             );
-            if claude_default_only(state, backend) {
-                return Line::from(vec![
-                    Span::styled(marker, marker_style),
-                    Span::styled(take_chars(line, 1, usable.saturating_sub(1)), backend_style),
-                ]);
-            }
-            let cell_style =
-                selected_row_style(theme.status_idle_style().bg(table_bg), selected, theme);
-            let space_style = selected_row_style(Style::default().bg(table_bg), selected, theme);
-
-            let mut spans = Vec::with_capacity(14);
-            spans.push(Span::styled(marker, marker_style));
-            spans.push(Span::styled(
-                cols.first().cloned().unwrap_or_default(),
-                backend_style,
-            ));
-            spans.push(Span::styled(" ", space_style));
-            spans.push(Span::styled(
-                cols.get(1).cloned().unwrap_or_default(),
-                cell_style,
-            ));
-            spans.push(Span::styled(" ", space_style));
-            spans.push(Span::styled(
-                cols.get(2).cloned().unwrap_or_default(),
-                cell_style,
-            ));
-            spans.push(Span::styled(" ", space_style));
-            spans.push(Span::styled(
-                cols.get(3).cloned().unwrap_or_default(),
-                cell_style,
-            ));
-            spans.push(Span::styled(" ", space_style));
-            spans.push(Span::styled(
-                cols.get(4).cloned().unwrap_or_default(),
-                cell_style,
-            ));
-            Line::from(spans)
+            Line::from(vec![
+                Span::styled(marker, marker_style),
+                Span::styled(take_chars(line, 1, usable.saturating_sub(1)), backend_style),
+            ])
         }
         RosterBodyNode::Agent => {
             let Some(agent_idx) = meta.agent_idx else {

@@ -4,12 +4,12 @@ use super::mission::agent_workloads;
 use super::types::{FollowupContext, FollowupMessage, FollowupTaskSnapshot, SwarmTask};
 use super::{
     blocked_on, classify_swarm_mission_kind, dashboard_gate_rows, deduplicate_inherited_role_hints,
-    direct_role_hint_for_agent, ensure_size_clones, enumerate_scope_files,
-    explicit_swarm_mission_kind_from_prompt, gate_bundle_label, is_priority_agent, next_mission_id,
-    planner_role_hint_for_agent, push_system_message_to_mission, read_workspace_custom_gates,
-    run_gates_label, stage_label, swarm_mission_title, task_state_dashboard_label, timestamp_label,
-    Gate, GateBundle, SwarmDashboardView, SwarmDispatch, SwarmMissionKind, SwarmPersistenceView,
-    SwarmRun, SwarmRuntime, SwarmSessionConfig, SwarmSize, SwarmStage, SwarmTaskDashboardRow,
+    direct_role_hint_for_agent, enumerate_scope_files, explicit_swarm_mission_kind_from_prompt,
+    gate_bundle_label, is_priority_agent, next_mission_id, planner_role_hint_for_agent,
+    push_system_message_to_mission, read_workspace_custom_gates, run_gates_label, stage_label,
+    swarm_mission_title, task_state_dashboard_label, timestamp_label, Gate, GateBundle,
+    SwarmDashboardView, SwarmDispatch, SwarmMissionKind, SwarmPersistenceView, SwarmRun,
+    SwarmRuntime, SwarmSessionConfig, SwarmSize, SwarmStage, SwarmTaskDashboardRow,
     SwarmTaskPersistenceView, SwarmTaskState, SwarmTemplate, SYSTEM_ALERT_KIND,
 };
 use super::{SwarmCommand, SwarmLaunch};
@@ -182,6 +182,23 @@ impl SwarmRuntime {
         }
 
         let prior_snapshot = build_prior_followup_snapshot(&run, kind_switch.map(|(p, _)| p));
+
+        // A completed mission retains its participants for inspection, and
+        // abort also leaves the lanes in place. The new attempt reuses the
+        // original logical pool, creating only its own assigned clones.
+        if run.report_status.as_deref() == Some("ABORTED") {
+            super::cleanup_swarm_clones_for_mission(state, mission_id);
+        }
+        if let Some(mission) = state
+            .agents
+            .missions
+            .iter_mut()
+            .find(|m| m.id == mission_id)
+        {
+            mission
+                .assigned_agents
+                .retain(|id| !super::clones::is_deferred_clone(&run, id));
+        }
 
         push_system_message_to_mission(
             state,
@@ -460,7 +477,8 @@ impl SwarmRuntime {
             }
         };
 
-        if !scale_clones_preserving_roster(
+        let base_count = agents.len();
+        if !super::clones::reserve_clone_ids(
             state,
             &mission_id,
             template_kind,
@@ -484,7 +502,8 @@ impl SwarmRuntime {
             &root_prompt,
             template_kind,
             mission_kind,
-            &agents,
+            &agents[..base_count],
+            agents.len(),
         );
 
         let (integrator_agent_id, integrator_locked) =
@@ -644,6 +663,12 @@ impl SwarmRuntime {
             .filter(|task| task.state == SwarmTaskState::Running)
     }
 
+    pub(crate) fn dispatched_worker_count(&self, mid: &str) -> usize {
+        self.runs
+            .get(mid)
+            .map_or(0, |run| run.schedule.dispatched_worker_count())
+    }
+
     pub(crate) fn task_progress(&self, mid: &str) -> Option<(usize, usize, usize)> {
         let run = self.runs.get(mid)?;
         if run.stage == SwarmStage::Planning || run.tasks.is_empty() {
@@ -699,7 +724,17 @@ impl SwarmRuntime {
             run.report_output = None;
         }
         crate::app::mark_mission_provenance_dirty(state, mission_id);
-        let mut agent_ids = run.agent_ids.clone();
+        // A reservation never started a provider turn. Avoid issuing a
+        // cancellation for every unused worker in a large planning pool.
+        let mut agent_ids = state
+            .agents
+            .missions
+            .iter()
+            .find(|mission| mission.id == mission_id)
+            .map_or_else(
+                || run.agent_ids.clone(),
+                |mission| mission.assigned_agents.clone(),
+            );
         run.report_status = Some("ABORTED".into());
         for task in run.tasks.iter_mut() {
             if !task.state.is_terminal() {
@@ -847,44 +882,14 @@ fn filter_dispatchable_agents(
     agents
 }
 
-pub(super) fn scale_clones_preserving_roster(
-    state: &mut AppState,
-    mission_id: &str,
-    template: SwarmTemplate,
-    size: SwarmSize,
-    planner_agent_id: &str,
-    agents: &mut Vec<String>,
-) -> bool {
-    let restore_id = state
-        .agents
-        .agents
-        .get(state.agents.roster_selected)
-        .map(|lane| lane.id.clone());
-
-    if !ensure_size_clones(state, mission_id, template, size, planner_agent_id, agents) {
-        return false;
-    }
-
-    if let Some(selected_id) = restore_id {
-        if let Some(idx) = state
-            .agents
-            .agents
-            .iter()
-            .position(|lane| lane.id == selected_id)
-        {
-            state.agents.roster_selected = idx;
-        }
-    }
-    true
-}
-
 fn record_mission_in_state(
     state: &mut AppState,
     mission_id: &str,
     root_prompt: &str,
     template: SwarmTemplate,
     mission_kind: SwarmMissionKind,
-    agents: &[String],
+    base_agents: &[String],
+    capacity: usize,
 ) {
     let title = swarm_mission_title(root_prompt, mission_id, template, mission_kind);
     let at = timestamp_label(state);
@@ -893,7 +898,9 @@ fn record_mission_in_state(
         title,
         phase: MissionPhase::Plan,
         swarm: true,
-        assigned_agents: agents.to_vec(),
+        // Keep unassigned clone slots in SwarmRun only. Mission views,
+        // broadcasts and saved records refer to concrete participants.
+        assigned_agents: base_agents.to_vec(),
         status: "PLAN".into(),
         updated_at: at.clone(),
     });
@@ -903,10 +910,7 @@ fn record_mission_in_state(
     state.agents.alerts.push(nit_core::AgentAlert {
         severity: nit_core::AgentAlertSeverity::Info,
         source: "swarm".into(),
-        message: format!(
-            "Created swarm mission {mission_id} with agents: {}",
-            agents.join(", ")
-        ),
+        message: format!("Created swarm mission {mission_id} with room for {capacity} agents."),
         at,
     });
 }

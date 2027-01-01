@@ -130,6 +130,46 @@ pub(super) fn build_planner_prompt(
     )
 }
 
+/// Compress only the contiguous, canonical pool created for this mission.
+/// Named workers, gaps and arbitrary model names must survive verbatim.
+pub(super) fn worker_labels(ids: &[String]) -> Vec<std::borrow::Cow<'_, str>> {
+    let mut labels = Vec::new();
+    let mut rest = ids;
+    while let Some((first, tail)) = rest.split_first() {
+        rest = tail;
+        let Some(prefix) = first
+            .strip_suffix("-clone-01")
+            .filter(|s| s.contains(super::SWARM_CLONE_INFIX))
+        else {
+            labels.push(first.as_str().into());
+            continue;
+        };
+        let count = tail
+            .iter()
+            .enumerate()
+            .take_while(|(i, next)| {
+                let Some(suffix) = next
+                    .strip_prefix(prefix)
+                    .and_then(|s| s.strip_prefix("-clone-"))
+                else {
+                    return false;
+                };
+                let n = i + 2;
+                suffix.len() == (n.ilog10() as usize + 1).max(2)
+                    && suffix.as_bytes()[0].is_ascii_digit()
+                    && suffix.parse::<usize>() == Ok(n)
+            })
+            .count();
+        if count >= 8 {
+            labels.push(format!("{first} through {} (inclusive)", tail[count - 1]).into());
+            rest = &tail[count..];
+        } else {
+            labels.push(first.as_str().into());
+        }
+    }
+    labels
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_scoped_planner_prompt(
     root_prompt: &str,
@@ -164,14 +204,16 @@ pub(super) fn build_scoped_planner_prompt(
         }
     }
     out.push_str("- Only assign tasks to these agent ids:\n");
-    let mut workers = 0;
-    for id in agent_ids
+    let workers = agent_ids
         .iter()
         .filter(|id| id.as_str() != planner_agent_id)
-    {
-        workers += 1;
+        .count();
+    for id in worker_labels(agent_ids) {
+        if id == planner_agent_id {
+            continue;
+        }
         out.push_str("  - ");
-        out.push_str(id);
+        out.push_str(&id);
         out.push('\n');
     }
     let mut assigned_roles = role_hints
@@ -186,11 +228,15 @@ pub(super) fn build_scoped_planner_prompt(
     }
     if template != SwarmTemplate::Lab && !priority_agent_ids.is_empty() {
         out.push_str("- Priority agents: ");
-        out.push_str(&priority_agent_ids.join(", "));
+        out.push_str(&worker_labels(priority_agent_ids).join(", "));
         out.push('\n');
     }
     out.push_str("- Use unique task ids and acyclic deps on existing ids. Give inputs and success criteria.\n");
-    out.push_str("- Split independent outputs. Batch related cases. Leave spare workers idle.\n");
+    out.push_str(&format!("- {workers} workers available. Split independent outputs and batch related cases. Leave spare workers idle. Use only as much parallel work as the evidence warrants.\n"));
+    if read_only && workers > 1 {
+        out.push_str("- For independent questions sharing one method, an analyze task with no deps can add \"parts\":[\"distinct question A\",\"distinct question B\"] and one common prompt. nit distributes these and combines the findings under the original task id. Use this for distinct sources, cases or claims. Never duplicate work to fill slots.\n");
+        out.push_str("- For open questions, separate assumptions, evidence and counterexamples. Give reviewers the relevant inputs. Preserve disagreement and unresolved gaps. Never infer correctness from votes.\n");
+    }
     out.push_str("- Read-only roles: analyze facts or data, draft content in a reply, check against criteria. Use propose for alternatives, judge to choose, integrate to save files, review for critique and test for executable checks. Only use needed stages.\n");
     if read_only {
         out.push_str(
@@ -967,7 +1013,19 @@ pub(super) fn build_synthesis_prompt(state: &AppState, run: &SwarmRun) -> String
     out.push_str("Operator request:\n");
     out.push_str(run.root_prompt.trim());
     out.push_str("\n\nAgent outputs:\n");
-    for task in run.tasks.iter() {
+    let summarized = super::work_groups::summarized(run);
+    if !summarized.is_empty() {
+        out.push_str("Combined reports summarize their inputs. Treat these as reported findings and flag evidence gaps.\n");
+    }
+    for task in &run.tasks {
+        if summarized.contains(task.id.as_str())
+            && task.state == SwarmTaskState::Done
+            && !task.failed
+            && !task.expected_artifacts_missing
+            && !run.mail.updated_by_operator.contains(&task.id)
+        {
+            continue;
+        }
         append_synthesis_agent_output(&mut out, run, task);
     }
     // Only checks explicitly addressed to the board may reach this

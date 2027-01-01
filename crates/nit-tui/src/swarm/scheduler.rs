@@ -17,14 +17,23 @@ use super::{normalize_role_label, SwarmRun, SwarmTask, SwarmTaskState as State, 
 
 #[derive(Default)]
 pub(super) struct Schedule {
+    /// Only runtime-built analysis groups may summarize their direct inputs.
+    pub(super) groups: HashSet<String>,
     pinned: HashSet<String>,
     decisions: HashMap<String, Vec<ScheduleDecision>>,
+    /// Distinct non-planner lanes across committed waves of this task graph.
+    /// A fresh schedule on a follow-up starts a new count.
+    dispatched_workers: HashSet<String>,
     // Role -> base worker -> (complete deliveries, attempts). No prompt or
     // output crosses missions. This is reliability, never a correctness vote.
     delivery: HashMap<String, HashMap<String, (usize, usize)>>,
 }
 
 impl Schedule {
+    pub(super) fn dispatched_worker_count(&self) -> usize {
+        self.dispatched_workers.len()
+    }
+
     pub(super) fn pin(&mut self, id: &str) {
         self.pinned.insert(id.into());
     }
@@ -319,7 +328,7 @@ fn ownership(run: &SwarmRun, task: &SwarmTask, roster: &Roster<'_>) -> Ownership
 
 fn workers(
     state: Option<&AppState>,
-    lanes: &HashMap<&str, &nit_core::AgentLane>,
+    lanes: &HashMap<&str, bool>,
     run: &SwarmRun,
     ready: &[usize],
     occupied: &HashSet<&str>,
@@ -372,7 +381,7 @@ fn workers(
         .filter(|id| !occupied.contains(id) && seen.insert(*id))
         .filter_map(|id| {
             let idle = if let Some(s) = state {
-                lanes.get(id)?.status == AgentStatus::Idle
+                *lanes.get(id)?
                     && !loads.as_ref().is_some_and(|load| load(id).0)
                     && crate::app::resolve_dispatch_cwd(s, id) == run.spawn_cwd
             } else {
@@ -745,13 +754,31 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
     if !ready.is_empty() {
         // A busy owner has a queue. A removed or unsupported lane cannot
         // accept a turn at all and would never send a completion event.
-        lanes.extend(
-            state
-                .into_iter()
-                .flat_map(|s| &s.agents.agents)
-                .filter(|lane| !lane.shadow && (lane.is_codex() || lane.is_claude()))
-                .map(|lane| (lane.id.as_str(), lane)),
-        );
+        if let Some(state) = state {
+            let supported =
+                |lane: &nit_core::AgentLane| !lane.shadow && (lane.is_codex() || lane.is_claude());
+            // Reserve only workers we can actually start. Concrete lanes
+            // always take precedence, including busy and disabled ones.
+            if state
+                .agents
+                .agents_get(&run.planner_agent_id)
+                .is_some_and(supported)
+            {
+                lanes.extend(
+                    run.agent_ids
+                        .iter()
+                        .filter(|id| super::clones::is_deferred_clone(run, id))
+                        .map(|id| (id.as_str(), true)),
+                );
+            }
+            for lane in &state.agents.agents {
+                if supported(lane) {
+                    lanes.insert(lane.id.as_str(), lane.status == AgentStatus::Idle);
+                } else {
+                    lanes.remove(lane.id.as_str());
+                }
+            }
+        }
         let parallel = run.template == SwarmTemplate::Parallel;
         let mut writer_taken = false;
         for task in &run.tasks {
@@ -885,6 +912,11 @@ pub(super) fn select(state: Option<&AppState>, run: &mut SwarmRun) -> Vec<usize>
     for (index, decision) in wave {
         let task = &mut run.tasks[index];
         task.agent_id.clone_from(&decision.to_agent);
+        if task.agent_id != run.planner_agent_id {
+            run.schedule
+                .dispatched_workers
+                .insert(task.agent_id.clone());
+        }
         run.schedule
             .decisions
             .entry(task.id.clone())

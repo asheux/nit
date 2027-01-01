@@ -247,18 +247,20 @@ fn clone_identity_badge_uses_compact_label() {
         )
     });
 
+    let id = "planner#swarm-mis-001-clone-01";
+    let name = crate::swarm::clone_callsign(id).unwrap();
     assert_eq!(
-        super::agent_identity_badge(&state, "planner#swarm-mis-001-clone-01"),
-        "clone 01"
+        super::agent_identity_badge(&state, id),
+        format!("{name} · planner")
     );
 }
 
 #[test]
-fn clone_roster_label_shows_base_model_and_clone_suffix() {
+fn clone_roster_label_shows_the_same_name_and_model_after_the_lane_is_removed() {
     let agent = AgentLane {
         current_mission: Some("mis-001".into()),
         ..make_lane(
-            "planner#swarm-mis-001-clone-01",
+            "planner#mp-pane-01#swarm-mis-001-clone-89",
             "Planner (clone 01)",
             "Lane A",
             AgentLaneKind::Mock,
@@ -266,7 +268,21 @@ fn clone_roster_label_shows_base_model_and_clone_suffix() {
         )
     };
 
-    assert_eq!(super::agent_roster_label(&agent), "planner#clone-01");
+    let name = crate::swarm::clone_callsign(&agent.id).unwrap();
+    let badge = format!("{name} · planner");
+    assert_eq!(super::agent_roster_label(&agent), badge);
+    let state = active_chat_swarm();
+    let mut reply = chat_reply("Results");
+    reply.agent_id = Some(agent.id.clone());
+    reply.mission_id = agent.current_mission.clone();
+    reply.turn.as_mut().unwrap().team_update = Some("Checking progress".into());
+    let rows = super::finished::rows(&state, &reply, 80, Some(0));
+    assert!(rows[0].text.contains(&badge));
+    assert!(rows.iter().any(|row| matches!(&row.kind, ThreadRowKind::Progress { speaker, .. } if speaker.as_ref() == badge)));
+    reply.kind = Some("synth".into());
+    let rows = super::finished::rows(&state, &reply, 80, Some(0));
+    assert!(rows[0].text.contains(&format!("Team summary · {badge}")));
+    assert_eq!(reply.agent_id.as_deref(), Some(agent.id.as_str()));
 }
 
 #[test]
@@ -328,7 +344,10 @@ fn breather_rows_show_clone_source_model_name() {
     });
 
     let rows = thread_rows(&state, None, 120, true);
-    assert!(rows.iter().any(|row| row.text.contains("gpt-5.4 #01")));
+    let name = crate::swarm::clone_callsign(clone_id).unwrap();
+    assert!(rows
+        .iter()
+        .any(|row| row.text.contains(&format!("{name} · gpt-5.4"))));
     assert!(!rows
         .iter()
         .any(|row| row.text.contains("gpt-5.4#swarm-mis-001-clone-01")));
@@ -1910,8 +1929,163 @@ fn state_with_active_clones_inner(clone_ids: &[&str], stage: Option<String>) -> 
 }
 
 #[test]
+fn swarm_chat_separates_capacity_active_workers_queued_turns_and_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = test_state();
+    state.workspace_root = dir.path().into();
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    state.agents.agents = vec![make_lane(
+        "planner",
+        "Planner",
+        "Codex",
+        AgentLaneKind::Codex,
+        AgentStatus::Idle,
+    )];
+    let mut runtime = SwarmRuntime::default();
+    let (mid, _) = runtime
+        .start(
+            &mut state,
+            "planner".into(),
+            vec!["planner".into()],
+            SwarmSize::Count(100),
+            Some("parallel".into()),
+            Some(crate::swarm::SwarmMissionKind::Research),
+            "Compare eleven alternatives".into(),
+        )
+        .unwrap();
+    let start = |id: &str| AgentBusEvent::TurnStarted {
+        agent_id: id.into(),
+        mission_id: Some(mid.clone()),
+        resume_thread_id: None,
+    };
+    start("planner").apply(&mut state);
+    // A follow-up can attach the planner turn directly to the user prompt.
+    let index = state.agents.messages.len();
+    state.agents.messages.push(AgentMessage {
+        agent_id: None,
+        mission_id: Some(mid.clone()),
+        turn: None,
+        ..chat_reply("Compare eleven alternatives")
+    });
+    state
+        .agents
+        .codex_turn_prompt_idx
+        .insert("planner".into(), index);
+    let planning = thread_rows(&state, Some(&runtime), 80, false);
+    assert!(planning.iter().any(|r| r.text.contains("Planning")));
+    assert!(planning.iter().any(|r| r
+        .text
+        .contains("Up to 100 agents incl. planner · 0 workers used · 0 active")));
+    assert!(!planning.iter().any(|r| r.text.contains("Tasks")));
+
+    let mut tasks = (1..=10)
+        .map(|n| {
+            serde_json::json!({
+                "id": format!("study-{n}"), "role": "research",
+                "agent_id": format!("planner#swarm-{mid}-clone-{n:02}"),
+                "title": format!("Study {n}"), "prompt": format!("Study alternative {n}"),
+                "writes": false
+            })
+        })
+        .collect::<Vec<_>>();
+    tasks.push(serde_json::json!({
+        "id": "judge", "role": "judge", "agent_id": format!("planner#swarm-{mid}-clone-11"),
+        "title": "Compare", "prompt": "Compare the results", "writes": false,
+        "deps": (1..=10).map(|n| format!("study-{n}")).collect::<Vec<_>>(),
+    }));
+    let plan = AgentBusEvent::TurnCompleted {
+        agent_id: "planner".into(),
+        mission_id: Some(mid.clone()),
+        thread_id: None,
+        token_count: None,
+        message: serde_json::json!({
+            "version": 2, "template": "parallel", "tasks": tasks,
+        })
+        .to_string(),
+    };
+    plan.apply(&mut state);
+    let dispatches = runtime.handle_event(&mut state, &plan);
+    // The judge has an owner in the plan, but must wait for all ten studies.
+    assert_eq!(dispatches.len(), 10);
+    assert_eq!(runtime.dispatched_worker_count(&mid), 10);
+    for dispatch in dispatches.iter().take(8) {
+        let event = start(&dispatch.agent_id);
+        event.apply(&mut state);
+        runtime.handle_event(&mut state, &event);
+    }
+    // One lane has a provider slot pending, another waits in the app queue.
+    state
+        .agents
+        .active_turns
+        .get_mut(&dispatches[7].agent_id)
+        .unwrap()
+        .stage = Some("queued".into());
+    for mission in [&mid[..], "other"] {
+        state.agents.queued_codex_turns.push_back(QueuedCodexTurn {
+            agent_id: dispatches[8].agent_id.clone(),
+            mission_id: Some(mission.into()),
+            session: Default::default(),
+            auto: None,
+            operator_workspace: None,
+            prompt: "research".into(),
+            prompt_msg_idx: None,
+        });
+    }
+    for width in 1..=120 {
+        let rows = super::breather::breather_rows_for_user_prompt(
+            &state,
+            Some(&runtime),
+            false,
+            width,
+            false,
+            &Default::default(),
+        );
+        let flat = rows
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rows.iter().all(|r| r.text.width() <= width),
+            "{width}: {flat}"
+        );
+        if width >= 20 {
+            for label in [
+                "100",
+                "10 workers used",
+                "7 active",
+                "2 queued turns",
+                "Tasks 0/11 done",
+            ] {
+                assert!(flat.contains(label), "{width}: {flat}");
+            }
+        }
+        if width >= 80 {
+            assert!(
+                flat.contains(
+                    "Up to 100 agents incl. planner · 10 workers used · 7 active · 2 queued turns"
+                ),
+                "{flat}"
+            );
+        }
+    }
+    let partial = AgentBusEvent::TurnCompleted {
+        agent_id: dispatches[0].agent_id.clone(),
+        mission_id: Some(mid.clone()),
+        thread_id: None,
+        token_count: None,
+        message: "Partial result without sign-off".into(),
+    };
+    partial.apply(&mut state);
+    let retry = runtime.handle_event(&mut state, &partial);
+    assert_eq!(retry[0].agent_id, dispatches[0].agent_id);
+    assert_eq!(runtime.dispatched_worker_count(&mid), 10);
+}
+
+#[test]
 fn live_roster_fits_pane_and_keeps_the_task_owner_and_signal_distinct() {
     let id = "読者-é#swarm-mis-001-clone-03";
+    let name = crate::swarm::clone_callsign(id).unwrap();
     let idle = "unused#swarm-mis-001-clone-04";
     let mut state = state_with_active_clones_at_stage(&[id, idle], "Turn started");
     state.agents.active_turns.remove(idle);
@@ -1954,15 +2128,20 @@ fn live_roster_fits_pane_and_keeps_the_task_owner_and_signal_distinct() {
         assert!(!flat.contains("unused") && !flat.contains("Turn started") && !flat.contains("--"));
         if width >= 20 {
             assert!(
-                flat.contains("0/1 done") && flat.contains("#03") && flat.contains("judge task"),
+                flat.contains("Tasks 0/1 done")
+                    && flat.contains(&name)
+                    && flat.contains("judge task"),
                 "{width}: {flat}"
             );
         }
-        if width >= 30 {
-            assert!(flat.contains("●  読者-é #03"), "{width}: {flat}");
+        if width >= 32 {
+            assert!(
+                flat.contains(&format!("●  {name} · 読者-é")),
+                "{width}: {flat}"
+            );
         }
         if width >= 50 {
-            assert!(flat.contains(" #03 · judge task"), "{width}: {flat}");
+            assert!(flat.contains("読者-é · judge task"), "{width}: {flat}");
         }
     }
     state
@@ -1975,7 +2154,7 @@ fn live_roster_fits_pane_and_keeps_the_task_owner_and_signal_distinct() {
         r.kind,
         ThreadRowKind::LiveTurn { warning: true, .. }
     ) && r.text.contains("No heartbeat")
-        && r.text.contains("#03")));
+        && r.text.contains(&name)));
     state.agents.active_turns.get_mut(id).unwrap().stage = Some("queued".into());
     assert!(render(&state, 44).iter().any(|r| r.text.contains("○")
         && r.text.contains("Queued")
@@ -2399,19 +2578,19 @@ fn system_alert_long_message_wraps_within_pane_width() {
         turn: None,
         kind: Some(crate::swarm::SYSTEM_ALERT_KIND.into()),
     };
-    let pane_width = 60;
-    let rows = format_message_rows(&state, None, &msg, pane_width);
-    for row in &rows {
-        let visible = UnicodeWidthStr::width(row.text.as_str());
+    for pane_width in 1..=100 {
+        let rows = format_message_rows(&state, None, &msg, pane_width);
+        assert!(rows.iter().all(|row| row.text.width() <= pane_width));
         assert!(
-            visible <= pane_width,
-            "row exceeds pane width ({visible} > {pane_width}): {:?}",
-            row.text
+            rows.iter()
+                .filter(|row| row.text.contains("[swarm]"))
+                .count()
+                <= 1
         );
     }
-    // Sanity: the message must have actually rendered (not been swallowed
-    // by an earlier-returning branch with empty `out`).
+    let rows = format_message_rows(&state, None, &msg, 60);
     assert!(rows.iter().any(|r| r.text.contains("Requested 1000")));
+    assert!(rows.iter().any(|r| r.text.contains("headroom.")));
 }
 
 #[test]

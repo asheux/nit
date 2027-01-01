@@ -229,6 +229,41 @@ fn source_filter_excludes_similarly_named_recipients() {
 }
 
 #[test]
+fn callsign_search_keeps_real_agent_and_task_addresses() {
+    let id = "worker#swarm-mis-008-clone-321";
+    let name = crate::swarm::clone_callsign(id).unwrap();
+    let runtime = test_runtime_with_running_tasks("mis-008", &[(id, "review")]);
+    let packed = name.replace(' ', "");
+    let slug = name.replace(' ', "-");
+    for (input, address) in [
+        (format!("@agent {packed}"), format!("@agent {id} ")),
+        (format!("@agent:{slug}"), format!("@agent {id} ")),
+        (format!("@agent {id}"), format!("@agent {id} ")),
+        (format!("@{packed}"), "@task task-00 ".into()),
+        (format!("@task {slug}"), "@task task-00 ".into()),
+    ] {
+        let mut s = draft(&input);
+        s.agents.selected_mission = Some("mis-008".into());
+        let menu = menu(&s, None, Some(&runtime)).unwrap();
+        let row = &menu.choices[0];
+        assert!(
+            row.label.contains(&name) || row.detail.contains(&name),
+            "{row:?}"
+        );
+        assert!(press(&mut s, &runtime, KeyCode::Tab));
+        assert_eq!(s.agents.chat_input, address, "{input}");
+    }
+    let shared = test_runtime_with_running_tasks("mis-008", &[(id, "review"), (id, "test")]);
+    let mut s = draft(&format!("@agent {slug}"));
+    s.agents.selected_mission = Some("mis-008".into());
+    let rows = menu(&s, None, Some(&shared)).unwrap().choices;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.detail.contains(&name)));
+    assert_eq!(rows[0].insert, "@task task-00 ");
+    assert_eq!(rows[1].insert, "@task task-01 ");
+}
+
+#[test]
 fn live_team_shows_each_task_once_and_keeps_shared_owner_choices() {
     let swarm = crate::swarm::test_runtime_with_running_and_queued_tasks(
         "alpha",

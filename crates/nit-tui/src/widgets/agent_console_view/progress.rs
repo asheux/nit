@@ -67,7 +67,7 @@ fn append_note(
         return;
     }
     let (stem, end) = if width < WIDE_TURN { COMPACT } else { link };
-    let speaker: std::sync::Arc<str> = badge.replace("#clone-", " #").into();
+    let speaker: std::sync::Arc<str> = badge.into();
     let room = body_width(width, stem, frame_width);
     let mut lines = wrap(text, room).into_iter().peekable();
     while let Some(body) = lines.next() {
@@ -132,7 +132,10 @@ fn wrap(text: &str, measure: usize) -> Vec<&str> {
 /// Preserve the distinguishing part of a lane name in compact panes.
 /// Do not truncate two different teammates to the same visible prefix.
 pub(super) fn speaker_label(speaker: &str, free: usize) -> Option<String> {
-    let short = speaker.rsplit_once('/').map_or(speaker, |(_, id)| id);
+    let short = speaker.split_once(" · ").map_or_else(
+        || speaker.rsplit_once('/').map_or(speaker, |(_, id)| id),
+        |(callsign, _)| callsign,
+    );
     let compact = short.rfind('#').map_or(short, |i| &short[i..]);
     [
         format!("▴ {speaker} · Update"),
@@ -214,6 +217,10 @@ mod tests {
         assert_eq!(speaker_label(lane, 17).unwrap(), "▴ メイン#clone-02");
         assert_eq!(speaker_label(lane, 16).unwrap(), "▴ #clone-02");
         assert!(speaker_label(lane, 10).is_none());
+        assert_eq!(
+            speaker_label("Arctic Kite · vendor/model", 13).unwrap(),
+            "▴ Arctic Kite"
+        );
     }
 
     #[test]

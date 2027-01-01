@@ -521,11 +521,56 @@ fn role_label_canonicalizes_computational_research_display_only() {
 }
 
 #[test]
-fn swarm_clone_display_label_omits_mission_id_and_compacts_suffix() {
-    let label = swarm_clone_display_label("planner#swarm-mis-001-clone-01", Some("propose"))
-        .expect("clone label");
-    assert_eq!(label, "clone 01 [propose]");
-    assert!(!label.contains("mis-001"));
+fn swarm_clone_callsign_matches_roster_dag_and_artifact_without_changing_the_owner() {
+    let id = "codex-00#swarm-mis-001-clone-117";
+    let name = crate::swarm::clone_callsign(id).unwrap();
+    let label = swarm_clone_display_label(id, Some("propose")).unwrap();
+    assert_eq!(label, format!("{name} [propose]"));
+    assert_eq!(swarm_clone_display_label(id, None).unwrap(), name);
+    assert_eq!(
+        swarm_clone_display_label("codex-00#chat-clone-01", None),
+        None
+    );
+
+    let mut state = make_state_with_codex_lanes(1);
+    state
+        .agents
+        .agents
+        .push(idle_lane(id, "codex", AgentLaneKind::Codex));
+    state.agents.rebuild_agents_index();
+    state
+        .agents
+        .roster_expanded_backend_kinds
+        .insert(AgentLaneKind::Codex);
+    state.agents.dock_tab = AgentOpsTab::Roster;
+    let runtime = crate::swarm::test_runtime_with_running_tasks("mis-001", &[(id, "propose")]);
+    let lines = super::current_lines_for_width_with_swarm(&state, Some(&runtime), 96);
+    assert!(lines.iter().any(|line| line.contains(&label)), "{lines:?}");
+    let dashboard = runtime.swarm_dashboard(&state, "mis-001").unwrap();
+    let dag = dag_lines_for_dashboard(&dashboard, 96);
+    assert!(dag
+        .iter()
+        .any(|line| line.contains(&format!("agent: {name}"))));
+    assert_eq!(dashboard.tasks[0].agent_id, id);
+
+    let card = super::ArtifactCard {
+        kind: "TASK",
+        at: "RUNNING".into(),
+        owner: id.into(),
+        preview: "Task".into(),
+        reference: super::ArtifactRef::SwarmTask {
+            mission_id: "mis-001".into(),
+            task_id: "task-00".into(),
+        },
+    };
+    let mut widths = super::artifact_list_widths(96);
+    super::fit_artifact_callsigns(&mut widths, std::slice::from_ref(&card));
+    let row = super::artifact_card_row(&card, &widths, true, true);
+    assert!(row.contains(&name) && !row.contains("#swarm-"));
+    assert_eq!(card.owner, id);
+    let (owner, search, _) = super::build_search_fields("REPLY", id, "mis-001", "Answer");
+    assert_eq!(owner, name);
+    assert!(search.contains(&name.to_ascii_lowercase()) && search.contains(id));
 }
 
 #[test]
@@ -1435,6 +1480,32 @@ fn make_state_with_codex_lanes(count: usize) -> AppState {
 }
 
 #[test]
+fn roster_labels_distinguish_visible_rows_from_backend_inventory() {
+    let mut state = make_state_with_codex_lanes(24);
+    state.agents.dock_tab = AgentOpsTab::Roster;
+    let group = roster_body_offset(&state);
+    let collapsed = current_lines_for_width(&state, 72);
+    assert!(collapsed[group].contains("Codex · 24 roster entries"));
+    assert!(!collapsed[group].contains("shown"));
+    state
+        .agents
+        .roster_expanded_backend_kinds
+        .insert(AgentLaneKind::Codex);
+    for (width, expected) in [
+        (72, "Codex · 12 of 24 roster entries shown"),
+        (27, "Codex · 12 of 24 shown"),
+        (20, "Codex 12/24 shown"),
+        (17, "Codex 12 shown"),
+        (12, "Codex"),
+    ] {
+        let rows = current_lines_for_width(&state, width);
+        let styled = roster_styled_line(&state, group, &rows[group], width, &Theme::default());
+        assert!(styled.width() <= width);
+        assert!(styled.to_string().contains(expected), "{width}: {styled}");
+    }
+}
+
+#[test]
 fn roster_grouped_agent_indices_caps_visible_per_backend() {
     let state = make_state_with_codex_lanes(20);
     let groups = roster_grouped_agent_indices(&state);
@@ -1768,13 +1839,18 @@ fn compact_roster_opens_on_models_and_keeps_setup_scrollable() {
     let scroll = state.agents.ops_scroll;
     assert!(scroll <= group && group + 1 < scroll + height);
     assert!(rows[group].starts_with(cursor_glyph()));
-    for (index, text) in [(group, "Codex (4)"), (group + 1, "GPT-6.2-Astra")] {
+    for (index, text) in [(group, "Codex"), (group + 1, "GPT-6.2-Astra")] {
         let styled =
             super::roster_styled_line(&state, index, &rows[index], width, &Theme::default());
         let visible: String = styled.to_string().chars().take(width).collect();
         assert!(visible.contains(text), "{visible:?}");
         if index > group {
             assert!(visible.contains("IDLE"), "{visible:?}");
+        } else {
+            assert!(
+                visible.contains('4') && visible.contains("entries"),
+                "{visible:?}"
+            );
         }
     }
     assert!(super::current_lines(&state)

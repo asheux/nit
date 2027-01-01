@@ -18,8 +18,9 @@ pub(crate) fn build_swarm_task_lines(
     width: usize,
 ) -> Vec<Line<'static>> {
     let mut out = Vec::new();
+    let owner = crate::swarm::compact_agent_display_id(&task.agent_id);
     out.push(popup_title_line(
-        &format!(" TASK  {}  {}", task.agent_id, task.state),
+        &format!(" TASK  {owner}  {}", task.state),
         theme,
     ));
     out.push(popup_rule_line(width, theme));

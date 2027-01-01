@@ -8,7 +8,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::swarm::SWARM_CLONE_INFIX;
+use crate::swarm::compact_agent_display_id;
 use crate::theme::Theme;
 
 // Width breakpoints for the row formatter — drop ID below WIDTH_SHOW_ID,
@@ -88,10 +88,10 @@ pub fn build_lines(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'sta
         let row = format_row(
             &format!("{strength:.2}"),
             kind_label(signal.kind),
-            &truncate(&compact_agent_id(&signal.posted_by), 26),
+            &truncate(&compact_agent_display_id(&signal.posted_by), 26),
             &format_target(&signal.target),
             &format!("{age}g"),
-            &truncate(&compact_agent_id(&signal.id), 48),
+            &truncate(&compact_agent_display_id(&signal.id), 48),
             width,
         );
         let style = style_for(signal.kind, strength, theme);
@@ -154,7 +154,10 @@ fn format_target(t: &SignalTarget) -> String {
     match t {
         SignalTarget::Global => "Global".to_string(),
         SignalTarget::Agent { agent_id } => {
-            format!("agent:{}", truncate(&compact_agent_id(agent_id), 30))
+            format!(
+                "agent:{}",
+                truncate(&compact_agent_display_id(agent_id), 30)
+            )
         }
         SignalTarget::File { path } => {
             format!(
@@ -206,22 +209,6 @@ fn compact_path(p: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.to_string())
-}
-
-/// Strip the swarm/mission middle segment from a clone agent id so the UI
-/// shows `claude-opus-4-7#clone-01` instead of
-/// `claude-opus-4-7#swarm-mis-001-clone-01`. Non-clone ids pass through.
-fn compact_agent_id(id: &str) -> String {
-    match parse_swarm_clone_id(id) {
-        Some((base, suffix)) => format!("{base}#{suffix}"),
-        None => id.to_string(),
-    }
-}
-
-fn parse_swarm_clone_id(id: &str) -> Option<(&str, &str)> {
-    let (base, rest) = id.split_once(SWARM_CLONE_INFIX)?;
-    let suffix = rest.splitn(3, '-').nth(2).filter(|s| !s.is_empty())?;
-    Some((base, suffix))
 }
 
 fn truncate(s: &str, n: usize) -> String {

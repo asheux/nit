@@ -259,13 +259,9 @@ fn swarm_autostart_keeps_the_team_with_one_active_turn() {
         None,
         &mut swarm
     ));
-    let assigned = state
-        .agents
-        .missions
-        .first()
-        .map(|mission| mission.assigned_agents.len())
-        .unwrap_or(0);
-    assert_eq!(assigned, 4);
+    let mission = state.agents.missions.first().unwrap();
+    assert_eq!(swarm.session_config(&mission.id).unwrap().size, 4);
+    assert_eq!(mission.assigned_agents, ["planner"]);
 }
 
 #[test]
@@ -863,21 +859,21 @@ fn swarm_all_without_marks_uses_only_the_selected_provider_and_excludes_helpers(
     state.agents.selected_agent = Some("planner".into());
     state.agents.chat_input = "@swarm all check the parser".into();
     let (runner, _commands) = crate::codex_runner::CodexRunner::test_channel();
+    let mut swarm = SwarmRuntime::default();
     submit_chat_input_and_dispatch(
         &mut state,
         &mut VitalsState::default(),
         Some(&runner),
         None,
-        &mut SwarmRuntime::default(),
+        &mut swarm,
         &mut crate::shadow::ShadowRuntime::default(),
     );
     let mission = state.agents.missions.first().expect("all starts a team");
-    assert_eq!(mission.assigned_agents.len(), 2);
-    assert_eq!(mission.assigned_agents[0], "planner");
-    assert!(mission.assigned_agents[1].starts_with("planner#swarm-"));
+    assert_eq!(swarm.session_config(&mission.id).unwrap().size, 2);
+    assert_eq!(mission.assigned_agents, ["planner"]);
     assert_eq!(
         crate::app::chat_input::broadcast_target_agents(&state, Some(&mission.id)),
-        mission.assigned_agents
+        ["planner"]
     );
     let global = crate::app::chat_input::broadcast_target_agents(&state, None);
     assert_eq!(global, ["planner", "unmarked", "missing-runner"]);
@@ -921,26 +917,28 @@ fn swarm_bulk_honors_explicit_sizes_and_marks_and_counts_all_runnable_lanes() {
         state.agents.selected_agent = Some("planner".into());
         state.agents.chat_input = format!("@swarm {request} review the parser");
         let (runner, _commands) = crate::codex_runner::CodexRunner::test_channel();
+        let mut swarm = SwarmRuntime::default();
         submit_chat_input_and_dispatch(
             &mut state,
             &mut VitalsState::default(),
             Some(&runner),
             None,
-            &mut SwarmRuntime::default(),
+            &mut swarm,
             &mut crate::shadow::ShadowRuntime::default(),
         );
-        let agents = &state.agents.missions.first().unwrap().assigned_agents;
-        assert_eq!(agents.len(), expected, "{request}");
+        let mission = state.agents.missions.first().unwrap();
+        assert_eq!(
+            swarm.session_config(&mission.id).unwrap().size,
+            expected,
+            "{request}"
+        );
+        let agents = &mission.assigned_agents;
+        assert_eq!(agents.len(), marked + 1);
         assert_eq!(agents[0], "planner");
-        if marked > 0 {
-            for (index, id) in agents[1..].iter().enumerate() {
-                assert_eq!(id, &format!("worker-{index}"));
-            }
-        } else {
-            assert!(agents[1..]
-                .iter()
-                .all(|id| id.starts_with("planner#swarm-")));
+        for (index, id) in agents[1..].iter().enumerate() {
+            assert_eq!(id, &format!("worker-{index}"));
         }
+        assert_eq!(state.agents.agents.len(), 22);
     }
 }
 

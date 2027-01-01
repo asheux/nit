@@ -28,12 +28,7 @@ import time
 
 # Isolated Python (-I) drops the script directory from the module search path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_swarm_evidence import exercise, tick
-
-
-def roster(prompt):
-    section = prompt.split("Only assign tasks to these agent ids:")[1].split("\n- ")[0]
-    return re.findall(r"^  - (\S+)$", section, re.M)
+from test_swarm_evidence import exercise, roster, tick
 
 
 def task(key, worker, role, title, deps=()):

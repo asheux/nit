@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "swarm_groups.rs"]
+mod groups;
+
 const CODEX: &str = "gpt-6.3-astra";
 const CLAUDE: &str = "claude-opus-5-6";
 const ORDERS: [[&str; 2]; 2] = [[CODEX, CLAUDE], [CLAUDE, CODEX]];
@@ -195,27 +198,34 @@ fn a_large_roster_keeps_distinct_workers_with_the_same_display_label() {
 #[test]
 fn expanding_then_removing_a_team_reuses_lanes_and_reindexes_the_roster() {
     let mut state = team(&[CLAUDE]);
-    let mut agents = vec!["planner".into(), CLAUDE.into()];
-    ensure_size_clones(
-        &mut state,
-        "mis-001",
-        SwarmTemplate::Parallel,
-        SwarmSize::Count(4),
-        "planner",
-        &mut agents,
-    );
-    let reused = agents.pop().unwrap();
-    state.agents.agents_get_mut(&reused).unwrap().last_message = "keep".into();
-    ensure_size_clones(
-        &mut state,
-        "mis-001",
-        SwarmTemplate::Parallel,
-        SwarmSize::Count(2048),
-        "planner",
-        &mut agents,
-    );
+    let mut swarm = SwarmRuntime::default();
+    state.agents.selected_agent = Some(CLAUDE.into());
+    state.agents.roster_selected = 1;
+    let (mid, _) = swarm
+        .start(
+            &mut state,
+            "planner".into(),
+            vec![CLAUDE.into()],
+            SwarmSize::Count(2048),
+            Some("parallel".into()),
+            None,
+            "Reply in chat.".into(),
+        )
+        .unwrap();
+    let run = &swarm.runs[&mid];
+    let agents = &run.agent_ids;
     assert_eq!(agents.len(), 2048);
-    assert_eq!(agents[3], reused);
+    assert_eq!(state.agents.agents.len(), 2);
+    let reused = agents[3].clone();
+    clones::materialize_clones(
+        &mut state,
+        run,
+        [reused.as_str(), reused.as_str()].into_iter(),
+    );
+    assert_eq!(state.agents.agents.len(), 3);
+    assert_eq!(state.agents.roster_selected, 2);
+    state.agents.agents_get_mut(&reused).unwrap().last_message = "keep".into();
+    clones::materialize_clones(&mut state, run, agents.iter().map(String::as_str));
     assert_eq!(
         state.agents.agents_get(&reused).unwrap().last_message,
         "keep"
@@ -225,9 +235,135 @@ fn expanding_then_removing_a_team_reuses_lanes_and_reindexes_the_roster() {
         assert_eq!(state.agents.agents_index[&lane.id], index);
     }
     assert_eq!(state.agents.agents.last().unwrap().id, CLAUDE);
-    cleanup_swarm_clones_for_mission(&mut state, "mis-001");
+    assert_eq!(state.agents.roster_selected, agents.len() - 1);
+    cleanup_swarm_clones_for_mission(&mut state, &mid);
+    assert_eq!(state.agents.roster_selected, 1);
     assert_eq!(state.agents.agents_index.len(), 2);
     assert_eq!(state.agents.agents_index[CLAUDE], 1);
+    remove_chat_workspace(state.workspace_root);
+}
+
+fn complete(mid: &str, id: &str, message: &str) -> AgentBusEvent {
+    AgentBusEvent::TurnCompleted {
+        mission_id: Some(mid.into()),
+        agent_id: id.into(),
+        message: message.into(),
+        thread_id: None,
+        token_count: None,
+    }
+}
+
+#[test]
+fn a_sparse_plan_creates_only_the_chosen_workers_as_their_tasks_become_ready() {
+    let mut state = team(&[CODEX]);
+    state.agents.agents[0].kind = AgentLaneKind::Claude;
+    state.agents.agents_get_mut(CODEX).unwrap().status = AgentStatus::Running;
+    state
+        .agents
+        .claude_selected_effort
+        .insert("planner".into(), "high".into());
+    let mut swarm = SwarmRuntime::default();
+    let (mid, _) = swarm
+        .start(
+            &mut state,
+            "planner".into(),
+            vec![CODEX.into()],
+            SwarmSize::Count(100),
+            Some("parallel".into()),
+            None,
+            "Compare the two methods. Reply in chat only. No edits.".into(),
+        )
+        .unwrap();
+    let judge = swarm.runs[&mid].agent_ids[99].clone();
+    assert_eq!(state.agents.agents.len(), 2);
+    assert_eq!(state.agents.claude_selected_effort.len(), 1);
+    let plan = serde_json::json!({
+        "version":2,
+        "tasks":[
+            {"id":"draft","agent_id":CODEX,"role":"draft","title":"Compare","prompt":"Compare methods"},
+            {"id":"judge","agent_id":judge,"role":"judge","title":"Decide","prompt":"Choose","deps":["draft"]}
+        ]
+    });
+    let wave = swarm.handle_event(&mut state, &complete(&mid, "planner", &plan.to_string()));
+    assert_eq!(wave.len(), 1);
+    let substitute = &wave[0].agent_id;
+    assert_ne!(substitute, CODEX);
+    assert!(state.agents.agents_get(substitute).unwrap().is_claude());
+    assert_eq!(state.agents.claude_selected_effort[substitute], "high");
+    assert_eq!(state.agents.agents.len(), 3);
+    assert!(state.agents.agents_get(&judge).is_none());
+    assert_eq!(
+        state.agents.missions[0].assigned_agents,
+        ["planner", CODEX, substitute]
+    );
+
+    let next = swarm.handle_event(
+        &mut state,
+        &complete(&mid, substitute, "Draft\n<SWARM_TASK_COMPLETE>"),
+    );
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].agent_id, judge);
+    assert!(state.agents.agents_get(&judge).unwrap().is_claude());
+    assert_eq!(state.agents.agents.len(), 4);
+    assert_eq!(
+        state.agents.missions[0].assigned_agents,
+        ["planner", CODEX, substitute, &judge]
+    );
+    remove_chat_workspace(state.workspace_root);
+}
+
+#[test]
+fn fallback_and_verification_reopen_without_creating_unused_workers() {
+    let mut state = team(&[]);
+    let mut swarm = SwarmRuntime::default();
+    let request = "No edits. Inspect the parser and run tests.";
+    let (mid, _) = swarm
+        .start(
+            &mut state,
+            "planner".into(),
+            vec![],
+            SwarmSize::Count(100),
+            Some("parallel".into()),
+            None,
+            request.into(),
+        )
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(state.agents.missions[0].assigned_agents, ["planner"]);
+        assert_eq!(state.agents.agents.len(), 1);
+        assert_eq!(swarm.session_config(&mid).unwrap().size, 100);
+        let fallback = swarm.handle_event(
+            &mut state,
+            &AgentBusEvent::TurnFailed {
+                agent_id: "planner".into(),
+                mission_id: Some(mid.clone()),
+                message: "Planner did not finish.".into(),
+                thread_id: None,
+                token_count: None,
+            },
+        );
+        assert_eq!(fallback.len(), 1);
+        let worker = &fallback[0].agent_id;
+        let verifier = swarm.runs[&mid].verifier_agent_id.clone().unwrap();
+        assert!(state.agents.agents_get(worker).is_some());
+        assert_eq!(state.agents.agents.len(), 2);
+        assert!(state.agents.agents_get(&verifier).is_none());
+
+        let checks = swarm.handle_event(
+            &mut state,
+            &complete(&mid, worker, "Checked\n<SWARM_TASK_COMPLETE>"),
+        );
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].agent_id, verifier);
+        assert!(state.agents.agents_get(&verifier).is_some());
+        assert_eq!(state.agents.agents.len(), 3);
+        assert_eq!(
+            swarm.abort_mission(&mut state, &mid),
+            ["planner", worker, &verifier]
+        );
+        assert!(swarm.reactivate_for_followup(&mut state, &mid, Some(request)));
+    }
+    assert_eq!(swarm.abort_mission(&mut state, &mid), ["planner"]);
     remove_chat_workspace(state.workspace_root);
 }
 
@@ -442,7 +578,20 @@ fn followup_keeps_the_original_roster_for_planning_and_broadcasts() {
             panic!("expected the follow-up planner prompt")
         };
         assert_eq!(state.agents.agents[state.agents.roster_selected].id, "peer");
-        assert_eq!(state.agents.missions[0].assigned_agents, original);
+        let bases = if marked {
+            vec!["planner", "peer"]
+        } else {
+            vec!["planner"]
+        };
+        assert_eq!(state.agents.missions[0].assigned_agents, bases);
+        assert_eq!(
+            ensure_swarm_agents_for_followup(
+                &mut state,
+                &mid,
+                &swarm.session_config(&mid).unwrap(),
+            ),
+            original
+        );
         assert_eq!(swarm.runs[&mid].agent_ids, original);
         assert_eq!(state.agents.swarm_role_by_agent_id, roles);
         assert!(prompt.contains(&format!("Primary integrator: `{writer}`")));
@@ -457,8 +606,10 @@ fn followup_keeps_the_original_roster_for_planning_and_broadcasts() {
                 _ => None,
             })
             .collect();
-        // The planner is still busy, so its broadcast is queued.
-        assert_eq!(targets, original[1..]);
+        // The planner is still busy, so its broadcast is queued. Unused
+        // clone reservations are not recipients during follow-up planning.
+        assert_eq!(state.agents.agents.len(), 2);
+        assert_eq!(targets, if marked { vec!["peer"] } else { vec![] });
         remove_chat_workspace(state.workspace_root);
     }
 }

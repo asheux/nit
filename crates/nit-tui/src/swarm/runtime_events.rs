@@ -105,6 +105,20 @@ impl SwarmRuntime {
             _ => {}
         }
 
+        // Each event belongs to one mission. Wait for the scheduler to
+        // commit its choices, including substitutions and review repairs.
+        // Verification also dispatches here, outside the task graph.
+        if let Some(run) = outcome
+            .dispatches
+            .first()
+            .and_then(|d| self.runs.get(&d.mission_id))
+        {
+            super::clones::materialize_clones(
+                state,
+                run,
+                outcome.dispatches.iter().map(|d| d.agent_id.as_str()),
+            );
+        }
         for dispatch in &mut outcome.dispatches {
             self.attach_followups(state, dispatch);
         }
@@ -537,19 +551,42 @@ fn finalize_plan(
         multi_integrator,
         read_only,
     );
+    run.schedule.groups.clear();
+    if read_only {
+        super::work_groups::expand(&mut parsed, &mut run.schedule.groups);
+    }
     let missing_writer = !read_only
         && run.mission_kind == super::SwarmMissionKind::General
         && !super::validator::has_implementation_writer(&parsed.tasks)
         && super::validator::explicit_edit_request(&run.root_prompt);
-    if missing_writer {
-        let reason =
-            "The requested edits require an integrator with write access. No tasks started.";
+    // Legacy planners and exhausted repairs can reach this point with
+    // an unknown owner. Never route outside the reserved team.
+    let roster: std::collections::HashSet<_> = available.iter().collect();
+    let reason = if missing_writer {
+        Some(
+            "The requested edits require an integrator with write access. No tasks started."
+                .to_owned(),
+        )
+    } else {
+        parsed
+            .tasks
+            .iter()
+            .find(|t| !roster.contains(&t.agent_id))
+            .map(|task| {
+                format!(
+                    "Task '{}' names a worker outside this team. No tasks started.",
+                    task.id
+                )
+            })
+    };
+    if let Some(reason) = reason.as_deref() {
         mark_unfinished_tasks_skipped(&mut parsed, reason);
         super::push_system_alert_to_mission(state, &run.mission_id, reason.into());
         run.report_status = Some("FAILED".into());
         run.report_output = Some(reason.into());
     }
-    if missing_writer || validate_plan_dag(state, run, &mut parsed) == DagValidationOutcome::Abort {
+    if reason.is_some() || validate_plan_dag(state, run, &mut parsed) == DagValidationOutcome::Abort
+    {
         for warning in parsed.warnings.iter() {
             push_system_message_to_mission(
                 state,
