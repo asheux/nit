@@ -189,8 +189,8 @@ fn history_tints_only_file_navigation_and_keeps_the_commit_selection_distinct() 
         list_background: Color::Rgb(70, 81, 92),
         ..Theme::default()
     };
-    let mut term = Terminal::new(TestBackend::new(70, 17)).unwrap();
-    for expanded in [false, true] {
+    for (height, expanded, ruled) in [(17, false, false), (24, false, true), (24, true, true)] {
+        let mut term = Terminal::new(TestBackend::new(70, height)).unwrap();
         state.change_review.history_patch_open = expanded;
         for loading in [false, true] {
             state.change_review.preview_commit =
@@ -199,6 +199,18 @@ fn history_tints_only_file_navigation_and_keeps_the_commit_selection_distinct() 
                 .unwrap();
             let buf = term.backend().buffer();
             let r = layout(buf.area, &state.change_review);
+            assert_eq!(r.detail.y - r.commits.bottom(), u16::from(ruled));
+            assert_eq!(r.patch.y - r.path.bottom(), u16::from(ruled));
+            if ruled {
+                for y in [r.commits.bottom(), r.path.bottom()] {
+                    for x in r.path.x..r.path.right() {
+                        let cell = buf.get(x, y);
+                        assert_eq!(cell.symbol(), "─");
+                        assert_eq!(cell.fg, theme.border);
+                        assert_eq!(cell.bg, theme.list_background());
+                    }
+                }
+            }
             if !expanded {
                 assert_eq!(buf.get(r.commits.x, r.commits.y).bg, theme.selection_bg);
                 assert_eq!(buf.get(r.commits.x, r.commits.y + 1).bg, theme.background);

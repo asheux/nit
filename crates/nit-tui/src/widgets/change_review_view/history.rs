@@ -47,10 +47,18 @@ pub(super) fn layout(area: Rect, review: &ChangeReview) -> Layout {
     };
     let commits = take(count.min(review.commits.len() as u16));
     let details = remaining.saturating_sub(commits.height);
+    // Budget for both rows even while fetching the path for a new selection.
+    let rule = if review.commits.is_empty() {
+        0
+    } else {
+        navigation_rule_height(details.saturating_sub(2))
+    };
+    take(rule);
     let detail = take(u16::from(
         !review.commits.is_empty() && (!has_path || details >= 4),
     ));
     let path = take(u16::from(has_path));
+    take(rule);
     let patch = body;
     Layout {
         summary,
@@ -402,10 +410,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         );
     }
     if let Some(commit) = review.commits.get(review.selected) {
-        frame.buffer_mut().set_style(
-            r.detail.union(r.path),
-            Style::default().bg(theme.list_background()),
-        );
+        paint_navigation(frame, r.detail.union(r.path), r.patch, theme);
         let id: String = commit.id.chars().take(7).collect();
         let files = file_label(review);
         let label = if let Some(label) = files.as_deref() {

@@ -34,6 +34,24 @@ fn split_footer(mut body: Rect) -> (Rect, Rect) {
     (body, footer)
 }
 
+// Reserve both rules only when at least eight diff rows will remain.
+fn navigation_rule_height(patch_rows: u16) -> u16 {
+    u16::from(patch_rows >= 8 + 2)
+}
+
+fn paint_navigation(frame: &mut Frame, mut rows: Rect, patch: Rect, theme: &Theme) {
+    let mut block = Block::default().style(Style::default().bg(theme.list_background()));
+    // The layout leaves one row on each side, outside all mouse targets.
+    if rows.bottom() < patch.y {
+        rows.y -= 1;
+        rows.height += 2;
+        block = block
+            .borders(Borders::TOP | Borders::BOTTOM)
+            .border_style(Style::default().fg(theme.border));
+    }
+    frame.render_widget(block, rows);
+}
+
 fn regions(area: Rect, count: usize) -> Regions {
     let (inner, footer) = split_footer(Block::default().borders(Borders::ALL).inner(area));
     let row = |offset, height| Rect::new(inner.x, inner.y + offset, inner.width, height);
@@ -46,13 +64,17 @@ fn regions(area: Rect, count: usize) -> Regions {
     let file_rows = (content / 3).max(1).min(content).min(count.min(8) as u16);
     let heading = row(summary.height, heading_height);
     let files = row(summary.height + heading.height, file_rows);
-    let detail = row(files.bottom() - inner.y, detail_height);
+    let rule = navigation_rule_height(content - file_rows);
+    let detail = row(files.bottom() - inner.y + rule, detail_height);
     Regions {
         summary,
         heading,
         files,
         detail,
-        patch: row(detail.bottom() - inner.y, content - file_rows),
+        patch: row(
+            detail.bottom() - inner.y + rule,
+            content - file_rows - 2 * rule,
+        ),
         footer,
     }
 }
@@ -249,9 +271,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         );
     }
     if let Some(file) = review.files.get(review.selected) {
-        frame
-            .buffer_mut()
-            .set_style(r.detail, Style::default().bg(theme.list_background()));
+        paint_navigation(frame, r.detail, r.patch, theme);
         path_title(frame, r.detail, review, &file.path.to_string_lossy(), theme);
     }
     let current = interaction::ready(review);
@@ -478,7 +498,7 @@ mod tests {
             ..Theme::default()
         };
         let mut state = state();
-        let mut terminal = Terminal::new(TestBackend::new(64, 15)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(64, 20)).unwrap();
         for empty in [false, true] {
             if empty {
                 state.change_review.files.clear();
@@ -494,6 +514,13 @@ mod tests {
                     let expected = if !empty && r.files.contains(point) && y == r.files.y {
                         theme.selection_bg
                     } else if !empty && r.detail.contains(point) {
+                        theme.list_background()
+                    } else if !empty
+                        && (r.files.bottom()..r.patch.y).contains(&y)
+                        && (r.detail.x..r.detail.right()).contains(&x)
+                    {
+                        assert_eq!(buffer.get(x, y).symbol(), "─");
+                        assert_eq!(buffer.get(x, y).fg, theme.border);
                         theme.list_background()
                     } else {
                         theme.background
