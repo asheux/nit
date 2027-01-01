@@ -128,37 +128,6 @@ fn visible(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn branch_label(review: &ChangeReview) -> Cow<'_, str> {
-    let branch = visible(&review.branch);
-    if review.files.is_empty() {
-        return branch;
-    }
-    if review.detached {
-        return Cow::Borrowed("HEAD (no branch)");
-    }
-    if review.unborn {
-        return format!("No commits yet on {branch}").into();
-    }
-    let Some(upstream) = review.upstream.as_deref() else {
-        return branch;
-    };
-    let mut label = format!("{branch}...{}", visible(upstream));
-    let mut status = Vec::new();
-    if review.upstream_gone {
-        status.push("gone".into());
-    }
-    if review.ahead > 0 {
-        status.push(format!("ahead {}", review.ahead));
-    }
-    if review.behind > 0 {
-        status.push(format!("behind {}", review.behind));
-    }
-    if !status.is_empty() {
-        label.push_str(&format!(" [{}]", status.join(", ")));
-    }
-    label.into()
-}
-
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let review = &state.change_review;
     let focused = state.focus == PaneId::Changes;
@@ -171,7 +140,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             theme.border
         }))
         .title(Line::styled(
-            format!(" CHANGES  {} ", branch_label(review)),
+            format!(" CHANGES  {} ", visible(&review.branch)),
             Style::default()
                 .fg(theme.title)
                 .add_modifier(Modifier::BOLD),

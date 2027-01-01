@@ -132,8 +132,12 @@ fn unborn_detached_and_failed_status_remain_distinct_in_compact_layout() {
 }
 
 #[test]
-fn dirty_title_retains_porcelain_tracking_context() {
+fn changes_title_keeps_only_the_local_branch_when_files_change() {
     let mut state = fixture();
+    state.change_review.branch = "fix/swarm-demand-planning".into();
+    state.change_review.upstream = Some("origin/fix/swarm-demand-planning".into());
+    let clean = screen(&state, 100, 15);
+    assert!(clean.starts_with("┌ CHANGES  fix/swarm-demand-planning ─"));
     state
         .change_review
         .files
@@ -142,8 +146,9 @@ fn dirty_title_retains_porcelain_tracking_context() {
             index: 'M',
             worktree: ' ',
         });
-    let output = screen(&state, 70, 15);
-    assert!(output.contains("main...origin/main [ahead 2, behind 1]"));
+    let output = screen(&state, 100, 15);
+    assert_eq!(output.lines().next(), clean.lines().next());
+    assert!(output.contains("1 staged"));
     assert!(!output.contains("Recent commits"));
 }
 
