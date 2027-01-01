@@ -10,6 +10,7 @@ pub(super) enum Style {
     Title,
     Iterm { tab: bool },
     Kitty,
+    Xterm,
 }
 
 impl Style {
@@ -45,13 +46,29 @@ impl Style {
                 })
             }
             "kitty" => Some(Self::Kitty),
-            "ghostty" | "xterm" => Some(Self::Title),
+            "ghostty" | "Alacritty" | "alacritty" => Some(Self::Title),
             "" if term == "xterm-kitty" => Some(Self::Kitty),
-            "" if term == "xterm-ghostty"
-                || !env("XTERM_VERSION").is_empty()
-                || env("VTE_VERSION").parse::<u32>().is_ok_and(|v| v >= 5600) =>
+            "" if matches!(
+                term.as_str(),
+                "xterm-ghostty" | "alacritty" | "alacritty-direct"
+            ) || env("VTE_VERSION").parse::<u32>().is_ok_and(|v| v >= 5600) =>
             {
                 Some(Self::Title)
+            }
+            "" | "xterm" => {
+                // Patch 357 added the dynamic color stack. A generic
+                // xterm-256color TERM is common on unrelated hosts.
+                let version = env("XTERM_VERSION");
+                let patch = version
+                    .strip_prefix("XTerm(")?
+                    .strip_suffix(')')?
+                    .parse::<u32>()
+                    .ok()?;
+                Some(if patch >= 357 {
+                    Self::Xterm
+                } else {
+                    Self::Title
+                })
             }
             _ => None,
         }
@@ -119,9 +136,13 @@ impl Saved {
                     write!(out, "\x1b]1337;SetColors={colors}\x07")?;
                     self.0 = Some(Style::Iterm { tab: tab.is_some() });
                 }
-                Style::Kitty => {
-                    out.write_all(b"\x1b]30001\x1b\\")?;
-                    self.0 = Some(Style::Kitty);
+                Style::Kitty | Style::Xterm => {
+                    out.write_all(if style == Style::Kitty {
+                        b"\x1b]30001\x1b\\"
+                    } else {
+                        b"\x1b[#P"
+                    })?;
+                    self.0 = Some(style);
                     write!(out, "\x1b]10;#{fg}\x07\x1b]11;#{bg}\x07")?;
                 }
             }
@@ -143,6 +164,9 @@ impl Saved {
             }
             Style::Kitty => {
                 let _ = out.write_all(b"\x1b]30101\x1b\\");
+            }
+            Style::Xterm => {
+                let _ = out.write_all(b"\x1b[#Q");
             }
             Style::Title => {}
         }
@@ -182,6 +206,7 @@ mod tests {
         assert_eq!(detect(&[("TERM_PROGRAM", "WezTerm")]), None);
         assert_eq!(detect(&[("TERM_PROGRAM", "ghostty")]), Some(Style::Title));
         assert_eq!(detect(&[("VTE_VERSION", "5600")]), Some(Style::Title));
+        assert_eq!(detect(&[("TERM", "alacritty")]), Some(Style::Title));
         assert_eq!(detect(&[("TERM", "xterm-kitty")]), Some(Style::Kitty));
     }
 
@@ -247,6 +272,25 @@ mod tests {
                 "\x1b[22;0t\x1b]0;nit · project\x07\x1b]30001\x1b\\",
                 "\x1b]10;#c8c9ca\x07\x1b]11;#010203\x07\x1b]30101\x1b\\\x1b[23;0t"
             )
+        );
+    }
+
+    #[test]
+    fn xterm_needs_a_known_palette_stack_before_changing_colors() {
+        let patch = |version| detect(&[("XTERM_VERSION", version)]);
+        assert_eq!(patch("unknown"), None);
+        assert_eq!(patch("XTerm(356)"), Some(Style::Title));
+        let style = patch("XTerm(357)").unwrap();
+        assert_eq!(
+            session(style, &Theme::default()),
+            concat!(
+                "\x1b[22;0t\x1b]0;nit · project\x07\x1b[#P",
+                "\x1b]10;#deeaef\x07\x1b]11;#0a151e\x07\x1b[#Q\x1b[23;0t"
+            )
+        );
+        assert_eq!(
+            detect(&[("XTERM_VERSION", "XTerm(389)"), ("WT_SESSION", "id")]),
+            None
         );
     }
 

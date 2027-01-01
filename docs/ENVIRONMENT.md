@@ -98,11 +98,17 @@ These steps leave your project files in place.
 
 On supported terminals, nit saves the title, shows `nit · project` using only the workspace folder name, then restores the title on exit. A workspace named `nit` shows just `nit`.
 
-- **iTerm2 3.6 and later** also follows the theme’s background, text, selection and tab colors. On exit, nit restores the palette and returns the tab to its default color. If you set a custom tab color, start with `NIT_TERMINAL_STYLE=keep-tab nit .` to keep it.
-- **kitty** also follows the theme’s background and text colors. nit restores both on exit.
-- **Ghostty, xterm, VTE 0.56 and later, and older iTerm2** get the temporary title only.
+- **[iTerm2 3.6 and later](https://iterm2.com/3.6/documentation-escape-codes.html)** also follows the theme’s background, text, selection and tab colors. On exit, nit restores the palette and returns the tab to its default color. If you set a custom tab color, start with `NIT_TERMINAL_STYLE=keep-tab nit .` to keep it.
+- **[kitty](https://sw.kovidgoyal.net/kitty/color-stack/) and [xterm patch 357 or later](https://invisible-island.net/xterm/xterm.log.html#xterm_357)** also follow the theme’s background and text colors. nit restores both on exit.
+- **Ghostty, Alacritty, VTE 0.56 and later, older xterm and older iTerm2** get the temporary title only.
 
 nit skips these changes inside tmux, GNU Screen and Zellij, with redirected output, or when it cannot identify a supported terminal. The editor theme still applies inside nit. Terminal profiles stay unchanged.
+
+**Windows Terminal** controls the tab bar. To open a [dedicated tab](https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments#new-tab-command) in the current folder with the default nit panel color, run this in PowerShell with `nit` on your PATH.
+
+```powershell
+wt new-tab -d . --title nit --suppressApplicationTitle --tabColor '#17242e' nit .
+```
 
 ## Manage agent resources and timeouts
 
