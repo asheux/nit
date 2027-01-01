@@ -224,9 +224,12 @@ pub(super) fn draw(
                 let notes_text_width = scratchpad_area.width.saturating_sub(notes_gutter);
                 let notes_height = scratchpad_area.height as usize;
                 let notes_width = notes_text_width as usize;
-                state
-                    .notes_buffer_mut()
-                    .resize_viewport(notes_height, notes_width, tab_width);
+                state.notes_buffer_mut().resize_editor_viewport(
+                    notes_height,
+                    notes_width,
+                    tab_width,
+                    soft_wrap,
+                );
                 let notes_render = syntax.render_snapshot_for(notes_id, state.notes_buffer());
                 editor_view::render_buffer(
                     f,

@@ -328,3 +328,53 @@ fn markdown_table_colors_only_visible_source_glyphs_in_each_cell() {
         }
     }
 }
+
+#[test]
+fn scratchpad_colors_only_editable_markers_and_respects_selection() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut notes = Buffer::from_str(
+        "notes",
+        "# Plan\n- [ ] Buy milk\n- [x] Ship\n  * Review",
+        None,
+    );
+    notes.resize_editor_viewport(5, 24, 4, true);
+    let theme = Theme::default();
+    let mut term = Terminal::new(TestBackend::new(31, 5)).unwrap();
+    for selected in [false, true] {
+        if selected {
+            notes.cursor.line = 1;
+            notes.cursor.col = 2;
+            notes.set_selection_anchor();
+            notes.cursor.col = 5;
+        }
+        term.draw(|f| {
+            render_buffer(
+                f,
+                f.size(),
+                &notes,
+                None,
+                None,
+                PaneId::JobOutput,
+                PaneId::JobOutput,
+                "Scratchpad",
+                &theme,
+                4,
+                true,
+                Mode::Insert,
+                None,
+            );
+        })
+        .unwrap();
+        let screen = term.backend().buffer();
+        assert_eq!(screen.get(7, 0).fg, theme.hl.heading);
+        assert_eq!(screen.get(9, 1).symbol(), "[");
+        assert_eq!(screen.get(10, 2).fg, theme.success);
+        assert_eq!(screen.get(9, 3).fg, theme.accent);
+        assert_eq!(screen.get(13, 2).fg, theme.foreground);
+        if selected {
+            assert_eq!(screen.get(9, 1).bg, theme.selection_bg);
+        } else {
+            assert_eq!(screen.get(9, 1).fg, theme.diff_modified);
+        }
+    }
+}

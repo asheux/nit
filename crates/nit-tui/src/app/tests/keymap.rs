@@ -2375,3 +2375,37 @@ fn tree_recovers_a_missing_root_and_reopens_a_folder_between_ticks() {
     assert!(state.file_tree.loading_dirs.is_empty());
     runner.shutdown();
 }
+
+#[test]
+fn scratchpad_soft_wrap_hit_tracks_source_after_resize() {
+    let mut state = state_for_test();
+    state.focus = PaneId::JobOutput;
+    state.agents.dock_tab = AgentOpsTab::Scratchpad;
+    state.mode = Mode::Insert;
+    let text =
+        "- [ ] Follow up on the highlighted Unicode 界 title and verify the next line. ".repeat(3);
+    *state.notes_buffer_mut() = nit_core::Buffer::from_str("notes", &text, None);
+    for width in [160, 292, 195] {
+        let screen = ratatui::layout::Rect::new(0, 0, width, 60);
+        let body = job_output_text_area(layout::split(screen).job);
+        let notes = state.notes_buffer_mut();
+        notes.resize_editor_viewport(body.height.into(), usize::from(body.width) - 7, 4, true);
+        let second = notes.wrapped_rows(0, &text).nth(1).unwrap().start_char();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: body.x + 7,
+            row: body.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_mouse_down(
+            click,
+            screen,
+            &mut state,
+            &mut InputState::new(),
+            &mut None,
+            &Theme::default()
+        ));
+        assert_eq!(state.notes_buffer().cursor.col, second);
+        assert_eq!(state.notes_buffer().lines_len(), 1);
+    }
+}

@@ -213,6 +213,7 @@ pub fn render_buffer(
         selection,
         search,
         bracket_pair,
+        pane_id == PaneId::JobOutput,
     );
 
     let inner = block.inner(area);
@@ -494,6 +495,29 @@ impl VisibleStyles {
     }
 }
 
+/// Accent only visible note text. Never substitute glyphs for editable
+/// characters, so every checkbox, marker and heading remains selectable.
+fn style_note(text: &str, styles: &mut VisibleStyles, theme: &Theme) {
+    let line = text.trim_start_matches([' ', '\t']);
+    let start = text.len() - line.len(); // Only ASCII indentation was skipped.
+    let heading = line.trim_start_matches('#');
+    let (end, color) =
+        if (1..=6).contains(&(line.len() - heading.len())) && heading.starts_with(' ') {
+            (usize::MAX, theme.hl.heading)
+        } else if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+            match line.get(2..5) {
+                Some("[x]" | "[X]") => (start + 5, theme.success),
+                Some("[ ]") => (start + 5, theme.diff_modified),
+                _ => (start + 1, theme.accent),
+            }
+        } else {
+            return;
+        };
+    for cell in styles.range(start, end) {
+        *cell = cell.fg(color).add_modifier(Modifier::BOLD);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_lines<'a>(
     buffer: &Buffer,
@@ -509,6 +533,7 @@ fn render_lines<'a>(
     selection: Option<(usize, usize)>,
     search: Option<SearchHighlight<'_>>,
     bracket_pair: Option<BracketRender>,
+    scratchpad: bool,
 ) -> (Vec<Line<'a>>, Option<(usize, usize)>) {
     let mut cursor = None;
     let mut lines: Vec<Line> = Vec::with_capacity(buffer.viewport.height);
@@ -517,6 +542,9 @@ fn render_lines<'a>(
         let mut styles = VisibleStyles::new(data);
         if let Some(mapped) = data.mapped_segments.as_ref() {
             apply_syntax_spans(mapped, &mut styles, theme);
+        }
+        if scratchpad {
+            style_note(&data.content, &mut styles, theme);
         }
         apply_search_highlights(&mut styles, buffer, line_idx, actual_lines, theme, search);
         apply_selection_highlight(
@@ -537,6 +565,11 @@ fn render_lines<'a>(
             total_lines,
             line_num_width,
         );
+        let (ln_style, sep_style) = if scratchpad && !data.is_cursor_line {
+            (ln_style.fg(theme.border), sep_style.fg(theme.border))
+        } else {
+            (ln_style, sep_style)
+        };
         let diff_sep_style = diff_sep_style(sep_style, data.diff_status, theme);
         let diff_indicator = match data.diff_status {
             LineDiffStatus::Added => "+",
@@ -581,9 +614,14 @@ fn render_lines<'a>(
             }
             let mut spans = if part.is_continuation() {
                 // No repeated numbers or change markers on soft breaks.
+                let style = if scratchpad {
+                    Style::default().fg(if here { theme.accent } else { theme.border })
+                } else {
+                    theme.status_idle_style()
+                };
                 vec![Span::styled(
                     format!(" {:>line_num_width$} │", ""),
-                    theme.status_idle_style().bg(content_bg),
+                    style.bg(content_bg),
                 )]
             } else {
                 gutter()
