@@ -1,14 +1,16 @@
 """Resize the station and Multipane in real Unix PTYs. Only stdlib is needed."""
 
+import argparse
 import fcntl
+import math
 import os
 import pty
 import re
 import select
 import signal
+import statistics
 import struct
 import subprocess
-import sys
 import tempfile
 import termios
 import time
@@ -44,23 +46,29 @@ def repaint_size(frame, labels):
     return size
 
 
-def exercise(binary, work, multipane):
+def exercise(binary, work, multipane, samples=0):
     master, slave = pty.openpty()
     capture = bytearray()
     args = ["multipane", "--panes", "2"] if multipane else []
     labels = (b"MULTIPANE", b"Template") if multipane else (b"NITTREE", b"Agent Chat", b"CHANGES")
     repaints = []
+    timings = []
     offset = 0
 
     def resize(size):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
 
-    def drain(seconds):
+    def drain(seconds, stop_at_frame=False):
         nonlocal offset
         end = time.monotonic() + seconds
+        received = None
         while time.monotonic() < end:
             if select.select([master], [], [], 0.005)[0]:
+                previous = len(capture)
                 capture.extend(os.read(master, 65536))
+                received = time.monotonic()
+                if stop_at_frame and capture.find(END, max(0, previous - len(END) + 1)) >= 0:
+                    break
         # PTY reads can split an escape sequence or contain several frames.
         while (start := capture.find(BEGIN, offset)) != -1:
             stop = capture.find(END, start)
@@ -73,20 +81,24 @@ def exercise(binary, work, multipane):
             if not offset or CLEAR in frame:
                 repaints.append((start, repaint_size(frame, labels)))
             offset = stop + len(END)
+        return received
 
     def wait_for_repaint(size, since):
         deadline = time.monotonic() + 10
+        received = None
         while not repaints or repaints[-1][0] < since or repaints[-1][1] != size:
             assert app.poll() is None and time.monotonic() < deadline, (
                 "missing full repaint", args, size, repaints[-3:], capture[-128:],
             )
-            drain(0.02)
+            received = drain(0.02, stop_at_frame=True)
+        return received
 
     def resize_and_wait(size):
         since = len(capture)
+        start = time.monotonic()
         resize(size)
         app.send_signal(signal.SIGWINCH)
-        wait_for_repaint(size, since)
+        return (wait_for_repaint(size, since) - start) * 1000
 
     resize(LARGE)
     env = dict(HOME=str(work), PATH="/usr/bin:/bin", SHELL="/bin/sh",
@@ -100,6 +112,16 @@ def exercise(binary, work, multipane):
                 wait_for_repaint(LARGE, 0)
                 resize_and_wait(SMALL)
                 resize_and_wait(LARGE)
+
+                # Vary the intervals so isolated resizes sample different
+                # points in the frame cycle. No timing threshold in CI.
+                if samples:
+                    drain(0.32)
+                    for i in range(-4, samples):
+                        drain((0.070, 0.084, 0.063, 0.095, 0.089)[i % 5])
+                        elapsed = resize_and_wait((BURST[0], LARGE)[i % 2])
+                        if i >= 0:
+                            timings.append(elapsed)
 
                 # Force coalescing: the host can lose cells on shrink, yet
                 # nit sees the same dimensions before and after SIGWINCH.
@@ -152,9 +174,16 @@ def exercise(binary, work, multipane):
     assert repaints[-1][1] == FINAL, repaints[-3:]
     mode = "Multipane" if multipane else "Station"
     print(f"{mode}: {len(frames)} complete frames, {len(repaints)} repaints, wrap restored")
+    if timings:
+        p95 = sorted(timings)[math.ceil(0.95 * len(timings)) - 1]
+        print(f"{mode} resize to PTY ({samples} samples): median {statistics.median(timings):.2f} ms, p95 {p95:.2f} ms")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--samples", type=int, default=0, help="also time this many resizes per layout")
+    options = parser.parse_args()
     for grid in (False, True):
         with tempfile.TemporaryDirectory() as tmp:
-            exercise(Path(sys.argv[1]).resolve(), Path(tmp), grid)
+            exercise(options.binary.resolve(), Path(tmp), grid, options.samples)

@@ -8,6 +8,12 @@ NIT_TUI_FPS=30 nit .
 
 Compare scrolling and CPU use with the same file and terminal size. See [environment settings](ENVIRONMENT.md) for PowerShell instructions and other options.
 
+## Typing and scrolling
+
+nit compares the screen with the last frame. On ANSI terminals it sends just the changed cells and skips output entirely if the cells and cursor are unchanged. A cursor move still reaches the terminal when the text stays the same. Long runs of plain spaces use [Erase Character](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) on supported terminals. Multiplexers and unrecognized terminals get literal spaces.
+
+Quiet chat and shell panes refresh background readings every quarter second. Input, new shell output and live work can request earlier frames. In development builds Cargo optimizes Ratatui's screen comparison and buffer resets while keeping nit's own code unoptimized for debugging.
+
 ## Resizing the window
 
 The editor and Multipane keep the last complete screen visible while preparing the next one. On Windows, macOS and Linux, nit checks the dimensions again before sending a frame. If the window changed during drawing, nit prepares a fresh frame at the next opportunity. A window reporting zero rows or columns receives no new image until it has space again.
@@ -20,6 +26,8 @@ Two details matter when resizing quickly.
 The terminal still controls when pixels appear. For example, [iTerm2 can reflow the alternate screen](https://github.com/gnachman/iTerm2/blob/v3.6.10/sources/VT100ScreenMutableState%2BResizing.m#L1226-L1245) before nit learns the new dimensions. You may briefly see the old layout during a drag.
 
 To check both layouts on macOS or Linux, build with `cargo build --locked -p nit` and run `python3 crates/nit/tests/terminal_resize.py target/debug/nit`. The test checks the bytes delivered to a pseudoterminal, including recovery after a rapid shrink and restore.
+
+To measure your machine, add `--samples 100`. The test alternates between 142×44 and 220×72, then reports the median and 95th percentile from the resize request to receipt of the complete frame. It excludes the terminal emulator's display time. To measure a release build, use `cargo build --release --locked -p nit` and pass `target/release/nit` to the same test.
 
 ## Earlier measurements
 
