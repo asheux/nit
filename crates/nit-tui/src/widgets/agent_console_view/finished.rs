@@ -63,7 +63,10 @@ pub(super) fn updates(first: usize, count: usize, open: bool, width: usize) -> T
     };
     ThreadRow {
         text,
-        kind: ThreadRowKind::TeamUpdates { first },
+        kind: ThreadRowKind::TeamUpdates {
+            first,
+            pages: Vec::new(),
+        },
     }
 }
 
@@ -284,7 +287,20 @@ pub(super) fn remember(state: &mut AppState, row: &ThreadRow, line: usize, area:
             row.text[..action_start(&row.text)].width(),
             ConsoleAction::Artifact(idx),
         ),
-        ThreadRowKind::TeamUpdates { first } => (0, ConsoleAction::TeamUpdates(first)),
+        ThreadRowKind::TeamUpdates { first, ref pages } => {
+            // The specific page buttons take precedence over the disclosure.
+            for (range, page) in pages {
+                let start = row.text[..range.start].width() as u16;
+                let end = row.text[..range.end].width() as u16;
+                state.agents.console_rows_cache.remember_button(
+                    area.x + start..area.x + end,
+                    y,
+                    line,
+                    ConsoleAction::UpdatePage(*page),
+                );
+            }
+            (0, ConsoleAction::TeamUpdates(first))
+        }
         _ => return,
     };
     state.agents.console_rows_cache.remember_button(

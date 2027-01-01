@@ -1306,7 +1306,7 @@ fn clear_context_messages(
         .drain()
         .filter_map(remap)
         .collect();
-    agents.console_rows_cache.key = None;
+    agents.console_rows_cache = Default::default();
     shadow.remap_prompts(remap);
     swarm.remap_followup_notices(remap);
     swarm.chat_steers.remap_prompts(state, remap);
@@ -1663,8 +1663,22 @@ pub(super) fn handle_agent_console_key(
             } if state.station_chat_center()
                 && state.station_center_tab() == nit_core::StationCenterTab::Chat =>
             {
-                if let Some(first) = state.agents.console_rows_cache.last_visible_updates() {
+                let cache = &state.agents.console_rows_cache;
+                if let Some(first) = cache.last_visible_updates().or(cache.expanded_updates) {
                     agent_console_view::toggle_updates(state, first);
+                    return true;
+                }
+            }
+            KeyEvent {
+                code: KeyCode::PageUp | KeyCode::PageDown,
+                modifiers: KeyModifiers::ALT,
+                ..
+            } if state.station_chat_center()
+                && state.station_center_tab() == nit_core::StationCenterTab::Chat =>
+            {
+                let older = key.code == KeyCode::PageUp;
+                if let Some(page) = state.agents.console_rows_cache.visible_update_page(older) {
+                    agent_console_view::page_updates(state, Some(page));
                     return true;
                 }
             }

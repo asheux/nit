@@ -26,6 +26,7 @@ mod progress;
 mod rendering;
 mod reply;
 pub(crate) mod task_picker;
+mod updates;
 mod workspace_access;
 
 pub use breather::{
@@ -643,9 +644,14 @@ pub fn render(
     let pulse_on = pulse_on(state);
     let thread_width = layout.thread_area.width.max(1) as usize;
     let hold_scroll = state.agents.console_rows_cache.hold_scroll_on_refresh;
-    refresh_thread_rows_cache(state, Some(swarm), thread_width);
     let thread_height = layout.thread_area.height.max(1) as usize;
+    if state.agents.console_page_height != thread_height
+        && state.agents.console_rows_cache.expanded_updates.is_some()
+    {
+        state.agents.console_rows_cache.key = None;
+    }
     state.agents.console_page_height = thread_height;
+    refresh_thread_rows_cache(state, Some(swarm), thread_width);
 
     let history = &state.agents.console_rows_cache;
     let inserts = live_rows(state, Some(swarm), thread_width, pulse_on, history);
@@ -1280,6 +1286,12 @@ pub fn thread_lines_for_selection_with_swarm(
 pub(crate) fn toggle_updates(state: &mut AppState, first: usize) {
     let cache = &mut state.agents.console_rows_cache;
     cache.expanded_updates = (cache.expanded_updates != Some(first)).then_some(first);
+    page_updates(state, None);
+}
+
+pub(crate) fn page_updates(state: &mut AppState, page: Option<nit_core::state::UpdatePage>) {
+    let cache = &mut state.agents.console_rows_cache;
+    cache.update_page = page;
     cache.key = None;
     cache.hold_scroll_on_refresh = true;
     cache.clear_buttons();
@@ -1427,7 +1439,7 @@ type Inserts = Vec<(usize, Vec<ThreadRow>)>;
 fn expanded_heading(history: &AgentConsoleRowsCache, inserts: &Inserts) -> Option<usize> {
     let group = history.expanded_updates?;
     let index = history.rows.iter().rposition(
-        |row| matches!(row.kind, ThreadRowKind::TeamUpdates { first } if first == group),
+        |row| matches!(row.kind, ThreadRowKind::TeamUpdates { first, .. } if first == group),
     )?;
     let above: usize = inserts
         .iter()
@@ -1576,11 +1588,10 @@ fn build_history(
     let messages_len = state.agents.messages.len();
 
     let mut history = AgentConsoleRowsCache::default();
-    history.expanded_updates = state.agents.console_rows_cache.expanded_updates;
     let ordered = visible_messages_grouped_for_pane(state, None, mission_ref, agent_ref);
     history.steer_anchors = ordered.anchors;
-    let mut messages = ordered.messages.into_iter().peekable();
-    while let Some((msg_idx, msg)) = messages.next() {
+    let mut messages = ordered.messages.as_slice();
+    while let Some(&(msg_idx, msg)) = messages.first() {
         // Space belongs between turns. A final spacer can consume an
         // entire one-line viewport and hide the actual answer.
         if state.station_chat_center()
@@ -1599,31 +1610,19 @@ fn build_history(
         history.last_message_was_user = msg.agent_id.is_none();
         if finished::work_kind(state, msg).is_some() {
             // Never fold across a prompt, a failure, or a mission boundary.
-            let open = history.expanded_updates == Some(msg_idx);
-            let slot = history.rows.len();
-            let mut count = 1;
-            if open {
-                history
-                    .rows
-                    .extend(finished::rows(state, msg, width, Some(msg_idx)));
-            }
-            while let Some((idx, next)) = messages.next_if(|(_, other)| {
-                other.mission_id == msg.mission_id
-                    && other.prompt_msg_idx == msg.prompt_msg_idx
-                    && finished::work_kind(state, other).is_some()
-            }) {
-                count += 1;
-                if open {
-                    history
-                        .rows
-                        .extend(finished::rows(state, next, width, Some(idx)));
-                }
-            }
-            history
-                .rows
-                .insert(slot, finished::updates(msg_idx, count, open, width));
+            let count = 1 + messages[1..]
+                .iter()
+                .take_while(|(_, other)| {
+                    other.mission_id == msg.mission_id
+                        && other.prompt_msg_idx == msg.prompt_msg_idx
+                        && finished::work_kind(state, other).is_some()
+                })
+                .count();
+            updates::append(&mut history, state, &messages[..count], width);
+            messages = &messages[count..];
             continue;
         }
+        messages = &messages[1..];
         history.rows.extend(format_indexed_message_rows(
             state,
             swarm,
@@ -1969,9 +1968,8 @@ pub(super) fn thread_lines<'a>(
                 artifact,
                 label_end,
             } => finished::line(&row.text, label_end, artifact.is_some(), theme),
-            ThreadRowKind::TeamUpdates { .. } | ThreadRowKind::LiveDetail => {
-                Line::styled(row.text.clone(), theme.status_idle_style())
-            }
+            ThreadRowKind::TeamUpdates { .. } => updates::line(row, theme),
+            ThreadRowKind::LiveDetail => Line::styled(row.text.clone(), theme.status_idle_style()),
             ThreadRowKind::Reply { ref spans } => finished::body_line(&row.text, spans, theme),
             ThreadRowKind::Progress {
                 body_start,

@@ -3402,13 +3402,179 @@ fn expanding_a_finished_team_keeps_the_heading_and_shows_the_notes_that_fit() {
     super::toggle_updates(&mut state, 1);
     let screen = draw(&mut state);
     assert!(
-        screen.contains("▾ 8 team updates") && screen.contains("Update 3"),
+        screen.contains("▾ 8 team updates")
+            && screen.contains("Update 7")
+            && screen.contains("‹ Older")
+            && !screen.contains("Update 6"),
         "{screen}"
     );
     assert_eq!(
         state.agents.console_rows_cache.last_visible_updates(),
         Some(1)
     );
+    let older = state
+        .agents
+        .console_rows_cache
+        .visible_update_page(true)
+        .unwrap();
+    super::page_updates(&mut state, Some(older));
+    let screen = draw(&mut state);
+    assert!(
+        screen.contains("Update 6") && !screen.contains("Update 7"),
+        "{screen}"
+    );
+    let newer = state
+        .agents
+        .console_rows_cache
+        .visible_update_page(false)
+        .unwrap();
+    super::page_updates(&mut state, Some(newer));
+    assert!(draw(&mut state).contains("Update 7"));
+}
+
+fn report(note: &str) -> AgentMessage {
+    let mut msg = chat_reply("Internal task output");
+    msg.mission_id = Some("mis-001".into());
+    msg.turn.as_mut().unwrap().team_update = Some(note.into());
+    msg
+}
+
+#[test]
+fn team_updates_hold_position_on_arrivals_and_use_the_actual_pane_height() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut state = active_chat_swarm();
+    state.agents.selected_mission = Some("mis-001".into());
+    for i in 1..=15 {
+        state.agents.messages.push(report(&format!("Report #{i}.")));
+    }
+    super::toggle_updates(&mut state, 0);
+    let mut terminal = Terminal::new(TestBackend::new(92, 41)).unwrap();
+    let mut draw = |state: &mut AppState| {
+        terminal
+            .draw(|frame| {
+                super::render(
+                    frame,
+                    frame.size(),
+                    state,
+                    &SwarmRuntime::default(),
+                    &Theme::default(),
+                );
+            })
+            .unwrap();
+        let rows = &state.agents.console_rows_cache.rows;
+        assert!(rows.len() <= state.agents.console_page_height.div_ceil(3));
+        let selection = super::thread_lines_for_selection(state, 90);
+        assert!(rows
+            .iter()
+            .map(|row| &row.text)
+            .eq(selection[..rows.len()].iter()));
+        rows.iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let newest = draw(&mut state);
+    assert!(newest.contains("15 team updates") && newest.contains("Report #15."));
+    let older = state
+        .agents
+        .console_rows_cache
+        .visible_update_page(true)
+        .unwrap();
+    super::page_updates(&mut state, Some(older));
+    let page = draw(&mut state);
+    assert!(!page.contains("Report #15.") && !page.contains("Internal task output"));
+    state.agents.messages.push(report("Arriving now"));
+    let after = draw(&mut state);
+    assert!(after.contains("16 team updates"));
+    assert_eq!(
+        page.lines().skip(1).collect::<Vec<_>>(),
+        after.lines().skip(1).collect::<Vec<_>>()
+    );
+    state.agents.chat_input = "A line of the draft.\n".repeat(9);
+    state.agents.chat_input_cursor = state.agents.chat_input.chars().count();
+    let smaller = draw(&mut state);
+    assert!(smaller.lines().count() < after.lines().count());
+    assert_eq!(smaller.lines().last(), after.lines().last());
+    super::toggle_updates(&mut state, 0);
+    assert!(!draw(&mut state).contains("Report #"));
+    super::toggle_updates(&mut state, 0);
+    assert!(draw(&mut state).contains("Arriving now"));
+}
+
+#[test]
+fn team_updates_allow_reading_every_line_of_a_long_report_at_any_page() {
+    use nit_core::state::ConsoleAction;
+    let mut state = active_chat_swarm();
+    state.agents.selected_mission = Some("mis-001".into());
+    state.agents.console_page_height = 15;
+    state
+        .agents
+        .messages
+        .push(report(&"A long note 航行 🚢 arrives safely. ".repeat(20)));
+    let expected = super::finished::rows(&state, &state.agents.messages[0], 50, Some(0));
+    super::toggle_updates(&mut state, 0);
+    let mut read = vec![];
+    loop {
+        let history = super::build_history(&state, None, 50);
+        assert!(history.rows.len() <= 5);
+        let heading = &history.rows[0];
+        assert!(heading.text.contains("part"));
+        let area = Rect::new(4, 3, 50, 20);
+        for (i, row) in history.rows[..2].iter().enumerate() {
+            super::finished::remember(&mut state, row, i, area, 3 + i as u16);
+        }
+        let cache = &state.agents.console_rows_cache;
+        assert_eq!(cache.button_at(5, 3), Some(ConsoleAction::TeamUpdates(0)));
+        assert_eq!(cache.button_at(53, 4), Some(ConsoleAction::Artifact(0)));
+        read.extend_from_slice(&history.rows[2..]);
+        assert!(read.len() < expected.len());
+        let Some(next) = cache.visible_update_page(false) else {
+            break;
+        };
+        let at = heading.text.find("Newer").unwrap();
+        assert_eq!(
+            cache.button_at(4 + heading.text[..at].width() as u16, 3),
+            Some(ConsoleAction::UpdatePage(next))
+        );
+        super::page_updates(&mut state, Some(next));
+    }
+    assert!(read
+        .iter()
+        .map(|r| &r.text)
+        .eq(expected[1..].iter().map(|r| &r.text)));
+}
+
+#[test]
+fn team_updates_fit_narrow_headings_and_only_render_the_current_page() {
+    let mut state = active_chat_swarm();
+    state.agents.selected_mission = Some("mis-001".into());
+    state.agents.console_page_height = 24;
+    state.agents.messages = vec![report("Finished"); 2000];
+    super::toggle_updates(&mut state, 0);
+    super::page_updates(
+        &mut state,
+        Some(nit_core::state::UpdatePage {
+            message: 994,
+            part: 0,
+            older: true,
+        }),
+    );
+    for width in 1..=120 {
+        let history = super::build_history(&state, None, width);
+        assert!(history.rows.len() <= 8);
+        let heading = &history.rows[0];
+        assert!(heading.text.width() <= width, "{width} {}", heading.text);
+        let ThreadRowKind::TeamUpdates { ref pages, .. } = heading.kind else {
+            panic!()
+        };
+        if width >= 4 {
+            assert_eq!(pages.len(), 2);
+        }
+        assert_eq!(
+            super::updates::line(heading, &Theme::default()).to_string(),
+            heading.text
+        );
+    }
 }
 
 #[test]

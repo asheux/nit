@@ -1114,6 +1114,10 @@ pub(super) fn handle_mouse_down_with_swarm(
                 nit_core::state::ConsoleAction::Artifact(idx) => {
                     super::popup_keys::open_station_reply_artifact(state, idx)
                 }
+                nit_core::state::ConsoleAction::UpdatePage(page) => {
+                    agent_console_view::page_updates(state, Some(page));
+                    true
+                }
                 nit_core::state::ConsoleAction::TeamUpdates(first) => {
                     agent_console_view::toggle_updates(state, first);
                     true

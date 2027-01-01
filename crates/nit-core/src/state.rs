@@ -31,7 +31,7 @@ pub use agent_types::{
     GlobalArchiveEntry, GlobalArchiveSourceKind, McpConnectionState, McpStatus, MissionPhase,
     MissionRecord, PatchProposal, PatchStatus, QueuedClaudeTurn, QueuedCodexTurn, ReplyTone,
     RosterTreeBranch, RosterTreeSelection, SavedRunHistoryFilter, SavedRunHistoryPendingAction,
-    TurnOutcome, TurnSession,
+    TurnOutcome, TurnSession, UpdatePage,
 };
 pub use agents_state::{AgentsState, ComposerSelection, SwarmDraftTarget};
 pub use file_tree::{DirEntryModel, FileTreeKind, FileTreeRow, FileTreeState};
