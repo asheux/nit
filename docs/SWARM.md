@@ -161,12 +161,16 @@ A **gate** is a check that must pass. In an explicit swarm, an agent runs the co
 
 | Setting | Checks |
 | --- | --- |
-| `auto` | Choose checks from project files |
+| `auto` | Choose checks from project files and the approved plan |
 | `rust-ci` | Formatting, Clippy and tests |
 | `node-ci` | npm lint and build scripts if present, then tests |
 | `python-ci` | Ruff, mypy and pytest |
 | `go-ci` | gofmt, go vet and tests |
 | `none` | Skip built-in commands |
+
+With `auto`, a read-only plan for a chat reply can skip project commands. For example, asking for a feasibility report with an implementation timeline and no file edits can skip Rust CI even in a Rust workspace. Look for `auto:skipped(read-only reply)` in `run.json`. Planned edits and requests to run project checks keep verification enabled. nit evaluates each follow-up plan separately. Explicit bundles, custom commands and local proofs keep their own rules.
+
+The background Rust check is separate. After a writer changes Rust inputs, nit checks the affected packages together with Cargo's default features. Documentation-only edits skip this step. nit runs one background check at a time per workspace and combines identical pending checks for the same writer and mission. An edit during a check gets a fresh check. The `rust-ci` verifier still runs its all-features checks.
 
 Install the tools where the agent runs. Replace the retired `genome` setting with a supported option. Custom checks replace the built-in commands.
 

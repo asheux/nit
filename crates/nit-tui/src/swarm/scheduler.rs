@@ -17,6 +17,9 @@ use super::{normalize_role_label, SwarmRun, SwarmTask, SwarmTaskState as State, 
 
 #[derive(Default)]
 pub(super) struct Schedule {
+    /// Decide once after preflight. Only the trigger is stable. The actual
+    /// commands still use the latest write set, including any repair wave.
+    pub(super) auto_gates: Option<AutoGates>,
     /// Only runtime-built analysis groups may summarize their direct inputs.
     pub(super) groups: HashSet<String>,
     /// Pinned task id to reserved bytes of operator guidance.
@@ -28,6 +31,11 @@ pub(super) struct Schedule {
     // Role -> base worker -> (complete deliveries, attempts). No prompt or
     // output crosses missions. This is reliability, never a correctness vote.
     delivery: HashMap<String, HashMap<String, (usize, usize)>>,
+}
+
+pub(super) struct AutoGates {
+    pub tasks: usize,
+    pub skip: bool,
 }
 
 impl Schedule {

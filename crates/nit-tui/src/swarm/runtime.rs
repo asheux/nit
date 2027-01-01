@@ -570,7 +570,9 @@ impl SwarmRuntime {
             &planner_agent_id,
             integrator_agent_id.as_deref(),
             &agents,
-            gate_setup.has_gates(),
+            gate_setup.has_gates()
+                && !(gate_setup.selection_source.starts_with("auto:")
+                    && super::intent::read_only_request(&root_prompt)),
             &[],
         );
 

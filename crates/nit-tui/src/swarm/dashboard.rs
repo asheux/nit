@@ -51,6 +51,7 @@ pub(super) fn derive_cargo_packages(scope_files: &[String], spawn_cwd: &Path) ->
     // identifiable. Drop paths we can't map and keep the ones we can; only
     // bail when nothing maps.
     let mut packages: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for path in scope_files {
         let normalized = path.replace('\\', "/");
         let Some(rest) = normalized.strip_prefix("crates/") else {
@@ -70,7 +71,7 @@ pub(super) fn derive_cargo_packages(scope_files: &[String], spawn_cwd: &Path) ->
             return Vec::new();
         }
         let pkg = pkg.to_string();
-        if !packages.contains(&pkg) {
+        if seen.insert(pkg.clone()) {
             packages.push(pkg);
         }
     }
@@ -149,26 +150,46 @@ pub(super) fn run_gates_label(run: &SwarmRun) -> Option<String> {
 // returns the unscoped form regardless of what `effective_scope_files` finds —
 // language-agnostic by construction.
 pub(super) fn run_effective_gates(state: &AppState, run: &SwarmRun) -> Vec<Gate> {
+    gate_commands(state, run).gates
+}
+
+#[derive(Default)]
+pub(super) struct GateCommands {
+    pub gates: Vec<Gate>,
+    pub packages: Vec<String>,
+    pub has_scope: bool,
+}
+
+/// Derive the scope once per verification request. A subsequent repair can
+/// touch a different package, so never cache commands or successful results.
+pub(super) fn gate_commands(state: &AppState, run: &SwarmRun) -> GateCommands {
     if run.skip_detected_gates(&run.tasks) {
-        return Vec::new();
+        return GateCommands::default();
     }
-    let scope = effective_scope_files(state, run);
-    let cargo_packages = derive_cargo_packages(&scope, run.spawn_cwd.as_path());
-    let base_gates = if let Some(custom) = run.gate_custom.as_ref() {
+    let mut gates = if let Some(custom) = run.gate_custom.as_ref() {
         custom.clone()
     } else if let Some(bundle) = run.gate_bundle.as_ref() {
         bundle.gates()
     } else {
-        return Vec::new();
+        return GateCommands::default();
     };
-    base_gates
-        .into_iter()
-        .map(|gate| Gate {
-            command: gate.rendered_command(&cargo_packages),
-            name: gate.name,
-            scoped_command: None,
-        })
-        .collect()
+    if !gates.iter().any(|g| g.scoped_command.is_some()) {
+        return GateCommands {
+            gates,
+            ..Default::default()
+        };
+    }
+    let scope = effective_scope_files(state, run);
+    let packages = derive_cargo_packages(&scope, &run.spawn_cwd);
+    for gate in &mut gates {
+        gate.command = gate.rendered_command(&packages);
+        gate.scoped_command = None;
+    }
+    GateCommands {
+        gates,
+        packages,
+        has_scope: !scope.is_empty(),
+    }
 }
 
 pub(super) fn dashboard_gate_rows(state: &AppState, run: &SwarmRun) -> Vec<SwarmGateDashboardRow> {

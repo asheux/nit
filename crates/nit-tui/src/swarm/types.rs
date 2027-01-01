@@ -1058,8 +1058,16 @@ impl SwarmRun {
         {
             return false;
         }
+        // Accepted tasks keep their role and write permission. A repair can
+        // extend the graph. A new request always gets a fresh schedule.
+        if let Some(decision) = &self.schedule.auto_gates {
+            if decision.tasks == tasks.len() {
+                return decision.skip;
+            }
+        }
         let mut draft = false;
         let mut analysis = false;
+        let mut research = false;
         let mut review = false;
         let mut proposal = false;
         for task in tasks {
@@ -1069,17 +1077,23 @@ impl SwarmRun {
             match task.role.as_deref() {
                 Some("draft") => draft = true,
                 Some("analyze" | "check") => analysis = true,
+                Some("research" | COMPUTATIONAL_RESEARCH_ROLE) => research = true,
                 Some("review") => review = true,
                 Some("propose") => proposal = true,
                 Some("judge" | "integrate") => {}
                 _ => return false,
             }
         }
+        // A research fallback includes a review of the evidence. Only
+        // treat it as a chat answer with explicit delivery and edit limits.
         (draft
-            || ((analysis || proposal)
-                && !review
+            || ((research || ((analysis || proposal) && !review))
                 && super::intent::read_only_request(&self.root_prompt)))
-            && super::intent::can_skip_project_checks(&self.root_prompt, proposal && !draft)
+            && super::intent::can_skip_project_checks(
+                &self.root_prompt,
+                proposal && !draft,
+                research,
+            )
     }
 
     pub(super) fn effective_gate_selection(&self) -> &str {

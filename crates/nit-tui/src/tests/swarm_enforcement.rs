@@ -897,6 +897,91 @@ fn read_only_answer_in_a_rust_workspace_skips_auto_ci_for_this_turn_only() {
 }
 
 #[test]
+fn a_feasibility_report_timeline_is_not_a_project_implementation() {
+    let report = "Design a lunar settlement. Have independent reviewers challenge each proposal. \
+                  Produce a feasibility report with risks and a phased implementation timeline.";
+    let mut runtime = planning(report, false);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks = vec![
+        make_task("survey", "s1", Some("analyze"), vec![]),
+        make_task("report", "integ", Some("draft"), vec!["survey"]),
+        make_task("critique", "s1", Some("check"), vec!["report"]),
+        make_task("judge", "verify", Some("judge"), vec!["report", "critique"]),
+    ];
+    run.gate_bundle = Some(GateBundle::Rust);
+    run.gate_selection = "auto:rust-ci(Cargo.toml)".into();
+    for request in [
+        "Draft a lunar settlement project timeline. Reply in chat. No file edits.",
+        "Include a mathematical proof. Reply in chat. No file edits.",
+        "Draft a schedule for the launch gate. Reply in chat. No edits.",
+        "Include verification steps for water quality. Reply in chat. No edits.",
+        "Reply in chat. No file edits.",
+        "No edits. Reply in chat.",
+        "Reply in chat. Do not edit files or run tests.",
+        "Reply in chat. No file edits. No project checks.",
+        "Reply in chat. No file edits. Do not perform checks.",
+        "Reply in chat. No edits. Please don’t run any local checks.",
+    ] {
+        run.root_prompt = format!("{report} {request}");
+        assert!(run_gates_label(run).is_none(), "{request}");
+    }
+    for request in [
+        "No file edits.",
+        "Reply in chat.",
+        "Explain the implementation. Reply in chat. No edits.",
+        "Inspect src/lib.rs. Reply in chat. No edits.",
+        "Reply in chat. No edits. Run cargo test.",
+        "Reply in chat. No edits. No project checks. Run cargo test.",
+        "Reply in chat. No edits. Do not perform checks unless required.",
+        "Reply in chat. No edits. Include project checks.",
+        "Perform the checks before replying. No edits. Reply in chat.",
+        "Reply in chat. No edits. Include a local proof.",
+    ] {
+        run.root_prompt = format!("{report} {request}");
+        assert!(run_gates_label(run).is_some(), "{request}");
+    }
+    run.root_prompt = format!("{report} Reply in chat. No file edits.");
+    run.tasks[1].writes = true;
+    assert!(run_gates_label(run).is_some());
+    run.tasks[1].writes = false;
+    run.gate_selection = "config:rust-ci".into();
+    assert!(run_gates_label(run).is_some());
+}
+
+#[test]
+fn chat_only_research_with_evidence_review_skips_detected_bundles() {
+    let mut runtime = planning("", false);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks = vec![
+        make_task("survey", "s1", Some("research"), vec![]),
+        make_task("estimate", "integ", Some("computational-research"), vec![]),
+        make_task(
+            "critique",
+            "verify",
+            Some("review"),
+            vec!["survey", "estimate"],
+        ),
+    ];
+    for bundle in [
+        GateBundle::Rust,
+        GateBundle::Node,
+        GateBundle::Python,
+        GateBundle::Go,
+    ] {
+        run.gate_selection = format!("auto:{}", bundle.label());
+        run.gate_bundle = Some(bundle);
+        run.root_prompt = "Compare ferry schedules. Reply in chat. No edits.".into();
+        assert!(run_gates_label(run).is_none());
+        for instruction in ["Perform project checks.", "Review the code.", "Run tests."] {
+            run.root_prompt = format!("Reply in chat. No edits. {instruction}");
+            assert!(run_gates_label(run).is_some(), "{instruction}");
+        }
+        run.root_prompt = "Compare ferry schedules. No edits.".into();
+        assert!(run_gates_label(run).is_some());
+    }
+}
+
+#[test]
 fn no_tests_in_a_chat_request_does_not_schedule_a_project_check() {
     let mut runtime = planning(
         "A ferry has 48 passenger seats. There are 31 passengers aboard and 15 more with \

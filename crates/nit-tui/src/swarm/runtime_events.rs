@@ -835,6 +835,10 @@ fn apply_post_plan_integrator_and_verifier(
         run.integrator_agent_id = parsed.integrator_agent_id.clone();
     }
     let skip = run.skip_detected_gates(&parsed.tasks);
+    run.schedule.auto_gates = Some(super::scheduler::AutoGates {
+        tasks: parsed.tasks.len(),
+        skip,
+    });
     run.verifier_agent_id = super::runtime::select_verifier(
         state,
         &run.planner_agent_id,
