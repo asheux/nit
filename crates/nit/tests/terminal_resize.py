@@ -18,7 +18,8 @@ from pathlib import Path
 
 BEGIN = b"\x1b[?2026h"
 END = b"\x1b[?2026l"
-CLEAR = b"\x1b[2J"
+# ED 2 and ED 0 at home can append the current frame to iTerm2's history.
+CLEAR = b"\x1b[2;2H\x1b[1J\x1b[J\x1b[1;1H"
 ROW = re.compile(rb"\x1b\[(\d+);1H")
 CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 LARGE = (72, 220)
@@ -74,8 +75,7 @@ def exercise(binary, work, multipane, samples=0, *, disconnect=False):
             stop = capture.find(END, start)
             if stop == -1:
                 break
-            if offset:
-                assert CLEAR not in capture[offset:start], "clear outside synchronized update"
+            assert CLEAR not in capture[offset:start], "clear outside synchronized update"
             frame = capture[start + len(BEGIN):stop]
             assert BEGIN not in frame, "nested synchronized updates"
             if not offset or CLEAR in frame:
@@ -184,9 +184,14 @@ def exercise(binary, work, multipane, samples=0, *, disconnect=False):
     frames = capture.split(BEGIN)[1:]
     assert len(frames) >= 4, len(frames)
     assert all(END in part for part in frames)
+    assert capture.count(b"\x1b[>15u") == capture.count(b"\x1b[<1u") == 1
+    assert capture.index(b"\x1b[<1u") < capture.index(b"\x1b[?1049l")
     assert capture.rfind(BEGIN) < capture.index(b"\x1b[?1049l"), "draw after restoring shell"
+    assert b"\x1b[2J" not in capture and b"\x1b[3J" not in capture, "history-affecting erase"
+    assert capture.count(b"\x1b[J") == capture.count(CLEAR), "unpaired display erase"
+    assert CLEAR not in capture[offset:], "clear during terminal teardown"
     restored = capture.split(b"\x1b[?1049l", 1)[1]
-    assert b"\x1b[3J" not in restored and b"\x1b[1;1H" not in restored
+    assert b"\x1b[1;1H" not in restored
     assert b"\x1b[?7h" in frames[-1].split(END)[-1]
     assert repaints[-1][1] == FINAL, repaints[-3:]
     mode = "Multipane" if multipane else "Station"

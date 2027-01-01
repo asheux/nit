@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
-use crossterm::event::{self, Event, KeyEventKind, KeyboardEnhancementFlags};
+use crossterm::event::{self, Event, KeyEventKind};
 use nit_core::{actions::Action, AgentBusEvent, AppState, Mode, PaneId};
 
 use crate::claude_runner::{ClaudeRunner, ClaudeRunnerConfig};
@@ -109,17 +109,13 @@ pub fn run_with_proof(
     if guard.enable_mouse_capture(&mut stdout).is_err() {
         tracing::warn!("Mouse capture enable failed; continuing without it");
     }
-    let keyboard_flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
-        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
-    guard.push_keyboard_flags(&mut stdout, keyboard_flags);
     if guard.enable_bracketed_paste(&mut stdout).is_err() {
         tracing::warn!("Bracketed paste enable failed; continuing without it");
     }
     execute!(stdout, crossterm::cursor::Hide)?;
     guard.mark_cursor_hidden(true);
     let mut terminal = FrameTerminal::new(stdout)?;
+    terminal.session = guard.weak_state();
 
     if state.multipane.is_some() {
         let result = crate::multipane::run_loop(
@@ -382,7 +378,9 @@ pub(super) fn run_loop(
     );
     tracing::info!("Nit editor started. Local proof monitoring uses configured checkers.");
     let mut ui = super::ui_events::UiEvents::start(&codex_runner.events, &claude_runner.events)?;
+    let mut keyboard = terminal.keyboard_session();
     while !interrupted.load(Ordering::Acquire) && !ui.terminal_gone() {
+        keyboard.sync(state.prompt, approvals.visible());
         // Shortcuts can continue the loop before the regular reconciliation.
         // Change the input target before reading another key or paste.
         if state.terminal_popup.toggle_requested {
@@ -474,11 +472,24 @@ pub(super) fn run_loop(
             !consumed
         }) {
             match next_event {
+                // The discard dialog owns input even above a search or
+                // embedded shell. Never paste or click through to either.
+                Event::Paste(_) | Event::Mouse(_) if state.prompt.is_some() => continue,
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
                     handled_input = true;
+                    if state.prompt.is_some() {
+                        if let Some(action) = map_key_to_action(key, state, &mut input_state) {
+                            let outcome = apply_action_with_syntax(state, syntax, action);
+                            if outcome.should_exit {
+                                break;
+                            }
+                            needs_redraw |= outcome.state_changed;
+                        }
+                        continue;
+                    }
                     // Top-level modal: while the terminal popup is visible it
                     // swallows every key — forwarding to the shell — except the
                     // two intercepts (Ctrl+Shift+T / Esc) that close it.
@@ -570,7 +581,7 @@ pub(super) fn run_loop(
                             continue;
                         }
                     }
-                    if state.command_line.is_some() || state.prompt.is_some() {
+                    if state.command_line.is_some() {
                         if let Some(action) = map_key_to_action(key, state, &mut input_state) {
                             prepare_clipboard_paste(state, &mut clipboard, &action);
                             let action_copy = action.clone();
@@ -1389,6 +1400,7 @@ pub(super) fn run_loop(
             } else {
                 None
             };
+            keyboard.sync(state.prompt, approvals.visible());
             last_render = Instant::now();
             let result = draw(
                 terminal,
@@ -1434,6 +1446,8 @@ pub(super) fn run_loop(
             last_tick = Instant::now();
         }
     }
+    // For direct exits, unwind while the input reader is still running.
+    drop(keyboard);
     drop(startup_proof);
     drop(swarm);
     file_tree_runner.shutdown();

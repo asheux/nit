@@ -1,13 +1,16 @@
 //! Ratatui flushes on resize, cursor changes and at the end of draw. Even
 //! a large BufWriter can therefore expose an empty or partial screen.
 use std::io::{self, Stdout, Write};
+use std::sync::{Mutex, Weak};
+
+use super::terminal::{KeyboardSession, TerminalState};
 
 mod ansi;
 
 use crossterm::{
-    cursor::SetCursorStyle,
+    cursor::{MoveTo, SetCursorStyle},
     style::{Attribute, SetAttribute},
-    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
+    terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
     QueueableCommand,
 };
 use ratatui::{
@@ -102,12 +105,20 @@ impl Backend for FrameBackend {
         CrosstermBackend::new(self).window_size()
     }
     fn clear(&mut self) -> io::Result<()> {
+        if self.staged.is_none() {
+            return CrosstermBackend::new(self).clear();
+        }
         // A shell can enter the alternate screen with bold or reverse
         // still set. Establish the same baseline as the end of a diff.
-        if self.staged.is_some() {
-            self.queue(SetAttribute(Attribute::Reset))?;
-        }
-        CrosstermBackend::new(self).clear()
+        // iTerm2 can copy ED 2 and ED 0 at home into shell history even
+        // on the alternate screen. Erase in both directions away from
+        // home. Both include the cursor, even on a one-cell display.
+        self.queue(SetAttribute(Attribute::Reset))?
+            .queue(MoveTo(1, 1))?
+            .queue(Clear(ClearType::FromCursorUp))?
+            .queue(Clear(ClearType::FromCursorDown))?
+            .queue(MoveTo(0, 0))?;
+        Ok(())
     }
     fn show_cursor(&mut self) -> io::Result<()> {
         CrosstermBackend::new(self).show_cursor()
@@ -157,6 +168,7 @@ impl FrameBackend {
 /// Shared fullscreen renderer for the station and Multipane.
 pub struct FrameTerminal {
     terminal: Terminal<FrameBackend>,
+    pub(super) session: Weak<Mutex<TerminalState>>,
     output: Stdout,
     invalidated: bool,
 }
@@ -171,8 +183,13 @@ impl FrameTerminal {
                 }),
             })?,
             output,
+            session: Weak::new(),
             invalidated: true,
         })
+    }
+
+    pub(crate) fn keyboard_session(&self) -> KeyboardSession {
+        KeyboardSession::start(self.session.clone())
     }
 
     pub(crate) fn size(&self) -> io::Result<Rect> {
@@ -247,6 +264,36 @@ fn paint_surface(frame: &mut Frame, theme: &Theme) {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, style::Color, widgets::Paragraph};
+
+    #[test]
+    fn alternate_screen_repaint_erases_every_cell_without_a_history_clear() {
+        if !ansi_output() {
+            return;
+        }
+        let mut backend = FrameBackend {
+            staged: Some(StagedFrame::default()),
+        };
+        backend.clear().unwrap();
+        let clear = backend.staged.unwrap().bytes;
+        assert!(clear.ends_with(b"\x1b[2;2H\x1b[1J\x1b[J\x1b[1;1H"));
+        for (rows, cols) in [(1, 1), (1, 8), (8, 1), (2, 2), (24, 80)] {
+            let mut parser = vt100::Parser::new(rows, cols, 0);
+            parser.process(b"$\x1b[?1049h\x1b[7;41m");
+            parser.process("x".repeat(usize::from(rows) * usize::from(cols)).as_bytes());
+            parser.process(&clear);
+            assert_eq!(parser.screen().cursor_position(), (0, 0));
+            for row in 0..rows {
+                for col in 0..cols {
+                    let cell = parser.screen().cell(row, col).unwrap();
+                    assert!(cell.contents().is_empty());
+                    assert_eq!(cell.bgcolor(), vt100::Color::Default);
+                    assert!(!cell.inverse());
+                }
+            }
+            parser.process(b"\x1b[?1049l");
+            assert_eq!(parser.screen().contents(), "$");
+        }
+    }
 
     #[test]
     fn flushes_are_deferred_and_stale_or_hidden_frames_never_escape() {

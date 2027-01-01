@@ -3,16 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use crossterm::{
-    cursor::{MoveTo, SetCursorStyle, Show},
+    cursor::{SetCursorStyle, Show},
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
-    terminal::{
-        disable_raw_mode, enable_raw_mode, Clear as TerminalClear, ClearType, EnterAlternateScreen,
-        LeaveAlternateScreen,
-    },
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ctrlc::Error as CtrlcError;
 
@@ -31,18 +28,34 @@ pub(super) struct TerminalState {
 }
 
 impl TerminalState {
+    fn set_keyboard_enhancement(&mut self, stdout: &mut impl io::Write, enabled: bool) {
+        if !self.active || self.keyboard_flags_pushed == enabled {
+            return;
+        }
+        let result = if enabled {
+            let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+                | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
+            execute!(stdout, PushKeyboardEnhancementFlags(flags))
+        } else {
+            execute!(stdout, PopKeyboardEnhancementFlags)
+        };
+        if result.is_ok() {
+            self.keyboard_flags_pushed = enabled;
+        }
+    }
+
     pub(super) fn restore(&mut self) {
         if !self.active {
             return;
         }
-        let mut stdout = io::stdout();
+        let mut stdout = io::stdout().lock();
         if super::frame_output::ansi_output() {
             let _ = execute!(stdout, crossterm::terminal::EndSynchronizedUpdate);
         }
+        self.set_keyboard_enhancement(&mut stdout, false);
         self.appearance.restore(&mut stdout);
-        if self.keyboard_flags_pushed {
-            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-        }
         if self.mouse_capture {
             let _ = execute!(stdout, DisableMouseCapture);
         }
@@ -53,20 +66,62 @@ impl TerminalState {
         if self.cursor_hidden {
             let _ = execute!(stdout, Show);
         }
-        if self.raw_mode {
-            let _ = disable_raw_mode();
-        }
         if self.alternate_screen {
-            // Clear only nit's alternate screen. After the switch, cursor
-            // moves and scrollback erases would affect the user's shell.
-            let _ = execute!(stdout, MoveTo(0, 0), TerminalClear(ClearType::All));
+            // Leaving restores the original screen. Clearing first can
+            // copy the last frame into the user's scrollback in iTerm2.
             let _ = execute!(
                 stdout,
                 crossterm::terminal::EnableLineWrap,
                 LeaveAlternateScreen
             );
         }
+        if self.raw_mode {
+            let _ = disable_raw_mode();
+        }
         self.active = false;
+    }
+}
+
+/// Keep enhanced input inside the lifetime of the sole terminal reader.
+/// On an I/O error this drops before UiEvents, just as on normal shutdown.
+pub(crate) struct KeyboardSession {
+    state: Weak<Mutex<TerminalState>>,
+    enabled: bool,
+}
+
+impl KeyboardSession {
+    pub(super) fn start(state: Weak<Mutex<TerminalState>>) -> Self {
+        let mut session = Self {
+            state,
+            enabled: false,
+        };
+        session.set_enabled(true);
+        session
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled == enabled {
+            return;
+        }
+        self.enabled = enabled;
+        if let Some(state) = self.state.upgrade() {
+            if let Ok(mut state) = state.lock() {
+                state.set_keyboard_enhancement(&mut io::stdout().lock(), enabled);
+            }
+        }
+    }
+
+    pub(super) fn sync(&mut self, prompt: Option<nit_core::Prompt>, approval_visible: bool) {
+        // Stop requesting key-up reports before the user presses Y. A
+        // release can otherwise land at the shell after the reader exits.
+        // Resume repeat detection on cancellation or a provider approval.
+        self.set_enabled(approval_visible || prompt != Some(nit_core::Prompt::ConfirmQuit));
+    }
+}
+
+impl Drop for KeyboardSession {
+    fn drop(&mut self) {
+        self.set_enabled(false);
     }
 }
 
@@ -139,14 +194,6 @@ impl TerminalGuard {
         Ok(())
     }
 
-    pub(super) fn push_keyboard_flags(&self, stdout: &mut Stdout, flags: KeyboardEnhancementFlags) {
-        if execute!(stdout, PushKeyboardEnhancementFlags(flags)).is_ok() {
-            if let Ok(mut state) = self.state.lock() {
-                state.keyboard_flags_pushed = true;
-            }
-        }
-    }
-
     pub(super) fn enable_bracketed_paste(&self, stdout: &mut Stdout) -> io::Result<()> {
         execute!(stdout, EnableBracketedPaste)?;
         if let Ok(mut state) = self.state.lock() {
@@ -192,11 +239,16 @@ impl Drop for TerminalGuard {
 }
 
 pub(super) fn install_terminal_panic_hook(state: Weak<Mutex<TerminalState>>) {
+    let owner = std::thread::current().id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if let Some(state) = state.upgrade() {
-            if let Ok(mut state) = state.lock() {
-                state.restore();
+        // A worker may unwind while the UI keeps drawing. Only the UI
+        // owner (or a process-wide abort) should leave the alternate screen.
+        if std::thread::current().id() == owner || cfg!(panic = "abort") {
+            if let Some(state) = state.upgrade() {
+                if let Ok(mut state) = state.try_lock() {
+                    state.restore();
+                }
             }
         }
         previous(info);

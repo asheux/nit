@@ -2462,3 +2462,24 @@ fn scratchpad_soft_wrap_hit_tracks_source_after_resize() {
         assert_eq!(state.notes_buffer().lines_len(), 1);
     }
 }
+
+#[test]
+fn discard_requires_a_plain_or_shifted_press() {
+    let mut state = state_for_test();
+    let mut input = InputState::new();
+    for prompt in [Prompt::ConfirmQuit, Prompt::ConfirmCloseBuffer] {
+        state.prompt = Some(prompt);
+        let mut key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert!(map_key_to_action(key, &state, &mut input).is_none());
+        key.modifiers = KeyModifiers::NONE;
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            key.kind = kind;
+            assert!(map_key_to_action(key, &state, &mut input).is_none());
+        }
+        let yes = KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT);
+        assert!(matches!(
+            map_key_to_action(yes, &state, &mut input),
+            Some(Action::ConfirmQuitYes | Action::ConfirmCloseBufferYes)
+        ));
+    }
+}

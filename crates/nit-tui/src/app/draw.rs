@@ -396,12 +396,13 @@ pub(super) fn draw(
         // jumping to the top-left corner.
         let cursor = if state.terminal_popup.visible {
             terminal_popup_cursor
+        } else if state.prompt.is_some() {
+            None
         } else if let Some((x, y)) = command_cursor {
             Some((x, y))
         } else if let Some((x, y)) = fuzzy_cursor {
             Some((x, y))
-        } else if state.prompt.is_some()
-            || state.show_help
+        } else if state.show_help
             || state.definition_popup.is_some()
             || state.show_substrate_overlay
             || state.agents.show_multiway_popup

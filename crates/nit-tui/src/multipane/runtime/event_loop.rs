@@ -98,16 +98,12 @@ pub fn run_loop(
     // Resume input only after a full-sized frame has actually been drawn.
     let mut size_warning = false;
     let mut ui = crate::app::ui_events::UiEvents::start(&codex.events, &claude.events)?;
+    // On I/O errors, restore keyboard mode before dropping the input reader.
+    let keyboard = terminal.keyboard_session();
     let mut first = None;
     loop {
         if ui.terminal_gone() {
-            return finalize_session(
-                state,
-                &workspace_root,
-                had_prior_session,
-                &mut terminals,
-                &mut terminal_popup,
-            );
+            break;
         }
         needs_redraw |= approvals.changed();
         // Drain any already-buffered input BEFORE the agent-bus drain so
@@ -141,13 +137,7 @@ pub fn run_loop(
                     .filter(|event| !event.as_ref().is_ok_and(|e| approvals.consumes(e))),
             )?;
             if should_quit {
-                return finalize_session(
-                    state,
-                    &workspace_root,
-                    had_prior_session,
-                    &mut terminals,
-                    &mut terminal_popup,
-                );
+                break;
             }
         }
         // Save a focus change once the debounce expires, even if the next
@@ -341,6 +331,16 @@ pub fn run_loop(
         };
         first = ui.wait(wait)?;
     }
+    // Ctrl+Q exits the grid immediately. Stop requesting key releases
+    // while the input reader is alive and before waiting on child PTYs.
+    drop(keyboard);
+    finalize_session(
+        state,
+        &workspace_root,
+        had_prior_session,
+        &mut terminals,
+        &mut terminal_popup,
+    )
 }
 
 /// Scroll whichever embedded terminal the multipane pointer sits over: the

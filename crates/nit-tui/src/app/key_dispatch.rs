@@ -586,6 +586,12 @@ pub(super) fn map_key_to_action(
     state: &AppState,
     input: &mut InputState,
 ) -> Option<Action> {
+    // An approval chord, held key or paste must not discard an edit.
+    if state.prompt.is_some()
+        && (key.kind != KeyEventKind::Press || !KeyModifiers::SHIFT.contains(key.modifiers))
+    {
+        return None;
+    }
     // Prompt confirm takes precedence
     if let Some(Prompt::ConfirmQuit) = state.prompt {
         return match key.code {
