@@ -105,19 +105,20 @@ impl Reader {
                     if read != self.reading {
                         self.toggle(state, input, syntax, theme);
                     }
-                } else if y > self.area.y && y + 1 < self.area.bottom() {
+                } else if y > self.area.y && y + 1 < self.area.bottom() && x + 1 < self.area.right()
+                {
                     self.press(mouse, state, clipboard);
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if self.reading => {
                 self.show_hint = false;
-                self.pointer = Pointer::default();
-                self.page.clear_selection();
-                self.page.scroll(if mouse.kind == MouseEventKind::ScrollUp {
-                    -3
-                } else {
-                    3
-                });
+                self.pointer.last = None;
+                if let Some(press) = &mut self.pointer.press {
+                    press.activate = false;
+                }
+                let delta =
+                    crate::app::mouse::pane_scroll_delta(mouse, self.area.height.saturating_sub(2));
+                self.page.scroll(delta as isize);
             }
             _ => return false,
         }

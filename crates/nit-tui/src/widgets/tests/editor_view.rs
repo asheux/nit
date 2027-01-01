@@ -27,6 +27,53 @@ fn build_spans_fills_trailing_spaces() {
 }
 
 #[test]
+fn editor_overflow_marker_tracks_wrapped_rows_and_preserves_the_last_text_cell() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let theme = Theme::default();
+    let mut term = Terminal::new(TestBackend::new(14, 5)).unwrap();
+    let mut marker = |buffer: &Buffer| {
+        term.draw(|frame| {
+            render_editor(
+                frame,
+                frame.size(),
+                buffer,
+                None,
+                None,
+                PaneId::Editor,
+                Mode::Normal,
+                &theme,
+                4,
+            );
+        })
+        .unwrap();
+        let screen = term.backend().buffer();
+        assert_eq!(screen.get(13, 0).symbol(), "┐");
+        assert_eq!(screen.get(13, 4).symbol(), "┘");
+        assert_eq!(screen.get(12, 1).symbol(), "e");
+        (1..=3).find(|&y| screen.get(13, y).symbol() == "█")
+    };
+    for (text, wrap) in [("abcde".repeat(7), true), (["abcde"; 7].join("\n"), false)] {
+        let mut buffer = Buffer::from_str("source", &text, None);
+        buffer.resize_editor_viewport(3, 5, 4, wrap);
+        assert_eq!(marker(&buffer), Some(1));
+        assert!(buffer.scroll_rows(2, 3));
+        assert_eq!(marker(&buffer), Some(2));
+        assert!(buffer.scroll_rows(999, 3));
+        assert_eq!(marker(&buffer), Some(3));
+        assert!(!buffer.scroll_rows(1, 3));
+        assert!(buffer.scroll_rows(-1, 3));
+        assert_eq!(marker(&buffer), Some(2));
+        assert_eq!((buffer.cursor.line, buffer.cursor.col), (0, 0));
+    }
+    let mut buffer = Buffer::from_str("source", &"abcde".repeat(3), None);
+    buffer.resize_editor_viewport(3, 5, 4, true);
+    assert_eq!(marker(&buffer), None);
+    buffer.move_end();
+    buffer.ensure_visible();
+    assert_eq!(marker(&buffer), Some(3));
+}
+
+#[test]
 fn tab_expands_with_style() {
     let line = "a\tb";
     let base = Style::default();

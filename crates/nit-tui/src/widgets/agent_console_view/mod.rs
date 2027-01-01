@@ -756,6 +756,13 @@ pub fn render(
         Paragraph::new(visible).style(Style::default().bg(theme.background)),
         layout.thread_area,
     );
+    super::scroll_indicator::draw_border(
+        frame,
+        layout.thread_area,
+        scroll_usize,
+        max_scroll,
+        theme,
+    );
 
     let input_visible = layout
         .input_lines_all
@@ -932,6 +939,16 @@ pub fn render(
             input_block
         };
         frame.render_widget(input_block, layout.input_chunk);
+        super::scroll_indicator::draw_border(
+            frame,
+            layout.input_area,
+            layout.input_window_start,
+            layout
+                .input_lines_all
+                .len()
+                .saturating_sub(layout.input_inner_height),
+            theme,
+        );
         if let Some(area) = switch {
             workspace_access::render_switch(frame, area, state, theme);
         }
@@ -1249,16 +1266,24 @@ pub fn chat_input_text_area(area: Rect, state: &AppState) -> Option<Rect> {
 }
 
 pub fn chat_input_scroll_metrics(area: Rect, state: &AppState) -> Option<ChatInputScrollMetrics> {
+    scroll_areas(area, state).map(|(_, input)| input)
+}
+
+/// Measure a potentially long multiline draft just once per wheel event.
+pub(crate) fn scroll_areas(area: Rect, state: &AppState) -> Option<(Rect, ChatInputScrollMetrics)> {
     let layout = compute_console_layout(area, state)?;
     let total_lines = layout.input_lines_all.len();
     let max_scroll = total_lines.saturating_sub(layout.input_inner_height);
-    Some(ChatInputScrollMetrics {
-        area: layout.input_area,
-        window_start: layout.input_window_start.min(max_scroll),
-        visible_height: layout.input_inner_height,
-        max_scroll,
-        total_lines,
-    })
+    Some((
+        layout.thread_area,
+        ChatInputScrollMetrics {
+            area: layout.input_area,
+            window_start: layout.input_window_start.min(max_scroll),
+            visible_height: layout.input_inner_height,
+            max_scroll,
+            total_lines,
+        },
+    ))
 }
 
 pub fn map_chat_input_point_to_cursor(

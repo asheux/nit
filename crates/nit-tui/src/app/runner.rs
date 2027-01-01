@@ -431,15 +431,20 @@ pub(super) fn run_loop(
         }
         needs_redraw |= reader.expire_hint();
         if let Some(next_event) = next_event.filter(|event| {
+            // Route wheel events through the same burst handler in Read
+            // and Edit. Otherwise Read renders once for every trackpad tick.
+            let wheel = matches!(event, Event::Mouse(m) if matches!(m.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown));
             let consumed = approvals.consumes(event)
-                || reader.handle(
-                    event,
-                    state,
-                    &mut input_state,
-                    syntax,
-                    theme,
-                    &mut clipboard,
-                );
+                || (!wheel
+                    && reader.handle(
+                        event,
+                        state,
+                        &mut input_state,
+                        syntax,
+                        theme,
+                        &mut clipboard,
+                    ));
             needs_redraw |= consumed;
             !consumed
         }) {
@@ -931,13 +936,11 @@ pub(super) fn run_loop(
                                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                                     ) =>
                                 {
-                                    mouse_changed |= reader.handle(
-                                        &Event::Mouse(m),
+                                    mouse_changed |= scroll_terminal_under_pointer(
                                         state,
-                                        &mut input_state,
-                                        syntax,
-                                        theme,
-                                        &mut clipboard,
+                                        terminal_pane.as_ref(),
+                                        terminal_popup_session.as_ref(),
+                                        &m,
                                     ) || handle_mouse_event_with_swarm(
                                         &swarm,
                                         m,

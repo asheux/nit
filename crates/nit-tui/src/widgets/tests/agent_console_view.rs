@@ -4010,3 +4010,60 @@ fn station_mentions_track_input_after_resize_and_keep_the_caret() {
         );
     }
 }
+
+#[test]
+fn chat_indicators_follow_the_visible_transcript_and_draft_separately() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut terminal = Terminal::new(TestBackend::new(64, 30)).unwrap();
+    let mut state = test_state();
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    let mut markers = |state: &mut AppState| {
+        let mut areas = None;
+        terminal
+            .draw(|f| {
+                super::render(
+                    f,
+                    f.size(),
+                    state,
+                    &SwarmRuntime::default(),
+                    &Theme::default(),
+                );
+                areas = super::scroll_areas(f.size(), state);
+            })
+            .unwrap();
+        let marker = |rect: Rect| {
+            (rect.y..rect.bottom())
+                .position(|y| terminal.backend().buffer().get(rect.right(), y).symbol() == "█")
+        };
+        let (thread, draft) = areas.unwrap();
+        (marker(thread), marker(draft.area))
+    };
+    assert_eq!(markers(&mut state), (None, None));
+    state
+        .agents
+        .messages
+        .push(chat_reply(&"earlier\n".repeat(70)));
+    state.agents.console_scroll = nit_core::CONSOLE_SCROLL_BOTTOM;
+    let last = markers(&mut state);
+    assert_eq!(last, (Some(state.agents.console_page_height - 1), None));
+    let saved = state.agents.console_scroll - 1;
+    state.agents.console_scroll = saved;
+    state.agents.messages.push(chat_reply("Another answer"));
+    state.agents.chat_input = "draft\n".repeat(22);
+    state.agents.chat_input_scroll = 0;
+    let (chat, draft) = markers(&mut state);
+    assert_eq!(draft, Some(0));
+    assert!(chat.unwrap() < state.agents.console_page_height - 1);
+    assert_eq!(state.agents.console_scroll, saved);
+    state.agents.chat_input_scroll = 4;
+    let (same, draft) = markers(&mut state);
+    assert_eq!(same, chat);
+    assert!(draft.unwrap() > 0);
+    state.agents.console_scroll = state.agents.console_max_scroll;
+    state.agents.messages.push(chat_reply("Follow this"));
+    assert_eq!(
+        markers(&mut state).0,
+        Some(state.agents.console_page_height - 1)
+    );
+    assert_eq!(state.agents.console_scroll, state.agents.console_max_scroll);
+}

@@ -141,6 +141,11 @@ pub fn render(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             let spans = search_path(item, width.saturating_sub(2), theme);
             render_row(f, rows, y, spans, selected, focused, theme);
         }
+        let max = search
+            .file_results
+            .len()
+            .saturating_sub(rows.height as usize);
+        super::scroll_indicator::draw_border(f, rows, search.scroll_offset, max, theme);
         return;
     }
 
@@ -172,6 +177,8 @@ pub fn render(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         let spans = tree_row(row, index, width.saturating_sub(2), state, theme);
         render_row(f, rows, y, spans, index == tree.selected, focused, theme);
     }
+    let max = tree.rows.len().saturating_sub(rows.height as usize);
+    super::scroll_indicator::draw_border(f, rows, tree.scroll_offset, max, theme);
     if let Some(prompt) = &tree.prompt {
         let label = match prompt.kind {
             FileTreePromptKind::Rename => "Rename",

@@ -34,6 +34,18 @@ fn manual_scroll_before_open_keeps_the_visible_section() {
 }
 
 #[test]
+fn read_then_edit_here_keeps_the_scrolled_column_inside_a_single_paragraph() {
+    let mut buffer = sample(&"one two three four ".repeat(80));
+    assert!(buffer.scroll_rows(20, 6));
+    let visible = buffer.wrapped_hit(0, 0);
+    assert!(visible.1 > 0);
+    let mut page = Page::default();
+    page.open(&buffer, Rect::new(0, 0, 30, 8), &Theme::default());
+    assert_eq!(page.edit_target(&buffer), visible);
+    assert_eq!(buffer.cursor.col, 0);
+}
+
+#[test]
 fn ineffective_scrolling_does_not_lose_the_selected_heading() {
     let mut page = Page::default();
     page.open(
@@ -48,6 +60,23 @@ fn ineffective_scrolling_does_not_lose_the_selected_heading() {
     assert_eq!(page.source(), 2);
     page.seek_heading(true);
     assert_eq!(page.source(), 4);
+}
+
+#[test]
+fn arrow_navigation_after_scrolling_a_selection_starts_in_the_visible_page() {
+    let mut page = Page::default();
+    page.open(
+        &sample(&"Text\n\n".repeat(40)),
+        Rect::new(0, 0, 40, 8),
+        &Theme::default(),
+    );
+    page.select_word((0, 0));
+    page.scroll(24);
+    assert_eq!(page.selected_text().as_deref(), Some("Text"));
+    assert!(!page.anchor_visible());
+    page.vertical(true);
+    assert_eq!(page.top, 24);
+    assert_eq!(page.point().0, 25);
 }
 
 #[test]

@@ -130,6 +130,13 @@ pub fn render_pane(
         Paragraph::new(visible).style(Style::default().bg(theme.background)),
         layout.thread_area,
     );
+    crate::widgets::scroll_indicator::draw_border(
+        frame,
+        layout.thread_area,
+        scroll,
+        max_scroll,
+        theme,
+    );
 
     let input_visible_text: Vec<String> = layout
         .input_lines_all
@@ -248,6 +255,16 @@ pub fn render_pane(
             })
             .style(Style::default().bg(theme.background));
         frame.render_widget(input_block, layout.input_chunk);
+        crate::widgets::scroll_indicator::draw_border(
+            frame,
+            layout.input_area,
+            layout.input_window_start,
+            layout
+                .input_lines_all
+                .len()
+                .saturating_sub(layout.input_inner_height),
+            theme,
+        );
     }
     render_input_text(
         frame,

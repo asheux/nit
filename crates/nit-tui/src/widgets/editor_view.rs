@@ -37,6 +37,7 @@ pub struct CursorPlacement {
 struct LineData {
     content: String,
     wrapped: Vec<EditorRow>,
+    next_part: Option<usize>,
     base_style: Style,
     is_cursor_line: bool,
     mapped_segments: Option<Vec<nit_syntax::MappedLineSegment>>,
@@ -211,10 +212,15 @@ pub fn render_buffer(
         bracket_pair,
     );
 
+    let inner = block.inner(area);
     let paragraph = Paragraph::new(lines)
         .style(Style::default().bg(content_bg).fg(theme.foreground))
         .block(block);
     frame.render_widget(paragraph, area);
+    if pane_id == PaneId::Editor {
+        let (offset, max) = scroll_position(buffer, &line_data);
+        super::scroll_indicator::draw_border(frame, inner, offset, max, theme);
+    }
 
     if show_cursor && focused {
         let (col, row) = cursor?;
@@ -229,6 +235,32 @@ pub fn render_buffer(
     } else {
         None
     }
+}
+
+/// Use source positions for wrapped text. Both ends of the visible range
+/// are already known, including when the entire file is one paragraph.
+/// Looking up their rope offsets avoids wrapping the rest of the file.
+fn scroll_position(buffer: &Buffer, visible: &[LineData]) -> (usize, usize) {
+    let start = buffer.viewport.offset_line;
+    let count = buffer.lines_len();
+    if buffer.wrap_offset().is_none() {
+        return (start, count.saturating_sub(visible.len()).max(start));
+    }
+    let Some(first) = visible.first().and_then(|line| line.wrapped.first()) else {
+        return (0, 0);
+    };
+    let above = buffer.line_char_start(start.min(count - 1)) + first.start_char();
+    let end = start + visible.len();
+    let below = match visible.last().and_then(|line| line.next_part) {
+        Some(column) => Some(buffer.line_char_start(end - 1) + column),
+        None if end < count => Some(buffer.line_char_start(end)),
+        None => None,
+    };
+    // A trailing newline or an end caret can occupy a row with no characters.
+    let below = below.map_or(0, |at| {
+        buffer.line_char_end(count - 1).saturating_sub(at).max(1)
+    });
+    (above, above + below)
 }
 
 fn editor_border<'a>(theme: &Theme, focused: bool) -> Block<'a> {
@@ -322,12 +354,14 @@ fn collect_line_data(
         let line_idx = start + line_data.len();
         let content = line_text_at(buffer, line_idx, total_lines);
         let is_cursor_line = line_idx == buffer.cursor.line;
+        let mut next_part = None;
         let wrapped: Vec<_> = if let Some(skip) = buffer.wrap_offset() {
-            buffer
+            let mut parts = buffer
                 .wrapped_rows(line_idx, &content)
-                .skip(if line_idx == start { skip } else { 0 })
-                .take(remaining)
-                .collect()
+                .skip(if line_idx == start { skip } else { 0 });
+            let rows = parts.by_ref().take(remaining).collect();
+            next_part = parts.next().map(|row| row.start_char());
+            rows
         } else {
             Vec::new()
         };
@@ -350,6 +384,7 @@ fn collect_line_data(
         line_data.push(LineData {
             content,
             wrapped,
+            next_part,
             base_style,
             is_cursor_line,
             mapped_segments,

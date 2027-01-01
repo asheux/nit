@@ -31,7 +31,14 @@ pub(super) fn handle_mouse_event_with_swarm(
 ) -> bool {
     match mouse.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-            handle_scroll_event(swarm, mouse, screen, state, fuzzy_runtime, theme)
+            reader.handle(
+                &crossterm::event::Event::Mouse(mouse),
+                state,
+                input_state,
+                syntax,
+                theme,
+                clipboard,
+            ) || handle_scroll_event(swarm, mouse, screen, state, fuzzy_runtime, theme)
         }
         MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
             if state.fuzzy_search.in_tree {
@@ -87,6 +94,25 @@ pub(super) fn handle_mouse_event_with_swarm(
             true
         }
         _ => false,
+    }
+}
+
+/// Terminals already send a burst of wheel events for a trackpad swipe.
+/// Use one display row per tick so a slow gesture or a reversal stays precise.
+/// Modified scrolling keeps at least half a page in view for orientation.
+pub(crate) fn pane_scroll_delta(mouse: &MouseEvent, height: u16) -> i32 {
+    let step = if mouse
+        .modifiers
+        .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL)
+    {
+        i32::from(height / 2).clamp(1, SCROLL_LINES_FAST as i32)
+    } else {
+        1
+    };
+    if mouse.kind == MouseEventKind::ScrollUp {
+        -step
+    } else {
+        step
     }
 }
 
@@ -221,48 +247,51 @@ fn scroll_main_layout_panes(
     }
     if layout.tree.contains(point) {
         if state.file_tree.prompt.is_none() {
-            state.file_tree.selected = state
-                .file_tree
-                .selected
-                .saturating_add_signed(delta as isize)
-                .min(state.file_tree.rows.len().saturating_sub(1));
-            adjust_file_tree_scroll(state, layout.tree);
+            let rows = file_tree_view::rows_area(layout.tree, state);
+            let delta = pane_scroll_delta(mouse, rows.height);
+            let tree = &mut state.file_tree;
+            scroll_tree_rows(
+                &mut tree.scroll_offset,
+                &mut tree.selected,
+                tree.rows.len(),
+                rows.height,
+                delta,
+            );
         }
         return true;
     }
     if layout.editor.contains(point) {
+        let delta = pane_scroll_delta(mouse, layout.editor.height.saturating_sub(2));
         scroll_buffer(state.editor_buffer_mut(), delta);
         return true;
     }
     if point_in_rect(mouse.column, mouse.row, layout.notes) {
-        if let Some(metrics) = agent_console_view::chat_input_scroll_metrics(layout.notes, state) {
-            if point_in_rect(mouse.column, mouse.row, metrics.area) {
-                let mut start = metrics.window_start;
-                bump_scroll(&mut start, delta);
-                state.agents.chat_input_scroll = start.min(metrics.max_scroll);
+        if let Some((thread_area, input)) = agent_console_view::scroll_areas(layout.notes, state) {
+            if input.area.contains(point) {
+                let delta = pane_scroll_delta(mouse, input.area.height);
+                let mut start = input.window_start;
+                bump_scroll_clamped(&mut start, delta, input.max_scroll);
+                state.agents.chat_input_scroll = start;
                 return true;
             }
-        }
-        if let Some(thread_area) = agent_console_view::thread_text_area(layout.notes, state) {
+            let delta = pane_scroll_delta(mouse, thread_area.height);
             let width = thread_area.width.max(1) as usize;
             let height = thread_area.height.max(1) as usize;
-            let max_scroll = if state.station_chat_center()
-                && state.agents.console_page_height == height
-                && agent_console_view::history_is_current(state, width)
-            {
+            // Scroll the frame the user can see. Incoming tokens may have
+            // invalidated its cache key. Rewrapping the whole conversation
+            // per wheel tick would also count lines not on screen yet.
+            let max_scroll = if state.agents.console_page_height == height {
                 state.agents.console_max_scroll
             } else {
                 agent_console_view::thread_lines_for_selection_with_swarm(state, swarm, width)
                     .len()
                     .saturating_sub(height)
             };
-            let mut scroll = state.agents.console_scroll.min(max_scroll);
-            bump_scroll(&mut scroll, delta);
-            state.agents.console_scroll = scroll.min(max_scroll);
+            bump_scroll_clamped(&mut state.agents.console_scroll, delta, max_scroll);
         } else {
             bump_scroll_clamped(
                 &mut state.agents.console_scroll,
-                delta,
+                pane_scroll_delta(mouse, layout.notes.height),
                 state.agents.console_max_scroll,
             );
         }
@@ -319,13 +348,18 @@ fn handle_scroll_event(
         return true;
     }
     if state.fuzzy_search.in_tree {
-        let rows = file_tree_view::search_rows(layout::split_for_state(screen, state).tree);
-        if point_in_rect(mouse.column, mouse.row, rows) {
-            state.fuzzy_search.selected = state
-                .fuzzy_search
-                .selected
-                .saturating_add_signed(delta as isize);
-            adjust_fuzzy_scroll(state, rows.height as usize);
+        let tree = layout::split_for_state(screen, state).tree;
+        let rows = file_tree_view::search_rows(tree);
+        let list = Rect::new(tree.x, rows.y, tree.width, rows.height);
+        if point_in_rect(mouse.column, mouse.row, list) {
+            let search = &mut state.fuzzy_search;
+            scroll_tree_rows(
+                &mut search.scroll_offset,
+                &mut search.selected,
+                search.file_results.len(),
+                rows.height,
+                pane_scroll_delta(&mouse, rows.height),
+            );
         }
         return true;
     }
@@ -954,6 +988,10 @@ pub(super) fn handle_mouse_down_with_swarm(
         return true;
     }
     if layout.tree.contains(point) {
+        if mouse.column + 1 == layout.tree.right() {
+            input_state.mouse_select_anchor = None;
+            return true;
+        }
         let station = state.station_chat_center();
         state.focus_file_tree();
         let inner = file_tree_view::rows_area(layout.tree, state);
@@ -971,6 +1009,11 @@ pub(super) fn handle_mouse_down_with_swarm(
         return true;
     }
     if layout.editor.contains(point) {
+        // The right border carries the scroll indicator, outside the text.
+        if mouse.column + 1 == layout.editor.right() {
+            input_state.mouse_select_anchor = None;
+            return true;
+        }
         set_buffer_cursor_from_mouse(
             state,
             PaneId::Editor,

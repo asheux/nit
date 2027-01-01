@@ -8,6 +8,8 @@ Run `nit .` to open your project. The main screen, called the station, shows fil
 
 A blue-gray outline marks the active section of the screen, called a pane. Its name appears after **FOCUS** at the bottom. Press **F1** for help.
 
+Scroll over **Agent Chat**, **Editor**, or **NITTree** to move one row at a time. Hold **Shift** or **Ctrl** while scrolling for larger steps if your terminal passes the key through. A marker on the right border shows your position when more content is available. Scroll up in chat to read earlier messages. Return to the bottom to follow new replies.
+
 Shortcuts are case-sensitive. For `gg`, press lowercase **g** twice. To run a command that starts with `:`, press **Esc** in the editor, type the command, and press **Enter**.
 
 ## Find and open a file

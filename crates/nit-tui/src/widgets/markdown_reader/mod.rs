@@ -144,8 +144,9 @@ pub(crate) struct Page {
     selection: Option<Point>,
     link_starts: Vec<Point>,
     return_to: Option<Point>,
-    // Multiple Markdown source lines may fold into a single paragraph row.
-    original_line: Option<usize>,
+    // Folded paragraphs can hide a source position. Keep the exact line and
+    // scalar column until the reader moves to another location.
+    original_source: Option<(usize, usize)>,
     at_end: bool,
     top: usize,
     height: usize,
@@ -179,7 +180,7 @@ impl Page {
         if buffer.viewport.height > 0 && buffer.cursor_screen_row().is_none() {
             self.top = start.min(self.last_top());
             self.place((start, 0));
-            self.original_line = Some(offset);
+            self.original_source = Some((offset, start_col));
             return;
         }
         let caret = self.position(buffer, buffer.cursor.line, buffer.cursor.col);
@@ -190,7 +191,7 @@ impl Page {
         }
         .min(self.last_top());
         self.place((caret, 0));
-        self.original_line = Some(buffer.cursor.line);
+        self.original_source = Some((buffer.cursor.line, buffer.cursor.col));
     }
 
     // Markup and repeated table labels change the number of display cells.
@@ -235,6 +236,7 @@ impl Page {
     }
 
     fn reflow(&mut self, buffer: &Buffer, area: Rect, theme: &Theme) {
+        let was_visible = self.anchor_visible();
         let inner = area.width.saturating_sub(2) as usize;
         let width = match inner {
             0..=25 => inner.max(1),
@@ -248,6 +250,7 @@ impl Page {
             if self.layout.is_some_and(|(version, _)| version != key.0) {
                 self.selection = None;
                 self.return_to = None;
+                self.original_source = None;
             } else {
                 self.selection = self.selection.map(|point| self.remap_point(point, &rows));
                 self.return_to = self.return_to.map(|point| self.remap_point(point, &rows));
@@ -266,8 +269,12 @@ impl Page {
             return;
         }
         self.top = self.top.min(self.last_top());
-        if self.anchor < self.top || self.anchor >= self.top + self.height {
-            self.top = self.anchor.min(self.last_top());
+        if was_visible || self.selection.is_none() {
+            // Keep a visible cursor in view after reflow. A selection can
+            // remain offscreen while the reader browses another section.
+            self.top = self
+                .top
+                .clamp((self.anchor + 1).saturating_sub(self.height), self.anchor);
         }
     }
 
@@ -275,8 +282,12 @@ impl Page {
         self.rows.len().saturating_sub(self.height)
     }
 
+    fn anchor_visible(&self) -> bool {
+        (self.top..self.top + self.height).contains(&self.anchor)
+    }
+
     pub(crate) fn source(&self) -> usize {
-        self.original_line.unwrap_or_else(|| {
+        self.original_source.map(|pos| pos.0).unwrap_or_else(|| {
             self.rows
                 .get(self.anchor)
                 .map_or(0, |row| row.source_at(self.column))
@@ -285,12 +296,19 @@ impl Page {
 
     pub(crate) fn scroll(&mut self, delta: isize) {
         let next = self.top.saturating_add_signed(delta).min(self.last_top());
-        if next == self.top && !matches!(delta, isize::MIN | isize::MAX) {
+        let jump = matches!(delta, isize::MIN | isize::MAX);
+        if next == self.top && !jump {
             return;
         }
-        self.original_line = None;
         self.top = next;
         self.at_end = delta == isize::MAX;
+        if !jump {
+            if self.selection.is_none() {
+                self.clamp_cursor_to_page();
+            }
+            return;
+        }
+        self.original_source = None;
         self.anchor = if self.at_end {
             self.rows.len() - 1
         } else {
@@ -300,7 +318,17 @@ impl Page {
         self.column = self.rows[self.anchor].snap(self.goal);
     }
 
+    fn clamp_cursor_to_page(&mut self) {
+        let row = self.anchor.clamp(self.top, self.top + self.height - 1);
+        if row != self.anchor {
+            self.anchor = row;
+            self.column = self.rows[row].snap(self.goal);
+            self.original_source = None;
+        }
+    }
+
     pub(crate) fn page(&mut self, direction: isize) {
+        self.clamp_cursor_to_page();
         let delta = direction * self.height.saturating_sub(2).max(1) as isize;
         let goal = self.goal;
         self.top = self.top.saturating_add_signed(delta).min(self.last_top());
@@ -313,14 +341,13 @@ impl Page {
     }
 
     pub(crate) fn seek_heading(&mut self, forward: bool) {
+        self.clamp_cursor_to_page();
         let heading = if forward {
             (self.anchor + 1..self.rows.len()).find(|&i| self.rows[i].heading)
         } else {
             (0..self.anchor).rev().find(|&i| self.rows[i].heading)
         };
         if let Some(i) = heading {
-            self.at_end = false;
-            self.original_line = None;
             self.place((i, 0));
             self.top = i.min(self.last_top());
         }
@@ -400,6 +427,7 @@ impl Page {
             block.style(Style::default().fg(theme.foreground).bg(bg)),
             area,
         );
+        super::scroll_indicator::draw_border(frame, inner, self.top, self.last_top(), theme);
         let Rect { x, width, .. } = self.text_rect(area);
         for (offset, row) in self
             .rows

@@ -17,15 +17,10 @@ impl Row {
 
 impl Page {
     pub(crate) fn edit_target(&self, buffer: &Buffer) -> (usize, usize) {
-        let line = self.source();
-        if self.original_line.is_some() {
-            let column = if line == buffer.cursor.line {
-                buffer.cursor.col
-            } else {
-                0
-            };
-            return (line, column);
+        if let Some(position) = self.original_source {
+            return position;
         }
+        let line = self.source();
         let Some(row) = self.rows.get(self.anchor) else {
             return (line, 0);
         };

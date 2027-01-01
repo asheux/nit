@@ -100,10 +100,10 @@ pub(super) fn draw(
         }
         if !layout.tree.is_empty() {
             if state.fuzzy_search.in_tree {
-                adjust_fuzzy_scroll(
-                    state,
-                    file_tree_view::search_rows(layout.tree).height.max(1) as usize,
-                );
+                let rows = file_tree_view::search_rows(layout.tree);
+                if !rows.is_empty() {
+                    adjust_fuzzy_scroll(state, rows.height as usize);
+                }
             } else {
                 adjust_file_tree_scroll(state, layout.tree);
             }

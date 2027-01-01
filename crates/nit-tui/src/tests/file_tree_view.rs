@@ -104,6 +104,46 @@ fn title_and_footer_fit_and_expose_filter_state() {
 }
 
 #[test]
+fn overflow_indicator_tracks_only_file_rows_on_the_right_border() {
+    let mut state = tree_state();
+    state.file_tree.rows = (0..5)
+        .map(|i| FileTreeRow {
+            text: format!("file-{i}.rs"),
+            path: format!("file-{i}.rs").into(),
+            kind: FileTreeKind::File,
+            depth: 0,
+        })
+        .collect();
+    let fit = draw(&state, 18, 7);
+    assert!((1..6).all(|y| fit.get(17, y).symbol() == "│"));
+    for offset in 0..=2 {
+        state.file_tree.scroll_offset = offset;
+        state.file_tree.selected = offset;
+        let buf = draw(&state, 18, 5);
+        assert_eq!(buf.get(17, offset as u16 + 1).symbol(), "█");
+        assert_eq!(buf.get(16, 1).bg, Theme::default().selection_bg);
+        assert!(line(&buf, 1).contains(&format!("file-{offset}.rs")));
+    }
+    let search = &mut state.fuzzy_search;
+    search.open = true;
+    search.in_tree = true;
+    search.file_results = vec![
+        SearchResultFile {
+            rel_path: "src/lib.rs".into(),
+            abs_path: "project/src/lib.rs".into(),
+            score: 0,
+            matched_indices: vec![],
+        };
+        3
+    ];
+    let buf = draw(&state, 18, 5);
+    assert_eq!(buf.get(17, 1).symbol(), "│");
+    assert_eq!(buf.get(17, 2).symbol(), "█");
+    let fit = draw(&state, 18, 6);
+    assert!((1..5).all(|y| fit.get(17, y).symbol() == "│"));
+}
+
+#[test]
 fn search_preserves_byte_matches_and_selection_after_shortening() {
     let mut state = tree_state();
     let search = &mut state.fuzzy_search;
