@@ -84,6 +84,30 @@ fn line(buf: &ratatui::buffer::Buffer, y: u16) -> String {
 }
 
 #[test]
+fn selected_folder_keeps_its_disclosure_icon_when_collapsed() {
+    let mut state = tree_state();
+    let path = PathBuf::from("project/crates");
+    state.file_tree.rows.push(FileTreeRow {
+        text: String::new(),
+        path: path.clone(),
+        kind: FileTreeKind::Dir,
+        depth: 0,
+    });
+    for expanded in [false, true, false] {
+        if expanded {
+            state.file_tree.expanded_dirs.insert(path.clone());
+        } else {
+            state.file_tree.expanded_dirs.remove(&path);
+        }
+        let icon = icons::directory(expanded, false, *icons::NERD, &Theme::default());
+        let buf = draw(&state, 24, 5);
+        assert_eq!(buf.get(1, 1).symbol(), "▸");
+        assert_eq!(buf.get(3, 1).symbol(), icon.glyph);
+        assert_eq!(buf.get(6, 1).symbol(), "c");
+    }
+}
+
+#[test]
 fn title_and_footer_fit_and_expose_filter_state() {
     let mut state = tree_state();
     state.file_tree.show_hidden = true;

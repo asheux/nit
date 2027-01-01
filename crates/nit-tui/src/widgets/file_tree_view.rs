@@ -441,18 +441,7 @@ impl<'a> Row<'a> {
             FileTreeKind::Dir => {
                 let open = tree.expanded_dirs.contains(&row.path);
                 let loading = tree.loading_dirs.contains(&row.path);
-                let mut icon = icons::directory(open, loading, *icons::NERD, theme);
-                if !open
-                    && !loading
-                    && !*icons::NERD
-                    && index == tree.selected
-                    && state.tree_focused()
-                    && depth == 0
-                {
-                    // The selection marker already points into this folder.
-                    icon.glyph = "";
-                }
-                self.icon(icon);
+                self.icon(icons::directory(open, loading, *icons::NERD, theme));
                 (&*name, if open { theme.foreground } else { theme.title })
             }
             FileTreeKind::File => {
