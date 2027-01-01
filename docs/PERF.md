@@ -8,6 +8,21 @@ NIT_TUI_FPS=30 nit .
 
 Compare scrolling and CPU use with the same file and terminal size. See [environment settings](ENVIRONMENT.md) for PowerShell instructions and other options.
 
+## Resizing the window
+
+The editor and Multipane keep the last complete screen visible while preparing the next one. On Windows, macOS and Linux, nit checks the dimensions again before sending a frame. If the window changed during drawing, nit prepares a fresh frame at the next opportunity. A window reporting zero rows or columns receives no new image until it has space again.
+
+Two details matter when resizing quickly.
+
+- [Crossterm can report a batch of resizes](https://docs.rs/crossterm/0.27.0/crossterm/event/enum.Event.html#variant.Resize). A window can shrink and return to its original size between frames. The terminal may have discarded cells in the meantime. Like [tmux](https://github.com/tmux/tmux/blob/master/server-client.c#L2469-L2505), nit treats this as a reason to repaint the whole screen.
+- [Ratatui clears the screen during resize](https://github.com/ratatui/ratatui/blob/v0.26.3/src/terminal/terminal.rs#L200-L234). On ANSI terminals, nit buffers that clear together with the replacement text, borders and cursor, then sends them in a synchronized update. [Helix](https://github.com/helix-editor/helix/blob/master/helix-tui/src/terminal.rs#L249-L257) also defers the clear, and [Neovim](https://github.com/neovim/neovim/blob/master/src/nvim/tui/tui.c#L2641-L2665) synchronizes output. Legacy Windows consoles keep their native drawing order.
+
+The terminal still controls when pixels appear. For example, [iTerm2 can reflow the alternate screen](https://github.com/gnachman/iTerm2/blob/v3.6.10/sources/VT100ScreenMutableState%2BResizing.m#L1226-L1245) before nit learns the new dimensions. You may briefly see the old layout during a drag.
+
+To check both layouts on macOS or Linux, build with `cargo build --locked -p nit` and run `python3 crates/nit/tests/terminal_resize.py target/debug/nit`. The test checks the bytes delivered to a pseudoterminal, including recovery after a rapid shrink and restore.
+
+## Earlier measurements
+
 The results below come from earlier versions of nit on specific machines. Your results will depend on your computer, terminal, files, and tasks.
 
 ## How quickly does an edit appear?

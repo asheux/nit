@@ -1,6 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
-use std::io::{self, Stdout};
+use std::io;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -11,8 +11,6 @@ use std::time::{Duration, Instant};
 use arboard::Clipboard;
 use crossterm::event::{self, Event, KeyEventKind, KeyboardEnhancementFlags};
 use nit_core::{actions::Action, AgentBusEvent, AppState, Mode, PaneId};
-use ratatui::backend::CrosstermBackend;
-use ratatui::Terminal;
 
 use crate::claude_runner::{ClaudeRunner, ClaudeRunnerConfig};
 use crate::codex_runner::{CodexRunner, CodexRunnerConfig, CodexRuntimeMode};
@@ -119,10 +117,9 @@ pub fn run_with_proof(
     if guard.enable_bracketed_paste(&mut stdout).is_err() {
         tracing::warn!("Bracketed paste enable failed; continuing without it");
     }
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.hide_cursor()?;
+    execute!(stdout, crossterm::cursor::Hide)?;
     guard.mark_cursor_hidden(true);
+    let mut terminal = FrameTerminal::new(stdout)?;
 
     if state.multipane.is_some() {
         let result = crate::multipane::run_loop(
@@ -134,8 +131,6 @@ pub fn run_with_proof(
             codex_config,
             claude_config,
         );
-        terminal.show_cursor()?;
-        guard.mark_cursor_hidden(false);
         guard.restore();
         return result;
     }
@@ -166,8 +161,6 @@ pub fn run_with_proof(
         &interrupted,
     );
 
-    terminal.show_cursor()?;
-    guard.mark_cursor_hidden(false);
     guard.restore();
     if interrupted.load(Ordering::Acquire) {
         std::process::exit(130);
@@ -192,7 +185,7 @@ pub(crate) fn frame_interval() -> Duration {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut FrameTerminal,
     state: &mut AppState,
     theme: &Theme,
     syntax: &mut SyntaxRuntime,
@@ -416,7 +409,7 @@ pub(super) fn run_loop(
         let mut handled_input = false;
         // Modal handlers can continue directly to the next key. Yield to
         // both providers and the renderer even during sustained input.
-        let next_event = if buffered_input >= 16 {
+        let mut next_event = if buffered_input >= 16 {
             None
         } else if let Some(event) = stashed_event.take() {
             Some(event)
@@ -424,6 +417,21 @@ pub(super) fn run_loop(
             ui.wait(timeout)?
         };
         buffered_input += usize::from(next_event.is_some());
+        if matches!(next_event, Some(Event::Resize(..))) {
+            terminal.invalidate();
+            needs_redraw = true;
+            // Only combine adjacent resize notifications. Preserve the
+            // first intervening keystroke, paste or mouse event in order.
+            for event in ui.input.try_iter().take(31) {
+                match event? {
+                    latest @ Event::Resize(..) => next_event = Some(latest),
+                    other => {
+                        stashed_event = Some(other);
+                        break;
+                    }
+                }
+            }
+        }
         if provider_approval_ready(state, &approvals) && approvals.changed() {
             if let Some(r) = state.verification.session_request.as_mut() {
                 r.shown = None;
@@ -1388,7 +1396,8 @@ pub(super) fn run_loop(
             } else {
                 None
             };
-            draw(
+            last_render = Instant::now();
+            let result = draw(
                 terminal,
                 state,
                 &swarm,
@@ -1407,9 +1416,8 @@ pub(super) fn run_loop(
                 &mut approvals,
                 &mut reader,
             )?;
-            needs_redraw = false;
+            needs_redraw = result == FrameResult::Retry;
             last_tick = Instant::now();
-            last_render = Instant::now();
         }
     }
     drop(startup_proof);
@@ -1469,10 +1477,7 @@ fn scroll_terminal_under_pointer(
 
 /// Inner chat-pane dimensions for the terminal PTY winsize. The chat pane draws
 /// an all-borders block, so the shell fills the area minus one cell per side.
-fn terminal_pane_size(
-    terminal: &Terminal<CrosstermBackend<Stdout>>,
-    state: &AppState,
-) -> crate::pty::PtySize {
+fn terminal_pane_size(terminal: &FrameTerminal, state: &AppState) -> crate::pty::PtySize {
     let screen = terminal.size().unwrap_or_default();
     let notes = layout::split_for_state(screen, state).notes;
     crate::pty::PtySize {
@@ -1493,7 +1498,7 @@ fn terminal_pane_size(
 fn reconcile_terminal_pane(
     state: &mut AppState,
     terminal_pane: &mut Option<crate::pty::PtySession>,
-    terminal: &Terminal<CrosstermBackend<Stdout>>,
+    terminal: &FrameTerminal,
 ) -> bool {
     if state.terminal_pane_active {
         // Operator ran `exit` (or the shell crashed) while the pane was
@@ -1542,7 +1547,7 @@ fn reconcile_terminal_pane(
 
 /// Inner dimensions of the modal terminal popup for the PTY winsize. The popup
 /// draws an all-borders block, so the shell fills its area minus one cell/side.
-fn terminal_popup_size(terminal: &Terminal<CrosstermBackend<Stdout>>) -> crate::pty::PtySize {
+fn terminal_popup_size(terminal: &FrameTerminal) -> crate::pty::PtySize {
     let area = crate::widgets::terminal_popup::popup_rect(terminal.size().unwrap_or_default());
     crate::pty::PtySize {
         rows: area.height.saturating_sub(2).max(1),
@@ -1558,7 +1563,7 @@ fn terminal_popup_size(terminal: &Terminal<CrosstermBackend<Stdout>>) -> crate::
 fn reconcile_terminal_popup(
     state: &mut AppState,
     popup: &mut Option<crate::pty::PtySession>,
-    terminal: &Terminal<CrosstermBackend<Stdout>>,
+    terminal: &FrameTerminal,
 ) -> bool {
     if std::mem::take(&mut state.terminal_popup.toggle_requested) {
         let exited = popup.as_ref().is_some_and(|s| s.has_exited());
@@ -1584,7 +1589,7 @@ fn reconcile_terminal_popup(
 }
 
 pub(super) fn settle_initial_terminal_size(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut FrameTerminal,
     max_wait: Duration,
 ) -> io::Result<Rect> {
     let mut size = terminal.size()?;
@@ -1616,7 +1621,6 @@ pub(super) fn settle_initial_terminal_size(
             probes
         );
     }
-    terminal.resize(size)?;
     Ok(size)
 }
 

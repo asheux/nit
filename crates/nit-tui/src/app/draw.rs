@@ -1,17 +1,15 @@
 #![allow(clippy::too_many_arguments)]
-use std::io::{self, Stdout};
+use std::io;
 use std::time::Instant;
 
-use crossterm::{cursor::SetCursorStyle, execute};
+use crossterm::cursor::SetCursorStyle;
 use nit_core::{
     AgentOpsTab, AppState, Mode, PaneId, Prompt, SearchMode, TerminalSelectRegion, UiSelectionPane,
 };
 use ratatui::{
-    backend::CrosstermBackend,
     style::{Modifier, Style},
     text::Span,
     widgets::{Block, Borders, Clear, Paragraph},
-    Terminal,
 };
 
 use crate::{
@@ -33,7 +31,7 @@ use super::*;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut FrameTerminal,
     state: &mut AppState,
     swarm: &SwarmRuntime,
     workspace_scan: &crate::workspace_scan::WorkspaceScanRuntime,
@@ -50,15 +48,17 @@ pub(super) fn draw(
     vitals: &LabVitalsSnapshot,
     approvals: &mut crate::approval_ui::ApprovalUi,
     reader: &mut markdown::Reader,
-) -> io::Result<()> {
+) -> io::Result<FrameResult> {
     let start = Instant::now();
-    // Keep the resize clear, border changes and text in one terminal frame.
-    // Always release the synchronized update, including on a failed draw.
-    use crossterm::{ExecutableCommand, QueueableCommand};
-    terminal
-        .backend_mut()
-        .queue(crossterm::terminal::BeginSynchronizedUpdate)?;
-    let frame_result = terminal.draw(|f| {
+    let bar_caret = state.agents.artifacts_popup_open
+        || state.focus == PaneId::Notes
+        || matches!(state.mode, Mode::Insert);
+    let cursor_style = if bar_caret {
+        SetCursorStyle::SteadyBar
+    } else {
+        SetCursorStyle::SteadyBlock
+    };
+    let result = terminal.draw(theme, cursor_style, |f| {
         let screen = f.size();
         let layout = layout::split_for_state(screen, state);
         let station = state.station_chat_center();
@@ -391,7 +391,7 @@ pub(super) fn draw(
         };
 
         if provider_approval_ready(state, approvals) && approvals.render(f, popup_theme) {
-            return;
+            return true;
         }
         // Cursor: only set it when we actually want a visible caret. If we don't set a cursor,
         // ratatui will hide it; calling `set_cursor(0, 0)` makes it look like the cursor is
@@ -427,27 +427,13 @@ pub(super) fn draw(
         if let Some((x, y)) = cursor {
             f.set_cursor(x, y);
         }
-    });
-    let frame_result = frame_result.map(|_| ());
-    let finish = terminal
-        .backend_mut()
-        .execute(crossterm::terminal::EndSynchronizedUpdate);
-    frame_result?;
-    finish?;
-    // Apply cursor style after draw so ratatui's cursor-show/hide logic has run,
-    // but inside the same flush window (no visible frame gap).
-    let bar_caret = state.agents.artifacts_popup_open
-        || state.focus == PaneId::Notes
-        || matches!(state.mode, Mode::Insert);
-    let cursor_style = if bar_caret {
-        SetCursorStyle::SteadyBar
-    } else {
-        SetCursorStyle::SteadyBlock
-    };
-    execute!(terminal.backend_mut(), cursor_style)?;
+        true
+    })?;
     state.metrics.last_render_ms = start.elapsed().as_millis();
-    state.metrics.frame_count += 1;
-    Ok(())
+    if matches!(result, FrameResult::Painted(_)) {
+        state.metrics.frame_count += 1;
+    }
+    Ok(result)
 }
 
 pub(super) fn prompt_size(message: &str) -> (u16, u16) {

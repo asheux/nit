@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{self, Stdout};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -7,17 +7,15 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
 use nit_core::AppState;
 use ratatui::{
-    backend::CrosstermBackend,
     layout::Rect,
     style::Style,
     widgets::{Block, Borders, Clear},
-    Terminal,
 };
 
 use super::keys::handle_key;
 use super::mouse::handle_mouse;
 use super::render::{grid_area, grid_too_small, render_grid, render_help_overlay};
-use crate::app::{clear_chat_esc_state, is_global_quit_key};
+use crate::app::{clear_chat_esc_state, is_global_quit_key, FrameResult, FrameTerminal};
 use crate::claude_runner::{ClaudeRunner, ClaudeRunnerConfig};
 use crate::codex_runner::{CodexRunner, CodexRunnerConfig, CodexRuntimeMode};
 use crate::multipane::dir_search_runner::{DirSearchEvent, DirSearchRunner};
@@ -32,7 +30,7 @@ use crate::widgets::artifacts_popup;
 const TICK_RATE: Duration = Duration::from_millis(50);
 
 pub fn run_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut FrameTerminal,
     state: &mut AppState,
     theme: &Theme,
     log_rx: Receiver<String>,
@@ -126,6 +124,11 @@ pub fn run_loop(
                 area,
                 &mut size_warning,
                 ui.input_burst(first.take())
+                    .inspect(|event| {
+                        if matches!(event, Ok(Event::Resize(..))) {
+                            terminal.invalidate();
+                        }
+                    })
                     .filter(|event| !event.as_ref().is_ok_and(|e| approvals.consumes(e))),
             )?;
             if should_quit {
@@ -273,30 +276,28 @@ pub fn run_loop(
             if needs_redraw {
                 capture_pane_mission_ids(state);
             }
-            state.metrics.frame_count = state.metrics.frame_count.wrapping_add(1);
 
-            let mut backlog = false;
-            let rendered = terminal.draw(|frame| {
+            let cursor_style = if state.terminal_popup.visible
+                || (!state.agents.artifacts_popup_open && focused_terminal_active(state))
+            {
+                crossterm::cursor::SetCursorStyle::SteadyBar
+            } else {
+                crossterm::cursor::SetCursorStyle::BlinkingBar
+            };
+            last_render = Instant::now();
+            let rendered = terminal.draw(theme, cursor_style, |frame| {
                 // Don't reveal a composer or a live shell while keys are
                 // still being discarded, even if the grid now fits.
-                backlog =
-                    size_warning && !grid_too_small(state, frame.size()) && !ui.input_drained();
-                if backlog {
+                if size_warning && !grid_too_small(state, frame.size()) && !ui.input_drained() {
                     approvals.hide_controls();
                     state.terminal_select_regions.clear();
-                    super::render::paint_bar(
-                        frame,
-                        frame.size(),
-                        "Restoring panes…  ·  Ctrl+Q quit".to_owned(),
-                        super::render::top_strip_style(theme),
-                    );
-                    return;
+                    return false;
                 }
                 if approvals.changed() || approvals.visible() {
                     state.terminal_select_regions.clear();
                     render_grid(frame, frame.size(), state, &swarm, theme);
                     if approvals.render(frame, &popup_theme) {
-                        return;
+                        return true;
                     }
                 }
                 draw_grid_frame(
@@ -308,20 +309,15 @@ pub fn run_loop(
                     &terminals,
                     terminal_popup.as_ref(),
                 );
+                true
             })?;
-            size_warning = suppress_after_frame(state, rendered.area, backlog);
-            let cursor_style = if state.terminal_popup.visible
-                || (!state.agents.artifacts_popup_open && focused_terminal_active(state))
-            {
-                crossterm::cursor::SetCursorStyle::SteadyBar
-            } else {
-                crossterm::cursor::SetCursorStyle::BlinkingBar
-            };
-            let _ = crossterm::execute!(terminal.backend_mut(), cursor_style);
-            last_render = Instant::now();
+            if matches!(rendered, FrameResult::Painted(_)) {
+                state.metrics.frame_count = state.metrics.frame_count.wrapping_add(1);
+            }
+            size_warning = suppress_after_frame(state, size_warning, rendered);
             // The last hidden event can land during the draw. Retry at
             // the next frame boundary without needing another keypress.
-            needs_redraw = backlog;
+            needs_redraw = rendered == FrameResult::Retry;
         }
 
         // Input interrupts poll immediately. Keep checking background workers
@@ -401,10 +397,18 @@ fn scroll_terminal_mp(
     true
 }
 
-// A redraw can land between 32-event batches. Keep dropping a hidden
-// burst, even across full-sized redraws, until the ready queue is empty.
-pub(super) fn suppress_after_frame(state: &AppState, area: Rect, hidden_backlog: bool) -> bool {
-    hidden_backlog || grid_too_small(state, area)
+// A redraw can land between 32-event batches. Only a published frame
+// can re-enable input after a pane was hidden.
+pub(super) fn suppress_after_frame(
+    state: &AppState,
+    suppressed: bool,
+    result: FrameResult,
+) -> bool {
+    match result {
+        FrameResult::Painted(area) => grid_too_small(state, area),
+        FrameResult::Hidden => true,
+        FrameResult::Retry => suppressed,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -641,7 +645,7 @@ fn finalize_session(
     })
 }
 
-fn terminal_size(terminal: &Terminal<CrosstermBackend<Stdout>>) -> io::Result<Rect> {
+fn terminal_size(terminal: &FrameTerminal) -> io::Result<Rect> {
     let size = terminal.size()?;
     Ok(Rect::new(0, 0, size.width, size.height))
 }

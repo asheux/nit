@@ -36,7 +36,9 @@ impl TerminalState {
             return;
         }
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, crossterm::terminal::EndSynchronizedUpdate);
+        if super::frame_output::ansi_output() {
+            let _ = execute!(stdout, crossterm::terminal::EndSynchronizedUpdate);
+        }
         self.appearance.restore(&mut stdout);
         if self.keyboard_flags_pushed {
             let _ = execute!(stdout, PopKeyboardEnhancementFlags);
@@ -127,7 +129,7 @@ impl TerminalGuard {
     ) {
         use std::io::IsTerminal;
 
-        if !stdout.is_terminal() {
+        if !stdout.is_terminal() || !super::frame_output::ansi_output() {
             return;
         }
         if let Some(style) = appearance::Style::detect() {
@@ -181,7 +183,12 @@ impl TerminalGuard {
         ctrlc::set_handler(move || {
             if let Some(state) = weak.upgrade() {
                 if let Ok(mut state) = state.lock() {
+                    // A frame can finish while this handler is restoring the
+                    // shell. Serialize cleanup with publication and keep the
+                    // lock until exit so no new frame can follow it.
+                    let _output = io::stdout().lock();
                     state.restore();
+                    std::process::exit(130);
                 }
             }
             std::process::exit(130);

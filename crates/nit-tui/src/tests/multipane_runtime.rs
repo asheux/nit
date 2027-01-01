@@ -1520,8 +1520,12 @@ fn size_warning_blocks_input_until_a_visible_frame_and_keeps_quit() {
     while let Some(batch) = batches.next() {
         assert!(warning);
         assert!(!send(&mut state, large, &mut warning, batch.to_vec()));
-        let backlog = warning && batches.peek().is_some();
-        warning = event_loop::suppress_after_frame(&state, large, backlog);
+        let result = if batches.peek().is_some() {
+            crate::app::FrameResult::Retry
+        } else {
+            crate::app::FrameResult::Painted(large)
+        };
+        warning = event_loop::suppress_after_frame(&state, warning, result);
     }
     assert!(!warning);
     let mp = state.multipane.as_ref().unwrap();
