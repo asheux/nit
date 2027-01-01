@@ -145,16 +145,16 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 .fg(theme.title)
                 .add_modifier(Modifier::BOLD),
         ));
-    let (body, _) = split_footer(block.inner(area));
     frame.render_widget(block, area);
-    frame
-        .buffer_mut()
-        .set_style(body, Style::default().bg(theme.list_background()));
     if review.files.is_empty() {
         history::render(frame, area, state, theme);
         return;
     }
     let r = regions(area, review.files.len());
+    frame.buffer_mut().set_style(
+        r.summary.union(r.files),
+        Style::default().bg(theme.list_background()),
+    );
     let muted = theme.status_idle_style();
     let mut conflicts = 0;
     let mut staged = 0;
@@ -489,14 +489,21 @@ mod tests {
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let r = regions(buffer.area, state.change_review.files.len());
-            // Leave the border and the bottom row of shortcuts on the main canvas.
-            let body = Rect::new(1, 1, buffer.area.width - 2, buffer.area.height - 3);
+            let list_bottom = if empty {
+                history::layout(buffer.area, &state.change_review)
+                    .commits
+                    .bottom()
+            } else {
+                r.detail.y
+            };
             for y in 0..buffer.area.height {
                 for x in 0..buffer.area.width {
                     let point = Position::new(x, y);
                     let expected = if !empty && r.files.contains(point) && y == r.files.y {
                         theme.selection_bg
-                    } else if body.contains(point) {
+                    } else if (1..list_bottom).contains(&y)
+                        && (1..buffer.area.width - 1).contains(&x)
+                    {
                         theme.list_background()
                     } else {
                         theme.background
@@ -535,12 +542,9 @@ mod tests {
             let sign = buffer.get(text.x, y);
             assert_eq!(sign.fg, color);
             assert_eq!(sign.bg, theme.selection_bg);
-            assert_eq!(buffer.get(text.x - 1, y).bg, theme.list_background());
+            assert_eq!(buffer.get(text.x - 1, y).bg, theme.background);
         }
-        assert_eq!(
-            buffer.get(text.x + 3, text.y + 2).bg,
-            theme.list_background()
-        );
+        assert_eq!(buffer.get(text.x + 3, text.y + 2).bg, theme.background);
     }
 
     #[test]
