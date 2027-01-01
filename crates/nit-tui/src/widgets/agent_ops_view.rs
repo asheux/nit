@@ -128,7 +128,9 @@ pub fn roster_multiway_buttons_line_idx(state: &AppState) -> Option<usize> {
     roster_header_offsets(state).buttons_line
 }
 
-const ROSTER_BACKEND_NAME_W: usize = 7;
+mod roster_header;
+pub(crate) use roster_header::RosterChoice;
+
 // Phase 9 multiway selector rows + action buttons, rendered only under
 // `multiway_enabled`. Each constant is byte-for-byte the styled line emitted by
 // `roster_multiway_selector_line` / `roster_multiway_buttons_line`, so the
@@ -154,139 +156,6 @@ fn roster_line_word_hit<T: Copy>(
         }
     }
     None
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum RosterChoice {
-    Template,
-    Mission,
-}
-
-#[derive(Clone, Copy)]
-struct ChoicePart {
-    text: &'static str,
-    value: Option<&'static str>,
-}
-
-impl RosterChoice {
-    fn current(self, state: &AppState) -> &str {
-        match self {
-            Self::Template => &state.agents.swarm_default_template,
-            Self::Mission => &state.agents.swarm_default_mission,
-        }
-    }
-
-    fn parts(self, state: &AppState, width: usize) -> Vec<ChoicePart> {
-        let (prefix, compact_prefix, choices): (_, _, &[(&str, &str, &str)]) = match self {
-            Self::Template => (
-                " Template: ",
-                "Template ",
-                &[
-                    (" lab ", "lab", "lab"),
-                    (" parallel ", "par", "parallel"),
-                    (" bulk ", "bulk", "bulk"),
-                ],
-            ),
-            Self::Mission => (
-                " Mission:  ",
-                "Mission ",
-                &[
-                    (" auto ", "auto", "auto"),
-                    (" general ", "gen", "general"),
-                    (" research ", "res", "research"),
-                    (" computational ", "comp", "computational-research"),
-                ],
-            ),
-        };
-        let full = prefix.len() + choices.iter().map(|v| v.0.len()).sum::<usize>() + choices.len()
-            - 1
-            <= width;
-        let labels_width = choices.iter().map(|v| v.1.len()).sum::<usize>() + choices.len() - 1;
-        let prefix = if full {
-            prefix
-        } else if compact_prefix.len() + labels_width <= width {
-            compact_prefix
-        } else {
-            ""
-        };
-        let mut parts = vec![ChoicePart {
-            text: prefix,
-            value: None,
-        }];
-        if !full && labels_width > width {
-            // With fewer cells than the compact choices, the selected chip cycles on click.
-            let i = choices
-                .iter()
-                .position(|v| v.2.eq_ignore_ascii_case(self.current(state)))
-                .unwrap_or(0);
-            let text = if choices[i].1.len() <= width {
-                choices[i].1
-            } else {
-                ""
-            };
-            parts.push(ChoicePart {
-                text,
-                value: Some(choices[(i + 1) % choices.len()].2),
-            });
-        } else {
-            for (i, &(label, short, value)) in choices.iter().enumerate() {
-                if i > 0 {
-                    parts.push(ChoicePart {
-                        text: " ",
-                        value: None,
-                    });
-                }
-                parts.push(ChoicePart {
-                    text: if full { label } else { short },
-                    value: Some(value),
-                });
-            }
-        }
-        parts
-    }
-
-    pub(crate) fn hit(self, state: &AppState, col: usize, width: usize) -> Option<&'static str> {
-        let mut end = 0;
-        for part in self.parts(state, width) {
-            end += part.text.len();
-            if col < end {
-                return part.value;
-            }
-        }
-        None
-    }
-
-    fn plain(self, state: &AppState, width: usize) -> String {
-        self.parts(state, width).iter().map(|p| p.text).collect()
-    }
-
-    fn styled(self, state: &AppState, width: usize, theme: &Theme) -> Line<'static> {
-        let parts = self.parts(state, width);
-        let compact_cycle = parts.len() == 2;
-        let spans = parts
-            .into_iter()
-            .map(|part| {
-                let style = match part.value {
-                    Some(value)
-                        if compact_cycle || self.current(state).eq_ignore_ascii_case(value) =>
-                    {
-                        Style::default()
-                            .fg(theme.background)
-                            .bg(theme.accent)
-                            .add_modifier(Modifier::BOLD)
-                    }
-                    Some(_) => Style::default().fg(theme.foreground).bg(dim_bg_towards(
-                        theme.cursor_line_bg,
-                        theme.background,
-                        45,
-                    )),
-                    None => theme.status_idle_style(),
-                };
-                Span::styled(part.text, style)
-            })
-            .collect::<Vec<_>>();
-        Line::from(spans)
-    }
 }
 
 /// One of the two clickable action buttons on the Phase 9 multiway roster row.
@@ -343,56 +212,6 @@ const TREE_CLOSED_FALLBACK: char = '>';
 const TREE_OPEN_PRIMARY: char = '▾';
 const TREE_OPEN_FALLBACK: char = 'v';
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum BackendInventoryBackend {
-    Codex,
-    Claude,
-    Gemini,
-    Local,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct BackendInventoryRow {
-    backend: BackendInventoryBackend,
-    available: bool,
-    active: bool,
-}
-
-impl BackendInventoryRow {
-    fn labels(self) -> (&'static str, &'static str, &'static str) {
-        let name = match self.backend {
-            BackendInventoryBackend::Codex => "Codex",
-            BackendInventoryBackend::Claude => "Claude",
-            BackendInventoryBackend::Gemini => "Gemini",
-            BackendInventoryBackend::Local => "Local",
-        };
-        let availability = if self.backend == BackendInventoryBackend::Local {
-            "built-in"
-        } else if self.available {
-            "available"
-        } else {
-            "not found"
-        };
-        let activity = if self.backend == BackendInventoryBackend::Gemini && self.available {
-            "view only"
-        } else if self.active {
-            "active"
-        } else {
-            "idle"
-        };
-        (name, availability, activity)
-    }
-}
-
-fn roster_inventory_backend_accent(backend: BackendInventoryBackend, theme: &Theme) -> Color {
-    match backend {
-        BackendInventoryBackend::Codex => theme.title,
-        BackendInventoryBackend::Claude => theme.accent,
-        BackendInventoryBackend::Gemini => theme.accent,
-        BackendInventoryBackend::Local => theme.border,
-    }
-}
-
 fn roster_lane_backend_accent(backend: AgentLaneKind, theme: &Theme) -> Color {
     match backend {
         AgentLaneKind::Codex => theme.title,
@@ -404,7 +223,6 @@ fn roster_lane_backend_accent(backend: AgentLaneKind, theme: &Theme) -> Color {
 }
 
 struct RosterHeaderOffsets {
-    blank_after_backends: usize,
     template_line: usize,
     mission_line: usize,
     /// Phase 9 rows, `Some` only under `multiway_enabled`; `None` keeps the
@@ -418,47 +236,9 @@ struct RosterHeaderOffsets {
     body_offset: usize,
 }
 
-fn roster_backend_inventory_rows(state: &AppState) -> Vec<BackendInventoryRow> {
-    let idle = |backend, available| BackendInventoryRow {
-        backend,
-        available,
-        active: false,
-    };
-    let mut codex = idle(
-        BackendInventoryBackend::Codex,
-        state.agents.codex_cli_available,
-    );
-    let mut claude = idle(
-        BackendInventoryBackend::Claude,
-        state.agents.claude_cli_available,
-    );
-    let mut gemini = idle(
-        BackendInventoryBackend::Gemini,
-        state.agents.gemini_cli_available,
-    );
-    let mut local = idle(BackendInventoryBackend::Local, true);
-    for agent in &state.agents.agents {
-        let row = match roster_backend_group_for_agent(agent) {
-            AgentLaneKind::Codex => &mut codex,
-            AgentLaneKind::Claude => &mut claude,
-            AgentLaneKind::Gemini => {
-                // Discovery is supported, dispatch is not.
-                gemini.available = true;
-                continue;
-            }
-            AgentLaneKind::Mock => &mut local,
-            AgentLaneKind::Unknown => continue,
-        };
-        row.available = true;
-        row.active |= agent.status == AgentStatus::Running;
-    }
-    vec![codex, claude, gemini, local]
-}
-
 fn roster_header_offsets(state: &AppState) -> RosterHeaderOffsets {
-    let backend_rows = roster_backend_inventory_rows(state).len();
-    let blank_after_backends = 1usize.saturating_add(backend_rows);
-    let template_line = blank_after_backends.saturating_add(1);
+    // One column heading and one rule. Offsets never depend on lane count.
+    let template_line = roster_header::BACKEND_COUNT + 2;
     let mission_line = template_line.saturating_add(1);
 
     // Phase 9: under `multiway_enabled` a Mood row, a Mode row, and a
@@ -477,7 +257,6 @@ fn roster_header_offsets(state: &AppState) -> RosterHeaderOffsets {
     let body_offset = table_separator.saturating_add(1);
 
     RosterHeaderOffsets {
-        blank_after_backends,
         template_line,
         mission_line,
         mood_line,
@@ -918,7 +697,15 @@ pub fn render(
     render_tab_bar(frame, chunks[0], state, theme);
     render_tab_spacer(frame, chunks[1], theme);
 
-    let rows = current_lines_for_width_with_swarm(state, Some(swarm), chunks[2].width as usize);
+    // Compose the setup rows once. Do not rescan all lanes per visible row.
+    let width = chunks[2].width as usize;
+    let mut setup = Vec::new();
+    let rows = if state.agents.dock_tab == AgentOpsTab::Roster {
+        setup = roster_header::setup(state, width, theme);
+        roster_lines(state, Some(swarm), width, &setup)
+    } else {
+        current_lines_for_width_with_swarm(state, Some(swarm), width)
+    };
     let height = chunks[2].height as usize;
     position_compact_roster(state, &rows, height);
     position_mission(state, height);
@@ -929,7 +716,10 @@ pub fn render(
         .enumerate()
         .skip(scroll)
         .take(height)
-        .map(|(idx, line)| ops_styled_line(state, idx, line, chunks[2].width as usize, theme))
+        .map(|(idx, line)| match setup.get_mut(idx) {
+            Some(header) => std::mem::take(header),
+            None => ops_styled_line(state, idx, line, width, theme),
+        })
         .collect::<Vec<_>>();
     let visible = apply_ui_selection(
         visible,
@@ -1204,7 +994,10 @@ pub fn current_lines_for_width_with_swarm(
 ) -> Vec<String> {
     let usable = width.max(32);
     match state.agents.dock_tab {
-        AgentOpsTab::Roster => roster_lines(state, swarm, width),
+        AgentOpsTab::Roster => {
+            let setup = roster_header::setup(state, width, &Theme::default());
+            roster_lines(state, swarm, width, &setup)
+        }
         AgentOpsTab::Missions => mission_lines(state, usable),
         AgentOpsTab::Dag => dag_lines(state, swarm, usable),
         AgentOpsTab::Evidence => artifacts_lines(state, swarm, usable),
@@ -1503,19 +1296,16 @@ fn claude_default_only(state: &AppState, backend: AgentLaneKind) -> bool {
         && state.agents.claude_models_error.is_some()
 }
 
-fn roster_lines(state: &AppState, swarm: Option<&SwarmRuntime>, width: usize) -> Vec<String> {
+fn roster_lines(
+    state: &AppState,
+    swarm: Option<&SwarmRuntime>,
+    width: usize,
+    setup: &[Line<'_>],
+) -> Vec<String> {
     let widths = roster_column_widths(width);
     let compact = widths[2] == 0;
     let selected_row = roster_selected_row(state);
-    let mut out = vec![" Backends".into()];
-    for row in roster_backend_inventory_rows(state) {
-        let (name, primary, secondary) = row.labels();
-        out.push(roster_backend_line(name, primary, secondary, width));
-    }
-
-    out.push(String::new());
-    out.push(RosterChoice::Template.plain(state, width));
-    out.push(RosterChoice::Mission.plain(state, width));
+    let mut out = setup.iter().map(ToString::to_string).collect::<Vec<_>>();
     if state.agents.multiway_enabled {
         out.push(ROSTER_MULTIWAY_MOOD_LINE.into());
         out.push(ROSTER_MULTIWAY_MODE_LINE.into());
@@ -1910,39 +1700,6 @@ fn mission_lines(state: &AppState, width: usize) -> Vec<String> {
         ));
     }
     out
-}
-
-fn backend_fields<'a>(
-    name: &str,
-    primary: &'a str,
-    secondary: &'a str,
-    width: usize,
-) -> (String, &'a str, &'a str) {
-    let prefix = format!("  {name:<ROSTER_BACKEND_NAME_W$}  ");
-    if prefix.len() + primary.len() + 2 + secondary.len() <= width {
-        return (prefix, primary, secondary);
-    }
-    let primary = match primary {
-        "available" if secondary == "view only" => "found",
-        "available" => "ready",
-        "not found" => "missing",
-        other => other,
-    };
-    let prefix = format!(" {name:<6} ");
-    (
-        prefix,
-        primary,
-        match secondary {
-            "active" => "on",
-            "view only" => "view",
-            other => other,
-        },
-    )
-}
-
-fn roster_backend_line(name: &str, primary: &str, secondary: &str, width: usize) -> String {
-    let (prefix, primary, secondary) = backend_fields(name, primary, secondary, width);
-    format!("{prefix}{primary}  {secondary}")
 }
 
 fn agent_pane_inner_width(col_width: usize) -> usize {
@@ -2477,18 +2234,21 @@ fn push_wrapped_detail(out: &mut Vec<String>, label: &str, value: &str, width: u
 }
 
 fn summarize_text_preview(text: &str, max_chars: usize) -> String {
-    let compact = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" / ");
-    if compact.chars().count() <= max_chars {
-        compact
-    } else {
-        let head = compact.chars().take(max_chars).collect::<String>();
-        format!("{head}...")
+    // A card needs only the visible prefix, even when a reply spans many pages.
+    let mut preview = String::new();
+    let mut remaining = max_chars;
+    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let separator = if preview.is_empty() { "" } else { " / " };
+        for ch in separator.chars().chain(line.chars()) {
+            if remaining == 0 {
+                preview.push_str("...");
+                return preview;
+            }
+            preview.push(ch);
+            remaining -= 1;
+        }
     }
+    preview
 }
 
 #[derive(Clone, Debug)]
@@ -3574,10 +3334,14 @@ fn persisted_patch_diff_excerpt(patch: &PersistedPatchRecord, path: Option<&str>
 }
 
 pub fn artifact_list_widths(width: usize) -> Vec<usize> {
-    // Two leading glyphs + spacer: `>➜ `
-    let cols_total = width.saturating_sub(3);
-    // Prefer giving preview text as much space as possible.
-    allocate_columns(cols_total, &[6, 6, 8, 12], &[8, 8, 10, 50], 3)
+    // Reserve the selector, tree marker and separator. Drop metadata
+    // columns before sacrificing the preview in a compact pane.
+    let space = width.saturating_sub(3);
+    match space {
+        34.. => allocate_columns(space, &[8, 6, 8, 9], &[8, 8, 10, 50], 3),
+        22.. => vec![6, 0, 7, space - 15],
+        _ => vec![6, 0, 0, space.saturating_sub(7)],
+    }
 }
 
 fn fit_artifact_callsigns(widths: &mut [usize], cards: &[ArtifactCard]) {
@@ -3596,43 +3360,59 @@ fn fit_artifact_callsigns(widths: &mut [usize], cards: &[ArtifactCard]) {
     widths[3] -= extra;
 }
 
-const PROMPT_GLYPH: char = '→';
+fn artifact_columns(values: [&str; 4], widths: &[usize]) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    let mut row = String::new();
+    for (value, &width) in values.into_iter().zip(widths) {
+        if width == 0 {
+            continue;
+        }
+        if !row.is_empty() {
+            row.push(' ');
+        }
+        if value.is_ascii() {
+            row.push_str(&fit_left(value, width));
+            continue;
+        }
+        let mut remaining = width;
+        let truncated = value.width() > width;
+        if truncated {
+            remaining -= 1;
+        }
+        for grapheme in value.graphemes(true) {
+            if grapheme.width() > remaining {
+                break;
+            }
+            row.push_str(grapheme);
+            remaining -= grapheme.width();
+        }
+        if truncated {
+            row.push('…');
+        }
+        row.extend(std::iter::repeat_n(' ', remaining));
+    }
+    row
+}
 
 fn artifact_card_row(
     card: &ArtifactCard,
     widths: &[usize],
     selected: bool,
-    is_child: bool,
+    collapsed: bool,
 ) -> String {
-    let selected_marker = if selected { '>' } else { ' ' };
-    // The card itself retains the lane ID for replies and selection.
+    let marker = if selected { '>' } else { ' ' };
+    let glyph = match card.kind {
+        "PROMPT" if collapsed => tree_closed_glyph(),
+        "PROMPT" => tree_open_glyph(),
+        "PLAN" | "TASK" | "REPLY" | "SYNTH" => arrow_glyph(),
+        _ if std::env::var_os("NIT_ASCII_FALLBACK").is_some() => '*',
+        _ => '◆',
+    };
     let owner = compact_agent_display_id(&card.owner);
-    if is_child {
-        // Child row: indented with tree connector ↳.
-        let glyph = if selected { cursor_glyph() } else { '↳' };
-        let child_preview_width = widths.get(3).copied().unwrap_or(0);
-        format!(
-            "{selected_marker}  {glyph} {} {} {} {}",
-            fit_left(card.kind, *widths.first().unwrap_or(&0)),
-            fit_left(card.at.as_str(), *widths.get(1).unwrap_or(&0)),
-            fit_left(&owner, *widths.get(2).unwrap_or(&0)),
-            fit_left(card.preview.as_str(), child_preview_width.saturating_sub(2)),
-        )
-    } else {
-        // Root row (prompt): distinct glyph →.
-        let glyph = if selected {
-            cursor_glyph()
-        } else {
-            PROMPT_GLYPH
-        };
-        format!(
-            "{selected_marker}{glyph} {} {} {} {}",
-            fit_left(card.kind, *widths.first().unwrap_or(&0)),
-            fit_left(card.at.as_str(), *widths.get(1).unwrap_or(&0)),
-            fit_left(&owner, *widths.get(2).unwrap_or(&0)),
-            fit_left(card.preview.as_str(), *widths.get(3).unwrap_or(&0)),
-        )
-    }
+    let cells = artifact_columns([card.kind, &card.at, &owner, &card.preview], widths);
+    format!("{marker}{glyph} {cells}")
 }
 
 fn persisted_message_groups(
@@ -4208,37 +3988,17 @@ fn swarm_verify_preview(view: &SwarmPersistenceView) -> String {
 }
 
 fn append_swarm_summary_lines(out: &mut Vec<String>, view: &SwarmPersistenceView, width: usize) {
-    let parsed_tasks = view
-        .tasks
-        .iter()
-        .filter(|task| task.artifacts.as_ref().is_some_and(task_artifacts_present))
-        .count();
-    let missing_tasks = view
-        .tasks
-        .iter()
-        .filter(|task| task.expected_artifacts_missing)
-        .count();
-    let output_tasks = view.tasks.iter().filter(|task| task.output_present).count();
-    let total_files = view
-        .tasks
-        .iter()
-        .map(|task| {
-            task.artifacts
-                .as_ref()
-                .map(|artifacts| artifacts.files.len())
-                .unwrap_or(0)
-        })
-        .sum::<usize>();
-    let total_commands = view
-        .tasks
-        .iter()
-        .map(|task| {
-            task.artifacts
-                .as_ref()
-                .map(|artifacts| artifacts.commands.len())
-                .unwrap_or(0)
-        })
-        .sum::<usize>();
+    let (mut parsed_tasks, mut missing_tasks, mut output_tasks) = (0, 0, 0);
+    let (mut total_files, mut total_commands) = (0, 0);
+    for task in &view.tasks {
+        missing_tasks += usize::from(task.expected_artifacts_missing);
+        output_tasks += usize::from(task.output_present);
+        if let Some(artifacts) = &task.artifacts {
+            parsed_tasks += usize::from(task_artifacts_present(artifacts));
+            total_files += artifacts.files.len();
+            total_commands += artifacts.commands.len();
+        }
+    }
     let verify_status = view.verify_status();
 
     out.extend(dag_kv_block_lines(
@@ -5183,6 +4943,15 @@ pub fn artifact_cards_for_context(
     swarm: Option<&SwarmRuntime>,
     preview_chars: usize,
 ) -> Vec<ArtifactCard> {
+    let view = state.agents.selected_context_mission().and_then(|id| swarm?.swarm_persistence(id));
+    artifact_cards_for_snapshot(state, view.as_ref(), preview_chars)
+}
+
+fn artifact_cards_for_snapshot(
+    state: &AppState,
+    view: Option<&SwarmPersistenceView>,
+    preview_chars: usize,
+) -> Vec<ArtifactCard> {
     // If the user explicitly selected an archived run in the history browser, show only that.
     if let Some((_, run)) = selected_archived_run_for_current_context(state) {
         if let Some(mission_id) = state.agents.selected_context_mission() {
@@ -5194,7 +4963,7 @@ pub fn artifact_cards_for_context(
     }
 
     if let Some(mission_id) = state.agents.selected_context_mission() {
-        if let Some(view) = swarm.and_then(|runtime| runtime.swarm_persistence(mission_id)) {
+        if let Some(view) = view {
             // Use the same prompt→reply tree as regular missions so the
             // graph shows root prompts with agent reply branches.
             let mut cards = build_mission_cards(state, mission_id, preview_chars);
@@ -5256,7 +5025,7 @@ pub fn artifact_cards_for_context(
             }
             if view.has_verification() {
                 let status = view.verify_status();
-                let preview = swarm_verify_preview(&view);
+                let preview = swarm_verify_preview(view);
                 cards.insert(
                     0,
                     ArtifactCard {
@@ -7063,46 +6832,6 @@ fn split_marker_and_columns(line: &str, widths: &[usize]) -> Option<(String, Vec
     Some((marker, cols))
 }
 
-fn roster_backend_styled_line(
-    row: BackendInventoryRow,
-    width: usize,
-    theme: &Theme,
-) -> Line<'static> {
-    let (name, primary, secondary) = row.labels();
-    let accent = roster_inventory_backend_accent(row.backend, theme);
-    let name_style = if row.available {
-        Style::default().fg(accent).add_modifier(Modifier::BOLD)
-    } else {
-        theme.status_idle_style()
-    };
-    let primary_style = if row.available {
-        Style::default().fg(theme.foreground)
-    } else {
-        theme.status_idle_style()
-    };
-    let secondary_style = if row.active {
-        Style::default().fg(accent).add_modifier(Modifier::BOLD)
-    } else {
-        theme.status_idle_style()
-    };
-
-    let (prefix, primary, secondary) = backend_fields(name, primary, secondary, width);
-    Line::from(vec![
-        Span::styled(
-            " ".repeat(prefix.len() - prefix.trim_start().len()),
-            Style::default().fg(theme.foreground),
-        ),
-        Span::styled(name.to_owned(), name_style),
-        Span::styled(
-            " ".repeat(prefix.len() - prefix.trim_end().len()),
-            Style::default().fg(theme.foreground),
-        ),
-        Span::styled(primary.to_string(), primary_style),
-        Span::styled("  ", Style::default().fg(theme.foreground)),
-        Span::styled(secondary.to_string(), secondary_style),
-    ])
-}
-
 fn roster_styled_line(
     state: &AppState,
     line_idx: usize,
@@ -7112,37 +6841,6 @@ fn roster_styled_line(
 ) -> Line<'static> {
     let table_bg = ops_table_bg(theme);
     let offsets = roster_header_offsets(state);
-    if line_idx == 0 {
-        return Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.title),
-        ));
-    }
-
-    if line_idx >= 1 && line_idx < offsets.blank_after_backends {
-        let rows = roster_backend_inventory_rows(state);
-        let Some(row) = rows.get(line_idx.saturating_sub(1)) else {
-            return Line::from(Span::styled(
-                line.to_string(),
-                Style::default().fg(theme.foreground),
-            ));
-        };
-
-        return roster_backend_styled_line(*row, usable, theme);
-    }
-
-    if line_idx == offsets.blank_after_backends {
-        return Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.foreground),
-        ));
-    }
-    if line_idx == offsets.template_line {
-        return RosterChoice::Template.styled(state, usable, theme);
-    }
-    if line_idx == offsets.mission_line {
-        return RosterChoice::Mission.styled(state, usable, theme);
-    }
     if offsets.mood_line == Some(line_idx) {
         let mood = state.agents.multiway_default_mood;
         return roster_multiway_selector_line(
