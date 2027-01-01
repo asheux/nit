@@ -3422,9 +3422,60 @@ fn failed_and_aborted_work_stays_visible_without_provider_payloads() {
     state.agents.messages.push(chat_reply(""));
     let text = super::thread_lines_for_selection(&state, 60).join("\n");
     assert!(text.contains("↳ Failed") && text.contains("↳ Aborted"));
+    assert!(text.contains("open Artifacts for details"));
     assert!(text.contains("No reply text"));
     assert!(!text.contains("private payload"));
     assert!(!text.contains("team update"));
+}
+
+#[test]
+fn failed_worker_and_summary_show_the_input_limit_and_keep_both_artifacts() {
+    let mut state = active_chat_swarm();
+    let rejection = "Input exceeds the maximum length of 1048576 characters.";
+    for (agent, kind, failed) in [
+        ("codex", Some("plan"), false),
+        ("codex#swarm-mis-001-clone-01", None, true),
+        ("codex", Some("synth"), true),
+    ] {
+        let mut msg = chat_reply(if failed { rejection } else { "private plan" });
+        msg.mission_id = Some("mis-001".into());
+        msg.agent_id = Some(agent.into());
+        msg.kind = kind.map(str::to_owned);
+        if failed {
+            msg.turn.as_mut().unwrap().outcome = nit_core::state::TurnOutcome::Failed;
+        }
+        state.agents.messages.push(msg);
+    }
+    for width in [32, 100] {
+        let rows = thread_rows(&state, None, width, false);
+        let text = rows
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.contains("1 team update") && !text.contains("private plan"),
+            "{text}"
+        );
+        assert!(text.contains("Team summary"), "{text}");
+        assert_eq!(
+            text.matches("↳ Failed · input too long (provider limit 1048576 characters)")
+                .count(),
+            2,
+            "{text}"
+        );
+        let actions: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row.kind {
+                ThreadRowKind::FinishedBand { artifact, .. } => artifact,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actions, [1, 2]);
+        assert_eq!(state.agents.messages[1].text, rejection);
+        assert_eq!(state.agents.messages[2].text, rejection);
+    }
 }
 
 fn active_chat_swarm() -> AppState {

@@ -4,12 +4,18 @@ use super::*;
 use nit_core::state::{ConsoleAction, ReplyTone, TurnOutcome};
 use unicode_segmentation::UnicodeSegmentation;
 
-fn failed(msg: &AgentMessage) -> Option<&'static str> {
+fn failed(msg: &AgentMessage, artifact: Option<usize>) -> Option<String> {
     match msg.turn.as_ref().map(|t| t.outcome) {
-        Some(TurnOutcome::Failed) => {
-            Some(nit_core::agent_bus::provider_failure(&msg.text).unwrap_or("Failed"))
-        }
-        Some(TurnOutcome::Aborted) => Some("Aborted locally · stop requested"),
+        Some(TurnOutcome::Failed) => Some(
+            nit_core::agent_bus::provider_failure_reason(&msg.text).unwrap_or_else(|| {
+                if artifact.is_some() {
+                    "Failed · open Artifacts for details".into()
+                } else {
+                    "Failed · see Agent Ops → Diag".into()
+                }
+            }),
+        ),
+        Some(TurnOutcome::Aborted) => Some("Aborted locally · stop requested".into()),
         _ => None,
     }
 }
@@ -153,8 +159,16 @@ pub(super) fn rows(
     if state.multipane.is_some() && width < 60 {
         return rows;
     }
-    if let Some(reason) = failed(msg) {
-        rows.push(notice(&format!("  ↳ {reason}"), width));
+    if let Some(reason) = failed(msg, artifact) {
+        let (mut prefix, indent) = if width >= 16 {
+            ("  ↳ ", "    ")
+        } else {
+            ("", "")
+        };
+        for line in wrap_visual_line(&reason, width.saturating_sub(indent.len())) {
+            rows.push(notice(&format!("{prefix}{line}"), width));
+            prefix = indent;
+        }
     } else {
         let (body, truncated) = reply::body(&msg.text, width);
         if body.is_empty() && !truncated {

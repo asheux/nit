@@ -4,7 +4,7 @@ pub(super) use crate::swarm::compact_agent_display_id as compact_agent_id_for_lo
 use crate::vitals::{AgentVitalsState, DiagSeverity, LabVitalsSnapshot, VitalsState};
 use nit_core::{
     AgentAlertSeverity, AgentBusEvent, AgentDiagnosticEvent, AgentStatus, AppState,
-    McpConnectionState, OPERATOR_CANCEL_TURN_MESSAGE,
+    McpConnectionState,
 };
 
 use super::chat_cursor::timestamp_label;
@@ -46,8 +46,7 @@ pub(super) fn record_agent_bus_vitals(vitals: &mut VitalsState, event: &AgentBus
     match event {
         // Match the bus's soft-cancel path for operator and transport stops.
         AgentBusEvent::TurnFailed { message, .. }
-            if message == OPERATOR_CANCEL_TURN_MESSAGE
-                || nit_core::agent_bus::is_runner_internal_cancel(message) => {}
+            if nit_core::agent_bus::is_soft_cancel(message) => {}
         AgentBusEvent::TurnFailed { .. } => vitals.record_diag_event(now, DiagSeverity::Error),
         AgentBusEvent::TurnLog { message, .. } => {
             let lowered = message.to_ascii_lowercase();

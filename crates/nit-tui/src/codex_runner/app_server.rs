@@ -364,9 +364,7 @@ impl Drop for Rpc {
     }
 }
 fn rpc_error(value: &Value) -> String {
-    value
-        .pointer("/error/message")
-        .and_then(Value::as_str)
+    super::codex_error_message(value)
         .unwrap_or("Invalid Codex app-server response")
         .to_owned()
 }
@@ -396,6 +394,24 @@ fn model_rejection_keeps_the_diagnosis_without_the_request() {
         provider_failure("unrelated failure".into()),
         "unrelated failure"
     );
+}
+
+#[test]
+fn server_errors_preserve_input_limits_and_distinguish_mid_turn_overflow() {
+    let limit = "Input exceeds the maximum length of 1048576 characters.";
+    for error in [
+        json!({"message": limit}),
+        json!({"code": "input_too_long", "message": limit}),
+        json!({"code": -32602, "message": limit}),
+    ] {
+        assert_eq!(provider_failure(rpc_error(&json!({"error": error}))), limit);
+    }
+    let rejection = json!({"error":{"code":"input_too_long","message":"private details"}});
+    assert_eq!(rpc_error(&rejection), "Failed · input too long");
+    let overflow = json!({"error":{"codexErrorInfo":"contextWindowExceeded","message":limit}});
+    let failure = provider_failure(super::codex_error_message(&overflow).unwrap().to_owned());
+    assert_eq!(failure, "Failed · model context full");
+    assert!(!nit_core::agent_bus::input_too_long(&failure));
 }
 
 struct Task<'a> {
@@ -839,9 +855,7 @@ impl Session<'_> {
                             .take()
                             .ok_or_else(|| "Codex completed without a final agent message".into()),
                         Some("interrupted") => Err(nit_core::OPERATOR_CANCEL_TURN_MESSAGE.into()),
-                        _ => Err(turn
-                            .pointer("/error/message")
-                            .and_then(Value::as_str)
+                        _ => Err(super::codex_error_message(turn)
                             .unwrap_or("Codex turn failed")
                             .into()),
                     };
