@@ -99,7 +99,18 @@ pub(super) fn delete_popup_chat_selection(state: &mut AppState) -> bool {
     true
 }
 
-pub(crate) fn insert_popup_chat_text(state: &mut AppState, text: &str) -> bool {
+/// Bracketed paste bypasses the keyboard handler in both terminal layouts.
+pub(crate) fn paste_artifact_reply(state: &mut AppState, swarm: &SwarmRuntime, text: &str) -> bool {
+    state.agents.artifacts_popup_open
+        && !agent_ops_view::is_selected_artifact_prompt(
+            state,
+            swarm,
+            state.agents.ops_viewport_width,
+        )
+        && insert_popup_chat_text(state, text)
+}
+
+fn insert_popup_chat_text(state: &mut AppState, text: &str) -> bool {
     let normalized = normalize_chat_input_text(text);
     if normalized.is_empty() {
         return false;
@@ -738,10 +749,6 @@ pub(crate) fn handle_artifacts_popup_key(
         max_scroll = computed;
         state.agents.artifacts_popup_last_max_scroll = computed;
     }
-    let page_step = {
-        let area = dynamic_popup_rect(screen, artifacts_popup::preferred_size(screen));
-        (artifacts_popup::content_area_height(state, swarm, area) as usize).max(1)
-    };
     const SCROLL_LINES: i32 = 3;
     match *key {
         KeyEvent {
@@ -789,28 +796,29 @@ pub(crate) fn handle_artifacts_popup_key(
             return true;
         }
         KeyEvent {
-            code: KeyCode::PageUp,
+            code: KeyCode::PageUp | KeyCode::PageDown,
             ..
         } => {
-            bump_scroll_clamped(
-                &mut state.agents.artifacts_popup_scroll,
-                -(page_step as i32),
-                max_scroll,
-            );
-            return true;
-        }
-        KeyEvent {
-            code: KeyCode::PageDown,
-            ..
-        } => {
-            bump_scroll_clamped(
-                &mut state.agents.artifacts_popup_scroll,
-                page_step as i32,
-                max_scroll,
-            );
+            let area = dynamic_popup_rect(screen, artifacts_popup::preferred_size(screen));
+            let step = i32::from(artifacts_popup::content_area_height(state, swarm, area).max(1));
+            let delta = if key.code == KeyCode::PageUp {
+                -step
+            } else {
+                step
+            };
+            bump_scroll_clamped(&mut state.agents.artifacts_popup_scroll, delta, max_scroll);
             return true;
         }
         _ => {}
+    }
+
+    // The prompt viewer has no reply box. Never edit or submit an invisible
+    // draft. In an editable artifact, plain q remains ordinary input.
+    if agent_ops_view::is_selected_artifact_prompt(state, swarm, state.agents.ops_viewport_width) {
+        if key.code == KeyCode::Char('q') && key.modifiers.is_empty() {
+            dismiss_artifacts_popup(state);
+        }
+        return true;
     }
 
     // Enter (without Shift): submit prompt directly to the artifact's owning agent.

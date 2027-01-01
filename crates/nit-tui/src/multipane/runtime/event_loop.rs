@@ -600,7 +600,7 @@ fn handle_paste(state: &mut AppState, swarm: &SwarmRuntime, text: &str) {
         return;
     }
     if state.agents.artifacts_popup_open {
-        let _ = crate::app::insert_popup_chat_text(state, text);
+        let _ = crate::app::paste_artifact_reply(state, swarm, text);
         return;
     }
     let pane_idx = super::keys::focused_pane_idx(state);

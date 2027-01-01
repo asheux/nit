@@ -5043,6 +5043,10 @@ pub fn selected_artifact_mission_id(
 }
 
 pub fn is_selected_artifact_prompt(state: &AppState, swarm: &SwarmRuntime, width: usize) -> bool {
+    // The archive opens its own entry without changing the underlying list.
+    if let Some(entry) = &state.agents.global_archive_opened_entry {
+        return entry.kind == "PROMPT";
+    }
     if let Some(idx) = state.agents.artifacts_popup_reply_idx {
         return state
             .agents

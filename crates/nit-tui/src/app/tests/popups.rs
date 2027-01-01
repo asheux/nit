@@ -307,6 +307,110 @@ fn help_popup_scroll_clamps_before_moving_back_up() {
 }
 
 #[test]
+fn restored_prompt_ignores_edits_and_closes_on_q_while_replies_accept_q() {
+    let (_workspace, mut state) = isolated_test_state();
+    state.agents.selected_agent = Some("local".into());
+    state.agents.dock_tab = AgentOpsTab::Evidence;
+    let run = state.workspace_root.join(".nit/agents/ad-hoc/local");
+    fs::create_dir_all(&run).unwrap();
+    fs::write(
+        run.join("run.json"),
+        serde_json::json!({
+            "messages": [{"at": "t+1", "channel": "Agent", "agent_id": null,
+                          "mission_id": null, "text": "Which tests cover this change?"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut swarm = SwarmRuntime::default();
+    let mut press = |state: &mut AppState, code| {
+        assert!(handle_artifacts_popup_key(
+            &KeyEvent::new(code, KeyModifiers::NONE),
+            state,
+            &mut swarm,
+            &mut crate::shadow::ShadowRuntime::default(),
+            &mut VitalsState::default(),
+            None,
+            None,
+            &mut None,
+            ratatui::layout::Rect::new(0, 0, 120, 36),
+            &Theme::default(),
+        ));
+    };
+    state.agents.artifacts_popup_open = true;
+    press(&mut state, KeyCode::Char('x'));
+    press(&mut state, KeyCode::Enter);
+    assert!(state.agents.artifacts_popup_open);
+    assert!(state.agents.artifacts_popup_chat_input.is_empty());
+    press(&mut state, KeyCode::Char('q'));
+    assert!(!state.agents.artifacts_popup_open);
+    state.agents.artifacts_popup_open = true;
+    press(&mut state, KeyCode::Esc);
+    assert!(!state.agents.artifacts_popup_open);
+
+    state.agents.messages.push(AgentMessage {
+        at: "t+2".into(),
+        channel: AgentChannel::Agent,
+        agent_id: Some("local".into()),
+        mission_id: None,
+        text: "See tests.".into(),
+        prompt_msg_idx: None,
+        turn: None,
+        kind: None,
+    });
+    state.agents.artifacts_popup_open = true;
+    state.agents.artifacts_popup_reply_idx = Some(0);
+    press(&mut state, KeyCode::Char('q'));
+    assert!(state.agents.artifacts_popup_open);
+    assert_eq!(state.agents.artifacts_popup_chat_input, "q");
+    press(&mut state, KeyCode::Esc);
+    assert!(!state.agents.artifacts_popup_open);
+
+    // The archive can display a prompt over an unrelated live reply.
+    state.agents.global_archive_open = true;
+    state.agents.global_archive_opened_entry = agent_ops_view::build_global_archive_index(&state)
+        .into_iter()
+        .find(|entry| entry.kind == "PROMPT");
+    assert!(state.agents.global_archive_opened_entry.is_some());
+    state.agents.artifacts_popup_open = true;
+    press(&mut state, KeyCode::Char('q'));
+    assert!(!state.agents.artifacts_popup_open);
+    assert!(state.agents.global_archive_opened_entry.is_none());
+    assert!(state.agents.global_archive_open);
+}
+
+#[test]
+fn artifact_paste_only_edits_a_visible_reply_box() {
+    let mut state = state_for_test();
+    let swarm = SwarmRuntime::default();
+    state.agents.messages.push(AgentMessage {
+        at: "t+1".into(),
+        channel: AgentChannel::Agent,
+        agent_id: None,
+        mission_id: None,
+        text: "Which test?".into(),
+        prompt_msg_idx: None,
+        turn: None,
+        kind: None,
+    });
+    state.agents.artifacts_popup_open = true;
+    state.agents.artifacts_popup_reply_idx = Some(0);
+    state.agents.artifacts_popup_chat_input = "draft".into();
+    state.agents.artifacts_popup_chat_cursor = 5;
+    state.agents.artifacts_popup_chat_selection_anchor = Some(0);
+    assert!(!paste_artifact_reply(&mut state, &swarm, "ignored"));
+    assert_eq!(state.agents.artifacts_popup_chat_input, "draft");
+    assert_eq!(state.agents.artifacts_popup_chat_selection_anchor, Some(0));
+
+    state.agents.messages[0].agent_id = Some("local".into());
+    assert!(paste_artifact_reply(&mut state, &swarm, "line 1\nline 2"));
+    assert_eq!(state.agents.artifacts_popup_chat_input, "line 1\nline 2");
+    assert_eq!(state.agents.artifacts_popup_chat_selection_anchor, None);
+    assert_eq!(state.agents.artifacts_popup_chat_cursor, 13);
+}
+
+#[test]
 fn artifacts_popup_scroll_clamps_before_moving_back_up() {
     let mut state = state_for_test();
     state.agents.artifacts_popup_open = true;

@@ -761,14 +761,18 @@ pub(super) fn run_loop(
                 }
                 Event::Paste(text) => {
                     handled_input = true;
-                    // A live terminal owns pasted text the same way it owns
-                    // keystrokes: the popup first, then the inline chat-pane
-                    // terminal. Everything else goes to the UI text fields.
+                    // A modal owns paste even when its contents are read-only.
                     if state.terminal_popup.visible {
                         if let Some(session) = terminal_popup_session.as_ref() {
                             let _ = session.paste(&text);
                         }
                         needs_redraw = true;
+                    } else if state.agents.artifacts_popup_open {
+                        if paste_artifact_reply(state, &swarm, &text) {
+                            state.agents.note_event();
+                            vitals.record_agent_event(Instant::now());
+                            needs_redraw = true;
+                        }
                     } else if state.terminal_pane_active && state.focus == PaneId::Notes {
                         if let Some(session) = terminal_pane.as_ref() {
                             let _ = session.paste(&text);
@@ -787,7 +791,6 @@ pub(super) fn run_loop(
                         &mut vitals,
                     ) {
                         if state.focus == PaneId::Notes
-                            && !state.agents.artifacts_popup_open
                             && state.command_line.is_none()
                             && state.search_prompt.is_none()
                             && !state.fuzzy_search.open

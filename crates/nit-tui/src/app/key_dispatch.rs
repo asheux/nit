@@ -487,15 +487,6 @@ pub(super) fn handle_paste_event(
         return true;
     }
 
-    if state.agents.artifacts_popup_open {
-        let changed = insert_popup_chat_text(state, text);
-        if changed {
-            state.agents.note_event();
-            vitals.record_agent_event(Instant::now());
-        }
-        return changed;
-    }
-
     if state.tree_focused() {
         if let Some(prompt) = state.file_tree.prompt.as_mut() {
             if !prompt.submitted {
