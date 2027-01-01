@@ -107,6 +107,7 @@ pub fn run_with_proof(
     if let Err(err) = signal {
         tracing::warn!("Failed to install Ctrl-C handler: {err}");
     }
+    guard.apply_appearance(&mut stdout, &state.workspace_root, &theme);
     if guard.enable_mouse_capture(&mut stdout).is_err() {
         tracing::warn!("Mouse capture enable failed; continuing without it");
     }

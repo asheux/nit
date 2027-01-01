@@ -16,6 +16,8 @@ use crossterm::{
 };
 use ctrlc::Error as CtrlcError;
 
+mod appearance;
+
 #[derive(Default)]
 pub(super) struct TerminalState {
     active: bool,
@@ -25,6 +27,7 @@ pub(super) struct TerminalState {
     mouse_capture: bool,
     bracketed_paste: bool,
     cursor_hidden: bool,
+    appearance: appearance::Saved,
 }
 
 impl TerminalState {
@@ -34,6 +37,7 @@ impl TerminalState {
         }
         let mut stdout = io::stdout();
         let _ = execute!(stdout, crossterm::terminal::EndSynchronizedUpdate);
+        self.appearance.restore(&mut stdout);
         if self.keyboard_flags_pushed {
             let _ = execute!(stdout, PopKeyboardEnhancementFlags);
         }
@@ -113,6 +117,27 @@ impl TerminalGuard {
 
     pub(super) fn weak_state(&self) -> Weak<Mutex<TerminalState>> {
         Arc::downgrade(&self.state)
+    }
+
+    pub(super) fn apply_appearance(
+        &self,
+        stdout: &mut Stdout,
+        root: &Path,
+        theme: &crate::theme::Theme,
+    ) {
+        use std::io::IsTerminal;
+
+        if !stdout.is_terminal() {
+            return;
+        }
+        if let Some(style) = appearance::Style::detect() {
+            if let Ok(mut state) = self.state.lock() {
+                if let Err(err) = state.appearance.apply(stdout, style, root, theme) {
+                    state.appearance.restore(stdout);
+                    tracing::warn!("Could not set terminal appearance: {err}");
+                }
+            }
+        }
     }
 
     pub(super) fn enable_mouse_capture(&self, stdout: &mut Stdout) -> io::Result<()> {
