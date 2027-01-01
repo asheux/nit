@@ -12,26 +12,9 @@ pub(super) struct Layout {
     pub(super) footer: Rect,
 }
 
-impl Layout {
-    pub(super) fn list_area(&self) -> Rect {
-        Rect::new(
-            self.summary.x,
-            self.summary.y,
-            self.summary.width,
-            self.summary.height + self.tracking.height + self.heading.height + self.commits.height,
-        )
-    }
-}
-
 pub(super) fn layout(area: Rect, review: &ChangeReview) -> Layout {
     let inner = Block::default().borders(Borders::ALL).inner(area);
-    let mut body = inner;
-    let footer = if body.height >= 5 {
-        body.height -= 1;
-        Rect::new(body.x, body.bottom(), body.width, 1)
-    } else {
-        Rect::default()
-    };
+    let (mut body, footer) = split_footer(inner);
     let mut take = |n: u16| {
         let h = n.min(body.height);
         let result = Rect::new(body.x, body.y, body.width, h);
@@ -64,10 +47,18 @@ pub(super) fn layout(area: Rect, review: &ChangeReview) -> Layout {
     };
     let commits = take(count.min(review.commits.len() as u16));
     let details = remaining.saturating_sub(commits.height);
+    // Budget for both rows even while fetching the path for a new selection.
+    let rule = if review.commits.is_empty() {
+        0
+    } else {
+        navigation_rule_height(details.saturating_sub(2))
+    };
+    take(rule);
     let detail = take(u16::from(
         !review.commits.is_empty() && (!has_path || details >= 4),
     ));
     let path = take(u16::from(has_path));
+    take(rule);
     let patch = body;
     Layout {
         summary,
@@ -212,8 +203,43 @@ pub(super) fn action(review: &ChangeReview, width: u16) -> &'static str {
     }
 }
 
+const RECENT: &str = "Recent commits";
+
+// Count commits above the current one, including those outside the viewport.
+// Use the same bounds for painting and clicking, even with the list folded.
+fn newer_link(review: &ChangeReview, layout: &Layout) -> Option<(Rect, String)> {
+    if review.selected == 0 || review.selected >= review.commits.len() {
+        return None;
+    }
+    let mut text = format!("↑ {} newer", review.selected);
+    let (row, start) = if review.history_patch_open {
+        let row = layout.summary;
+        let start = row.width.checked_sub(text.width() as u16 + 1)?;
+        if start < 12 {
+            return None;
+        }
+        (row, start)
+    } else {
+        let row = layout.heading;
+        let start = RECENT.width() as u16 + 3;
+        if row.width >= 40 {
+            text.push_str(" · Home");
+        }
+        (row, start)
+    };
+    let width = text.width() as u16;
+    (row.height > 0 && start + width < row.width)
+        .then(|| (Rect::new(row.x + start, row.y, width, 1), text))
+}
+
 pub(super) fn click(review: &mut ChangeReview, area: Rect, point: Position) -> bool {
-    let footer = layout(area, review).footer;
+    let layout = layout(area, review);
+    if newer_link(review, &layout).is_some_and(|(link, _)| link.contains(point)) {
+        review.history_patch_open = false;
+        select(review, 0);
+        return true;
+    }
+    let footer = layout.footer;
     let label = action(review, footer.width);
     if !review.commits.is_empty()
         && footer.contains(point)
@@ -229,12 +255,6 @@ pub(super) fn click(review: &mut ChangeReview, area: Rect, point: Position) -> b
 pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let review = &state.change_review;
     let r = layout(area, review);
-    if !review.history_patch_open {
-        frame.render_widget(
-            Block::default().style(Style::default().bg(theme.list_background())),
-            r.list_area(),
-        );
-    }
     let muted = theme.status_idle_style();
     let title = Style::default()
         .fg(theme.title)
@@ -250,15 +270,19 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     } else {
         "Working tree clean"
     };
+    let newer = newer_link(review, &r);
     if let Some(commit) = review
         .commits
         .get(review.selected)
         .filter(|_| review.history_patch_open)
     {
+        let subject_width = newer.as_ref().map_or(r.summary.width, |(link, _)| {
+            link.x.saturating_sub(r.summary.x + 1)
+        });
         frame.render_widget(
             Paragraph::new(format!(
                 " {}",
-                clipped(&commit.subject, r.summary.width.saturating_sub(1))
+                clipped(&commit.subject, subject_width.saturating_sub(1))
             ))
             .style(title),
             r.summary,
@@ -304,14 +328,29 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     if review.commits.is_empty() {
         return;
     }
-    let show_date = r.commits.width >= 52;
+    let (date_label, date_width) = match r.commits.width {
+        72.. => ("Date and time", 19),
+        52.. => ("Date", 10),
+        _ => ("", 0),
+    };
+    let show_date = date_width > 0;
     section(
         frame,
         r.heading,
-        "Recent commits",
-        if show_date { "Date      " } else { "" },
+        if review.selected == 0 && r.heading.width >= 32 {
+            "Recent commits · newest first"
+        } else {
+            RECENT
+        },
+        &format!("{date_label:<date_width$}"),
         theme,
     );
+    if let Some((link, text)) = newer {
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().fg(theme.hl.link)),
+            link,
+        );
+    }
     let first = first_row(review, r.commits.height);
     let commits = scrollable_area(frame, r.commits, review.commits.len(), first, theme);
     for (i, commit) in review
@@ -330,7 +369,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         let hash: String = commit.id.chars().take(7).collect();
         // Date rows already leave a trailing cell aligned with the heading.
         let subject_width = if show_date {
-            r.commits.width.saturating_sub(22)
+            r.commits.width.saturating_sub(12 + date_width as u16)
         } else {
             commits.width.saturating_sub(10)
         };
@@ -361,10 +400,8 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
             spans.push(Span::raw(" ".repeat(
                 usize::from(subject_width).saturating_sub(subject.width()) + 1,
             )));
-            spans.push(Span::styled(
-                clipped(&commit.date, 10),
-                style.fg(theme.muted),
-            ));
+            let date = commit.date.get(..date_width).unwrap_or(&commit.date);
+            spans.push(Span::styled(date, style.fg(theme.muted)));
         }
         let line = Line::from(spans);
         frame.render_widget(
@@ -373,6 +410,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         );
     }
     if let Some(commit) = review.commits.get(review.selected) {
+        paint_navigation(frame, r.detail.union(r.path), r.patch, theme);
         let id: String = commit.id.chars().take(7).collect();
         let files = file_label(review);
         let label = if let Some(label) = files.as_deref() {
@@ -382,10 +420,15 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         } else {
             "Patch"
         };
-        let date = visible(&commit.date);
         let author = visible(&commit.author);
         // In a narrow pane prioritize the complete date over a clipped author.
         let available = usize::from(r.detail.width).saturating_sub(label.width() + 3);
+        let date = if available < commit.date.len() {
+            commit.date.split_whitespace().next().unwrap_or_default()
+        } else {
+            &commit.date
+        };
+        let date = visible(date);
         let info = if review.patch_limited && interaction::ready(review) {
             "Partial patch".to_owned()
         } else if (show_date && !review.history_patch_open && !review.preview_files.is_empty())
@@ -408,7 +451,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
                         "Loading commit…"
                     },
                 )))
-                .style(muted.bg(theme.background)),
+                .style(muted),
                 if r.path.is_empty() { r.patch } else { r.path },
             );
         } else {

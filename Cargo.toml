@@ -57,6 +57,11 @@ unicode-width = "0.1"
 # `portable-pty`). Without it, shell escape sequences render as garbage.
 vt100 = "0.16"
 
+# Full-screen diff and buffer resets run for every frame, even while typing.
+# Keep nit itself debuggable and leave debug assertions enabled.
+[profile.dev.package.ratatui]
+opt-level = 2
+
 [profile.release]
 debug = true
 lto = "thin"

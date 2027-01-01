@@ -506,7 +506,7 @@ fn parallel_without_priorities_returns_planner_only() {
 }
 
 #[test]
-fn parallel_without_priorities_clones_planner_to_swarm_size() {
+fn parallel_without_priorities_reserves_clones_without_adding_lanes() {
     let mut state = new_state();
     state.agents.messages.clear();
     state.agents.missions.clear();
@@ -534,8 +534,10 @@ fn parallel_without_priorities_clones_planner_to_swarm_size() {
         .iter()
         .find(|mission| mission.id == mission_id)
         .expect("mission");
+    assert_eq!(mission.assigned_agents, ["planner"]);
+    assert_eq!(state.agents.agents.len(), 2);
     assert_eq!(
-        mission.assigned_agents,
+        swarm.runs[&mission_id].agent_ids,
         vec![
             "planner",
             "planner#swarm-mis-001-clone-01",
@@ -576,23 +578,15 @@ fn completed_swarm_cleans_up_mission_clone_lanes_from_roster() {
         .expect("swarm start");
 
     let clone_id = format!("planner#swarm-{mission_id}-clone-01");
-    assert!(state.agents.agents.iter().any(|lane| lane.id == clone_id));
-    assert!(state
+    assert!(state.agents.agents_get(&clone_id).is_none());
+    assert!(!state
         .agents
         .codex_effective_context_window_tokens
         .contains_key(&clone_id));
-    assert!(state
+    assert!(!state
         .agents
         .codex_selected_reasoning_effort
         .contains_key(&clone_id));
-
-    state.agents.selected_agent = Some(clone_id.clone());
-    state.agents.roster_selected = state
-        .agents
-        .agents
-        .iter()
-        .position(|lane| lane.id == clone_id)
-        .expect("clone roster index");
 
     let run = swarm.runs.get_mut(&mission_id).expect("active run");
     run.gate_bundle = None;
@@ -624,6 +618,24 @@ fn completed_swarm_cleans_up_mission_clone_lanes_from_roster() {
     let dispatches = swarm.handle_event(&mut state, &planner_event);
     assert_eq!(dispatches.len(), 1);
     assert_eq!(dispatches[0].agent_id, clone_id);
+
+    assert!(state.agents.agents.iter().any(|lane| lane.id == clone_id));
+    assert!(state
+        .agents
+        .codex_effective_context_window_tokens
+        .contains_key(&clone_id));
+    assert!(state
+        .agents
+        .codex_selected_reasoning_effort
+        .contains_key(&clone_id));
+
+    state.agents.selected_agent = Some(clone_id.clone());
+    state.agents.roster_selected = state
+        .agents
+        .agents
+        .iter()
+        .position(|lane| lane.id == clone_id)
+        .expect("clone roster index");
 
     let clone_event = AgentBusEvent::TurnCompleted {
         agent_id: clone_id.clone(),
@@ -717,8 +729,9 @@ fn parallel_priority_selection_clones_from_planner() {
         .iter()
         .find(|mission| mission.id == mission_id)
         .expect("mission");
+    assert_eq!(mission.assigned_agents, ["planner", "b", "d"]);
     assert_eq!(
-        mission.assigned_agents,
+        swarm.runs[&mission_id].agent_ids,
         vec!["planner", "b", "d", "planner#swarm-mis-001-clone-01",]
     );
 }
@@ -2888,7 +2901,7 @@ Plan:
 }
 
 #[test]
-fn strict_dag_abort_cleans_up_mission_clone_lanes_from_roster() {
+fn strict_dag_abort_never_creates_mission_clone_lanes() {
     let mut state = new_state();
     state.agents.messages.clear();
     state.agents.missions.clear();
@@ -2910,7 +2923,7 @@ fn strict_dag_abort_cleans_up_mission_clone_lanes_from_roster() {
         .expect("swarm start");
 
     let clone_id = format!("planner#swarm-{mission_id}-clone-01");
-    assert!(state.agents.agents.iter().any(|lane| lane.id == clone_id));
+    assert!(state.agents.agents_get(&clone_id).is_none());
 
     let planner_message = format!(
         r#"
@@ -4904,30 +4917,36 @@ fn rejected_planner_does_not_start_fallback_writers() {
 
 #[test]
 fn operator_cancel_during_planning_never_starts_fallback_writers() {
-    let mut state = new_state();
-    let mut runtime = build_active_swarm_run(&mut state, "stop-plan", &["planner", "writer"]);
-    let run = runtime.runs.get_mut("stop-plan").unwrap();
-    run.stage = SwarmStage::Planning;
-    run.tasks.clear();
-    let output = runtime.handle_event(
-        &mut state,
-        &AgentBusEvent::TurnFailed {
-            agent_id: "planner".into(),
-            mission_id: Some("stop-plan".into()),
-            thread_id: None,
-            token_count: None,
-            message: nit_core::OPERATOR_CANCEL_TURN_MESSAGE.into(),
-        },
-    );
-    assert!(output.is_empty());
-    assert!(runtime.mission_was_aborted("stop-plan"));
-    assert!(runtime.completed_runs["stop-plan"].tasks.is_empty());
-    assert_eq!(state.agents.missions[0].status, "ABORTED");
-    assert!(state
-        .agents
-        .messages
-        .iter()
-        .any(|m| m.text.contains("Planning cancelled by operator")));
+    for reason in [
+        nit_core::OPERATOR_CANCEL_TURN_MESSAGE,
+        "Cancelled (MCP stop)",
+        "Cancelled (MCP reconnect)",
+    ] {
+        let mut state = new_state();
+        let mut runtime = build_active_swarm_run(&mut state, "stop-plan", &["planner", "writer"]);
+        let run = runtime.runs.get_mut("stop-plan").unwrap();
+        run.stage = SwarmStage::Planning;
+        run.tasks.clear();
+        let output = runtime.handle_event(
+            &mut state,
+            &AgentBusEvent::TurnFailed {
+                agent_id: "planner".into(),
+                mission_id: Some("stop-plan".into()),
+                thread_id: None,
+                token_count: None,
+                message: reason.into(),
+            },
+        );
+        assert!(output.is_empty());
+        assert!(runtime.mission_was_aborted("stop-plan"));
+        assert!(runtime.completed_runs["stop-plan"].tasks.is_empty());
+        assert_eq!(state.agents.missions[0].status, "ABORTED");
+        assert!(state
+            .agents
+            .messages
+            .iter()
+            .any(|m| m.text.contains("Planning cancelled by operator")));
+    }
 }
 
 #[test]

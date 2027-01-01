@@ -17,6 +17,8 @@ pub(crate) struct UiEvents {
     pending_check: Option<Receiver<()>>,
     stop: Sender<()>,
     reader: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    tty_check: Option<std::time::Instant>,
 }
 
 pub(crate) struct Inbox {
@@ -101,7 +103,34 @@ impl UiEvents {
             claude: Inbox::new(claude),
             stop,
             reader: Some(reader),
+            #[cfg(unix)]
+            tty_check: io::IsTerminal::is_terminal(&io::stdout()).then(std::time::Instant::now),
         })
+    }
+
+    /// An abandoned pseudoterminal can lose its master without delivering
+    /// SIGHUP. Check the output descriptor independently of the sole input
+    /// reader. Resizing to zero, a full output buffer and SIGSTOP are safe.
+    #[cfg(unix)]
+    pub(crate) fn terminal_gone(&mut self) -> bool {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+        let Some(last) = &mut self.tty_check else {
+            return false;
+        };
+        if last.elapsed() < Duration::from_millis(250) {
+            return false;
+        }
+        *last = std::time::Instant::now();
+        let out = io::stdout();
+        let mut fds = [PollFd::new(&out, PollFlags::OUT)];
+        poll(&mut fds, Some(&Timespec::default())).is_ok()
+            && fds[0].revents().contains(PollFlags::HUP)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn terminal_gone(&mut self) -> bool {
+        false
     }
 
     /// The event that woke the UI and the rest of its burst share a single
@@ -143,6 +172,28 @@ impl UiEvents {
         false
     }
 
+    /// Wake as soon as any search stage finishes. Only observe readiness
+    /// here so the normal drain still applies index, results and preview in
+    /// order, even when a key changes the query at the same instant.
+    pub(super) fn wait_for_search(
+        &mut self,
+        timeout: Duration,
+        search: &super::FuzzySearchRuntime,
+    ) -> io::Result<Option<Event>> {
+        if !timeout.is_zero() && self.codex.first.is_none() && self.claude.first.is_none() {
+            let mut ready = crossbeam_channel::Select::new();
+            ready.recv(&self.input);
+            ready.recv(&self.codex.events);
+            ready.recv(&self.claude.events);
+            ready.recv(&search.indexer.events);
+            ready.recv(&search.fuzzy.events);
+            ready.recv(&search.content.events);
+            ready.recv(&search.preview.events);
+            let _ = ready.ready_timeout(timeout);
+        }
+        self.wait(Duration::ZERO)
+    }
+
     /// A provider wake leaves its first event in order for the normal drain.
     /// A key always wins a tie, including a pending cancellation or quit.
     pub fn wait(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
@@ -163,7 +214,25 @@ impl Drop for UiEvents {
     fn drop(&mut self) {
         let _ = self.stop.try_send(());
         if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+            // The reader owns the only input sender. Normally it disconnects
+            // within one 50 ms poll. Crossterm 0.27 can instead loop inside
+            // poll on EOF/EIO after a PTY hangup, even with a timeout. Let
+            // the process finish cleanup in that case. Drain queued events
+            // under one deadline so a full input queue cannot stall exit.
+            let deadline = std::time::Instant::now() + Duration::from_millis(150);
+            loop {
+                match self.input.recv_deadline(deadline) {
+                    Ok(_) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        let _ = reader.join();
+                        break;
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        tracing::warn!("Terminal input did not stop during shutdown");
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -184,6 +253,8 @@ mod tests {
             claude: Inbox::new(&never()),
             stop: bounded(1).0,
             reader: None,
+            #[cfg(unix)]
+            tty_check: None,
         };
         let timeout = Duration::from_secs(2);
         thread::scope(|scope| {
@@ -236,6 +307,8 @@ mod tests {
             claude: Inbox::new(&claude),
             stop: bounded(1).0,
             reader: None,
+            #[cfg(unix)]
+            tty_check: None,
         };
         let event = |id: &str| AgentBusEvent::TurnHeartbeat {
             agent_id: id.into(),
@@ -278,6 +351,8 @@ mod tests {
             claude: Inbox::new(&claude),
             stop: bounded(1).0,
             reader: None,
+            #[cfg(unix)]
+            tty_check: None,
         };
         let count = PROVIDER_BATCH * 100 + 1;
         for id in 0..count {

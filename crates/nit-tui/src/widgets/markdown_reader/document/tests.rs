@@ -8,7 +8,9 @@ fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     if text.is_empty() {
         return vec![Line::default()];
     }
-    text.rows(width, false).map(|row| row.line).collect()
+    text.rows(width, Wrapping::Prose)
+        .map(|row| row.line)
+        .collect()
 }
 
 fn page(source: &str, width: usize) -> Vec<Row> {
@@ -220,7 +222,7 @@ fn fenced_code_and_headings_follow_editor_line_endings() {
 fn rules_use_the_cells_written_by_the_terminal_buffer() {
     let rows = page("## لا\n~~~لا\n~~~\n", 8);
     assert_eq!(rows[0].line.to_string(), "لا  ────");
-    assert_eq!(rows[1].line.to_string(), "╭─ لا ──");
+    assert_eq!(rows[1].line.to_string(), "╭─ لا ─╮");
 }
 
 #[test]
@@ -383,10 +385,64 @@ fn copy_ranges_skip_decoration_and_distinguish_wrapping_from_newlines() {
     assert_eq!(rows[0].content, 0..4);
     assert_eq!(rows[3].continuation, Some((2, true)));
     assert_eq!(rows[5].content, 0..0);
-    assert_eq!(rows[6].content, 2..10);
-    assert_eq!(rows[7].content, 2..3);
+    assert_eq!(rows[6].content, 2..8);
+    assert_eq!(rows[7].content, 2..5);
     assert_eq!(rows[7].continuation, Some((2, false)));
     assert_eq!(rows[8].content, 2..2);
     assert_eq!(rows[9].content, 2..3);
     assert_eq!(rows[10].content, 0..0);
+}
+
+#[test]
+fn text_samples_break_at_words_but_copy_the_exact_line_and_keep_the_source() {
+    use super::super::Page;
+    let sample = "Show me the command to run it.  Leave the files unchanged.";
+    let source = format!("1. Ask\n\n   ~~~text\n   {sample}\n   ~~~\n");
+    for width in 10..=67 {
+        let mut page = Page {
+            height: 12,
+            rows: page(&source, width),
+            ..Page::default()
+        };
+        let line = page.rows.iter().position(|r| r.source == 3).unwrap();
+        if width == 35 {
+            assert_eq!(
+                page.rows[line].line.to_string(),
+                "   │ Show me the command to run"
+            );
+            assert!(page.rows[line + 1].line.to_string().starts_with("   │ it."));
+        }
+        page.select_line(line);
+        assert_eq!(
+            page.selected_text().as_deref(),
+            Some(sample),
+            "width {width}"
+        );
+    }
+}
+
+#[test]
+fn text_sample_copy_respects_indentation_and_blank_lines_but_code_keeps_columns() {
+    use super::super::Page;
+    let text = "    lead   two\n\n界  end";
+    let mut page = Page {
+        height: 12,
+        rows: page(&format!("~~~TXT\n{text}\n~~~"), 11),
+        ..Page::default()
+    };
+    page.select_all();
+    assert_eq!(page.selected_text().as_deref(), Some(text));
+    let code = render("~~~rust\nabc defgh\n~~~", 10, &Theme::default());
+    assert_eq!(code[1].line.to_string(), "│ abc de");
+    assert_eq!(code[2].line.to_string(), "│ fgh");
+}
+
+#[test]
+fn inline_breaks_respect_case_whitespace_and_styled_links() {
+    let rows = page("[one<BR>two<br  />three](https://example.org)", 24);
+    assert_eq!(rows.len(), 3);
+    for (row, label) in rows.iter().zip(["one", "two", "three"]) {
+        assert_eq!(row.line.to_string(), label);
+        assert_eq!(link_at(row, 0), Some("https://example.org"));
+    }
 }

@@ -1,6 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
-use std::io::{self, Stdout};
+use std::io;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -9,10 +9,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
-use crossterm::event::{self, Event, KeyEventKind, KeyboardEnhancementFlags};
+use crossterm::event::{self, Event, KeyEventKind};
 use nit_core::{actions::Action, AgentBusEvent, AppState, Mode, PaneId};
-use ratatui::backend::CrosstermBackend;
-use ratatui::Terminal;
 
 use crate::claude_runner::{ClaudeRunner, ClaudeRunnerConfig};
 use crate::codex_runner::{CodexRunner, CodexRunnerConfig, CodexRuntimeMode};
@@ -107,21 +105,17 @@ pub fn run_with_proof(
     if let Err(err) = signal {
         tracing::warn!("Failed to install Ctrl-C handler: {err}");
     }
+    guard.apply_appearance(&mut stdout, &state.workspace_root, &theme);
     if guard.enable_mouse_capture(&mut stdout).is_err() {
         tracing::warn!("Mouse capture enable failed; continuing without it");
     }
-    let keyboard_flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
-        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
-    guard.push_keyboard_flags(&mut stdout, keyboard_flags);
     if guard.enable_bracketed_paste(&mut stdout).is_err() {
         tracing::warn!("Bracketed paste enable failed; continuing without it");
     }
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.hide_cursor()?;
+    execute!(stdout, crossterm::cursor::Hide)?;
     guard.mark_cursor_hidden(true);
+    let mut terminal = FrameTerminal::new(stdout)?;
+    terminal.session = guard.weak_state();
 
     if state.multipane.is_some() {
         let result = crate::multipane::run_loop(
@@ -133,8 +127,6 @@ pub fn run_with_proof(
             codex_config,
             claude_config,
         );
-        terminal.show_cursor()?;
-        guard.mark_cursor_hidden(false);
         guard.restore();
         return result;
     }
@@ -165,8 +157,6 @@ pub fn run_with_proof(
         &interrupted,
     );
 
-    terminal.show_cursor()?;
-    guard.mark_cursor_hidden(false);
     guard.restore();
     if interrupted.load(Ordering::Acquire) {
         std::process::exit(130);
@@ -189,9 +179,26 @@ pub(crate) fn frame_interval() -> Duration {
     }
 }
 
+/// The terminal owns the caret. Focus alone doesn't require animation.
+/// Keep polling workers every tick even when only telemetry needs a refresh.
+fn repaint_interval(state: &AppState, swarm: &SwarmRuntime, scanning: bool) -> Duration {
+    if !state.agents.active_turns.is_empty()
+        || !state.agents.queued_codex_turns.is_empty()
+        || !state.agents.queued_claude_turns.is_empty()
+        || swarm.has_active_missions()
+        || scanning
+        || state.genome_computing
+        || gate_monitor_view::verification::animating(state)
+    {
+        TICK_RATE
+    } else {
+        Duration::from_millis(250)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut FrameTerminal,
     state: &mut AppState,
     theme: &Theme,
     syntax: &mut SyntaxRuntime,
@@ -371,7 +378,9 @@ pub(super) fn run_loop(
     );
     tracing::info!("Nit editor started. Local proof monitoring uses configured checkers.");
     let mut ui = super::ui_events::UiEvents::start(&codex_runner.events, &claude_runner.events)?;
-    while !interrupted.load(Ordering::Acquire) {
+    let mut keyboard = terminal.keyboard_session();
+    while !interrupted.load(Ordering::Acquire) && !ui.terminal_gone() {
+        keyboard.sync(state.prompt, approvals.visible());
         // Shortcuts can continue the loop before the regular reconciliation.
         // Change the input target before reading another key or paste.
         if state.terminal_popup.toggle_requested {
@@ -396,15 +405,12 @@ pub(super) fn run_loop(
             continue;
         }
 
-        // Poll input with tick fallback (check stashed events from scroll coalescing first).
-        // When a redraw is already pending but the frame cap deferred it, shrink the
-        // wait to the remaining frame budget so the loop wakes at the next frame
-        // boundary instead of busy-spinning. The 1 ms floor avoids degenerate
-        // sub-millisecond timeouts that some terminals reduce to a busy poll.
+        // A shortcut may have requested a frame and continued the loop.
+        // Once due, check the input queue without sleeping before the paint.
         let timeout = if needs_redraw {
             frame_interval
                 .saturating_sub(last_render.elapsed())
-                .max(Duration::from_millis(1))
+                .max(fuzzy_runtime.paint_delay(state))
         } else if syntax.awaiting_interactive_result(state.active_editor_buffer_id)
             || syntax.awaiting_interactive_result(state.notes_buffer_id)
         {
@@ -415,14 +421,31 @@ pub(super) fn run_loop(
         let mut handled_input = false;
         // Modal handlers can continue directly to the next key. Yield to
         // both providers and the renderer even during sustained input.
-        let next_event = if buffered_input >= 16 {
+        let mut next_event = if buffered_input >= 16 {
             None
         } else if let Some(event) = stashed_event.take() {
             Some(event)
+        } else if state.fuzzy_search.open {
+            ui.wait_for_search(timeout, &fuzzy_runtime)?
         } else {
             ui.wait(timeout)?
         };
         buffered_input += usize::from(next_event.is_some());
+        if matches!(next_event, Some(Event::Resize(..))) {
+            terminal.invalidate();
+            needs_redraw = true;
+            // Only combine adjacent resize notifications. Preserve the
+            // first intervening keystroke, paste or mouse event in order.
+            for event in ui.input.try_iter().take(31) {
+                match event? {
+                    latest @ Event::Resize(..) => next_event = Some(latest),
+                    other => {
+                        stashed_event = Some(other);
+                        break;
+                    }
+                }
+            }
+        }
         if provider_approval_ready(state, &approvals) && approvals.changed() {
             if let Some(r) = state.verification.session_request.as_mut() {
                 r.shown = None;
@@ -431,24 +454,42 @@ pub(super) fn run_loop(
         }
         needs_redraw |= reader.expire_hint();
         if let Some(next_event) = next_event.filter(|event| {
+            // Route wheel events through the same burst handler in Read
+            // and Edit. Otherwise Read renders once for every trackpad tick.
+            let wheel = matches!(event, Event::Mouse(m) if matches!(m.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown));
             let consumed = approvals.consumes(event)
-                || reader.handle(
-                    event,
-                    state,
-                    &mut input_state,
-                    syntax,
-                    theme,
-                    &mut clipboard,
-                );
+                || (!wheel
+                    && reader.handle(
+                        event,
+                        state,
+                        &mut input_state,
+                        syntax,
+                        theme,
+                        &mut clipboard,
+                    ));
             needs_redraw |= consumed;
             !consumed
         }) {
             match next_event {
+                // The discard dialog owns input even above a search or
+                // embedded shell. Never paste or click through to either.
+                Event::Paste(_) | Event::Mouse(_) if state.prompt.is_some() => continue,
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
                     handled_input = true;
+                    if state.prompt.is_some() {
+                        if let Some(action) = map_key_to_action(key, state, &mut input_state) {
+                            let outcome = apply_action_with_syntax(state, syntax, action);
+                            if outcome.should_exit {
+                                break;
+                            }
+                            needs_redraw |= outcome.state_changed;
+                        }
+                        continue;
+                    }
                     // Top-level modal: while the terminal popup is visible it
                     // swallows every key — forwarding to the shell — except the
                     // two intercepts (Ctrl+Shift+T / Esc) that close it.
@@ -540,7 +581,7 @@ pub(super) fn run_loop(
                             continue;
                         }
                     }
-                    if state.command_line.is_some() || state.prompt.is_some() {
+                    if state.command_line.is_some() {
                         if let Some(action) = map_key_to_action(key, state, &mut input_state) {
                             prepare_clipboard_paste(state, &mut clipboard, &action);
                             let action_copy = action.clone();
@@ -756,14 +797,18 @@ pub(super) fn run_loop(
                 }
                 Event::Paste(text) => {
                     handled_input = true;
-                    // A live terminal owns pasted text the same way it owns
-                    // keystrokes: the popup first, then the inline chat-pane
-                    // terminal. Everything else goes to the UI text fields.
+                    // A modal owns paste even when its contents are read-only.
                     if state.terminal_popup.visible {
                         if let Some(session) = terminal_popup_session.as_ref() {
                             let _ = session.paste(&text);
                         }
                         needs_redraw = true;
+                    } else if state.agents.artifacts_popup_open {
+                        if paste_artifact_reply(state, &swarm, &text) {
+                            state.agents.note_event();
+                            vitals.record_agent_event(Instant::now());
+                            needs_redraw = true;
+                        }
                     } else if state.terminal_pane_active && state.focus == PaneId::Notes {
                         if let Some(session) = terminal_pane.as_ref() {
                             let _ = session.paste(&text);
@@ -782,7 +827,6 @@ pub(super) fn run_loop(
                         &mut vitals,
                     ) {
                         if state.focus == PaneId::Notes
-                            && !state.agents.artifacts_popup_open
                             && state.command_line.is_none()
                             && state.search_prompt.is_none()
                             && !state.fuzzy_search.open
@@ -931,13 +975,11 @@ pub(super) fn run_loop(
                                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                                     ) =>
                                 {
-                                    mouse_changed |= reader.handle(
-                                        &Event::Mouse(m),
+                                    mouse_changed |= scroll_terminal_under_pointer(
                                         state,
-                                        &mut input_state,
-                                        syntax,
-                                        theme,
-                                        &mut clipboard,
+                                        terminal_pane.as_ref(),
+                                        terminal_popup_session.as_ref(),
+                                        &m,
                                     ) || handle_mouse_event_with_swarm(
                                         &swarm,
                                         m,
@@ -1173,12 +1215,14 @@ pub(super) fn run_loop(
 
         let generation = state.change_review.preview_generation;
         review_runtime.tick(&state.workspace_root, &mut state.change_review);
-        if generation != state.change_review.preview_generation
-            && state
+        if generation != state.change_review.preview_generation {
+            needs_redraw = true;
+            if state
                 .ui_selection
                 .is_some_and(|s| s.pane == nit_core::UiSelectionPane::ChangesPatch)
-        {
-            reset_ui_selection(state, &mut input_state);
+            {
+                reset_ui_selection(state, &mut input_state);
+            }
         }
         let now = Instant::now();
         if state.status != last_status_text {
@@ -1192,13 +1236,13 @@ pub(super) fn run_loop(
         }
         if let Some(message) = state.agents.pending_legacy_notes_alert.take() {
             state.agents.alerts.push(AgentAlert {
-                severity: AgentAlertSeverity::Warn,
+                severity: AgentAlertSeverity::Info,
                 source: "migration".into(),
                 message: message.clone(),
                 at: timestamp_label(state),
             });
             state.agents.diag_events.push(AgentDiagnosticEvent {
-                severity: AgentAlertSeverity::Warn,
+                severity: AgentAlertSeverity::Info,
                 source: "migration".into(),
                 message,
                 at: timestamp_label(state),
@@ -1217,6 +1261,7 @@ pub(super) fn run_loop(
         // Drain file watcher notifications — reload any open buffers
         // that changed on disk and route every event through the
         // workspace-scan runtime for genome cache invalidation.
+        let editor_version = state.editor_buffer().version();
         drain_file_watcher(
             state,
             syntax,
@@ -1224,6 +1269,8 @@ pub(super) fn run_loop(
             &mut workspace_scan,
             startup_source.as_mut(),
         );
+        needs_redraw |=
+            state.editor_buffer().version() != editor_version || state.status != last_status_text;
         if startup_source.is_some() && state.verification.session_request.is_some() {
             needs_redraw |= super::startup_proof::review_session(state, &mut startup_proof, enroll);
         }
@@ -1270,40 +1317,12 @@ pub(super) fn run_loop(
         // bus bursts can't repaint faster than the terminal compositor.
         // `needs_redraw` is left true on a deferred redraw so the next
         // iteration wakes at the frame boundary (see input-poll timeout).
-        // In review mode an idle editor only needs periodic telemetry and
-        // watcher updates. Input and bus events still request the next frame.
-        let idle_review = state.focus != PaneId::Notes
-            && !state.terminal_popup.visible
-            && !state.terminal_pane_active
-            && state.agents.active_turns.is_empty()
-            && !workspace_scan.is_scanning();
-        let animating = gate_monitor_view::verification::animating(state);
-        let repaint_interval = if idle_review && !animating {
-            Duration::from_millis(250)
-        } else {
-            TICK_RATE
-        };
-        if (needs_redraw || last_tick.elapsed() >= repaint_interval)
+        if (needs_redraw
+            || last_tick.elapsed() >= repaint_interval(state, &swarm, workspace_scan.is_scanning()))
             && last_render.elapsed() >= frame_interval
+            && fuzzy_runtime.paint_delay(state).is_zero()
         {
-            if let Ok(screen) = terminal.size() {
-                let size = (screen.width, screen.height);
-                if Some(size) != last_screen_size {
-                    let ts = app_start.elapsed();
-                    let last_resize = last_resize_event
-                        .as_ref()
-                        .map(|(t, w, h)| (t.as_millis(), *w, *h));
-                    tracing::info!(
-                        "draw_size ts_ms={} size={:?} prev={:?} last_resize_event={:?} trigger_handled_input={}",
-                        ts.as_millis(),
-                        size,
-                        last_screen_size,
-                        last_resize,
-                        handled_input
-                    );
-                    last_screen_size = Some(size);
-                }
-            }
+            fuzzy_runtime.pending_frame = None;
             system_stats.refresh_if_needed();
             let now = Instant::now();
             let dt = now.saturating_duration_since(last_vitals_sample);
@@ -1381,7 +1400,9 @@ pub(super) fn run_loop(
             } else {
                 None
             };
-            draw(
+            keyboard.sync(state.prompt, approvals.visible());
+            last_render = Instant::now();
+            let result = draw(
                 terminal,
                 state,
                 &swarm,
@@ -1391,8 +1412,11 @@ pub(super) fn run_loop(
                 &popup_theme,
                 syntax,
                 &system_stats,
-                fuzzy_runtime.preview_model.as_ref(),
-                &mut fuzzy_runtime.preview_scroll_delta,
+                fuzzy_runtime
+                    .preview_error
+                    .as_deref()
+                    .map_or(Ok(fuzzy_runtime.preview_model.as_ref()), Err),
+                &mut fuzzy_runtime.preview_view,
                 terminal_pane.as_ref(),
                 terminal_popup_session.as_ref(),
                 popup_live_cwd.as_deref(),
@@ -1400,11 +1424,30 @@ pub(super) fn run_loop(
                 &mut approvals,
                 &mut reader,
             )?;
-            needs_redraw = false;
+            if let FrameResult::Painted(screen) = result {
+                let size = (screen.width, screen.height);
+                if Some(size) != last_screen_size {
+                    let ts = app_start.elapsed();
+                    let last_resize = last_resize_event
+                        .as_ref()
+                        .map(|(t, w, h)| (t.as_millis(), *w, *h));
+                    tracing::info!(
+                        "draw_size ts_ms={} size={:?} prev={:?} last_resize_event={:?} trigger_handled_input={}",
+                        ts.as_millis(),
+                        size,
+                        last_screen_size,
+                        last_resize,
+                        handled_input
+                    );
+                    last_screen_size = Some(size);
+                }
+            }
+            needs_redraw = result == FrameResult::Retry;
             last_tick = Instant::now();
-            last_render = Instant::now();
         }
     }
+    // For direct exits, unwind while the input reader is still running.
+    drop(keyboard);
     drop(startup_proof);
     drop(swarm);
     file_tree_runner.shutdown();
@@ -1446,7 +1489,7 @@ fn scroll_terminal_under_pointer(
     };
     let session = match region.pane {
         nit_core::UiSelectionPane::TerminalPopup => terminal_popup_session,
-        nit_core::UiSelectionPane::Terminal => terminal_pane,
+        nit_core::UiSelectionPane::Terminal if !state.fuzzy_search.open => terminal_pane,
         _ => None,
     };
     let Some(session) = session else {
@@ -1462,10 +1505,7 @@ fn scroll_terminal_under_pointer(
 
 /// Inner chat-pane dimensions for the terminal PTY winsize. The chat pane draws
 /// an all-borders block, so the shell fills the area minus one cell per side.
-fn terminal_pane_size(
-    terminal: &Terminal<CrosstermBackend<Stdout>>,
-    state: &AppState,
-) -> crate::pty::PtySize {
+fn terminal_pane_size(terminal: &FrameTerminal, state: &AppState) -> crate::pty::PtySize {
     let screen = terminal.size().unwrap_or_default();
     let notes = layout::split_for_state(screen, state).notes;
     crate::pty::PtySize {
@@ -1486,7 +1526,7 @@ fn terminal_pane_size(
 fn reconcile_terminal_pane(
     state: &mut AppState,
     terminal_pane: &mut Option<crate::pty::PtySession>,
-    terminal: &Terminal<CrosstermBackend<Stdout>>,
+    terminal: &FrameTerminal,
 ) -> bool {
     if state.terminal_pane_active {
         // Operator ran `exit` (or the shell crashed) while the pane was
@@ -1517,6 +1557,7 @@ fn reconcile_terminal_pane(
         }
         if let Some(session) = terminal_pane.as_ref() {
             let _ = session.resize(terminal_pane_size(terminal, state));
+            return session.take_output_changed();
         }
         false
     } else {
@@ -1535,7 +1576,7 @@ fn reconcile_terminal_pane(
 
 /// Inner dimensions of the modal terminal popup for the PTY winsize. The popup
 /// draws an all-borders block, so the shell fills its area minus one cell/side.
-fn terminal_popup_size(terminal: &Terminal<CrosstermBackend<Stdout>>) -> crate::pty::PtySize {
+fn terminal_popup_size(terminal: &FrameTerminal) -> crate::pty::PtySize {
     let area = crate::widgets::terminal_popup::popup_rect(terminal.size().unwrap_or_default());
     crate::pty::PtySize {
         rows: area.height.saturating_sub(2).max(1),
@@ -1546,12 +1587,11 @@ fn terminal_popup_size(terminal: &Terminal<CrosstermBackend<Stdout>>) -> crate::
 /// Service a pending popup toggle and keep the shell live. Unlike the pane,
 /// closing only HIDES (the session persists, killed at quit), so re-opening
 /// resumes the same shell — unless it exited, in which case a fresh one spawns
-/// in the re-pinned cwd. A visible popup always redraws so live shell output
-/// appears without waiting on a keystroke.
+/// in the re-pinned cwd. The PTY parser marks new output and shell exits.
 fn reconcile_terminal_popup(
     state: &mut AppState,
     popup: &mut Option<crate::pty::PtySession>,
-    terminal: &Terminal<CrosstermBackend<Stdout>>,
+    terminal: &FrameTerminal,
 ) -> bool {
     if std::mem::take(&mut state.terminal_popup.toggle_requested) {
         let exited = popup.as_ref().is_some_and(|s| s.has_exited());
@@ -1573,11 +1613,11 @@ fn reconcile_terminal_popup(
         }
         return true;
     }
-    state.terminal_popup.visible
+    state.terminal_popup.visible && popup.as_ref().is_some_and(|s| s.take_output_changed())
 }
 
 pub(super) fn settle_initial_terminal_size(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut FrameTerminal,
     max_wait: Duration,
 ) -> io::Result<Rect> {
     let mut size = terminal.size()?;
@@ -1609,7 +1649,6 @@ pub(super) fn settle_initial_terminal_size(
             probes
         );
     }
-    terminal.resize(size)?;
     Ok(size)
 }
 
@@ -1858,4 +1897,41 @@ fn multiway_status_line(event: &crate::multiway::MultiwayEvent) -> String {
         crate::multiway::MultiwayEvent::Failed(err) => format!("multiway: failed — {err}"),
         crate::multiway::MultiwayEvent::View(_) => String::new(),
     }
+}
+
+#[test]
+fn idle_chat_and_shells_use_the_editor_cadence_until_work_starts() {
+    let mut state = AppState::new(
+        ".".into(),
+        nit_core::Buffer::empty("editor", None),
+        nit_core::Buffer::empty("notes", None),
+    );
+    let swarm = SwarmRuntime::default();
+    let idle = Duration::from_millis(250);
+    state.focus = PaneId::Notes;
+    assert_eq!(repaint_interval(&state, &swarm, false), idle);
+    state.terminal_pane_active = true;
+    assert_eq!(repaint_interval(&state, &swarm, false), idle);
+    state.terminal_pane_active = false;
+    state.terminal_popup.visible = true;
+    assert_eq!(repaint_interval(&state, &swarm, false), idle);
+    state.terminal_popup.visible = false;
+    assert_eq!(repaint_interval(&state, &swarm, true), TICK_RATE);
+
+    state.gate_monitor_sub_view = nit_core::GateMonitorSubView::Verification;
+    state.verification.running_since = Some(Instant::now());
+    assert_eq!(repaint_interval(&state, &swarm, false), TICK_RATE);
+    state.verification.running_since = None;
+    assert_eq!(repaint_interval(&state, &swarm, false), idle);
+    state.agents.active_turns.insert(
+        "worker".into(),
+        nit_core::state::AgentTurnState {
+            started_at: Instant::now(),
+            last_heartbeat_at: Instant::now(),
+            last_output_at: Instant::now(),
+            stage: None,
+            progress: None,
+        },
+    );
+    assert_eq!(repaint_interval(&state, &swarm, false), TICK_RATE);
 }

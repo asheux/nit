@@ -7,9 +7,11 @@
 //! A check passes only on a successful exit. Failures without source
 //! locations are surfaced to the operator instead of guessing a writer.
 
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
 pub struct CompileError {
@@ -28,8 +30,7 @@ pub struct CompileError {
 #[derive(Debug)]
 pub struct CompileCheckResult {
     pub(crate) retry_epoch: u64,
-    /// Crate(s) `cargo check` was invoked with. Used by the drain
-    /// loop to debounce repeat checks for the same crate set.
+    /// Packages checked together by Cargo.
     pub crates: Vec<String>,
     pub outcome: CompileOutcome,
     /// Agent whose `TurnCompleted` triggered this check. Used as the
@@ -46,7 +47,60 @@ pub enum CompileOutcome {
     CheckFailed(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Check {
+    agent: String,
+    mission: Option<String>,
+    retry_epoch: u64,
+    crates: Vec<String>,
+}
+
+// The entry reserves the workspace. Only waiting requests can coalesce:
+// a running process may already have read the previous version of a file.
+#[derive(Default)]
+struct Pending(HashMap<PathBuf, VecDeque<Check>>);
+
+impl Pending {
+    fn submit(&mut self, workspace: &Path, check: Check) -> Option<Check> {
+        if let Some(queue) = self.0.get_mut(workspace) {
+            if !queue.contains(&check) {
+                queue.push_back(check);
+            }
+            return None;
+        }
+        self.0.insert(workspace.to_owned(), VecDeque::new());
+        Some(check)
+    }
+
+    fn finish(
+        &mut self,
+        workspace: &Path,
+        current: Check,
+        outcome: CompileOutcome,
+        results: &Sender<CompileCheckResult>,
+    ) -> Option<Check> {
+        let queue = self.0.get_mut(workspace)?;
+        // Publish and pick the next check under the same lock as submit.
+        // A newer edit supersedes even a failure: it may already fix it.
+        if !queue.contains(&current) {
+            let _ = results.send(CompileCheckResult {
+                crates: current.crates,
+                triggering_agent_id: current.agent,
+                mission_id: current.mission,
+                retry_epoch: current.retry_epoch,
+                outcome,
+            });
+        }
+        let next = queue.pop_front();
+        if next.is_none() {
+            self.0.remove(workspace);
+        }
+        next
+    }
+}
+
 pub struct CompileGateWorker {
+    pending: Arc<Mutex<Pending>>,
     tx: Sender<CompileCheckResult>,
     pub rx: Receiver<CompileCheckResult>,
     pub(crate) cancellations: crate::app::RetryCancellations,
@@ -62,54 +116,73 @@ impl CompileGateWorker {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            pending: Default::default(),
             tx,
             rx,
             cancellations: Default::default(),
         }
     }
 
-    /// Spawn a one-shot thread that runs `cargo check -p <crate>...`
-    /// from `workspace_root`. Returns `false` only if the thread spawn
-    /// itself fails — the caller decrements any in-flight bookkeeping
-    /// in that case.
+    pub(crate) fn cancel(&self, agent: &str) {
+        self.cancellations.cancel(agent);
+        // An active check can still return diagnostics, but its old epoch
+        // prevents retries. Do not launch any pending checks for that turn.
+        for queue in self.pending.lock().unwrap().0.values_mut() {
+            queue.retain(|check| check.agent != agent);
+        }
+    }
+
+    /// Run one Cargo process per busy workspace. No polling or debounce
+    /// timer: the worker drains the queue as soon as each process exits.
     pub fn check(
         &self,
         workspace_root: PathBuf,
-        crates: Vec<String>,
+        mut crates: Vec<String>,
         triggering_agent_id: String,
         mission_id: Option<String>,
     ) -> bool {
+        crates.sort_unstable();
+        crates.dedup();
+        let check = Check {
+            crates,
+            agent: triggering_agent_id,
+            mission: mission_id,
+            retry_epoch: self.cancellations.epoch(),
+        };
+        let Some(mut current) = self.pending.lock().unwrap().submit(&workspace_root, check) else {
+            return true;
+        };
         let tx = self.tx.clone();
-        let retry_epoch = self.cancellations.epoch();
-        std::thread::Builder::new()
+        let pending = Arc::downgrade(&self.pending);
+        let root = workspace_root.clone();
+        let spawned = std::thread::Builder::new()
             .name("compile-gate".into())
-            .spawn(move || {
-                let result = run_cargo_check(
-                    workspace_root,
-                    crates,
-                    triggering_agent_id,
-                    mission_id,
-                    retry_epoch,
-                );
-                let _ = tx.send(result);
-            })
-            .is_ok()
+            .spawn(move || loop {
+                let outcome = run_cargo_check(&root, &current.crates);
+                let Some(pending) = pending.upgrade() else {
+                    break;
+                };
+                let Some(next) = pending.lock().unwrap().finish(&root, current, outcome, &tx)
+                else {
+                    break;
+                };
+                current = next;
+            });
+        if spawned.is_err() {
+            self.pending.lock().unwrap().0.remove(&workspace_root);
+            return false;
+        }
+        true
     }
 }
 
-fn run_cargo_check(
-    workspace_root: PathBuf,
-    crates: Vec<String>,
-    triggering_agent_id: String,
-    mission_id: Option<String>,
-    retry_epoch: u64,
-) -> CompileCheckResult {
+fn run_cargo_check(workspace_root: &Path, crates: &[String]) -> CompileOutcome {
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(&workspace_root);
+    cmd.current_dir(workspace_root);
     cmd.arg("check");
     cmd.arg("--quiet");
     cmd.arg("--message-format=short");
-    for c in &crates {
+    for c in crates {
         cmd.arg("-p");
         cmd.arg(c);
     }
@@ -117,21 +190,14 @@ fn run_cargo_check(
     // user's env. Don't set CARGO_TARGET_DIR here — we want to reuse
     // the workspace's warm cache so the check completes in seconds,
     // not minutes.
-    let outcome = match cmd.output() {
+    match cmd.output() {
         Ok(output) if output.status.success() => CompileOutcome::Passed,
         Ok(output) => failed_check(
-            &workspace_root,
+            workspace_root,
             output.status,
             &String::from_utf8_lossy(&output.stderr),
         ),
         Err(e) => CompileOutcome::CheckFailed(format!("could not start cargo check: {e}")),
-    };
-    CompileCheckResult {
-        retry_epoch,
-        crates,
-        outcome,
-        triggering_agent_id,
-        mission_id,
     }
 }
 
@@ -224,22 +290,98 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    fn check(agent: &str, mission: &str) -> Check {
+        Check {
+            crates: vec!["a".into(), "b".into()],
+            agent: agent.into(),
+            mission: Some(mission.into()),
+            retry_epoch: 0,
+        }
+    }
+
+    #[test]
+    fn only_waiting_checks_with_identical_attribution_and_packages_coalesce() {
+        let gate = CompileGateWorker::new();
+        let workspace = Path::new("one");
+        // Hold one check active without invoking Cargo. Edits arriving now
+        // need another check, even when the active invocation looks identical.
+        let submit = |root| {
+            gate.pending
+                .lock()
+                .unwrap()
+                .submit(root, check("writer", "m"))
+        };
+        assert!(submit(workspace).is_some());
+        assert!(submit(Path::new("two")).is_some());
+        for packages in [vec!["b", "a", "a"], vec!["a", "b"], vec!["b"]] {
+            assert!(gate.check(
+                workspace.into(),
+                packages.into_iter().map(String::from).collect(),
+                "writer".into(),
+                Some("m".into()),
+            ));
+        }
+        let mut pending = gate.pending.lock().unwrap();
+        assert!(pending.submit(workspace, check("peer", "m")).is_none());
+        assert!(pending
+            .submit(workspace, check("writer", "other"))
+            .is_none());
+        let newer = pending
+            .finish(
+                workspace,
+                check("writer", "m"),
+                CompileOutcome::CheckFailed("stale".into()),
+                &gate.tx,
+            )
+            .unwrap();
+        assert_eq!(newer, check("writer", "m"));
+        assert!(gate.rx.try_recv().is_err());
+        let mut finish =
+            |current| pending.finish(workspace, current, CompileOutcome::Passed, &gate.tx);
+        let single = finish(newer).unwrap();
+        assert_eq!(single.crates, ["b"]);
+        let peer = finish(single).unwrap();
+        assert_eq!(peer, check("peer", "m"));
+        let other = finish(peer).unwrap();
+        assert_eq!(other, check("writer", "other"));
+        assert!(finish(other).is_none());
+        assert_eq!(gate.rx.try_iter().count(), 4);
+        assert!(pending.submit(workspace, check("writer", "m")).is_some());
+    }
+
+    #[test]
+    fn cancelling_a_writer_preserves_other_checks_and_separates_retry_epochs() {
+        let gate = CompileGateWorker::new();
+        let root = Path::new("one");
+        {
+            let mut pending = gate.pending.lock().unwrap();
+            assert!(pending.submit(root, check("writer", "m")).is_some());
+            assert!(pending.submit(root, check("writer", "m")).is_none());
+            assert!(pending.submit(root, check("peer", "m")).is_none());
+        }
+        gate.cancel("writer");
+        assert!(gate.cancellations.cancelled_since("writer", 0));
+        assert!(!gate.cancellations.cancelled_since("peer", 0));
+        let mut pending = gate.pending.lock().unwrap();
+        let mut followup = check("peer", "m");
+        followup.retry_epoch = gate.cancellations.epoch();
+        assert!(pending.submit(root, followup).is_none());
+        let mut finish = |current| pending.finish(root, current, CompileOutcome::Passed, &gate.tx);
+        let peer = finish(check("writer", "m")).unwrap();
+        assert_eq!(peer, check("peer", "m"));
+        let after = finish(peer).unwrap();
+        assert_eq!(after.retry_epoch, gate.cancellations.epoch());
+        assert!(finish(after).is_none());
+        assert_eq!(gate.rx.try_iter().count(), 3);
+    }
+
     #[test]
     fn malformed_manifest_is_a_failed_check_without_source_spans() {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("Cargo.toml"), "[package").unwrap();
-        let result = run_cargo_check(
-            workspace.path().to_path_buf(),
-            vec!["fixture".into()],
-            "writer".into(),
-            None,
-            0,
-        );
-        let CompileOutcome::CheckFailed(detail) = result.outcome else {
-            panic!(
-                "expected a workspace-level failure, got {:?}",
-                result.outcome
-            );
+        let outcome = run_cargo_check(workspace.path(), &["fixture".into()]);
+        let CompileOutcome::CheckFailed(detail) = outcome else {
+            panic!("expected a workspace-level failure, got {outcome:?}");
         };
         assert!(detail.starts_with("cargo check failed ("), "{detail}");
         assert!(detail.contains("error"), "{detail}");

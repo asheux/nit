@@ -105,6 +105,20 @@ impl SwarmRuntime {
             _ => {}
         }
 
+        // Each event belongs to one mission. Wait for the scheduler to
+        // commit its choices, including substitutions and review repairs.
+        // Verification also dispatches here, outside the task graph.
+        if let Some(run) = outcome
+            .dispatches
+            .first()
+            .and_then(|d| self.runs.get(&d.mission_id))
+        {
+            super::clones::materialize_clones(
+                state,
+                run,
+                outcome.dispatches.iter().map(|d| d.agent_id.as_str()),
+            );
+        }
         for dispatch in &mut outcome.dispatches {
             self.attach_followups(state, dispatch);
         }
@@ -490,15 +504,18 @@ fn handle_failed_planning(
     message: &str,
 ) -> RunFate {
     tag_last_agent_message_kind(state, agent_id, &run.mission_id, "plan");
-    if message == super::RUNNER_DISCONNECTED {
+    if message == super::RUNNER_DISCONNECTED || nit_core::agent_bus::input_too_long(message) {
         run.report_status = Some("ERROR".into());
         run.report_output = Some(message.into());
-        super::push_system_alert_to_mission(state, &run.mission_id, message.into());
+        let alert = nit_core::agent_bus::provider_failure_reason(message)
+            .map(|why| format!("Planning · {why}. Shorten the request. No tasks started."))
+            .unwrap_or_else(|| message.into());
+        super::push_system_alert_to_mission(state, &run.mission_id, alert);
         update_mission_final(state, &run.mission_id, "ERROR");
         cleanup_swarm_clones_for_mission(state, &run.mission_id);
         return RunFate::Completed;
     }
-    if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
+    if nit_core::agent_bus::is_soft_cancel(message) {
         let notice = format!("Planning cancelled by operator on {agent_id}. No tasks started.");
         run.report_status = Some("ABORTED".into());
         run.report_output = Some(notice.clone());
@@ -537,19 +554,42 @@ fn finalize_plan(
         multi_integrator,
         read_only,
     );
+    run.schedule.groups.clear();
+    if read_only {
+        super::work_groups::expand(&mut parsed, &mut run.schedule.groups);
+    }
     let missing_writer = !read_only
         && run.mission_kind == super::SwarmMissionKind::General
         && !super::validator::has_implementation_writer(&parsed.tasks)
         && super::validator::explicit_edit_request(&run.root_prompt);
-    if missing_writer {
-        let reason =
-            "The requested edits require an integrator with write access. No tasks started.";
+    // Legacy planners and exhausted repairs can reach this point with
+    // an unknown owner. Never route outside the reserved team.
+    let roster: std::collections::HashSet<_> = available.iter().collect();
+    let reason = if missing_writer {
+        Some(
+            "The requested edits require an integrator with write access. No tasks started."
+                .to_owned(),
+        )
+    } else {
+        parsed
+            .tasks
+            .iter()
+            .find(|t| !roster.contains(&t.agent_id))
+            .map(|task| {
+                format!(
+                    "Task '{}' names a worker outside this team. No tasks started.",
+                    task.id
+                )
+            })
+    };
+    if let Some(reason) = reason.as_deref() {
         mark_unfinished_tasks_skipped(&mut parsed, reason);
         super::push_system_alert_to_mission(state, &run.mission_id, reason.into());
         run.report_status = Some("FAILED".into());
         run.report_output = Some(reason.into());
     }
-    if missing_writer || validate_plan_dag(state, run, &mut parsed) == DagValidationOutcome::Abort {
+    if reason.is_some() || validate_plan_dag(state, run, &mut parsed) == DagValidationOutcome::Abort
+    {
         for warning in parsed.warnings.iter() {
             push_system_message_to_mission(
                 state,
@@ -795,6 +835,10 @@ fn apply_post_plan_integrator_and_verifier(
         run.integrator_agent_id = parsed.integrator_agent_id.clone();
     }
     let skip = run.skip_detected_gates(&parsed.tasks);
+    run.schedule.auto_gates = Some(super::scheduler::AutoGates {
+        tasks: parsed.tasks.len(),
+        skip,
+    });
     run.verifier_agent_id = super::runtime::select_verifier(
         state,
         &run.planner_agent_id,
@@ -1215,7 +1259,9 @@ fn handle_failed_executing(
 ) -> RunFate {
     // A rejected dispatch never reaches TurnStarted, so any paths still
     // attached to the lane belong to an earlier task.
+    let oversized = nit_core::agent_bus::input_too_long(message);
     let agent_has_writes = message != super::RUNNER_DISCONNECTED
+        && message != super::INPUT_TOO_LARGE
         && state
             .genome_turn_modified
             .get(agent_id)
@@ -1239,7 +1285,8 @@ fn handle_failed_executing(
     let retry_keeps_notes = notes.all(|r| r.status == nit_core::followups::Status::Pending);
     let lost = message == crate::codex_runner::MCP_STOP_CONNECTION_LOST
         || message == super::RUNNER_DISCONNECTED;
-    if lost || message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
+    let stopped = lost || nit_core::agent_bus::is_soft_cancel(message);
+    if stopped {
         // A sibling may still be writing remotely. As with a targeted
         // stop, don't silently reopen this lane for another task or retry.
         let Some(active) = active else {
@@ -1280,7 +1327,10 @@ fn handle_failed_executing(
         if run.verifier_agent_id.as_deref() == Some(agent_id) {
             run.verifier_agent_id = None;
         }
-    } else if retry_keeps_notes && try_retry_failed_task(state, run, agent_id, message) {
+    } else if !oversized
+        && retry_keeps_notes
+        && try_retry_failed_task(state, run, agent_id, message)
+    {
         // Another writer may have blocked the handoff while this task was
         // running. Readiness can then skip the retry and finish the graph.
         return advance_execution(state, outcome, run, writes);
@@ -1305,6 +1355,15 @@ fn handle_failed_executing(
                 completed.task_id
             );
             fail_signoff(state, run, &completed.task_id, report);
+        } else if oversized {
+            // Retrying the same input will fail again. Keep independent work
+            // running and never pass a provider rejection off as a result.
+            let reason = nit_core::agent_bus::provider_failure_reason(message).unwrap_or_default();
+            let report = format!(
+                "Task '{}' · {reason}. Dependent work stopped. See Artifacts for earlier results. Shorten the request or split the inputs.",
+                completed.task_id
+            );
+            fail_signoff(state, run, &completed.task_id, report);
         } else if is_provider_rate_limit_failure(message) {
             // A quota banner is not a result. Finish unrelated tasks but
             // don't pass the provider error to a draft or writer as input.
@@ -1325,7 +1384,7 @@ fn handle_failed_executing(
                 completed.task_id
             );
             fail_signoff(state, run, &completed.task_id, report);
-        } else if !lost && message != nit_core::OPERATOR_CANCEL_TURN_MESSAGE {
+        } else if !stopped {
             block_missing_inputs(state, run, &completed.task_id, completed.writes_expected);
         }
         if completed.expected_artifacts_missing {
@@ -1480,6 +1539,17 @@ fn handle_failed_synthesizing(
 ) -> RunFate {
     run.report_status = Some("ERROR".into());
     run.report_output = Some(message.to_string());
+    if nit_core::agent_bus::input_too_long(message) {
+        let done = run
+            .tasks
+            .iter()
+            .filter(|t| t.state == SwarmTaskState::Done)
+            .count();
+        super::push_system_alert_to_mission(state, &run.mission_id, format!(
+            "Team summary input too long. {done} of {} tasks finished. Open Artifacts for their reports and summarize in smaller groups.",
+            run.tasks.len()
+        ));
+    }
     tag_last_agent_message_kind(state, agent_id, &run.mission_id, "synth");
     outcome.artifact_focus = Some(SwarmArtifactFocus::Report {
         mission_id: run.mission_id.clone(),

@@ -1,17 +1,15 @@
 #![allow(clippy::too_many_arguments)]
-use std::io::{self, Stdout};
+use std::io;
 use std::time::Instant;
 
-use crossterm::{cursor::SetCursorStyle, execute};
+use crossterm::cursor::SetCursorStyle;
 use nit_core::{
-    AgentOpsTab, AppState, Mode, PaneId, Prompt, SearchMode, TerminalSelectRegion, UiSelectionPane,
+    AgentOpsTab, AppState, Mode, PaneId, Prompt, TerminalSelectRegion, UiSelectionPane,
 };
 use ratatui::{
-    backend::CrosstermBackend,
     style::{Modifier, Style},
     text::Span,
     widgets::{Block, Borders, Clear, Paragraph},
-    Terminal,
 };
 
 use crate::{
@@ -33,7 +31,7 @@ use super::*;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut FrameTerminal,
     state: &mut AppState,
     swarm: &SwarmRuntime,
     workspace_scan: &crate::workspace_scan::WorkspaceScanRuntime,
@@ -42,23 +40,26 @@ pub(super) fn draw(
     popup_theme: &Theme,
     syntax: &mut SyntaxRuntime,
     system_stats: &SystemStats,
-    fuzzy_preview: Option<&PreviewModel>,
-    fuzzy_preview_scroll_delta: &mut i32,
+    fuzzy_preview: Result<Option<&PreviewModel>, &str>,
+    fuzzy_preview_view: &mut fuzzy_search_popup::PreviewView,
     terminal_pane: Option<&crate::pty::PtySession>,
     terminal_popup: Option<&crate::pty::PtySession>,
     terminal_popup_live_cwd: Option<&std::path::Path>,
     vitals: &LabVitalsSnapshot,
     approvals: &mut crate::approval_ui::ApprovalUi,
     reader: &mut markdown::Reader,
-) -> io::Result<()> {
+) -> io::Result<FrameResult> {
     let start = Instant::now();
-    // Keep the resize clear, border changes and text in one terminal frame.
-    // Always release the synchronized update, including on a failed draw.
-    use crossterm::{ExecutableCommand, QueueableCommand};
-    terminal
-        .backend_mut()
-        .queue(crossterm::terminal::BeginSynchronizedUpdate)?;
-    let frame_result = terminal.draw(|f| {
+    let bar_caret = state.fuzzy_search.open
+        || state.agents.artifacts_popup_open
+        || state.focus == PaneId::Notes
+        || matches!(state.mode, Mode::Insert);
+    let cursor_style = if bar_caret {
+        SetCursorStyle::SteadyBar
+    } else {
+        SetCursorStyle::SteadyBlock
+    };
+    let result = terminal.draw(theme, cursor_style, |f| {
         let screen = f.size();
         let layout = layout::split_for_state(screen, state);
         let station = state.station_chat_center();
@@ -100,10 +101,10 @@ pub(super) fn draw(
         }
         if !layout.tree.is_empty() {
             if state.fuzzy_search.in_tree {
-                adjust_fuzzy_scroll(
-                    state,
-                    file_tree_view::search_rows(layout.tree).height.max(1) as usize,
-                );
+                let rows = file_tree_view::search_rows(layout.tree);
+                if !rows.is_empty() {
+                    adjust_fuzzy_scroll(state, rows.height as usize);
+                }
             } else {
                 adjust_file_tree_scroll(state, layout.tree);
             }
@@ -215,48 +216,21 @@ pub(super) fn draw(
             }
             _ => agent_console_view::render(f, layout.notes, state, swarm, panel_theme),
         };
-        {
-            let text_area = job_output_text_area(layout.job);
-            state.agents.ops_viewport_width = text_area.width.max(1) as usize;
-            state.agents.ops_viewport_height = text_area.height.max(1) as usize;
-        }
         let job_cursor = if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-            let focused = state.focus == PaneId::JobOutput;
-            let border_style = if focused {
-                Style::default().fg(theme.border_focused)
-            } else {
-                Style::default().fg(theme.border)
-            };
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .title("AGENT OPS")
-                .border_style(border_style)
-                .style(Style::default().bg(panel_theme.background));
-            f.render_widget(block.clone(), layout.job);
-            let outer_inner = block.inner(layout.job);
-            if outer_inner.width >= 4 && outer_inner.height >= 3 {
-                let outer_chunks = ratatui::layout::Layout::default()
-                    .direction(ratatui::layout::Direction::Vertical)
-                    .constraints([
-                        ratatui::layout::Constraint::Length(1),
-                        ratatui::layout::Constraint::Min(1),
-                    ])
-                    .split(outer_inner);
-                agent_ops_view::render_tab_bar(f, outer_chunks[0], state, panel_theme);
-                let scratchpad_area = outer_chunks[1];
-
+            let scratchpad_area = agent_ops_view::render_frame(f, layout.job, state, panel_theme);
+            if !scratchpad_area.is_empty() {
                 let notes_total = state.notes_buffer().lines_len().max(1);
                 let notes_line_width = notes_total.to_string().len().max(3) as u16;
                 let notes_gutter = notes_line_width + 4;
-                let notes_text_width = scratchpad_area
-                    .width
-                    .saturating_sub(2)
-                    .saturating_sub(notes_gutter);
-                let notes_height = scratchpad_area.height.saturating_sub(2) as usize;
+                let notes_text_width = scratchpad_area.width.saturating_sub(notes_gutter);
+                let notes_height = scratchpad_area.height as usize;
                 let notes_width = notes_text_width as usize;
-                state
-                    .notes_buffer_mut()
-                    .resize_viewport(notes_height, notes_width, tab_width);
+                state.notes_buffer_mut().resize_editor_viewport(
+                    notes_height,
+                    notes_width,
+                    tab_width,
+                    soft_wrap,
+                );
                 let notes_render = syntax.render_snapshot_for(notes_id, state.notes_buffer());
                 editor_view::render_buffer(
                     f,
@@ -345,17 +319,14 @@ pub(super) fn draw(
             let area = multiway_popup::preferred_size(screen);
             multiway_popup::render(f, area, &state.agents, popup_theme);
         }
-        if state.fuzzy_search.open && !state.fuzzy_search.in_tree {
+        let fuzzy_cursor = if state.fuzzy_search.open && !state.fuzzy_search.in_tree {
             let area = dynamic_popup_rect(screen, fuzzy_popup_size(screen, state));
-            fuzzy_search_popup::render(
-                f,
-                area,
-                state,
-                popup_theme,
-                fuzzy_preview,
-                fuzzy_preview_scroll_delta,
-            );
-        }
+            let panes = fuzzy_search_popup::areas(area, state.fuzzy_search.mode);
+            adjust_fuzzy_scroll(state, usize::from(panes.results.height.max(1)));
+            fuzzy_search_popup::render(f, area, state, theme, fuzzy_preview, fuzzy_preview_view)
+        } else {
+            None
+        };
         if let Some(Prompt::ConfirmQuit) = state.prompt {
             let message = "Quit without saving? (Y/N)";
             let area = dynamic_popup_rect(screen, prompt_size(message));
@@ -379,13 +350,6 @@ pub(super) fn draw(
             render_search_prompt(f, area, popup_theme, &message);
             command_cursor = command_prompt_cursor(area, &prompt.input, prompt.cursor);
         }
-        let fuzzy_cursor = if state.fuzzy_search.open && !state.fuzzy_search.in_tree {
-            let area = dynamic_popup_rect(screen, fuzzy_popup_size(screen, state));
-            fuzzy_search_cursor(area, state)
-        } else {
-            None
-        };
-
         // Modal terminal popup: drawn last so it dims and overlays every other
         // pane/overlay; its shell cursor takes precedence below. The live cwd
         // (polled via ShellCwdProbe in the runner) wins over the cwd pinned at
@@ -418,19 +382,20 @@ pub(super) fn draw(
         };
 
         if provider_approval_ready(state, approvals) && approvals.render(f, popup_theme) {
-            return;
+            return true;
         }
         // Cursor: only set it when we actually want a visible caret. If we don't set a cursor,
         // ratatui will hide it; calling `set_cursor(0, 0)` makes it look like the cursor is
         // jumping to the top-left corner.
         let cursor = if state.terminal_popup.visible {
             terminal_popup_cursor
+        } else if state.prompt.is_some() {
+            None
         } else if let Some((x, y)) = command_cursor {
             Some((x, y))
         } else if let Some((x, y)) = fuzzy_cursor {
             Some((x, y))
-        } else if state.prompt.is_some()
-            || state.show_help
+        } else if state.show_help
             || state.definition_popup.is_some()
             || state.show_substrate_overlay
             || state.agents.show_multiway_popup
@@ -454,27 +419,13 @@ pub(super) fn draw(
         if let Some((x, y)) = cursor {
             f.set_cursor(x, y);
         }
-    });
-    let frame_result = frame_result.map(|_| ());
-    let finish = terminal
-        .backend_mut()
-        .execute(crossterm::terminal::EndSynchronizedUpdate);
-    frame_result?;
-    finish?;
-    // Apply cursor style after draw so ratatui's cursor-show/hide logic has run,
-    // but inside the same flush window (no visible frame gap).
-    let bar_caret = state.agents.artifacts_popup_open
-        || state.focus == PaneId::Notes
-        || matches!(state.mode, Mode::Insert);
-    let cursor_style = if bar_caret {
-        SetCursorStyle::SteadyBar
-    } else {
-        SetCursorStyle::SteadyBlock
-    };
-    execute!(terminal.backend_mut(), cursor_style)?;
+        true
+    })?;
     state.metrics.last_render_ms = start.elapsed().as_millis();
-    state.metrics.frame_count += 1;
-    Ok(())
+    if matches!(result, FrameResult::Painted(_)) {
+        state.metrics.frame_count += 1;
+    }
+    Ok(result)
 }
 
 pub(super) fn prompt_size(message: &str) -> (u16, u16) {
@@ -501,34 +452,6 @@ pub(super) fn command_prompt_cursor(
     let cursor_text: String = input.chars().take(cursor).collect();
     let cursor_width = unicode_width::UnicodeWidthStr::width(cursor_text.as_str());
     let mut col = inner_x.saturating_add((prefix_width + cursor_width) as u16);
-    let max_col = inner_x.saturating_add(inner_width.saturating_sub(1));
-    if col > max_col {
-        col = max_col;
-    }
-    Some((col, inner_y))
-}
-
-pub(super) fn fuzzy_search_cursor(
-    area: ratatui::layout::Rect,
-    state: &AppState,
-) -> Option<(u16, u16)> {
-    if area.width < 3 || area.height < 3 {
-        return None;
-    }
-    let inner_width = area.width.saturating_sub(2);
-    if inner_width == 0 {
-        return None;
-    }
-    let inner_x = area.x.saturating_add(1);
-    let inner_y = area.y.saturating_add(1);
-    let mode = match state.fuzzy_search.mode {
-        SearchMode::Files => "[FILES]",
-        SearchMode::Content => "[CONTENT]",
-    };
-    let prefix_width =
-        unicode_width::UnicodeWidthStr::width(mode) + unicode_width::UnicodeWidthStr::width("  > ");
-    let query_width = unicode_width::UnicodeWidthStr::width(state.fuzzy_search.query.as_str());
-    let mut col = inner_x.saturating_add((prefix_width + query_width) as u16);
     let max_col = inner_x.saturating_add(inner_width.saturating_sub(1));
     if col > max_col {
         col = max_col;

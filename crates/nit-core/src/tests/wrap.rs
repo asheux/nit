@@ -170,6 +170,37 @@ fn resizing_keeps_the_first_visible_words_with_a_visible_caret() {
 }
 
 #[test]
+fn resizing_a_manually_scrolled_editor_preserves_the_view_and_fills_the_last_page() {
+    let text = (0..20)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for wrap in [false, true] {
+        let mut b = Buffer::from_str("notes.md", &text, None);
+        b.resize_editor_viewport(4, 20, 4, wrap);
+        assert!(b.scroll_rows(7, 4));
+        b.resize_editor_viewport(6, 30, 4, wrap);
+        assert_eq!(b.viewport.offset_line, 7);
+        assert_eq!(b.cursor_screen_row(), None);
+        assert!(b.scroll_rows(100, 6));
+        b.resize_editor_viewport(9, 20, 4, wrap);
+        assert_eq!(b.viewport.offset_line, 11);
+        assert!(!b.scroll_rows(1, 9));
+        assert!(b.scroll_rows(-1, 9));
+        assert_eq!(b.viewport.offset_line, 10);
+        assert_eq!((b.cursor.line, b.cursor.col), (0, 0));
+        b.resize_editor_viewport(24, 20, 4, wrap);
+        assert_eq!(b.viewport.offset_line, 0);
+    }
+    let mut b = editor(&"abcdef".repeat(10), 3, 6);
+    assert!(b.scroll_rows(99, 3));
+    assert_eq!(b.wrap_offset(), Some(7));
+    b.resize_editor_viewport(4, 12, 4, true);
+    assert_eq!(b.wrap_offset(), Some(1));
+    assert_eq!(b.wrapped_hit(0, 1), (0, 12));
+}
+
+#[test]
 fn wrap_scroll_anchor_selection_and_toggle_do_not_edit_the_file() {
     let source = "0123456789012345678901234567890123456789\r\nlast";
     let mut b = editor(source, 2, 5);

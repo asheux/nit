@@ -8,7 +8,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
     Frame,
 };
 use std::time::Duration;
@@ -26,6 +26,7 @@ mod progress;
 mod rendering;
 mod reply;
 pub(crate) mod task_picker;
+mod updates;
 mod workspace_access;
 
 pub use breather::{
@@ -273,9 +274,10 @@ fn composer_title(
     let mut words = draft.split_whitespace();
     let mut command = words.next();
     if direct_chat && mission.is_none() && command == Some("@agent") {
-        return words
-            .next()
-            .map_or_else(|| "Choose an agent".into(), |id| format!("To {id}"));
+        return words.next().map_or_else(
+            || "Choose an agent".into(),
+            |id| format!("To {}", crate::swarm::compact_agent_display_id(id)),
+        );
     }
     if matches!(command, Some("@queue" | "@q")) {
         command = words.next();
@@ -304,11 +306,20 @@ fn composer_title(
                 swarm.and_then(|swarm| swarm.only_operator_followup_task(mid))
             });
         return match task {
+            Some(id)
+                if command == Some("@agent")
+                    || target.and_then(|t| t.agent_id.as_deref()) == Some(id) =>
+            {
+                format!("To {} · {mid}", crate::swarm::compact_agent_display_id(id))
+            }
             Some(task) => format!("To {task} · {mid}"),
             None => format!("To swarm {mid}"),
         };
     }
-    agent.map_or_else(|| "CHAT BOX".into(), |id| format!("To {id}"))
+    agent.map_or_else(
+        || "CHAT BOX".into(),
+        |id| format!("To {}", crate::swarm::compact_agent_display_id(id)),
+    )
 }
 
 /// Keep the mission setting distinct from the Auto permissions switch.
@@ -633,9 +644,14 @@ pub fn render(
     let pulse_on = pulse_on(state);
     let thread_width = layout.thread_area.width.max(1) as usize;
     let hold_scroll = state.agents.console_rows_cache.hold_scroll_on_refresh;
-    refresh_thread_rows_cache(state, Some(swarm), thread_width);
     let thread_height = layout.thread_area.height.max(1) as usize;
+    if state.agents.console_page_height != thread_height
+        && state.agents.console_rows_cache.expanded_updates.is_some()
+    {
+        state.agents.console_rows_cache.key = None;
+    }
     state.agents.console_page_height = thread_height;
+    refresh_thread_rows_cache(state, Some(swarm), thread_width);
 
     let history = &state.agents.console_rows_cache;
     let inserts = live_rows(state, Some(swarm), thread_width, pulse_on, history);
@@ -739,6 +755,13 @@ pub fn render(
     frame.render_widget(
         Paragraph::new(visible).style(Style::default().bg(theme.background)),
         layout.thread_area,
+    );
+    super::scroll_indicator::draw_border(
+        frame,
+        layout.thread_area,
+        scroll_usize,
+        max_scroll,
+        theme,
     );
 
     let input_visible = layout
@@ -916,36 +939,27 @@ pub fn render(
             input_block
         };
         frame.render_widget(input_block, layout.input_chunk);
+        super::scroll_indicator::draw_border(
+            frame,
+            layout.input_area,
+            layout.input_window_start,
+            layout
+                .input_lines_all
+                .len()
+                .saturating_sub(layout.input_inner_height),
+            theme,
+        );
         if let Some(area) = switch {
             workspace_access::render_switch(frame, area, state, theme);
         }
     }
-    let input_bg = if focused {
-        let mut bg = dim_bg_towards(theme.cursor_line_bg, theme.background, 75);
-        if bg == theme.selection_bg {
-            bg = theme.cursor_line_bg;
-        }
-        if bg == theme.selection_bg {
-            bg = theme.background;
-        }
-        bg
-    } else {
-        let mut bg = dim_bg_towards(theme.cursor_line_bg, theme.background, 85);
-        if bg == theme.selection_bg {
-            bg = theme.background;
-        }
-        bg
-    };
-    let input_visible = if focused && state.agents.chat_input.is_empty() {
-        vec![mentions::placeholder(layout.input_area.width, theme)]
-    } else {
-        input_visible
-    };
-    frame.render_widget(
-        Paragraph::new(input_visible)
-            .style(Style::default().fg(theme.foreground).bg(input_bg))
-            .wrap(Wrap { trim: false }),
+    render_input_text(
+        frame,
         layout.input_area,
+        input_visible,
+        focused,
+        state.agents.chat_input.is_empty(),
+        theme,
     );
 
     if workspace_access::render(frame, inner, layout.input_chunk, state, theme) {
@@ -965,7 +979,7 @@ pub fn render(
     if let Some(menu) = &menu {
         mentions::render(frame, &layout, menu, theme);
     }
-    if focused && (menu.is_some() || cursor_visible(state)) {
+    if focused {
         let cursor_visible_in_window = layout.cursor_line_all >= layout.input_window_start
             && layout.cursor_line_all
                 < layout
@@ -985,6 +999,63 @@ pub fn render(
         }
     }
     None
+}
+
+pub(super) fn render_input_text(
+    frame: &mut Frame,
+    area: Rect,
+    mut lines: Vec<Line<'static>>,
+    focused: bool,
+    show_placeholder: bool,
+    theme: &Theme,
+) {
+    let dim = if focused { 75 } else { 85 };
+    let mut bg = dim_bg_towards(theme.cursor_line_bg, theme.background, dim);
+    if focused && bg == theme.selection_bg {
+        bg = theme.cursor_line_bg;
+    }
+    if bg == theme.selection_bg {
+        bg = theme.background;
+    }
+    if focused && show_placeholder {
+        lines = vec![mentions::placeholder(area.width, theme)];
+    }
+    // Some terminals advance by the scalar widths of a joined emoji or
+    // variation sequence. Ratatui sees a narrower grapheme and would skip
+    // those extra cells on the next diff. Mark only the at-risk padding
+    // with a different (invisible) foreground so it is erased on shrink.
+    for line in &mut lines {
+        if line.spans.iter().all(|span| span.content.is_ascii()) {
+            continue;
+        }
+        let scalar_width = line
+            .spans
+            .iter()
+            .flat_map(|span| span.content.chars())
+            .filter_map(UnicodeWidthChar::width_cjk)
+            .sum::<usize>();
+        let extra = scalar_width
+            .min(usize::from(area.width))
+            .saturating_sub(line.width());
+        if extra > 0 {
+            let padding = if theme.foreground == Color::Reset {
+                Color::Black
+            } else {
+                Color::Reset
+            };
+            line.push_span(Span::styled(
+                " ".repeat(extra),
+                Style::default().fg(padding),
+            ));
+        }
+    }
+    // Paragraph applies the background but leaves uncovered symbols intact.
+    // Paint only the rows already measured for the caret and selection.
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().fg(theme.foreground).bg(bg)),
+        area,
+    );
 }
 
 pub(super) fn compute_pane_layout(
@@ -1195,16 +1266,24 @@ pub fn chat_input_text_area(area: Rect, state: &AppState) -> Option<Rect> {
 }
 
 pub fn chat_input_scroll_metrics(area: Rect, state: &AppState) -> Option<ChatInputScrollMetrics> {
+    scroll_areas(area, state).map(|(_, input)| input)
+}
+
+/// Measure a potentially long multiline draft just once per wheel event.
+pub(crate) fn scroll_areas(area: Rect, state: &AppState) -> Option<(Rect, ChatInputScrollMetrics)> {
     let layout = compute_console_layout(area, state)?;
     let total_lines = layout.input_lines_all.len();
     let max_scroll = total_lines.saturating_sub(layout.input_inner_height);
-    Some(ChatInputScrollMetrics {
-        area: layout.input_area,
-        window_start: layout.input_window_start.min(max_scroll),
-        visible_height: layout.input_inner_height,
-        max_scroll,
-        total_lines,
-    })
+    Some((
+        layout.thread_area,
+        ChatInputScrollMetrics {
+            area: layout.input_area,
+            window_start: layout.input_window_start.min(max_scroll),
+            visible_height: layout.input_inner_height,
+            max_scroll,
+            total_lines,
+        },
+    ))
 }
 
 pub fn map_chat_input_point_to_cursor(
@@ -1270,6 +1349,12 @@ pub fn thread_lines_for_selection_with_swarm(
 pub(crate) fn toggle_updates(state: &mut AppState, first: usize) {
     let cache = &mut state.agents.console_rows_cache;
     cache.expanded_updates = (cache.expanded_updates != Some(first)).then_some(first);
+    page_updates(state, None);
+}
+
+pub(crate) fn page_updates(state: &mut AppState, page: Option<nit_core::state::UpdatePage>) {
+    let cache = &mut state.agents.console_rows_cache;
+    cache.update_page = page;
     cache.key = None;
     cache.hold_scroll_on_refresh = true;
     cache.clear_buttons();
@@ -1331,7 +1416,7 @@ pub fn artifact_message_index_for_line_with_pane(
     // with our row count.
     let ordered = visible_messages_grouped_for_pane(state, pane_idx, mission, agent);
 
-    let pending = pending_by_message(state, &ordered.anchors);
+    let pending = pending_by_message(state, swarm, &ordered.anchors);
 
     let mut row_cursor = 0usize;
     for (msg_idx, msg) in ordered.messages {
@@ -1367,6 +1452,7 @@ type SteerAnchors = std::collections::HashMap<usize, std::collections::HashMap<S
 /// Share placement across cached chat, individual panes and artifact hit testing.
 fn pending_by_message(
     state: &AppState,
+    swarm: Option<&SwarmRuntime>,
     anchors: &SteerAnchors,
 ) -> std::collections::HashMap<usize, Vec<String>> {
     let mut pending: std::collections::HashMap<usize, Vec<String>> =
@@ -1379,6 +1465,17 @@ fn pending_by_message(
         .iter()
         .chain(state.agents.claude_turn_prompt_idx.iter())
     {
+        // Keep follow-up planning and worker turns together in the live
+        // mission roster, even when they have an individual prompt anchor.
+        if state
+            .agents
+            .messages
+            .get(prompt_idx)
+            .and_then(|msg| msg.mission_id.as_deref())
+            .is_some_and(|mid| swarm.is_some_and(|runtime| runtime.is_active_mission(mid)))
+        {
+            continue;
+        }
         let is_active = state.agents.active_turns.contains_key(agent_id)
             || queued
                 .get_or_insert_with(|| {
@@ -1405,7 +1502,7 @@ type Inserts = Vec<(usize, Vec<ThreadRow>)>;
 fn expanded_heading(history: &AgentConsoleRowsCache, inserts: &Inserts) -> Option<usize> {
     let group = history.expanded_updates?;
     let index = history.rows.iter().rposition(
-        |row| matches!(row.kind, ThreadRowKind::TeamUpdates { first } if first == group),
+        |row| matches!(row.kind, ThreadRowKind::TeamUpdates { first, .. } if first == group),
     )?;
     let above: usize = inserts
         .iter()
@@ -1423,7 +1520,7 @@ fn live_rows(
     history: &AgentConsoleRowsCache,
 ) -> Inserts {
     let mut inserts = Vec::new();
-    let pending = pending_by_message(state, &history.steer_anchors);
+    let pending = pending_by_message(state, swarm, &history.steer_anchors);
     let mut inline_shown = std::collections::HashSet::<&str>::new();
     if !pending.is_empty() {
         for &(pos, msg_idx) in &history.breather_slots {
@@ -1554,11 +1651,10 @@ fn build_history(
     let messages_len = state.agents.messages.len();
 
     let mut history = AgentConsoleRowsCache::default();
-    history.expanded_updates = state.agents.console_rows_cache.expanded_updates;
     let ordered = visible_messages_grouped_for_pane(state, None, mission_ref, agent_ref);
     history.steer_anchors = ordered.anchors;
-    let mut messages = ordered.messages.into_iter().peekable();
-    while let Some((msg_idx, msg)) = messages.next() {
+    let mut messages = ordered.messages.as_slice();
+    while let Some(&(msg_idx, msg)) = messages.first() {
         // Space belongs between turns. A final spacer can consume an
         // entire one-line viewport and hide the actual answer.
         if state.station_chat_center()
@@ -1577,31 +1673,19 @@ fn build_history(
         history.last_message_was_user = msg.agent_id.is_none();
         if finished::work_kind(state, msg).is_some() {
             // Never fold across a prompt, a failure, or a mission boundary.
-            let open = history.expanded_updates == Some(msg_idx);
-            let slot = history.rows.len();
-            let mut count = 1;
-            if open {
-                history
-                    .rows
-                    .extend(finished::rows(state, msg, width, Some(msg_idx)));
-            }
-            while let Some((idx, next)) = messages.next_if(|(_, other)| {
-                other.mission_id == msg.mission_id
-                    && other.prompt_msg_idx == msg.prompt_msg_idx
-                    && finished::work_kind(state, other).is_some()
-            }) {
-                count += 1;
-                if open {
-                    history
-                        .rows
-                        .extend(finished::rows(state, next, width, Some(idx)));
-                }
-            }
-            history
-                .rows
-                .insert(slot, finished::updates(msg_idx, count, open, width));
+            let count = 1 + messages[1..]
+                .iter()
+                .take_while(|(_, other)| {
+                    other.mission_id == msg.mission_id
+                        && other.prompt_msg_idx == msg.prompt_msg_idx
+                        && finished::work_kind(state, other).is_some()
+                })
+                .count();
+            updates::append(&mut history, state, &messages[..count], width);
+            messages = &messages[count..];
             continue;
         }
+        messages = &messages[1..];
         history.rows.extend(format_indexed_message_rows(
             state,
             swarm,
@@ -1758,7 +1842,10 @@ fn input_positions(input: &str, width: usize) -> impl Iterator<Item = (InputPosi
             } else {
                 g.width()
             };
-            if !newline && pos.cell > 0 && pos.cell + cells > width {
+            // The end marker needs a cell for the caret even on a full row.
+            // A hard newline already advances the row on its own.
+            let required = if g.is_empty() { 1 } else { cells };
+            if !newline && pos.cell > 0 && pos.cell + required > width {
                 pos.line += 1;
                 pos.cell = 0;
                 pos.displayed = 0;
@@ -1947,9 +2034,8 @@ pub(super) fn thread_lines<'a>(
                 artifact,
                 label_end,
             } => finished::line(&row.text, label_end, artifact.is_some(), theme),
-            ThreadRowKind::TeamUpdates { .. } | ThreadRowKind::LiveDetail => {
-                Line::styled(row.text.clone(), theme.status_idle_style())
-            }
+            ThreadRowKind::TeamUpdates { .. } => updates::line(row, theme),
+            ThreadRowKind::LiveDetail => Line::styled(row.text.clone(), theme.status_idle_style()),
             ThreadRowKind::Reply { ref spans } => finished::body_line(&row.text, spans, theme),
             ThreadRowKind::Progress {
                 body_start,
@@ -2828,45 +2914,22 @@ fn format_indexed_message_rows(
             .collect::<Vec<_>>();
     }
 
-    // Swarm meta is shown in the "Working ..." table footer when in swarm mission context, so
-    // don't also render it as a transcript message.
-    if msg.agent_id.as_deref() == Some("swarm") && msg.text.starts_with("Swarm ") {
-        return Vec::new();
-    }
     // Operator-facing system alerts (clamp warnings, ulimit advisories)
     // always render their full text inline, separate from team updates.
     if msg.kind.as_deref() == Some(crate::swarm::SYSTEM_ALERT_KIND) {
-        let prefix = "\u{21b3} [swarm] ";
-        let continuation = "  [swarm] ";
-        // Reserve column space for the per-line prefix so wrap_visual_line
-        // produces fragments that fit *after* "↳ [swarm] " (or the
-        // continuation indent on subsequent rows). Without this the text
-        // overruns the pane and gets visually clipped at the right edge.
-        let first_avail = width.saturating_sub(UnicodeWidthStr::width(prefix)).max(1);
-        let cont_avail = width
-            .saturating_sub(UnicodeWidthStr::width(continuation))
-            .max(1);
+        let prefix = match width {
+            0..=8 => "",
+            9..=29 => "↳ ",
+            _ => "↳ [swarm] ",
+        };
+        let indent = " ".repeat(prefix.width());
         let mut out = Vec::new();
-        for line in msg.text.split('\n') {
-            let wrapped = wrap_visual_line(line, first_avail);
-            // Re-wrap continuation rows at their own (smaller) width so
-            // the indented "[swarm] ..." lines don't overflow either.
-            let mut iter = wrapped.into_iter();
-            if let Some(first) = iter.next() {
-                out.push(ThreadRow {
-                    text: pad_line_right(&format!("{prefix}{first}"), width),
-                    kind: ThreadRowKind::StatusSubRow,
-                });
-                let rest: String = iter.collect::<Vec<_>>().join(" ");
-                if !rest.is_empty() {
-                    for cont in wrap_visual_line(&rest, cont_avail) {
-                        out.push(ThreadRow {
-                            text: pad_line_right(&format!("{continuation}{cont}"), width),
-                            kind: ThreadRowKind::StatusSubRow,
-                        });
-                    }
-                }
-            }
+        for line in wrap_visual_line(&msg.text, width.saturating_sub(indent.len())) {
+            let lead = if out.is_empty() { prefix } else { &indent };
+            out.push(ThreadRow {
+                text: pad_to_width(&format!("{lead}{line}"), width),
+                kind: ThreadRowKind::StatusSubRow,
+            });
         }
         out.push(ThreadRow {
             text: String::new(),
@@ -2879,7 +2942,8 @@ fn format_indexed_message_rows(
     // already cover each clone's completion. (System alerts above already
     // returned, so this filter only affects routine swarm broadcasts.)
     if msg.agent_id.as_deref() == Some("swarm")
-        && matches!(msg.channel, nit_core::AgentChannel::Broadcast)
+        && (msg.text.starts_with("Swarm ")
+            || matches!(msg.channel, nit_core::AgentChannel::Broadcast))
     {
         return Vec::new();
     }
@@ -2945,7 +3009,7 @@ fn format_indexed_message_rows(
 
 fn agent_identity_badge(state: &AppState, agent_id: &str) -> String {
     let id_full = agent_id.trim();
-    if let Some(label) = compact_swarm_clone_label(id_full) {
+    if let Some(label) = swarm_clone_label(id_full) {
         return truncate_label(&label, AGENT_BADGE_MAX_CHARS);
     }
     if let Some(base_id) = chat_clone_base_id(id_full) {
@@ -2974,51 +3038,14 @@ fn agent_identity_badge(state: &AppState, agent_id: &str) -> String {
     truncate_label(&format!("{role}/{id}"), AGENT_BADGE_MAX_CHARS)
 }
 
-fn compact_swarm_clone_label(agent_id: &str) -> Option<String> {
-    let (_base, rest) = agent_id.split_once(SWARM_CLONE_INFIX)?;
-    let rest = rest.trim();
-    if rest.is_empty() {
-        return None;
-    }
-
-    let first_dash = rest.find('-')?;
-    let second_dash_rel = rest[first_dash.saturating_add(1)..].find('-')?;
-    let second_dash = first_dash.saturating_add(1).saturating_add(second_dash_rel);
-    let (_mission_id, suffix) = rest.split_at(second_dash);
-    let suffix = suffix.trim_start_matches('-').trim();
-    if suffix.is_empty() {
-        return Some(rest.to_string());
-    }
-
-    let parts = suffix
-        .split('-')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    if parts.is_empty() {
-        Some(suffix.to_string())
-    } else {
-        Some(parts.join(" "))
-    }
-}
-
-fn swarm_clone_source_label(agent_id: &str) -> Option<String> {
-    let (base, rest) = agent_id.split_once(SWARM_CLONE_INFIX)?;
-    let base = base.trim();
-    let rest = rest.trim();
-    if base.is_empty() || rest.is_empty() {
-        return None;
-    }
-
-    let first_dash = rest.find('-')?;
-    let second_dash_rel = rest[first_dash.saturating_add(1)..].find('-')?;
-    let second_dash = first_dash.saturating_add(1).saturating_add(second_dash_rel);
-    let (_mission_id, suffix) = rest.split_at(second_dash);
-    let suffix = suffix.trim_start_matches('-').trim();
-    if suffix.is_empty() {
-        return Some(base.to_string());
-    }
-    Some(format!("{base}#{suffix}"))
+/// Saved replies may outlive their worker lanes. Derive both parts from
+/// the original routing ID so a worker keeps its name throughout the chat.
+fn swarm_clone_label(agent_id: &str) -> Option<String> {
+    let name = crate::swarm::clone_callsign(agent_id)?;
+    let base = crate::swarm::resolve_base_agent_id(agent_id);
+    let model =
+        crate::multipane::agent_id::parse_pane_agent_id(base).map_or(base, |(model, _)| model);
+    Some(format!("{name} · {model}"))
 }
 
 // Extract the mission_id from a swarm clone agent ID. Mirrors
@@ -3043,7 +3070,7 @@ fn swarm_clone_mission_id(agent_id: &str) -> Option<&str> {
 
 pub(super) fn agent_roster_label(agent: &AgentLane) -> String {
     let id_full = agent.id.trim();
-    if let Some(label) = swarm_clone_source_label(id_full) {
+    if let Some(label) = swarm_clone_label(id_full) {
         return label;
     }
     if chat_clone_base_id(id_full).is_some() {
@@ -3969,10 +3996,6 @@ fn agent_seed(agent_id: &str) -> u64 {
 
 pub(super) fn pulse_on(state: &AppState) -> bool {
     (state.metrics.frame_count / 6).is_multiple_of(2)
-}
-
-pub(crate) fn cursor_visible(state: &AppState) -> bool {
-    pulse_on(state)
 }
 
 fn wrap_visual_line(text: &str, width: usize) -> Vec<String> {

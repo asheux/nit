@@ -332,7 +332,7 @@ fn invariant_agent_ids_allowed(ctx: &ValidationContext<'_>) -> Vec<Violation> {
                 hint: format!(
                     "Reassign task `{}` to one of: {}.",
                     task.id,
-                    ctx.available_agents.join(", ")
+                    super::prompts::worker_labels(ctx.available_agents).join(", ")
                 ),
             });
         }

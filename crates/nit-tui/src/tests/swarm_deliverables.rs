@@ -5,6 +5,7 @@ fn prepare_deliverables(state: &mut AppState, run: &mut SwarmRun, tasks: Vec<Swa
         tasks,
         integrator_agent_id: run.integrator_agent_id.clone(),
         synthesis_prompt: None,
+        parts: Default::default(),
         warnings: Vec::new(),
     };
     super::runtime_events::enrich_plan_with_required_tasks(

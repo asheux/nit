@@ -8,7 +8,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::swarm::SWARM_CLONE_INFIX;
+use crate::swarm::compact_agent_display_id;
 use crate::theme::Theme;
 use crate::widgets::text_utils::truncate_with_ellipsis as truncate;
 
@@ -75,10 +75,10 @@ pub fn build_lines(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'sta
         let row = format_row(
             &format!("{remaining}g"),
             kind_label(claim.kind),
-            &truncate(&compact_agent_id(&claim.claimed_by), 26),
+            &truncate(&compact_agent_display_id(&claim.claimed_by), 26),
             &format_target(&claim.target),
             &format!("{age}g"),
-            &truncate(&compact_agent_id(&claim.id), 36),
+            &truncate(&compact_agent_display_id(&claim.id), 36),
             width,
         );
         let style = style_for(claim.kind, remaining, theme);
@@ -182,27 +182,6 @@ fn compact_path(p: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.to_string())
-}
-
-// Drop the mission middle segment from clone ids:
-// `claude-opus-4-7#swarm-mis-001-clone-01` → `claude-opus-4-7#clone-01`.
-fn compact_agent_id(id: &str) -> String {
-    let Some((base, rest)) = id.split_once(SWARM_CLONE_INFIX) else {
-        return id.to_string();
-    };
-    let Some(first_dash) = rest.find('-') else {
-        return id.to_string();
-    };
-    let after_first = &rest[first_dash + 1..];
-    let Some(second_dash_rel) = after_first.find('-') else {
-        return id.to_string();
-    };
-    let suffix = &after_first[second_dash_rel + 1..];
-    if suffix.is_empty() {
-        id.to_string()
-    } else {
-        format!("{base}#{suffix}")
-    }
 }
 
 #[cfg(test)]

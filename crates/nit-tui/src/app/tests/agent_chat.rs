@@ -213,6 +213,43 @@ fn agent_chat_arrow_keys_move_cursor_not_thread_scroll() {
 }
 
 #[test]
+fn station_team_update_keys_keep_the_draft_and_chat_scroll_in_place() {
+    use nit_core::state::{ConsoleAction, UpdatePage};
+    let mut state = state_for_test();
+    state.center_tab = Some(nit_core::StationCenterTab::Chat);
+    state.focus = PaneId::Notes;
+    state.agents.chat_input = "one\ntwo".into();
+    state.agents.chat_input_cursor = 5;
+    state.agents.console_scroll = 3;
+    for (code, older) in [(KeyCode::PageUp, true), (KeyCode::PageDown, false)] {
+        let page = UpdatePage {
+            message: 7,
+            part: 2,
+            older,
+        };
+        state.agents.console_rows_cache.remember_button(
+            0..8,
+            1,
+            1,
+            ConsoleAction::UpdatePage(page),
+        );
+        assert!(handle_agent_station_key(
+            KeyEvent::new(code, KeyModifiers::ALT),
+            &mut state,
+            &mut VitalsState::default(),
+            None,
+            None,
+            &mut SwarmRuntime::default(),
+        ));
+        assert_eq!(state.agents.console_rows_cache.update_page, Some(page));
+        assert_eq!(state.agents.console_scroll, 3);
+        assert_eq!(state.agents.chat_input, "one\ntwo");
+        assert_eq!(state.agents.chat_input_cursor, 5);
+        assert_eq!(state.agents.console_rows_cache.button_at(0, 1), None);
+    }
+}
+
+#[test]
 fn station_chat_pages_overlap_and_leave_the_composer_untouched() {
     let mut state = state_for_test();
     state.center_tab = Some(nit_core::StationCenterTab::Chat);
@@ -1823,18 +1860,11 @@ fn shared_planner_reopen_keeps_prompt_links_on_their_turns() {
             crate::app::dispatch::turn_workspace(&state, agent, None),
             other.path()
         );
-        let peer = state
-            .agents
-            .missions
-            .iter()
-            .find(|m| m.id == mid)
-            .unwrap()
-            .assigned_agents
-            .iter()
-            .find(|id| id.as_str() != agent)
-            .unwrap();
+        let peer = format!("{agent}#swarm-{mid}-clone-01");
+        assert_eq!(swarm.session_config(&mid).unwrap().size, 2);
+        assert!(state.agents.agents_get(&peer).is_none());
         assert_eq!(
-            crate::app::dispatch::turn_workspace(&state, peer, Some(&mid)),
+            crate::app::dispatch::turn_workspace(&state, &peer, Some(&mid)),
             project
         );
         assert_eq!(

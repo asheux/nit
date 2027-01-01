@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use nit_core::{AgentStatus, AppState};
 
-use super::{SwarmSize, SwarmTemplate, DEFAULT_SWARM_SIZE};
+use super::{SwarmRun, SwarmSize, SwarmTemplate, DEFAULT_SWARM_SIZE};
 
 /// Infix in a swarm clone's agent_id: `<base>#swarm-<mission_id>-clone-NN`.
 /// Single source of truth — every site that splits or matches the swarm
@@ -31,8 +31,12 @@ pub fn is_any_clone_agent_id(agent_id: &str) -> bool {
     is_swarm_clone_agent_id(agent_id) || is_chat_clone_agent_id(agent_id)
 }
 
-/// Display-only: compact `base#swarm-mis-XXX-clone-NN` to `base#clone-NN`.
+/// Display only. Addresses, receipts and selection use the original ID.
 pub fn compact_agent_display_id(agent_id: &str) -> String {
+    if let Some(name) = super::clone_callsign(agent_id) {
+        return name;
+    }
+    // Legacy or composite IDs may have extra text after the slot number.
     if let Some((base, rest)) = agent_id.split_once(SWARM_CLONE_INFIX) {
         // rest is e.g. "mis-002-clone-01"; extract "clone-NN" suffix.
         if let Some(clone_pos) = rest.find("clone-") {
@@ -552,7 +556,9 @@ pub fn create_chat_clone(state: &mut AppState, base_id: &str) -> Option<String> 
     Some(clone_id)
 }
 
-pub(super) fn ensure_size_clones(
+/// Reserve worker identities for planning without allocating provider lanes.
+/// A follow-up can reuse the same identities even after cleanup.
+pub(super) fn reserve_clone_ids(
     state: &mut AppState,
     mission_id: &str,
     template: SwarmTemplate,
@@ -580,70 +586,114 @@ pub(super) fn ensure_size_clones(
     // Additional clones always come from the planner (the original
     // roster-selected agent), regardless of how many priority agents
     // were already picked.
-    let Some(mut base_lane) = state
+    if !state
         .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id == planner_agent_id)
-        .filter(|lane| lane.is_codex() || lane.is_claude())
-        .cloned()
-    else {
+        .agents_get(planner_agent_id)
+        .is_some_and(|lane| !lane.shadow && (lane.is_codex() || lane.is_claude()))
+    {
         return true;
-    };
+    }
 
-    // Expand a whole team with one roster insertion and index rebuild.
-    // A resumed mission may already have some of these lanes.
-    base_lane.status = AgentStatus::Idle;
-    base_lane.heartbeat_age_secs = 0;
-    base_lane.queue_len = 0;
-    base_lane.current_mission = None;
-    base_lane.last_message.clear();
-    let base_role = base_lane.role.trim();
-    let assigned: HashSet<_> = agents.iter().map(String::as_str).collect();
-    let existing: HashSet<_> = state
-        .agents
-        .agents
-        .iter()
-        .map(|lane| lane.id.as_str())
-        .collect();
-    let needed = target - agents.len();
-    let mut new_ids = Vec::new();
-    let mut new_lanes = Vec::new();
-    // Explicit counts are unbounded by policy. Handle arithmetic overflow
-    // or a rejected allocation before changing the roster.
-    if new_lanes.try_reserve_exact(needed).is_err() || new_ids.try_reserve_exact(needed).is_err() {
+    // Explicit counts are unbounded by policy. Reject allocation overflow
+    // before changing the mission or its list of worker IDs.
+    if agents.try_reserve_exact(target - agents.len()).is_err() {
         state.status = Some(format!("Cannot allocate a roster for {target} agents."));
         return false;
     }
-    for clone_num in 1.. {
-        let clone_id = format!("{planner_agent_id}#swarm-{mission_id}-clone-{clone_num:02}");
-        if assigned.contains(clone_id.as_str()) {
+    let prefix = format!("{planner_agent_id}{SWARM_CLONE_INFIX}{mission_id}-clone-");
+    let needed = target - agents.len();
+    agents.extend((1..=needed).map(|number| format!("{prefix}{number:02}")));
+    true
+}
+
+/// Called with IDs from the run's reserved pool. Only the planner's own
+/// mission clones can be instantiated. A missing marked model stays missing.
+pub(super) fn is_deferred_clone(run: &SwarmRun, id: &str) -> bool {
+    clone_number(run, id).is_some()
+}
+
+fn clone_number<'a>(run: &SwarmRun, id: &'a str) -> Option<&'a str> {
+    let number = id
+        .strip_prefix(&run.planner_agent_id)?
+        .strip_prefix(SWARM_CLONE_INFIX)?
+        .strip_prefix(&run.mission_id)?
+        .strip_prefix("-clone-")?;
+    number
+        .parse::<usize>()
+        .is_ok_and(|n| n > 0)
+        .then_some(number)
+}
+
+/// A wave can include thousands of turns. Insert its new lanes in one
+/// splice, preserving selection and the runtime state of returning workers.
+pub(super) fn materialize_clones<'a>(
+    state: &mut AppState,
+    run: &SwarmRun,
+    workers: impl Iterator<Item = &'a str>,
+) {
+    let mut requested: HashMap<_, _> = workers
+        .filter(|id| !state.agents.agents_index.contains_key(*id))
+        .filter_map(|id| clone_number(run, id).map(|number| (id, number)))
+        .collect();
+    if requested.is_empty() {
+        return;
+    }
+    // Some callers build rosters directly, without updating the index.
+    for lane in &state.agents.agents {
+        requested.remove(lane.id.as_str());
+    }
+    let base = &run.planner_agent_id;
+    let Some(mut template) = state
+        .agents
+        .agents_get(base)
+        .filter(|lane| !lane.shadow && (lane.is_codex() || lane.is_claude()))
+        .cloned()
+    else {
+        return;
+    };
+    template.status = AgentStatus::Idle;
+    template.heartbeat_age_secs = 0;
+    template.queue_len = 0;
+    template.current_mission = None;
+    template.last_message.clear();
+    let base_role = template.role.trim();
+    let mut lanes = Vec::with_capacity(requested.len());
+    // Restrict creation to reserved IDs and keep their original order.
+    for id in &run.agent_ids {
+        let Some(number) = requested.remove(id.as_str()) else {
             continue;
-        }
-        if !existing.contains(clone_id.as_str()) {
-            let mut lane = base_lane.clone();
-            lane.id = clone_id.clone();
-            lane.role = if base_role.is_empty() {
-                format!("(clone {clone_num:02})")
-            } else {
-                format!("{base_role} (clone {clone_num:02})")
-            };
-            new_lanes.push(lane);
-        }
-        new_ids.push(clone_id);
-        if new_ids.len() == needed {
+        };
+        let mut lane = template.clone();
+        lane.id.clone_from(id);
+        lane.role = if base_role.is_empty() {
+            format!("(clone {number})")
+        } else {
+            format!("{base_role} (clone {number})")
+        };
+        copy_codex_runtime_metadata(state, base, id);
+        copy_claude_runtime_metadata(state, base, id);
+        lanes.push(lane);
+        if requested.is_empty() {
             break;
         }
     }
-    if !new_lanes.is_empty() {
-        let pos = clone_insert_pos(state, planner_agent_id);
-        state.agents.agents.splice(pos..pos, new_lanes);
-        state.agents.rebuild_agents_index();
+    if lanes.is_empty() {
+        return;
     }
-    for id in &new_ids {
-        copy_codex_runtime_metadata(state, planner_agent_id, id);
-        copy_claude_runtime_metadata(state, planner_agent_id, id);
+    if let Some(mission) = state
+        .agents
+        .missions
+        .iter_mut()
+        .find(|m| m.id == run.mission_id)
+    {
+        mission
+            .assigned_agents
+            .extend(lanes.iter().map(|lane| lane.id.clone()));
     }
-    agents.extend(new_ids);
-    true
+    let pos = clone_insert_pos(state, base);
+    if (pos..state.agents.agents.len()).contains(&state.agents.roster_selected) {
+        state.agents.roster_selected += lanes.len();
+    }
+    state.agents.agents.splice(pos..pos, lanes);
+    state.agents.rebuild_agents_index();
 }

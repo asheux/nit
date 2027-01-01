@@ -37,6 +37,7 @@ pub struct CursorPlacement {
 struct LineData {
     content: String,
     wrapped: Vec<EditorRow>,
+    next_part: Option<usize>,
     base_style: Style,
     is_cursor_line: bool,
     mapped_segments: Option<Vec<nit_syntax::MappedLineSegment>>,
@@ -144,6 +145,9 @@ pub fn render_buffer(
             (buffer.is_markdown() && buffer.bytes_len() <= super::markdown_reader::MAX_BYTES)
                 .then_some(false),
         )
+    } else if pane_id == PaneId::JobOutput {
+        // Scratchpad sits inside the shared Agent Ops frame.
+        Block::default()
     } else {
         let color = if focused {
             theme.title_focused
@@ -209,26 +213,58 @@ pub fn render_buffer(
         selection,
         search,
         bracket_pair,
+        pane_id == PaneId::JobOutput,
     );
 
+    let inner = block.inner(area);
     let paragraph = Paragraph::new(lines)
         .style(Style::default().bg(content_bg).fg(theme.foreground))
         .block(block);
     frame.render_widget(paragraph, area);
+    if matches!(pane_id, PaneId::Editor | PaneId::JobOutput) {
+        let (offset, max) = scroll_position(buffer, &line_data);
+        super::scroll_indicator::draw_border(frame, inner, offset, max, theme);
+    }
 
     if show_cursor && focused {
         let (col, row) = cursor?;
-        let inner_width = usize::from(area.width.saturating_sub(2)).saturating_sub(gutter_width);
-        if col >= inner_width || row >= usize::from(area.height.saturating_sub(2)) {
+        let inner_width = usize::from(inner.width).saturating_sub(gutter_width);
+        if col >= inner_width || row >= usize::from(inner.height) {
             return None;
         }
         Some(CursorPlacement {
-            x: area.x + 1 + gutter_width as u16 + col as u16,
-            y: area.y + 1 + row as u16,
+            x: inner.x + gutter_width as u16 + col as u16,
+            y: inner.y + row as u16,
         })
     } else {
         None
     }
+}
+
+/// Use source positions for wrapped text. Both ends of the visible range
+/// are already known, including when the entire file is one paragraph.
+/// Looking up their rope offsets avoids wrapping the rest of the file.
+fn scroll_position(buffer: &Buffer, visible: &[LineData]) -> (usize, usize) {
+    let start = buffer.viewport.offset_line;
+    let count = buffer.lines_len();
+    if buffer.wrap_offset().is_none() {
+        return (start, count.saturating_sub(visible.len()).max(start));
+    }
+    let Some(first) = visible.first().and_then(|line| line.wrapped.first()) else {
+        return (0, 0);
+    };
+    let above = buffer.line_char_start(start.min(count - 1)) + first.start_char();
+    let end = start + visible.len();
+    let below = match visible.last().and_then(|line| line.next_part) {
+        Some(column) => Some(buffer.line_char_start(end - 1) + column),
+        None if end < count => Some(buffer.line_char_start(end)),
+        None => None,
+    };
+    // A trailing newline or an end caret can occupy a row with no characters.
+    let below = below.map_or(0, |at| {
+        buffer.line_char_end(count - 1).saturating_sub(at).max(1)
+    });
+    (above, above + below)
 }
 
 fn editor_border<'a>(theme: &Theme, focused: bool) -> Block<'a> {
@@ -322,12 +358,14 @@ fn collect_line_data(
         let line_idx = start + line_data.len();
         let content = line_text_at(buffer, line_idx, total_lines);
         let is_cursor_line = line_idx == buffer.cursor.line;
+        let mut next_part = None;
         let wrapped: Vec<_> = if let Some(skip) = buffer.wrap_offset() {
-            buffer
+            let mut parts = buffer
                 .wrapped_rows(line_idx, &content)
-                .skip(if line_idx == start { skip } else { 0 })
-                .take(remaining)
-                .collect()
+                .skip(if line_idx == start { skip } else { 0 });
+            let rows = parts.by_ref().take(remaining).collect();
+            next_part = parts.next().map(|row| row.start_char());
+            rows
         } else {
             Vec::new()
         };
@@ -350,6 +388,7 @@ fn collect_line_data(
         line_data.push(LineData {
             content,
             wrapped,
+            next_part,
             base_style,
             is_cursor_line,
             mapped_segments,
@@ -456,6 +495,29 @@ impl VisibleStyles {
     }
 }
 
+/// Accent only visible note text. Never substitute glyphs for editable
+/// characters, so every checkbox, marker and heading remains selectable.
+fn style_note(text: &str, styles: &mut VisibleStyles, theme: &Theme) {
+    let line = text.trim_start_matches([' ', '\t']);
+    let start = text.len() - line.len(); // Only ASCII indentation was skipped.
+    let heading = line.trim_start_matches('#');
+    let (end, color) =
+        if (1..=6).contains(&(line.len() - heading.len())) && heading.starts_with(' ') {
+            (usize::MAX, theme.hl.heading)
+        } else if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+            match line.get(2..5) {
+                Some("[x]" | "[X]") => (start + 5, theme.success),
+                Some("[ ]") => (start + 5, theme.diff_modified),
+                _ => (start + 1, theme.accent),
+            }
+        } else {
+            return;
+        };
+    for cell in styles.range(start, end) {
+        *cell = cell.fg(color).add_modifier(Modifier::BOLD);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_lines<'a>(
     buffer: &Buffer,
@@ -471,6 +533,7 @@ fn render_lines<'a>(
     selection: Option<(usize, usize)>,
     search: Option<SearchHighlight<'_>>,
     bracket_pair: Option<BracketRender>,
+    scratchpad: bool,
 ) -> (Vec<Line<'a>>, Option<(usize, usize)>) {
     let mut cursor = None;
     let mut lines: Vec<Line> = Vec::with_capacity(buffer.viewport.height);
@@ -479,6 +542,9 @@ fn render_lines<'a>(
         let mut styles = VisibleStyles::new(data);
         if let Some(mapped) = data.mapped_segments.as_ref() {
             apply_syntax_spans(mapped, &mut styles, theme);
+        }
+        if scratchpad {
+            style_note(&data.content, &mut styles, theme);
         }
         apply_search_highlights(&mut styles, buffer, line_idx, actual_lines, theme, search);
         apply_selection_highlight(
@@ -499,6 +565,11 @@ fn render_lines<'a>(
             total_lines,
             line_num_width,
         );
+        let (ln_style, sep_style) = if scratchpad && !data.is_cursor_line {
+            (ln_style.fg(theme.border), sep_style.fg(theme.border))
+        } else {
+            (ln_style, sep_style)
+        };
         let diff_sep_style = diff_sep_style(sep_style, data.diff_status, theme);
         let diff_indicator = match data.diff_status {
             LineDiffStatus::Added => "+",
@@ -543,9 +614,14 @@ fn render_lines<'a>(
             }
             let mut spans = if part.is_continuation() {
                 // No repeated numbers or change markers on soft breaks.
+                let style = if scratchpad {
+                    Style::default().fg(if here { theme.accent } else { theme.border })
+                } else {
+                    theme.status_idle_style()
+                };
                 vec![Span::styled(
                     format!(" {:>line_num_width$} │", ""),
-                    theme.status_idle_style().bg(content_bg),
+                    style.bg(content_bg),
                 )]
             } else {
                 gutter()

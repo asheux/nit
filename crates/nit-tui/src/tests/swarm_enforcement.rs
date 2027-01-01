@@ -696,6 +696,101 @@ fn judge_repair_sees_edges_added_by_the_verifier_pass() {
 }
 
 #[test]
+fn parallel_research_writers_become_ready_together_between_judges() {
+    let mut tasks = vec![
+        make_task("survey", "reader", Some("research"), vec![]),
+        make_task("map", "a", Some("judge"), vec!["survey"]),
+        make_task("coverage", "b", Some("judge"), vec![]),
+        make_writer_task("index", "i", Some("integrate"), true),
+        make_task("review", "v", Some("review"), vec!["index"]),
+    ];
+    tasks[3].deps.push("coverage".into());
+    for n in 0..2_000 {
+        let id = format!("topic-{n}");
+        let role = if n % 2 == 0 {
+            "research"
+        } else {
+            "computational-research"
+        };
+        let mut topic = make_writer_task(&id, &id, Some(role), true);
+        topic.deps.push("map".into());
+        tasks[2].deps.push(id);
+        tasks.push(topic);
+    }
+    apply_role_dependency_ordering(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        &Default::default(),
+        SwarmMissionKind::ComputationalResearch,
+        Some("i"),
+        &mut tasks,
+        true,
+    );
+    assert!(ensure_deps_resolve(&mut tasks, SwarmTemplate::Parallel).is_empty());
+    assert!(analyze_swarm_dag(&tasks).is_empty());
+    assert_eq!(tasks[1].deps, ["survey"]);
+    assert!(tasks[3].deps.contains(&"coverage".into()));
+    assert_eq!(tasks[4].deps, ["index"]);
+    assert!(tasks[5..].iter().all(|task| task.deps == ["map"]));
+
+    let mut run = make_run_with_tasks(SwarmTemplate::Parallel, tasks);
+    run.tasks[0].state = SwarmTaskState::Done;
+    run.tasks[1].state = SwarmTaskState::Done;
+    refresh_task_readiness(&mut run);
+    assert!(run.tasks[5..]
+        .iter()
+        .all(|task| task.state == SwarmTaskState::Ready));
+    assert!(run.tasks[2..5]
+        .iter()
+        .all(|task| task.state == SwarmTaskState::Pending));
+    for task in &mut run.tasks[5..] {
+        task.state = SwarmTaskState::Done;
+    }
+    refresh_task_readiness(&mut run);
+    assert_eq!(run.tasks[2].state, SwarmTaskState::Ready);
+    assert_eq!(run.tasks[3].state, SwarmTaskState::Pending);
+}
+
+#[test]
+fn parallel_research_writers_keep_explicit_inputs_and_respect_workspace_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    for strict in [false, true] {
+        if strict {
+            std::fs::create_dir(dir.path().join(".nit")).unwrap();
+            std::fs::write(
+                dir.path().join(".nit/config.toml"),
+                "[swarm.role_deps]\nintegrate = [\"research\"]\n",
+            )
+            .unwrap();
+        }
+        let mut tasks = [
+            make_task("primary", "a", Some("research"), vec![]),
+            make_task("other", "b", Some("research"), vec![]),
+            make_writer_task("article", "c", Some("research"), true),
+            make_writer_task("appendix", "d", Some("research"), true),
+            make_writer_task("notes", "e", Some("research"), true),
+        ];
+        tasks[2].deps.push("primary".into());
+        tasks[3].deps.push("article".into());
+        apply_role_dependency_ordering(
+            dir.path(),
+            &Default::default(),
+            SwarmMissionKind::Research,
+            None,
+            &mut tasks,
+            true,
+        );
+        assert!(analyze_swarm_dag(&tasks).is_empty());
+        assert!(tasks[3].deps.contains(&"article".into()));
+        if strict {
+            assert_eq!(tasks[2].deps, ["primary", "other", "notes"]);
+        } else {
+            assert_eq!(tasks[2].deps, ["primary"]);
+            assert_eq!(tasks[4].deps, ["primary", "other"]);
+        }
+    }
+}
+
+#[test]
 fn role_ordering_handles_a_large_partly_wired_judge_in_plan_order() {
     let mut tasks = vec![make_task("judge", "j", Some("judge"), vec!["r9", "r0"])];
     for index in 0..10_000 {
@@ -802,6 +897,91 @@ fn read_only_answer_in_a_rust_workspace_skips_auto_ci_for_this_turn_only() {
 }
 
 #[test]
+fn a_feasibility_report_timeline_is_not_a_project_implementation() {
+    let report = "Design a lunar settlement. Have independent reviewers challenge each proposal. \
+                  Produce a feasibility report with risks and a phased implementation timeline.";
+    let mut runtime = planning(report, false);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks = vec![
+        make_task("survey", "s1", Some("analyze"), vec![]),
+        make_task("report", "integ", Some("draft"), vec!["survey"]),
+        make_task("critique", "s1", Some("check"), vec!["report"]),
+        make_task("judge", "verify", Some("judge"), vec!["report", "critique"]),
+    ];
+    run.gate_bundle = Some(GateBundle::Rust);
+    run.gate_selection = "auto:rust-ci(Cargo.toml)".into();
+    for request in [
+        "Draft a lunar settlement project timeline. Reply in chat. No file edits.",
+        "Include a mathematical proof. Reply in chat. No file edits.",
+        "Draft a schedule for the launch gate. Reply in chat. No edits.",
+        "Include verification steps for water quality. Reply in chat. No edits.",
+        "Reply in chat. No file edits.",
+        "No edits. Reply in chat.",
+        "Reply in chat. Do not edit files or run tests.",
+        "Reply in chat. No file edits. No project checks.",
+        "Reply in chat. No file edits. Do not perform checks.",
+        "Reply in chat. No edits. Please don’t run any local checks.",
+    ] {
+        run.root_prompt = format!("{report} {request}");
+        assert!(run_gates_label(run).is_none(), "{request}");
+    }
+    for request in [
+        "No file edits.",
+        "Reply in chat.",
+        "Explain the implementation. Reply in chat. No edits.",
+        "Inspect src/lib.rs. Reply in chat. No edits.",
+        "Reply in chat. No edits. Run cargo test.",
+        "Reply in chat. No edits. No project checks. Run cargo test.",
+        "Reply in chat. No edits. Do not perform checks unless required.",
+        "Reply in chat. No edits. Include project checks.",
+        "Perform the checks before replying. No edits. Reply in chat.",
+        "Reply in chat. No edits. Include a local proof.",
+    ] {
+        run.root_prompt = format!("{report} {request}");
+        assert!(run_gates_label(run).is_some(), "{request}");
+    }
+    run.root_prompt = format!("{report} Reply in chat. No file edits.");
+    run.tasks[1].writes = true;
+    assert!(run_gates_label(run).is_some());
+    run.tasks[1].writes = false;
+    run.gate_selection = "config:rust-ci".into();
+    assert!(run_gates_label(run).is_some());
+}
+
+#[test]
+fn chat_only_research_with_evidence_review_skips_detected_bundles() {
+    let mut runtime = planning("", false);
+    let run = runtime.runs.get_mut(MID).unwrap();
+    run.tasks = vec![
+        make_task("survey", "s1", Some("research"), vec![]),
+        make_task("estimate", "integ", Some("computational-research"), vec![]),
+        make_task(
+            "critique",
+            "verify",
+            Some("review"),
+            vec!["survey", "estimate"],
+        ),
+    ];
+    for bundle in [
+        GateBundle::Rust,
+        GateBundle::Node,
+        GateBundle::Python,
+        GateBundle::Go,
+    ] {
+        run.gate_selection = format!("auto:{}", bundle.label());
+        run.gate_bundle = Some(bundle);
+        run.root_prompt = "Compare ferry schedules. Reply in chat. No edits.".into();
+        assert!(run_gates_label(run).is_none());
+        for instruction in ["Perform project checks.", "Review the code.", "Run tests."] {
+            run.root_prompt = format!("Reply in chat. No edits. {instruction}");
+            assert!(run_gates_label(run).is_some(), "{instruction}");
+        }
+        run.root_prompt = "Compare ferry schedules. No edits.".into();
+        assert!(run_gates_label(run).is_some());
+    }
+}
+
+#[test]
 fn no_tests_in_a_chat_request_does_not_schedule_a_project_check() {
     let mut runtime = planning(
         "A ferry has 48 passenger seats. There are 31 passengers aboard and 15 more with \
@@ -884,5 +1064,36 @@ fn read_only_replies_preserve_requested_checks_and_project_work() {
     ] {
         run.root_prompt = prompt.into();
         assert!(run_gates_label(run).is_some(), "{prompt}");
+    }
+}
+
+#[test]
+fn rejected_input_does_not_replay_writes_launch_checks_or_summarize_an_error() {
+    for error in [
+        INPUT_TOO_LARGE,
+        "Input exceeds the maximum length of 1048576 characters.",
+    ] {
+        let mut state = make_state_for_retry();
+        let mut runtime = test_runtime_with_running_tasks(MID, &[("integ", "integrate")]);
+        let run = runtime.runs.get_mut(MID).unwrap();
+        run.tasks[0].writes = true;
+        run.tasks
+            .push(make_task("next", "s1", Some("review"), vec!["task-00"]));
+        run.gate_bundle = Some(GateBundle::Rust);
+        run.verifier_agent_id = Some("verify".into());
+        let failure = AgentBusEvent::TurnFailed {
+            agent_id: "integ".into(),
+            mission_id: Some(MID.into()),
+            thread_id: None,
+            token_count: None,
+            message: error.into(),
+        };
+        assert!(runtime.handle_event(&mut state, &failure).is_empty());
+        let run = &runtime.completed_runs[MID];
+        assert_eq!(run.tasks[0].retries, 0);
+        assert_eq!(run.tasks[0].state, SwarmTaskState::Failed);
+        assert_eq!(run.tasks[1].state, SwarmTaskState::Skipped);
+        let report = run.report_output.as_deref().unwrap();
+        assert!(report.contains("1048576") && report.contains("task-00"));
     }
 }

@@ -8,7 +8,11 @@ Describe the result you need, who will use it and how to check it. For example, 
 @swarm 4 No edits. Turn notes.md into a five-minute lesson for beginners. Draft the lesson and have someone else check each claim against the notes. Reply in chat.
 ```
 
-The team size includes the planner. Spare workers can help when a new task is ready. [See examples of roles and how nit assigns tasks.](SWARM_SCHEDULING.md#choose-roles-by-the-result)
+The number sets how many agents the team can use, including the planner.
+For example, `@swarm 100` can produce 11 tasks. Seven workers might start
+together while four tasks wait for their results. Chat shows the team size,
+active workers, queued turns and task progress separately.
+[See how nit assigns tasks.](SWARM_SCHEDULING.md#choose-roles-by-the-result)
 
 ## Start from one prompt
 
@@ -104,6 +108,8 @@ The `@swarm` command defaults to four agents including the planner. Add a count 
 - In parallel or bulk, use **Space** to mark workers. When the team has fewer places than available workers, nit chooses idle workers first, then shorter queues. Ties keep roster order.
 - Expand a worker to suggest a role. nit uses the role and workload to suggest who should combine edits. It gives no model or provider priority. In bulk, you can pick the writer yourself. Follow-ups and broadcasts stay with the original team when you change the roster.
 - nit can use multiple copies of a model. `@swarm all` uses the planner and available marked agents. Without marks, it counts the available models and uses that many copies of the selected model.
+- The roster counts all entries for each provider, including idle models. **Workers used** in chat counts each worker once per plan, even if it takes several tasks. **Active** counts workers running now. A task waiting for another result stays off the queue until that result arrives.
+- A new copy appears in the roster when it receives work. Follow names like **Kestrel** or **Arctic Kite** across chat, the roster and the board. In the `@agent` picker, search for `ArcticKite` or `Arctic-Kite` and select the matching row. Each name belongs to one worker in that mission. Check the full agent ID in approval requests.
 - A mission can have more tasks than agents. nit queues extra work and reuses workers as they finish. There is no fixed maximum number of agents or tasks in a standard swarm. Large teams still need enough memory, disk space and model context for their plans.
 - Use `--codex-max-parallel-turns` to choose how many turns each provider can run at once. The default is eight. nit estimates how many turns your computer can support and queues the rest. For example, `nit --codex-max-parallel-turns 2 .` lets a large team work through its queue two turns at a time per provider.
 - A `Template:` line in your message or a parallel or bulk roster choice with at least two Codex agents can also start a team. These choices take priority over automatic selection and use configured project checks.
@@ -155,12 +161,16 @@ A **gate** is a check that must pass. In an explicit swarm, an agent runs the co
 
 | Setting | Checks |
 | --- | --- |
-| `auto` | Choose checks from project files |
+| `auto` | Choose checks from project files and the approved plan |
 | `rust-ci` | Formatting, Clippy and tests |
 | `node-ci` | npm lint and build scripts if present, then tests |
 | `python-ci` | Ruff, mypy and pytest |
 | `go-ci` | gofmt, go vet and tests |
 | `none` | Skip built-in commands |
+
+With `auto`, a read-only plan for a chat reply can skip project commands. For example, asking for a feasibility report with an implementation timeline and no file edits can skip Rust CI even in a Rust workspace. Look for `auto:skipped(read-only reply)` in `run.json`. Planned edits and requests to run project checks keep verification enabled. nit evaluates each follow-up plan separately. Explicit bundles, custom commands and local proofs keep their own rules.
+
+The background Rust check is separate. After a writer changes Rust inputs, nit checks the affected packages together with Cargo's default features. Documentation-only edits skip this step. nit runs one background check at a time per workspace and combines identical pending checks for the same writer and mission. An edit during a check gets a fresh check. The `rust-ci` verifier still runs its all-features checks.
 
 Install the tools where the agent runs. Replace the retired `genome` setting with a supported option. Custom checks replace the built-in commands.
 
@@ -235,6 +245,7 @@ Open `.nit/swarm/<mission-id>/` in the project. Replace `<mission-id>` with the 
 | --- | --- |
 | `run.json` | Task status, reported checks and what nit passed between tasks |
 | `summary.json` | Team summary |
+| `report/final.md` | Final reply or summary failure details |
 | `tasks/<task-id>/output.md` | Full task reply |
 | `tasks/<task-id>/artifacts.json` | Reported files, commands, risks and notes |
 | `gates/report.json` | Results for each check and overall status |
@@ -249,7 +260,9 @@ Agents can read built-in guides for their role, including `swarm-plan`, `swarm-j
 
 ## Control cost and cancel work
 
-nit sends task results without a default byte limit. Your provider still sets a limit on how much text a model can read. Larger requests may cost more or be rejected. **DAG** shows how much text each task received.
+When reports exceed the receiving model’s estimated input budget, nit marks missing evidence and sends excerpts. It preserves short reports where possible, gives priority to verdicts and failures, and keeps the beginning and end of long reports. **DAG** shows how much text each task received. Check the handoffs in `run.json` for the delivery mode and byte count.
+
+If a provider still rejects the input, look for **input too long** in chat. Open **Artifacts** for completed reports and **Agent Ops → Diag** for diagnostics. A rejected task blocks dependent work. Independent tasks can finish. To recover, ask for smaller groups of reports to be summarized separately.
 
 To limit incoming text for one mission, add `budget=integrate:600000` to `@swarm`. This gives the agent combining edits up to 600,000 bytes. You can also [set limits by role](ENVIRONMENT.md#limit-how-much-text-each-agent-receives). Full reports stay on disk.
 

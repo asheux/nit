@@ -7,10 +7,15 @@ use nit_core::{AgentBusEvent, AgentStatus, MissionPhase};
 /// The runner did not accept this command, so no terminal event will arrive.
 pub(crate) const RUNNER_DISCONNECTED: &str =
     "The agent runner disconnected before accepting this task. No work started on this turn.";
+// UTF-8 bytes conservatively bound the provider's character count. Leave
+// one character for the newline added by the exec transport.
+pub(crate) const CODEX_INPUT_BYTES: usize = 1_048_576 - 1;
+pub(crate) use nit_core::agent_bus::INPUT_TOO_LARGE;
 
 mod artifacts;
 mod budgets;
 mod bulk_plan;
+mod callsign;
 mod capacity;
 mod clones;
 mod command;
@@ -26,6 +31,7 @@ mod finished_followup;
 mod followup_route;
 mod gate_retry;
 mod graph_exec;
+mod input;
 pub mod intent;
 mod json;
 pub(crate) mod limits;
@@ -48,6 +54,7 @@ mod task_mail;
 mod types;
 pub mod validator;
 mod verifier_retry;
+mod work_groups;
 
 pub(crate) const RETIRED_GENOME_GATE: &str =
     "The Genome gate has been retired. Configure real tests in .nit/config.toml using a supported swarm.gates.default or swarm.gates.custom commands.";
@@ -150,7 +157,8 @@ pub struct SwarmSessionConfig {
     pub planner_agent_id: String,
 }
 
-// Restore the original team for both task dispatch and mission broadcasts.
+/// Recover the original planning pool from a saved session configuration.
+/// The runtime already retains this pool for an in-memory follow-up.
 pub fn ensure_swarm_agents_for_followup(
     state: &mut AppState,
     mission_id: &str,
@@ -171,7 +179,7 @@ pub fn ensure_swarm_agents_for_followup(
     if agents.is_empty() {
         agents.push(config.planner_agent_id.clone());
     }
-    if !runtime::scale_clones_preserving_roster(
+    if !clones::reserve_clone_ids(
         state,
         mission_id,
         template,
@@ -180,14 +188,6 @@ pub fn ensure_swarm_agents_for_followup(
         &mut agents,
     ) {
         return Vec::new();
-    }
-    if let Some(mission) = state
-        .agents
-        .missions
-        .iter_mut()
-        .find(|m| m.id == mission_id)
-    {
-        mission.assigned_agents = agents.clone();
     }
     agents
 }
@@ -207,14 +207,12 @@ use bulk_plan::{
     normalize_bulk_plan, normalize_lab_plan, validate_bulk_plan, ParsedSwarmPlan, SwarmPlanTaskV2,
     SwarmPlanV1, SwarmPlanV2,
 };
+pub(crate) use callsign::clone_callsign;
 pub use clones::{
     chat_clone_base_id, cleanup_idle_chat_clone, compact_agent_display_id, create_chat_clone,
     is_any_clone_agent_id, is_chat_clone_agent_id, SWARM_CLONE_INFIX,
 };
-use clones::{
-    cleanup_swarm_clones_for_mission, ensure_size_clones, is_swarm_clone_agent_id,
-    swarm_clone_base_id,
-};
+use clones::{cleanup_swarm_clones_for_mission, is_swarm_clone_agent_id, swarm_clone_base_id};
 pub(crate) use clones::{
     copy_claude_runtime_metadata, copy_codex_runtime_metadata, insert_swarm_clone_lane,
 };
@@ -238,10 +236,11 @@ pub(crate) use constants::{
 };
 use dag::{analyze_swarm_dag, ensure_deps_resolve, find_swarm_cycle_path, repair_swarm_dag};
 use dashboard::{
-    blocked_on, dashboard_gate_rows, derive_cargo_packages, effective_scope_files,
-    gate_bundle_label, run_effective_gates, run_gates_label, stage_label,
-    task_state_dashboard_label,
+    blocked_on, dashboard_gate_rows, gate_bundle_label, run_effective_gates, run_gates_label,
+    stage_label, task_state_dashboard_label,
 };
+#[cfg(test)]
+use dashboard::{derive_cargo_packages, effective_scope_files};
 use fallback::fallback_tasks;
 use gate_retry::{build_verify_prompt, parse_gate_report, truncate_chars, try_dispatch_gate_retry};
 #[cfg(test)]

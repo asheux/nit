@@ -115,6 +115,7 @@ fn file_tree_mouse_selects_visible_rows_without_moving_the_source_buffer() {
         &theme
     ));
     assert_eq!(state.file_tree.selected, 11);
+    state.focus = PaneId::Notes;
     mouse.kind = MouseEventKind::ScrollDown;
     assert!(handle_mouse_event(
         mouse,
@@ -125,16 +126,73 @@ fn file_tree_mouse_selects_visible_rows_without_moving_the_source_buffer() {
         &mut clipboard,
         &theme
     ));
-    assert!(state.file_tree.selected > 11);
+    assert_eq!(state.file_tree.scroll_offset, 10);
+    assert_eq!(state.file_tree.selected, 11);
+    assert_eq!(state.focus, PaneId::Notes);
+    mouse.kind = MouseEventKind::Down(crossterm::event::MouseButton::Left);
+    mouse.column = area.right() - 1;
+    assert!(handle_mouse_down(
+        mouse,
+        screen,
+        &mut state,
+        &mut input,
+        &mut clipboard,
+        &theme
+    ));
+    assert_eq!(state.file_tree.selected, 11);
+    assert_eq!(state.focus, PaneId::Notes);
     assert_eq!(state.editor_buffer().cursor.line, 0);
     assert_eq!(state.editor_buffer().cursor.col, 0);
     assert_eq!(state.editor_buffer().viewport.offset_line, 0);
+    state.focus_file_tree();
     let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     assert!(handle_file_tree_key(&enter, &mut state, &mut syntax, area));
     assert!(state.file_tree.open);
     assert!(state.status.as_deref().unwrap().contains("Open failed"));
     fs::remove_dir_all(state.workspace_root).unwrap();
+}
+
+#[test]
+fn file_tree_wheel_pins_selection_only_at_the_viewport_edges() {
+    let mut state = state_for_test();
+    state.file_tree.rows = (0..10)
+        .map(|i| nit_core::FileTreeRow {
+            text: format!("file-{i}"),
+            path: format!("file-{i}").into(),
+            kind: nit_core::FileTreeKind::File,
+            depth: 0,
+        })
+        .collect();
+    state.file_tree.selected = 2;
+    let area = Rect::new(0, 0, 20, 6);
+    let rows = file_tree_view::rows_area(area, &state);
+    for (delta, offset, selected) in [
+        (-1, 0, 2),
+        (1, 1, 2),
+        (2, 3, 3),
+        (9, 6, 6),
+        (1, 6, 6),
+        (-1, 5, 6),
+        (-9, 0, 3),
+    ] {
+        let tree = &mut state.file_tree;
+        scroll_tree_rows(
+            &mut tree.scroll_offset,
+            &mut tree.selected,
+            tree.rows.len(),
+            rows.height,
+            delta,
+        );
+        adjust_file_tree_scroll(&mut state, area);
+        assert_eq!(state.file_tree.scroll_offset, offset);
+        assert_eq!(state.file_tree.selected, selected);
+    }
+    adjust_file_tree_scroll(&mut state, Rect::new(0, 0, 20, 4));
+    assert_eq!(state.file_tree.scroll_offset, 2);
+    adjust_file_tree_scroll(&mut state, Rect::new(0, 0, 20, 12));
+    assert_eq!(state.file_tree.scroll_offset, 0);
+    assert_eq!(state.file_tree.selected, 3);
 }
 
 #[test]
@@ -987,13 +1045,36 @@ fn tree_fuzzy_click_uses_the_scrolled_row_and_skips_the_query_line() {
                 matched_indices: vec![],
             });
     }
-    state.fuzzy_search.scroll_offset = 7;
+    state.fuzzy_search.scroll_offset = 6;
+    state.fuzzy_search.selected = 9;
     let theme = Theme::default();
     let mut runtime = FuzzySearchRuntime::new(&theme, state.settings.highlight.clone());
-    for row in [area.y - 1, area.y + 1] {
+    let wheel = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: area.right(),
+        row: area.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(handle_mouse_event(
+        wheel,
+        screen,
+        &mut state,
+        &mut runtime,
+        &mut InputState::new(),
+        &mut None,
+        &theme,
+    ));
+    assert_eq!(state.fuzzy_search.scroll_offset, 7);
+    assert_eq!(state.fuzzy_search.selected, 9);
+    assert_eq!(state.file_tree.scroll_offset, 0);
+    for (column, row, remains_open) in [
+        (area.x + 2, area.y - 1, true),
+        (area.right(), area.y + 1, true),
+        (area.x + 2, area.y + 1, false),
+    ] {
         let click = MouseEvent {
             kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: area.x + 2,
+            column,
             row,
             modifiers: KeyModifiers::NONE,
         };
@@ -1006,9 +1087,28 @@ fn tree_fuzzy_click_uses_the_scrolled_row_and_skips_the_query_line() {
             &mut None,
             &theme
         ));
-        assert_eq!(state.fuzzy_search.open, row < area.y);
+        assert_eq!(state.fuzzy_search.open, remains_open);
     }
     assert_eq!(state.editor_buffer().path(), Some(&path));
     runtime.shutdown();
     fs::remove_dir_all(state.workspace_root).unwrap();
+}
+
+#[test]
+fn pane_wheel_reverses_immediately_and_keeps_context_in_small_splits() {
+    let mut wheel = MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: 1,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(pane_scroll_delta(&wheel, 30), -1);
+    wheel.kind = MouseEventKind::ScrollDown;
+    assert_eq!(pane_scroll_delta(&wheel, 30), 1);
+    for key in [KeyModifiers::SHIFT, KeyModifiers::CONTROL] {
+        wheel.modifiers = key;
+        assert_eq!(pane_scroll_delta(&wheel, 0), 1);
+        assert_eq!(pane_scroll_delta(&wheel, 7), 3);
+        assert_eq!(pane_scroll_delta(&wheel, 60), 10);
+    }
 }

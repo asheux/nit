@@ -101,6 +101,7 @@ fn integrate_prompt_with_checklist(
         SwarmMissionKind::General,
         &integrate_task(),
         Some(DependencyContext {
+            input_room: usize::MAX,
             claims: Vec::new(),
             handoffs: &mut handoffs_for_test(&entries),
             entries,
@@ -364,6 +365,7 @@ fn compaction_keeps_operator_text_protocol_and_utf8_in_research() {
         SwarmMissionKind::Research,
         &task,
         Some(DependencyContext {
+            input_room: usize::MAX,
             claims: Vec::new(),
             handoffs: &mut handoffs_for_test(&entries),
             entries,
@@ -496,6 +498,7 @@ fn near_empty_budget_never_splits_utf8_or_credits_markers() {
         let mut receipts = handoffs_for_test(&entries);
         let mut prompt = header.to_owned();
         DependencyContext {
+            input_room: usize::MAX,
             claims: Vec::new(),
             handoffs: &mut receipts,
             entries,
@@ -681,4 +684,128 @@ fn a_judge_cannot_suppress_an_unseen_proposal_or_an_operator_update() {
     let updated = super::graph_exec::dispatch_task_prompt(&mut run, 3);
     assert!(updated.contains("original suggestion"));
     assert!(updated.contains("unseen suggestion"));
+}
+
+#[test]
+fn large_judge_and_summary_preserve_sources_verdict_mail_and_protocol() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = nit_core::AppState::new(
+        tmp.path().into(),
+        nit_core::Buffer::empty("editor", None),
+        nit_core::Buffer::empty("notes", None),
+    );
+    let mut run = empty_run();
+    run.root_prompt = "Reconcile every report. No edits.".into();
+    run.synthesis_prompt = Some("List disagreements.".into());
+    let agent = "planner#swarm-budget-clone-01";
+    run.agent_ids.push(agent.into());
+    state
+        .agents
+        .codex_effective_context_window_tokens
+        .insert("planner".into(), 258_000);
+    let room = super::input::room(Some(&state), agent);
+    assert!(room < super::CODEX_INPUT_BYTES / 2);
+    let mut judge = SwarmTask::new_for_test("verdict", agent, Some("judge"), vec![], false);
+    judge.state = SwarmTaskState::Ready;
+    for i in 0..21 {
+        let id = format!("study{i}");
+        let mut text = format!(
+            "Start-{i} {} End-{i}.",
+            "🌔".repeat(if i == 0 { 1 } else { 16_000 })
+        );
+        text.push_str(&format!(
+            "\n@verdict evidence: Private-{i}.\n<SWARM_TASK_COMPLETE>"
+        ));
+        run.agent_ids.push(id.clone());
+        run.tasks.push(completed(&id, "draft", &text));
+        judge.deps.push(id);
+    }
+    run.tasks.push(judge);
+    for i in 0..21 {
+        super::task_mail::capture(&mut run, &mut state.substrate, &format!("study{i}"));
+    }
+    let prompt = super::graph_exec::dispatch_task_prompt_with_room(&mut run, 21, room);
+    assert!(prompt.len() <= room);
+    assert!(prompt.contains(&run.root_prompt));
+    assert!(prompt.contains("middle omitted"));
+    assert!(prompt.contains(super::prompts::TASK_COMPLETE_SENTINEL));
+    assert_eq!(prompt.matches("Private-").count(), 21);
+    for (i, receipt) in run.handoffs["verdict"].iter().enumerate() {
+        assert_eq!(
+            receipt.mode,
+            if i == 0 {
+                HandoffMode::Full
+            } else {
+                HandoffMode::Truncated
+            }
+        );
+        assert!(receipt.bytes > 0 && receipt.mail.len() == 1);
+        assert!(prompt.contains(&format!("Start-{i} ")) && prompt.contains(&format!(" End-{i}.")));
+    }
+    let verdict = format!("Agreed. {} Retain this verdict.", "x".repeat(90_000));
+    run.tasks[21].state = SwarmTaskState::Done;
+    run.tasks[21].output = Some(verdict.clone());
+    let summary = super::prompts::build_synthesis_prompt(&state, &run);
+    assert!(summary.len() <= room);
+    assert!(summary.contains(&verdict));
+    assert!(summary.contains("List disagreements.") && summary.contains(&run.root_prompt));
+    assert_eq!(summary.matches("STATUS: DONE").count(), 22);
+    assert!(!summary.contains("Private-"));
+    assert!(run.tasks[1].output.as_ref().unwrap().len() > 64_000);
+}
+
+#[test]
+fn extreme_fan_in_never_spends_operator_or_signoff_bytes_on_labels() {
+    let mut run = empty_run();
+    let mut judge = SwarmTask::new_for_test("judge", "j", Some("judge"), vec![], false);
+    for i in 0..200 {
+        let id = format!("long_task_identifier_{i}");
+        run.tasks.push(completed(&id, "draft", "brief"));
+        judge.deps.push(id);
+    }
+    run.tasks.push(judge);
+    let prompt = super::graph_exec::dispatch_task_prompt_with_room(&mut run, 200, 6000);
+    assert!(prompt.len() <= 6000);
+    assert!(prompt.contains("excerpted or omitted"));
+    assert!(prompt.contains(super::prompts::TASK_COMPLETE_SENTINEL));
+    for handoff in &run.handoffs["judge"] {
+        assert_eq!(handoff.bytes == 0, handoff.mode == HandoffMode::Omitted);
+    }
+}
+
+#[test]
+fn verifier_logs_cannot_crowd_out_the_verdict_or_duplicate_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = nit_core::AppState::new(
+        tmp.path().into(),
+        nit_core::Buffer::empty("editor", None),
+        nit_core::Buffer::empty("notes", None),
+    );
+    state
+        .agents
+        .codex_effective_context_window_tokens
+        .insert("planner".into(), 16_000);
+    let mut run = empty_run();
+    run.tasks
+        .push(completed("judge", "judge", "Verdict is incomplete."));
+    run.gate_bundle = Some(super::GateBundle::Node);
+    run.gate_selection = "config:node-ci".into();
+    let log = "Failure in the build step 🌔".repeat(20_000);
+    run.gate_report = Some(super::types::GateReport {
+        overall_ok: false,
+        gates: vec![super::types::GateReportGate {
+            name: "build".into(),
+            command: "npm run build --if-present".into(),
+            ok: false,
+            status: Some("fail".into()),
+            notes: Some(log.clone()),
+        }],
+    });
+    run.gate_output = Some(log);
+    let summary = super::prompts::build_synthesis_prompt(&state, &run);
+    assert!(summary.contains("Verdict is incomplete."));
+    assert!(summary.contains("build: FAIL"));
+    assert_eq!(summary.matches("npm run build --if-present").count(), 1);
+    assert!(summary.contains("truncated"));
+    assert!(summary.len() <= super::input::room(Some(&state), "planner"));
 }

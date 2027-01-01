@@ -294,7 +294,6 @@ pub(super) fn paint_patch(frame: &mut Frame, state: &AppState, patch: Rect, them
     let text_area = Rect::new(patch.x + width, patch.y, patch.width - width, patch.height);
     frame.render_widget(
         Paragraph::new(interaction::highlight(state, lines, start, theme))
-            .style(Style::default().bg(theme.background))
             .scroll((0, review.horizontal_scroll)),
         text_area,
     );

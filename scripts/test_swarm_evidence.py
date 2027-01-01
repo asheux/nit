@@ -26,10 +26,21 @@ def tick(remaining):
     return remaining - 1
 
 
+def roster(prompt):
+    section = prompt.split("Only assign tasks to these agent ids:")[1].split("\n- ")[0]
+    workers = []
+    for label in re.findall(r"^  - (.+)$", section, re.M):
+        span = re.fullmatch(r"(\S+#swarm-\S+-clone-)01 through \1(\d+) \(inclusive\)", label)
+        if span:
+            workers.extend(f"{span[1]}{n:02}" for n in range(1, int(span[2]) + 1))
+        else:
+            workers.append(label)
+    return workers
+
+
 def plan(prompt):
-    roster = prompt.split("Only assign tasks to these agent ids:")[1].split("\n- ")[0]
     writer = re.search(r"Single-writer integrator: `([^`]+)`", prompt)[1]
-    lanes = re.findall(r"^  - (\S+)$", roster, re.M)
+    lanes = roster(prompt)
     others = iter(agent for agent in lanes if agent != writer)
 
     def task(key, role, title, deps=()):

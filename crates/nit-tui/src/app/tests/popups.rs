@@ -307,6 +307,110 @@ fn help_popup_scroll_clamps_before_moving_back_up() {
 }
 
 #[test]
+fn restored_prompt_ignores_edits_and_closes_on_q_while_replies_accept_q() {
+    let (_workspace, mut state) = isolated_test_state();
+    state.agents.selected_agent = Some("local".into());
+    state.agents.dock_tab = AgentOpsTab::Evidence;
+    let run = state.workspace_root.join(".nit/agents/ad-hoc/local");
+    fs::create_dir_all(&run).unwrap();
+    fs::write(
+        run.join("run.json"),
+        serde_json::json!({
+            "messages": [{"at": "t+1", "channel": "Agent", "agent_id": null,
+                          "mission_id": null, "text": "Which tests cover this change?"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut swarm = SwarmRuntime::default();
+    let mut press = |state: &mut AppState, code| {
+        assert!(handle_artifacts_popup_key(
+            &KeyEvent::new(code, KeyModifiers::NONE),
+            state,
+            &mut swarm,
+            &mut crate::shadow::ShadowRuntime::default(),
+            &mut VitalsState::default(),
+            None,
+            None,
+            &mut None,
+            ratatui::layout::Rect::new(0, 0, 120, 36),
+            &Theme::default(),
+        ));
+    };
+    state.agents.artifacts_popup_open = true;
+    press(&mut state, KeyCode::Char('x'));
+    press(&mut state, KeyCode::Enter);
+    assert!(state.agents.artifacts_popup_open);
+    assert!(state.agents.artifacts_popup_chat_input.is_empty());
+    press(&mut state, KeyCode::Char('q'));
+    assert!(!state.agents.artifacts_popup_open);
+    state.agents.artifacts_popup_open = true;
+    press(&mut state, KeyCode::Esc);
+    assert!(!state.agents.artifacts_popup_open);
+
+    state.agents.messages.push(AgentMessage {
+        at: "t+2".into(),
+        channel: AgentChannel::Agent,
+        agent_id: Some("local".into()),
+        mission_id: None,
+        text: "See tests.".into(),
+        prompt_msg_idx: None,
+        turn: None,
+        kind: None,
+    });
+    state.agents.artifacts_popup_open = true;
+    state.agents.artifacts_popup_reply_idx = Some(0);
+    press(&mut state, KeyCode::Char('q'));
+    assert!(state.agents.artifacts_popup_open);
+    assert_eq!(state.agents.artifacts_popup_chat_input, "q");
+    press(&mut state, KeyCode::Esc);
+    assert!(!state.agents.artifacts_popup_open);
+
+    // The archive can display a prompt over an unrelated live reply.
+    state.agents.global_archive_open = true;
+    state.agents.global_archive_opened_entry = agent_ops_view::build_global_archive_index(&state)
+        .into_iter()
+        .find(|entry| entry.kind == "PROMPT");
+    assert!(state.agents.global_archive_opened_entry.is_some());
+    state.agents.artifacts_popup_open = true;
+    press(&mut state, KeyCode::Char('q'));
+    assert!(!state.agents.artifacts_popup_open);
+    assert!(state.agents.global_archive_opened_entry.is_none());
+    assert!(state.agents.global_archive_open);
+}
+
+#[test]
+fn artifact_paste_only_edits_a_visible_reply_box() {
+    let mut state = state_for_test();
+    let swarm = SwarmRuntime::default();
+    state.agents.messages.push(AgentMessage {
+        at: "t+1".into(),
+        channel: AgentChannel::Agent,
+        agent_id: None,
+        mission_id: None,
+        text: "Which test?".into(),
+        prompt_msg_idx: None,
+        turn: None,
+        kind: None,
+    });
+    state.agents.artifacts_popup_open = true;
+    state.agents.artifacts_popup_reply_idx = Some(0);
+    state.agents.artifacts_popup_chat_input = "draft".into();
+    state.agents.artifacts_popup_chat_cursor = 5;
+    state.agents.artifacts_popup_chat_selection_anchor = Some(0);
+    assert!(!paste_artifact_reply(&mut state, &swarm, "ignored"));
+    assert_eq!(state.agents.artifacts_popup_chat_input, "draft");
+    assert_eq!(state.agents.artifacts_popup_chat_selection_anchor, Some(0));
+
+    state.agents.messages[0].agent_id = Some("local".into());
+    assert!(paste_artifact_reply(&mut state, &swarm, "line 1\nline 2"));
+    assert_eq!(state.agents.artifacts_popup_chat_input, "line 1\nline 2");
+    assert_eq!(state.agents.artifacts_popup_chat_selection_anchor, None);
+    assert_eq!(state.agents.artifacts_popup_chat_cursor, 13);
+}
+
+#[test]
 fn artifacts_popup_scroll_clamps_before_moving_back_up() {
     let mut state = state_for_test();
     state.agents.artifacts_popup_open = true;
@@ -764,7 +868,7 @@ fn fuzzy_mode_switch_rejects_pending_results_and_preview() {
                 start_line: 0,
                 anchor_line: 0,
                 truncated: false,
-                lines: vec![],
+                lines: vec![].into(),
             },
         },
     );
@@ -779,14 +883,20 @@ fn fuzzy_mode_switch_rejects_pending_results_and_preview() {
         &mut reader,
         screen
     ));
+    // The replacement file query is still pending. A late content event
+    // must leave its status intact, even if the content scan failed.
+    assert!(state.fuzzy_search.searching);
+    let status = state.fuzzy_search.status_msg.clone();
     file_tree_fuzzy::handle_fuzzy_content_event(
         &mut state,
         &mut runtime,
-        ContentEvent::Started {
+        ContentEvent::Error {
             generation: content_generation,
+            message: "superseded".into(),
         },
     );
-    assert!(!state.fuzzy_search.searching);
+    assert!(state.fuzzy_search.searching);
+    assert_eq!(state.fuzzy_search.status_msg, status);
     runtime.shutdown();
 }
 
@@ -838,4 +948,145 @@ fn fuzzy_missing_content_match_preserves_cursor_and_picker() {
     assert_eq!(state.editor_buffer().cursor, nit_core::Cursor::new(0, 2));
     runtime.shutdown();
     fs::remove_dir_all(&state.workspace_root).unwrap();
+}
+
+#[test]
+fn fuzzy_mouse_and_paging_use_the_actual_result_rows_after_resize() {
+    let mut state = state_for_test();
+    state.fuzzy_search.open = true;
+    let mut runtime = FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+    let mut reader = markdown::Reader::default();
+    let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
+    state.fuzzy_search.file_results = (0..90)
+        .map(|i| nit_core::SearchResultFile {
+            rel_path: format!("{i}.txt"),
+            abs_path: format!("{i}.txt").into(),
+            score: 0,
+            matched_indices: vec![],
+        })
+        .collect();
+    for (w, h) in [(292, 71), (80, 22), (120, 36)] {
+        let screen = Rect::new(0, 0, w, h);
+        let panes = fuzzy_search_popup::areas(
+            dynamic_popup_rect(screen, fuzzy_popup_size(screen, &state)),
+            SearchMode::Files,
+        );
+        let rows = panes.results;
+        state.fuzzy_search.selected = 89;
+        state.fuzzy_search.scroll_offset = 89;
+        let click = |row| MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: rows.x + 2,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_fuzzy_search_mouse_down(click(rows.y - 1), screen, &mut state, &mut runtime);
+        assert_eq!(state.fuzzy_search.selected, 89);
+        handle_fuzzy_search_mouse_down(click(rows.y), screen, &mut state, &mut runtime);
+        assert_eq!(state.fuzzy_search.selected, 90 - rows.height as usize);
+        handle_fuzzy_search_key(
+            &KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            &mut state,
+            &mut syntax,
+            &mut runtime,
+            &mut reader,
+            screen,
+        );
+        assert_eq!(state.fuzzy_search.selected, 90 - 2 * rows.height as usize);
+        handle_fuzzy_search_mouse_down(click(rows.bottom() - 1), screen, &mut state, &mut runtime);
+        assert_eq!(
+            state.fuzzy_search.selected,
+            state.fuzzy_search.scroll_offset + rows.height as usize - 1
+        );
+    }
+    runtime.shutdown();
+}
+
+#[test]
+fn fuzzy_controls_and_paste_keep_the_active_mode_and_query_in_sync() {
+    let (workspace, mut state) = isolated_test_state();
+    state
+        .fuzzy_search
+        .open(SearchMode::Files, workspace.path().to_owned());
+    let mut runtime = FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+    let mut syntax = SyntaxRuntime::new(state.settings.highlight.clone());
+    let screen = Rect::new(0, 0, 124, 36);
+    let panes = fuzzy_search_popup::areas(
+        dynamic_popup_rect(screen, fuzzy_popup_size(screen, &state)),
+        SearchMode::Files,
+    );
+    for (control, area) in panes.controls() {
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: area.x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_fuzzy_search_mouse_down(click, screen, &mut state, &mut runtime);
+        if let fuzzy_search_popup::Control::Mode(mode) = control {
+            assert_eq!(state.fuzzy_search.mode, mode);
+        }
+    }
+    assert!(state.fuzzy_search.show_hidden && state.fuzzy_search.show_ignored);
+    assert!(!state.fuzzy_search.searching);
+    assert_eq!(state.fuzzy_search.status_msg, "Case sensitive");
+    assert_eq!(runtime.index_gen, 4);
+    handle_paste_event(
+        "first\r\nsecond",
+        &mut state,
+        &mut syntax,
+        &mut runtime,
+        &mut VitalsState::default(),
+    );
+    assert_eq!(state.fuzzy_search.query, "first");
+    assert!(state.fuzzy_search.searching);
+    runtime.shutdown();
+}
+
+#[test]
+fn fuzzy_query_shares_pending_index_and_rechecks_the_watcher_revision() {
+    let (workspace, mut state) = isolated_test_state();
+    state
+        .fuzzy_search
+        .open(SearchMode::Files, workspace.path().to_owned());
+    let mut runtime = FuzzySearchRuntime::new(&Theme::default(), state.settings.highlight.clone());
+    runtime.tick_open(&mut state);
+    let first = runtime.index_gen;
+    runtime.run_search_for_mode(&mut state);
+    assert_eq!(runtime.index_gen, first);
+    handle_fuzzy_index_event(
+        &mut state,
+        &mut runtime,
+        IndexEvent::Done {
+            generation: first,
+            total_files: 3300,
+            duration_ms: 10,
+        },
+    );
+    let generation = runtime.file_gen;
+    handle_fuzzy_file_event(
+        &mut state,
+        &mut runtime,
+        FuzzyEvent::ResultsAppend {
+            generation,
+            results: vec![],
+            total_indexed: 2000,
+        },
+    );
+    assert_eq!(state.fuzzy_search.status_msg, "3300 files · showing 2000");
+    state.fuzzy_search.invalidate_paths();
+    runtime.switch_mode(&mut state, SearchMode::Content);
+    assert_ne!(runtime.index_gen, first);
+    let generation = runtime.index_gen;
+    handle_fuzzy_index_event(
+        &mut state,
+        &mut runtime,
+        IndexEvent::Done {
+            generation,
+            total_files: 3301,
+            duration_ms: 1,
+        },
+    );
+    assert_eq!(state.fuzzy_search.status_msg, "Case sensitive");
+    runtime.shutdown();
 }

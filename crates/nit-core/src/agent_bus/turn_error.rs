@@ -1,8 +1,6 @@
 use crate::state::{AgentAlert, AgentAlertSeverity, AgentDiagnosticEvent, AgentStatus, AppState};
 
-use super::helpers::{
-    backend_source_for_agent, is_runner_internal_cancel, summarize_agent_error, timestamp_label,
-};
+use super::helpers::{backend_source_for_agent, summarize_agent_error, timestamp_label};
 use super::token_count::apply_codex_token_count;
 use super::AgentTokenCount;
 use super::OPERATOR_CANCEL_TURN_MESSAGE;
@@ -27,7 +25,7 @@ pub(super) fn handle_turn_failed(
     // errors. Route them down the soft path: Idle status, Info diag, no
     // substrate warning, no "Codex failed: …" status banner.
     let is_operator_cancel = message == OPERATOR_CANCEL_TURN_MESSAGE;
-    let is_soft_cancel = is_operator_cancel || is_runner_internal_cancel(message);
+    let is_soft_cancel = super::is_soft_cancel(message);
     super::turn_completion::push_terminal_message(
         state,
         agent_id,

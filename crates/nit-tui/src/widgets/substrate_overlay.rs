@@ -29,8 +29,8 @@ pub fn preferred_size(screen: Rect, _tab: SubstrateOverlayTab) -> Rect {
     let target_h = (screen.height.saturating_mul(55) / 100).max(18);
     let w = target_w.min(140).min(screen.width.saturating_sub(4));
     let h = target_h.min(32).min(screen.height.saturating_sub(4));
-    let w = w.max(60);
-    let h = h.max(12);
+    let w = w.max(60).min(screen.width);
+    let h = h.max(12).min(screen.height);
     let x = screen.x + (screen.width.saturating_sub(w)) / 2;
     let y = screen.y + (screen.height.saturating_sub(h)) / 2;
     Rect {
@@ -118,4 +118,10 @@ pub fn title_button_hit(col_in_rect: u16, state: &AppState) -> Option<Action> {
         offset = end;
     }
     None
+}
+
+#[test]
+fn substrate_fits_small_terminals() {
+    let screen = Rect::new(2, 1, 40, 9);
+    assert_eq!(preferred_size(screen, SubstrateOverlayTab::Claims), screen);
 }

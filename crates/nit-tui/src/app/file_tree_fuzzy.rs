@@ -42,7 +42,6 @@ pub(super) fn file_tree_tick(state: &mut AppState, runner: &FileTreeRunner) -> b
         return false;
     }
     state.file_tree.listings_scheduled = true;
-    let preserve = file_tree::selected_path(state);
     let dirs = file_tree::needed_dirs(state);
     let tree = &mut state.file_tree;
     let mut requested = Vec::new();
@@ -51,7 +50,7 @@ pub(super) fn file_tree_tick(state: &mut AppState, runner: &FileTreeRunner) -> b
             requested.push(dir.clone());
         }
     }
-    let rebuild = !requested.is_empty() || tree.rows.is_empty();
+    let redraw = !requested.is_empty() || tree.rows.is_empty();
     runner.send(FileTreeCommand::Watch {
         generation: tree.watch_generation,
         dirs,
@@ -60,11 +59,10 @@ pub(super) fn file_tree_tick(state: &mut AppState, runner: &FileTreeRunner) -> b
         show_ignored: tree.show_ignored,
     });
 
-    if rebuild {
-        file_tree::rebuild_view(state, Some(preserve));
-        return true;
+    if tree.rows.is_empty() {
+        file_tree::rebuild_view(state, None);
     }
-    false
+    redraw
 }
 
 pub(super) fn drain_tree_events(
@@ -76,7 +74,7 @@ pub(super) fn drain_tree_events(
     if events.peek().is_none() {
         return false;
     }
-    let preserve = file_tree::selected_path(state);
+    let mut preserve = file_tree::selected_path(state);
     let tree = &mut state.file_tree;
     let mut changed = false;
     for event in events {
@@ -91,6 +89,13 @@ pub(super) fn drain_tree_events(
                     state.status = Some(format!("NITTree: {message}"));
                     continue;
                 }
+                // The acknowledgement can arrive a frame before the sorted
+                // parent listing. Keep the visible item attached to its name
+                // across both events without stealing a newer selection.
+                if preserve == rename.from {
+                    preserve.clone_from(&rename.to);
+                }
+                follow_tree_rename(tree, &rename.from, &rename.to);
                 for buffer in &mut state.buffers {
                     if let Some(path) = rename.documents.remove(&buffer.document_id()) {
                         buffer.follow_rename(path);
@@ -170,6 +175,41 @@ pub(super) fn drain_tree_events(
     changed
 }
 
+fn follow_tree_rename(
+    tree: &mut nit_core::state::file_tree::FileTreeState,
+    from: &Path,
+    to: &Path,
+) {
+    if let Some(entry) = from
+        .parent()
+        .and_then(|parent| tree.cache.get_mut(parent))
+        .and_then(|entries| entries.iter_mut().find(|entry| entry.path == from))
+    {
+        entry.path = to.to_owned();
+        entry.name = to
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+    }
+    if tree.expanded_dirs.contains(from) {
+        let expanded: Vec<_> = tree
+            .expanded_dirs
+            .iter()
+            .filter_map(|p| p.strip_prefix(from).ok())
+            .map(|suffix| {
+                if suffix.as_os_str().is_empty() {
+                    to.to_owned()
+                } else {
+                    to.join(suffix)
+                }
+            })
+            .collect();
+        discard_subtrees(tree, &HashSet::from([from.to_owned()]));
+        tree.expanded_dirs.extend(expanded);
+    }
+}
+
 fn discard_subtrees(
     tree: &mut nit_core::state::file_tree::FileTreeState,
     removed: &HashSet<PathBuf>,
@@ -188,12 +228,13 @@ pub(super) fn handle_fuzzy_index_event(
     event: IndexEvent,
 ) {
     let open = state.fuzzy_search.open;
+    let files_mode = open && state.fuzzy_search.mode == SearchMode::Files;
     match event {
         IndexEvent::Started { generation } => {
             if generation != runtime.index_gen {
                 return;
             }
-            if open {
+            if files_mode {
                 state.fuzzy_search.indexing = true;
                 state.fuzzy_search.status_msg = "Indexing…".into();
             }
@@ -206,7 +247,7 @@ pub(super) fn handle_fuzzy_index_event(
             if generation != runtime.index_gen {
                 return;
             }
-            if open {
+            if files_mode {
                 state.fuzzy_search.indexing = true;
                 state.fuzzy_search.status_msg = format!("Indexing… ({total_indexed} files)");
             }
@@ -222,15 +263,13 @@ pub(super) fn handle_fuzzy_index_event(
             if generation != runtime.index_gen {
                 return;
             }
-            runtime.index_ready = true;
+            runtime.indexed_count = Some(total_files);
             runtime.fuzzy.send(FuzzyCommand::IndexDone { generation });
             if open {
                 state.fuzzy_search.indexing = false;
-                if state.fuzzy_search.mode == SearchMode::Files
-                    && state.fuzzy_search.query.is_empty()
-                {
-                    state.fuzzy_search.status_msg = format!("{total_files} files");
-                } else if !state.fuzzy_search.searching {
+                if files_mode && state.fuzzy_search.query.trim().is_empty() {
+                    state.fuzzy_search.status_msg = indexed_label(total_files);
+                } else if files_mode && !state.fuzzy_search.searching {
                     state.fuzzy_search.status_msg =
                         format!("Indexed {total_files} files in {duration_ms}ms");
                 }
@@ -243,13 +282,26 @@ pub(super) fn handle_fuzzy_index_event(
             if generation != runtime.index_gen {
                 return;
             }
-            runtime.index_ready = false;
+            runtime.indexed_count = None;
+            runtime.index_filters = None;
+            // A partial empty result may still be in the matcher queue.
+            runtime.file_gen = runtime.file_gen.wrapping_add(1);
             if open {
                 state.fuzzy_search.indexing = false;
+                state.fuzzy_search.searching = false;
                 state.fuzzy_search.status_msg = format!("Index error: {message}");
                 state.status = Some(format!("Search index error: {message}"));
             }
         }
+    }
+}
+
+fn indexed_label(count: usize) -> String {
+    use crate::fuzzy_search_runner::MAX_FILE_RESULTS;
+    match count {
+        1 => "1 file".into(),
+        n if n > MAX_FILE_RESULTS => format!("{n} files · showing {MAX_FILE_RESULTS}"),
+        n => format!("{n} files"),
     }
 }
 
@@ -277,15 +329,26 @@ pub(super) fn handle_fuzzy_file_event(
             let len = state.fuzzy_search.file_results.len();
             state.fuzzy_search.selected = state.fuzzy_search.selected.min(len.saturating_sub(1));
             state.fuzzy_search.scroll_offset = state.fuzzy_search.scroll_offset.min(len);
-            if state.fuzzy_search.query.is_empty() {
+            if state.fuzzy_search.query.trim().is_empty() {
                 if state.fuzzy_search.indexing {
                     state.fuzzy_search.status_msg = format!("Indexing… ({total_indexed} files)");
                 } else {
-                    state.fuzzy_search.status_msg = format!("{total_indexed} files");
+                    state.fuzzy_search.status_msg =
+                        indexed_label(runtime.indexed_count.unwrap_or(total_indexed));
                 }
             } else {
+                let shown = if len < total_matches {
+                    format!(" · showing {len}")
+                } else {
+                    String::new()
+                };
+                let noun = if total_matches == 1 {
+                    "match"
+                } else {
+                    "matches"
+                };
                 state.fuzzy_search.status_msg =
-                    format!("{total_matches} matches (showing {len}) · {duration_ms}ms");
+                    format!("{total_matches} {noun}{shown} · {duration_ms} ms");
             }
             runtime.request_preview_for_selection(state);
         }
@@ -300,8 +363,9 @@ pub(super) fn handle_fuzzy_file_event(
             state.fuzzy_search.file_results.extend(results);
             if state.fuzzy_search.indexing {
                 state.fuzzy_search.status_msg = format!("Indexing… ({total_indexed} files)");
-            } else if state.fuzzy_search.query.is_empty() {
-                state.fuzzy_search.status_msg = format!("{total_indexed} files");
+            } else if state.fuzzy_search.query.trim().is_empty() {
+                state.fuzzy_search.status_msg =
+                    indexed_label(runtime.indexed_count.unwrap_or(total_indexed));
             }
             runtime.request_preview_for_selection(state);
         }
@@ -347,7 +411,18 @@ pub(super) fn handle_fuzzy_content_event(
                 return;
             }
             state.fuzzy_search.searching = false;
-            state.fuzzy_search.status_msg = format!("{total_matches} matches · {duration_ms}ms");
+            let noun = if total_matches == 1 {
+                "match"
+            } else {
+                "matches"
+            };
+            let limit = if total_matches == crate::fuzzy_search_runner::MAX_MATCH_RESULTS {
+                "First "
+            } else {
+                ""
+            };
+            state.fuzzy_search.status_msg =
+                format!("{limit}{total_matches} {noun} · {duration_ms} ms");
             runtime.request_preview_for_selection(state);
         }
         ContentEvent::Error {
@@ -377,6 +452,7 @@ pub(super) fn handle_fuzzy_preview_event(
             if generation != runtime.preview_gen {
                 return;
             }
+            runtime.preview_error = None;
             runtime.preview_model = Some(model);
         }
         PreviewEvent::Error {
@@ -387,7 +463,7 @@ pub(super) fn handle_fuzzy_preview_event(
                 return;
             }
             runtime.preview_model = None;
-            tracing::debug!("preview error: {message}");
+            runtime.preview_error = Some(message);
         }
     }
 }
@@ -456,7 +532,7 @@ pub(super) fn handle_file_tree_key(
             true
         }
         KeyCode::Char('R') => {
-            file_tree::clear_cache(state);
+            file_tree::refresh(state);
             state.fuzzy_search.invalidate_paths();
             state.status = Some("NITTree refreshed".into());
             true
@@ -475,7 +551,7 @@ pub(super) fn handle_file_tree_key(
         }
         KeyCode::Char('.') => {
             state.file_tree.show_hidden = !state.file_tree.show_hidden;
-            file_tree::clear_cache(state);
+            file_tree::refresh(state);
             state.status = Some(if state.file_tree.show_hidden {
                 "NITTree: hidden files ON".into()
             } else {
@@ -485,7 +561,7 @@ pub(super) fn handle_file_tree_key(
         }
         KeyCode::Char('i') => {
             state.file_tree.show_ignored = !state.file_tree.show_ignored;
-            file_tree::clear_cache(state);
+            file_tree::refresh(state);
             state.status = Some(if state.file_tree.show_ignored {
                 "NITTree: ignored files ON".into()
             } else {
@@ -493,34 +569,57 @@ pub(super) fn handle_file_tree_key(
             });
             true
         }
-        KeyCode::Enter => {
-            let Some(row) = state.file_tree.rows.get(state.file_tree.selected) else {
+        KeyCode::Enter | KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l')
+            if key.code == KeyCode::Enter || key.modifiers.is_empty() =>
+        {
+            let tree = &mut state.file_tree;
+            let Some(row) = tree.rows.get(tree.selected) else {
                 return true;
             };
-            match row.kind {
-                nit_core::FileTreeKind::File => {
-                    let path = row.path.clone();
-                    apply_action_with_syntax(state, syntax, Action::OpenFile(path.clone()));
-                    state.file_tree.open =
-                        state.station_chat_center() || !state.editor_has_path(&path);
-                    true
+            let left = matches!(key.code, KeyCode::Left | KeyCode::Char('h'));
+            let right = matches!(key.code, KeyCode::Right | KeyCode::Char('l'));
+            let directory = row.kind == FileTreeKind::Dir;
+            let expanded = directory && tree.expanded_dirs.contains(&row.path);
+            if left && !expanded {
+                // Root and its immediate children both have depth zero.
+                tree.selected = if row.depth == 0 {
+                    0
+                } else {
+                    tree.rows[..tree.selected]
+                        .iter()
+                        .rposition(|parent| parent.depth < row.depth)
+                        .unwrap_or(0)
+                };
+            } else if right && (!directory || expanded) {
+                // A loading or empty folder must never jump to its next sibling.
+                if tree.rows.get(tree.selected + 1).is_some_and(|next| {
+                    row.kind == FileTreeKind::Root || (expanded && next.depth > row.depth)
+                }) {
+                    tree.selected += 1;
                 }
-                nit_core::FileTreeKind::Dir => {
-                    let path = row.path.clone();
-                    if state.file_tree.expanded_dirs.contains(&path) {
-                        // Collapse the directory and any expanded descendants to avoid
-                        // background work for items that are no longer visible.
-                        discard_subtrees(&mut state.file_tree, &HashSet::from([path.clone()]));
-                    } else {
-                        state.file_tree.expanded_dirs.insert(path.clone());
-                    }
-                    state.file_tree.listings_scheduled = false;
-                    file_tree::rebuild_view(state, Some(path));
-                    adjust_file_tree_scroll(state, editor_area);
-                    true
+            } else if directory {
+                let path = row.path.clone();
+                let depth = row.depth;
+                if expanded {
+                    discard_subtrees(tree, &HashSet::from([path]));
+                    let first = tree.selected + 1;
+                    let count = tree.rows[first..]
+                        .iter()
+                        .take_while(|r| r.depth > depth)
+                        .count();
+                    tree.rows.drain(first..first + count);
+                } else {
+                    tree.expanded_dirs.insert(path);
                 }
-                nit_core::FileTreeKind::Root | nit_core::FileTreeKind::Loading => true,
+                tree.listings_scheduled = false;
+            } else if row.kind == FileTreeKind::File {
+                let path = row.path.clone();
+                apply_action_with_syntax(state, syntax, Action::OpenFile(path.clone()));
+                state.file_tree.open = state.station_chat_center() || !state.editor_has_path(&path);
+                return true;
             }
+            adjust_file_tree_scroll(state, editor_area);
+            true
         }
         KeyCode::Up
         | KeyCode::Char('k')
@@ -727,23 +826,31 @@ pub(super) fn handle_fuzzy_search_key(
         return false;
     }
 
-    let list_height = if state.fuzzy_search.in_tree {
-        file_tree_view::search_rows(crate::layout::split_for_state(screen, state).tree).height
+    let (list_height, preview_height) = if state.fuzzy_search.in_tree {
+        (
+            file_tree_view::search_rows(crate::layout::split_for_state(screen, state).tree).height,
+            0,
+        )
     } else {
-        dynamic_popup_rect(screen, fuzzy_popup_size(screen, state))
-            .height
-            .saturating_sub(6)
+        let layout = fuzzy_search_popup::areas(
+            dynamic_popup_rect(screen, fuzzy_popup_size(screen, state)),
+            state.fuzzy_search.mode,
+        );
+        (layout.results.height, layout.preview.height)
+    };
+    let list_height = usize::from(list_height.max(1));
+    let preview_page = i32::from(preview_height / 2).max(1);
+    if let Some(action) = search_control(key) {
+        apply_search_control(action, state, runtime);
+        return true;
     }
-    .max(1) as usize;
-    let preview_page = ((list_height as i32) / 2).max(1);
 
     match key {
         KeyEvent {
             code: KeyCode::Esc, ..
         } => {
             state.fuzzy_search.close();
-            runtime.preview_model = None;
-            runtime.last_preview_key = None;
+            runtime.invalidate_preview();
             true
         }
         KeyEvent {
@@ -793,140 +900,40 @@ pub(super) fn handle_fuzzy_search_key(
             }
             state.file_tree.open = state.station_chat_center();
             state.fuzzy_search.close();
-            runtime.preview_model = None;
-            runtime.last_preview_key = None;
+            runtime.invalidate_preview();
             true
         }
         KeyEvent {
-            code: KeyCode::Tab, ..
+            code: KeyCode::Tab | KeyCode::BackTab,
+            ..
         } => {
-            // Tab expands the same query into the full content picker.
-            state.fuzzy_search.in_tree = false;
-            state.fuzzy_search.mode = match state.fuzzy_search.mode {
+            let mode = match state.fuzzy_search.mode {
                 SearchMode::Files => SearchMode::Content,
                 SearchMode::Content => SearchMode::Files,
             };
-            state.fuzzy_search.selected = 0;
-            state.fuzzy_search.scroll_offset = 0;
-            runtime.run_search_for_mode(state);
+            runtime.switch_mode(state, mode);
             true
         }
         KeyEvent {
-            code: KeyCode::F(2),
+            code: KeyCode::Left | KeyCode::Right,
             ..
-        } => {
-            state.fuzzy_search.show_hidden = !state.fuzzy_search.show_hidden;
-            runtime.rebuild_index(state);
-            runtime.run_search_for_mode(state);
+        } if !state.fuzzy_search.in_tree => {
+            state
+                .fuzzy_search
+                .move_query_cursor(key.code == KeyCode::Right);
             true
         }
         KeyEvent {
-            code: KeyCode::Char('.'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::CONTROL) => {
-            state.fuzzy_search.show_hidden = !state.fuzzy_search.show_hidden;
-            runtime.rebuild_index(state);
-            runtime.run_search_for_mode(state);
-            true
-        }
-        KeyEvent {
-            code: KeyCode::Char('\u{1e}'),
-            modifiers,
-            ..
-        } if modifiers.is_empty() => {
-            state.fuzzy_search.show_hidden = !state.fuzzy_search.show_hidden;
-            runtime.rebuild_index(state);
-            runtime.run_search_for_mode(state);
-            true
-        }
-        KeyEvent {
-            code: KeyCode::F(3),
-            ..
-        } => {
-            state.fuzzy_search.show_ignored = !state.fuzzy_search.show_ignored;
-            runtime.rebuild_index(state);
-            runtime.run_search_for_mode(state);
-            true
-        }
-        KeyEvent {
-            code: KeyCode::Char('g') | KeyCode::Char('G'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::CONTROL) => {
-            state.fuzzy_search.show_ignored = !state.fuzzy_search.show_ignored;
-            runtime.rebuild_index(state);
-            runtime.run_search_for_mode(state);
-            true
-        }
-        KeyEvent {
-            code: KeyCode::Char('\u{7}'),
-            modifiers,
-            ..
-        } if modifiers.is_empty() => {
-            state.fuzzy_search.show_ignored = !state.fuzzy_search.show_ignored;
-            runtime.rebuild_index(state);
-            runtime.run_search_for_mode(state);
-            true
-        }
-        KeyEvent {
-            code: KeyCode::F(5),
-            ..
-        } => {
-            match state.fuzzy_search.mode {
-                SearchMode::Files => {
-                    runtime.rebuild_index(state);
-                    runtime.run_file_query(state);
-                }
-                SearchMode::Content => {
-                    runtime.run_content_query(state);
-                }
-            }
-            true
-        }
-        KeyEvent {
-            code: KeyCode::Char('r') | KeyCode::Char('R'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::CONTROL) => {
-            match state.fuzzy_search.mode {
-                SearchMode::Files => {
-                    runtime.rebuild_index(state);
-                    runtime.run_file_query(state);
-                }
-                SearchMode::Content => {
-                    runtime.run_content_query(state);
-                }
-            }
-            true
-        }
-        KeyEvent {
-            code: KeyCode::Char('\u{12}'),
-            modifiers,
-            ..
-        } if modifiers.is_empty() => {
-            match state.fuzzy_search.mode {
-                SearchMode::Files => {
-                    runtime.rebuild_index(state);
-                    runtime.run_file_query(state);
-                }
-                SearchMode::Content => {
-                    runtime.run_content_query(state);
-                }
-            }
-            true
-        }
-        KeyEvent {
-            code: KeyCode::Backspace,
+            code: KeyCode::Backspace | KeyCode::Delete,
             modifiers,
             ..
         } => {
-            if modifiers.contains(KeyModifiers::CONTROL) {
-                delete_last_word(&mut state.fuzzy_search.query);
-            } else {
-                state.fuzzy_search.query.pop();
+            if state.fuzzy_search.erase_query(
+                key.code == KeyCode::Delete,
+                modifiers.contains(KeyModifiers::CONTROL),
+            ) {
+                runtime.run_search_for_mode(state);
             }
-            runtime.run_search_for_mode(state);
             true
         }
         KeyEvent {
@@ -934,8 +941,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta =
-                runtime.preview_scroll_delta.saturating_sub(preview_page);
+            runtime.preview_view.scroll(-preview_page);
             true
         }
         KeyEvent {
@@ -943,8 +949,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.is_empty() => {
-            runtime.preview_scroll_delta =
-                runtime.preview_scroll_delta.saturating_sub(preview_page);
+            runtime.preview_view.scroll(-preview_page);
             true
         }
         KeyEvent {
@@ -952,8 +957,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta =
-                runtime.preview_scroll_delta.saturating_sub(preview_page);
+            runtime.preview_view.scroll(-preview_page);
             true
         }
         KeyEvent {
@@ -961,8 +965,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta =
-                runtime.preview_scroll_delta.saturating_add(preview_page);
+            runtime.preview_view.scroll(preview_page);
             true
         }
         KeyEvent {
@@ -970,8 +973,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.is_empty() => {
-            runtime.preview_scroll_delta =
-                runtime.preview_scroll_delta.saturating_add(preview_page);
+            runtime.preview_view.scroll(preview_page);
             true
         }
         KeyEvent {
@@ -979,8 +981,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta =
-                runtime.preview_scroll_delta.saturating_add(preview_page);
+            runtime.preview_view.scroll(preview_page);
             true
         }
         KeyEvent {
@@ -988,7 +989,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta = runtime.preview_scroll_delta.saturating_sub(1);
+            runtime.preview_view.scroll(-1);
             true
         }
         KeyEvent {
@@ -996,7 +997,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.is_empty() => {
-            runtime.preview_scroll_delta = runtime.preview_scroll_delta.saturating_sub(1);
+            runtime.preview_view.scroll(-1);
             true
         }
         KeyEvent {
@@ -1004,7 +1005,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta = runtime.preview_scroll_delta.saturating_sub(1);
+            runtime.preview_view.scroll(-1);
             true
         }
         KeyEvent {
@@ -1012,7 +1013,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta = runtime.preview_scroll_delta.saturating_add(1);
+            runtime.preview_view.scroll(1);
             true
         }
         KeyEvent {
@@ -1020,7 +1021,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.is_empty() => {
-            runtime.preview_scroll_delta = runtime.preview_scroll_delta.saturating_add(1);
+            runtime.preview_view.scroll(1);
             true
         }
         KeyEvent {
@@ -1028,7 +1029,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if modifiers.contains(KeyModifiers::CONTROL) => {
-            runtime.preview_scroll_delta = runtime.preview_scroll_delta.saturating_add(1);
+            runtime.preview_view.scroll(1);
             true
         }
         KeyEvent {
@@ -1135,7 +1136,7 @@ pub(super) fn handle_fuzzy_search_key(
             modifiers,
             ..
         } if (modifiers.is_empty() || *modifiers == KeyModifiers::SHIFT) && !c.is_control() => {
-            state.fuzzy_search.query.push(*c);
+            state.fuzzy_search.insert_query(c.encode_utf8(&mut [0; 4]));
             runtime.run_search_for_mode(state);
             true
         }
@@ -1150,11 +1151,38 @@ pub(super) fn fuzzy_results_len(state: &AppState) -> usize {
     }
 }
 
-pub(super) fn delete_last_word(query: &mut String) {
-    while query.chars().last().is_some_and(|c| c.is_whitespace()) {
-        query.pop();
+fn search_control(key: &KeyEvent) -> Option<fuzzy_search_popup::Control> {
+    use fuzzy_search_popup::Control::*;
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let plain = key.modifiers.is_empty();
+    match key.code {
+        KeyCode::F(2) => Some(Hidden),
+        KeyCode::F(3) => Some(Ignored),
+        KeyCode::F(5) => Some(Refresh),
+        KeyCode::Char('.') if ctrl => Some(Hidden),
+        KeyCode::Char('g' | 'G') if ctrl => Some(Ignored),
+        KeyCode::Char('r' | 'R') if ctrl => Some(Refresh),
+        KeyCode::Char('\u{1e}') if plain => Some(Hidden),
+        KeyCode::Char('\u{7}') if plain => Some(Ignored),
+        KeyCode::Char('\u{12}') if plain => Some(Refresh),
+        _ => None,
     }
-    while query.chars().last().is_some_and(|c| !c.is_whitespace()) {
-        query.pop();
+}
+
+pub(super) fn apply_search_control(
+    action: fuzzy_search_popup::Control,
+    state: &mut AppState,
+    runtime: &mut FuzzySearchRuntime,
+) {
+    use fuzzy_search_popup::Control::*;
+    match action {
+        Mode(mode) => return runtime.switch_mode(state, mode),
+        Hidden => state.fuzzy_search.show_hidden ^= true,
+        Ignored => state.fuzzy_search.show_ignored ^= true,
+        Refresh => {
+            runtime.preview.clear_cache();
+            state.fuzzy_search.invalidate_paths();
+        }
     }
+    runtime.run_search_for_mode(state);
 }

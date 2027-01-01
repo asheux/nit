@@ -463,7 +463,7 @@ fn read_workspace_role_deps(
 fn apply_role_deps(
     tasks: &mut [SwarmTask],
     role_deps: &HashMap<String, Vec<String>>,
-    scoped_reviews: bool,
+    scoped_parallel: bool,
 ) -> RoleDepStats {
     let mut stats = RoleDepStats::default();
     if tasks.is_empty() || role_deps.is_empty() {
@@ -472,6 +472,7 @@ fn apply_role_deps(
 
     let mut graph = super::dag::DependencyIndex::new(tasks);
     let mut tasks_by_role: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut surveys: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, task) in tasks.iter().enumerate() {
         let role = task.role.as_deref().and_then(normalize_role_label);
         if task.writes && role.as_deref() != Some("integrate") {
@@ -482,6 +483,9 @@ fn apply_role_deps(
                 .push(idx);
         }
         if let Some(role) = role {
+            if scoped_parallel && !task.writes && role_requires_research_intent(&role) {
+                surveys.entry(role.clone()).or_default().push(idx);
+            }
             tasks_by_role.entry(role).or_default().push(idx);
         }
     }
@@ -493,13 +497,41 @@ fn apply_role_deps(
             continue;
         };
         for &consumer in consumers {
+            // A topic writer also counts as an integrator for downstream
+            // checks. It must not implicitly consume the other topic writers.
+            let task = &tasks[consumer];
+            let topic_writer = scoped_parallel
+                && task.writes
+                && task
+                    .role
+                    .as_deref()
+                    .is_some_and(role_requires_research_intent);
+            let scoped_inputs = topic_writer
+                && task.deps.iter().filter_map(|id| graph.lookup(id)).any(|i| {
+                    let source = &tasks[i];
+                    !source.writes
+                        && source
+                            .role
+                            .as_deref()
+                            .is_some_and(|r| r == "judge" || role_requires_research_intent(r))
+                });
             for producer_role in &role_deps[consumer_role] {
-                let Some(producers) = tasks_by_role.get(producer_role) else {
+                // A mapped topic already has its own evidence path. For an
+                // unassigned topic, use the read-only surveys as a fallback.
+                let sources = if topic_writer && role_requires_research_intent(producer_role) {
+                    if scoped_inputs {
+                        continue;
+                    }
+                    &surveys
+                } else {
+                    &tasks_by_role
+                };
+                let Some(producers) = sources.get(producer_role) else {
                     continue;
                 };
                 // Keep parallel reviews scoped to explicitly assigned writers.
                 // Each role's indices are already sorted in plan order.
-                if scoped_reviews
+                if scoped_parallel
                     && matches!(consumer_role.as_str(), "review" | "test")
                     && producer_role == "integrate"
                     && tasks[consumer]
@@ -950,6 +982,7 @@ pub(super) fn parse_plan_from_planner(
         tasks,
         synthesis_prompt: plan.synthesis_prompt,
         integrator_agent_id: None,
+        parts: Default::default(),
         warnings: Vec::new(),
     }
 }
@@ -1029,17 +1062,34 @@ fn parse_v2_plan(
 
     let mut tasks = Vec::new();
     let mut seen_ids = HashSet::new();
-    let available: HashSet<_> = available_agents.iter().map(String::as_str).collect();
-    for (idx, task) in plan.tasks.into_iter().enumerate() {
+    let mut parts = HashMap::new();
+    for (idx, mut task) in plan.tasks.into_iter().enumerate() {
+        let items = task.parts.take();
+        let analysis = !task.writes
+            && task.deps.is_empty()
+            && task
+                .role
+                .as_deref()
+                .is_some_and(|role| role.trim().eq_ignore_ascii_case("analyze"));
         if let Some(parsed) = parse_v2_task(
             task,
             idx,
-            &available,
             integrator.as_deref(),
             multi_integrator,
             &mut seen_ids,
             &mut warnings,
         ) {
+            if analysis && !items.is_null() {
+                match serde_json::from_value::<Vec<String>>(items) {
+                    Ok(items) => {
+                        parts.insert(parsed.id.clone(), items);
+                    }
+                    Err(_) => warnings.push(format!(
+                        "Ignoring malformed parts for task '{}'.",
+                        parsed.id
+                    )),
+                }
+            }
             tasks.push(parsed);
         }
     }
@@ -1049,6 +1099,7 @@ fn parse_v2_plan(
     }
 
     Some(ParsedSwarmPlan {
+        parts,
         tasks,
         synthesis_prompt: plan.synthesis_prompt,
         integrator_agent_id: integrator,
@@ -1124,17 +1175,14 @@ fn note_template_mismatch(
 fn parse_v2_task(
     task: SwarmPlanTaskV2,
     idx: usize,
-    available_agents: &HashSet<&str>,
     integrator: Option<&str>,
     multi_integrator: bool,
     seen_ids: &mut HashSet<String>,
     warnings: &mut Vec<String>,
 ) -> Option<SwarmTask> {
+    // Retain an unknown owner for the validator. Dropping just this task
+    // can leave an apparently valid plan missing an independent assignment.
     let agent_id = task.agent_id.trim().to_string();
-    if agent_id.is_empty() || !available_agents.contains(agent_id.as_str()) {
-        return None;
-    }
-
     let title = task.title.trim().to_string();
     let prompt = task.prompt.trim().to_string();
     if title.is_empty() || prompt.is_empty() {

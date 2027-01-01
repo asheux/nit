@@ -17,15 +17,10 @@ impl Row {
 
 impl Page {
     pub(crate) fn edit_target(&self, buffer: &Buffer) -> (usize, usize) {
-        let line = self.source();
-        if self.original_line.is_some() {
-            let column = if line == buffer.cursor.line {
-                buffer.cursor.col
-            } else {
-                0
-            };
-            return (line, column);
+        if let Some(position) = self.original_source {
+            return position;
         }
+        let line = self.source();
         let Some(row) = self.rows.get(self.anchor) else {
             return (line, 0);
         };
@@ -138,7 +133,7 @@ mod tests {
         assert_eq!(target("test   test test", 5, 2, 1), (0, 13));
         assert_eq!(target("a界e\u{301}z", 10, 0, 2), (0, 1));
         assert_eq!(target("a界e\u{301}z", 10, 0, 4), (0, 4));
-        assert_eq!(target("~~~\n\tabcdef\n~~~", 7, 2, 4), (1, 4));
+        assert_eq!(target("~~~\n\tabcdef\n~~~", 9, 2, 4), (1, 4));
     }
 
     #[test]

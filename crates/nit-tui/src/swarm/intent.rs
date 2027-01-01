@@ -154,11 +154,21 @@ pub(super) fn reply_requested(text: &str) -> bool {
 
 /// Match only complete prohibitions. "Do not edit files but run tests"
 /// and "do not run tests unless ..." must still count as requests.
-fn declines_tests(clause: &str) -> bool {
+fn declines_checks(clause: &str) -> bool {
+    fn check_target(words: &[&str]) -> bool {
+        matches!(
+            words,
+            ["tests" | "checks" | "ci" | "gates"]
+                | [
+                    "project" | "local",
+                    "checks" | "verification" | "tests" | "gates"
+                ]
+        )
+    }
     let words = clause.split_whitespace().collect::<Vec<_>>();
     let words = words.strip_prefix(&["please"]).unwrap_or(&words);
     let action = match words {
-        ["no", "tests"] | ["no", "edits", "or", "tests"] => return true,
+        ["no", "edits", "or", rest @ ..] | ["no", rest @ ..] => return check_target(rest),
         ["do", "not", rest @ ..] | ["don't", rest @ ..] => rest,
         _ => return false,
     };
@@ -167,15 +177,27 @@ fn declines_tests(clause: &str) -> bool {
         | ["edit" | "change" | "modify", "any", "files", "or", rest @ ..] => rest,
         _ => action,
     };
-    matches!(check, ["run", "tests"] | ["run", "the" | "any", "tests"])
+    let ["run" | "perform" | "execute" | "trigger" | "do" | "include" | "require", target @ ..] =
+        check
+    else {
+        return false;
+    };
+    check_target(match target {
+        ["the" | "any", rest @ ..] => rest,
+        _ => target,
+    })
 }
 
 /// An explicit opt-out can disambiguate a proposal for a chat answer.
 /// Keep project references and positive requests in other clauses intact.
-pub(super) fn can_skip_project_checks(prompt: &str, require_opt_out: bool) -> bool {
+pub(super) fn can_skip_project_checks(
+    prompt: &str,
+    require_opt_out: bool,
+    require_chat_only: bool,
+) -> bool {
     const CHECKS: &[&str] = &[
         "run", "verify", "build", "test", "tests", "ci", "gates", "lint", "clippy", "pytest",
-        "npm", "cargo",
+        "npm", "cargo", "ruff", "mypy", "gofmt",
     ];
     const PROJECT_TERMS: &[&str] = &[
         "code",
@@ -193,15 +215,56 @@ pub(super) fn can_skip_project_checks(prompt: &str, require_opt_out: bool) -> bo
     ];
     let lower = prompt.to_ascii_lowercase().replace('’', "'");
     let mut declined = false;
+    let mut planning_term = false;
     for clause in lower.split(['.', '!', '?', ';', ',', '\n']) {
         let mut words = clause
             .split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty());
-        if clause.contains("tests") && declines_tests(clause) {
+        if matches!(
+            clause.split_whitespace().next(),
+            Some("please" | "no" | "do" | "don't")
+        ) && declines_checks(clause)
+        {
             declined = true;
             continue;
         }
         while let Some(word) = words.next() {
+            // A feasibility report can include an implementation timeline
+            // without referring to the project's implementation. Keep
+            // scanning for actual commands, code or paths in the request.
+            if word == "implementation"
+                && matches!(
+                    words.clone().next(),
+                    Some("timeline" | "plan" | "schedule" | "roadmap" | "phases")
+                )
+            {
+                planning_term = true;
+                continue;
+            }
+            // Transcript-level reasoning (e.g. a mathematical proof or a
+            // project timeline) does not imply a repository command.
+            if matches!(
+                word,
+                "do" | "perform" | "execute" | "include" | "require" | "trigger"
+            ) && matches!(
+                words.clone().find(|w| !matches!(
+                    *w,
+                    "the" | "all" | "any" | "these" | "required" | "usual"
+                )),
+                Some("checks")
+            ) {
+                return false;
+            }
+            let next = words.clone().next();
+            if matches!(
+                (word, next),
+                (
+                    "project" | "local" | "required",
+                    Some("checks" | "verification" | "proof" | "build" | "gate")
+                ) | ("check" | "verification", Some("suite" | "commands"))
+            ) {
+                return false;
+            }
             // "Build a timetable" and "verify the calculation" describe the
             // answer. Continue scanning for actual commands in the same clause.
             if matches!(word, "build" | "verify" | "run") {
@@ -230,6 +293,13 @@ pub(super) fn can_skip_project_checks(prompt: &str, require_opt_out: bool) -> bo
             }
         }
     }
+    if planning_term || require_chat_only {
+        let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Only disambiguate in a reply with an unqualified edit prohibition.
+        if !reply_requested(&lower) || !declines_edits(&normalized, true) {
+            return false;
+        }
+    }
     (!require_opt_out || declined)
         && !lower.split_whitespace().any(|token| {
             let token = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
@@ -237,20 +307,8 @@ pub(super) fn can_skip_project_checks(prompt: &str, require_opt_out: bool) -> bo
         })
 }
 
-/// Conservative routing for the current operator turn. Never infer edit
-/// authority from a prior mission, a planner reply or an attached diff.
-pub(crate) fn read_only_request(prompt: &str) -> bool {
-    let lower = prompt.to_ascii_lowercase().replace('’', "'");
-    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    let words = normalized
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty());
-    let first = words
-        .clone()
-        .find(|s| !matches!(*s, "please" | "just"))
-        .unwrap_or_default();
-    let explicit_edit = write_verb(first) || matches!(first, "write" | "save");
-    if [
+fn declines_edits(normalized: &str, explicit_edit: bool) -> bool {
+    [
         "no edits",
         "no file edits",
         "no code changes",
@@ -292,15 +350,28 @@ pub(crate) fn read_only_request(prompt: &str) -> bool {
             }
             !named_exclusion(tail)
         })
-    }) {
-        return true;
-    }
-    if normalized.split(['.', '!', '?', ',', ';']).any(|clause| {
+    }) || normalized.split(['.', '!', '?', ',', ';']).any(|clause| {
         matches!(
             clause.trim(),
             "read-only" | "read only" | "read-only please" | "read only please"
         )
-    }) {
+    })
+}
+
+/// Conservative routing for the current operator turn. Never infer edit
+/// authority from a prior mission, a planner reply or an attached diff.
+pub(crate) fn read_only_request(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase().replace('’', "'");
+    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty());
+    let first = words
+        .clone()
+        .find(|s| !matches!(*s, "please" | "just"))
+        .unwrap_or_default();
+    let explicit_edit = write_verb(first) || matches!(first, "write" | "save");
+    if declines_edits(&normalized, explicit_edit) {
         return true;
     }
     if reply_requested(&lower) {

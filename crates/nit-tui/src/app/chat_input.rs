@@ -103,48 +103,42 @@ fn try_dispatch_swarm_command(
             state.agents.chat_input = prompt;
             sync_cursor_to_input_end(state);
             let _ = push_chat_message(state);
-            let warn_threshold = large_swarm_warn_threshold();
-            let ceiling = effective_max_swarm_size();
-            let final_size = state
-                .agents
-                .missions
-                .iter()
-                .find(|mission| mission.id == mission_id)
-                .map_or(0, |mission| mission.assigned_agents.len());
+            let team_limit = swarm
+                .session_config(&mission_id)
+                .map_or(0, |team| team.size);
             if unmarked_all {
                 push_system_alert_to_mission(
                     state,
                     &mission_id,
-                    format!("No models marked. Started {final_size} agents using {planner} only."),
+                    format!("No models marked. Using {planner} only."),
                 );
-            } else if intended_count > final_size {
+            } else if intended_count > team_limit {
                 push_system_alert_to_mission(
                     state,
                     &mission_id,
-                    format!("Requested {intended_count} agents, started {final_size} (only {final_size} eligible agents in the roster)."),
+                    format!("Requested {intended_count} agents. Only {team_limit} are eligible."),
                 );
             }
-            if final_size >= warn_threshold {
-                let mut message = format!(
-                    "Large swarm ({final_size} agents). Extra turns wait in the provider queues. Check running and queued tasks in Agent Ops."
-                );
-                if final_size > ceiling {
-                    message.push_str(&format!(
-                        " Estimated host capacity is {ceiling} active turns."
-                    ));
+            // Live chat reports the actual queue. A large team by itself
+            // doesn't imply that any turns will need to wait.
+            if team_limit >= large_swarm_warn_threshold() {
+                let ceiling = effective_max_swarm_size();
+                if team_limit > ceiling {
+                    let noun = if ceiling == 1 { "turn" } else { "turns" };
+                    push_system_alert_to_mission(
+                        state,
+                        &mission_id,
+                        format!(
+                            "This host can run about {ceiling} {noun} at once. Extra turns queue."
+                        ),
+                    );
                 }
-                push_system_alert_to_mission(state, &mission_id, message);
             }
-            if final_size > LIGHT_PLANNER_SWARM_THRESHOLD && is_light_planner(&planner) {
+            if team_limit > LIGHT_PLANNER_SWARM_THRESHOLD && is_light_planner(&planner) {
                 push_system_alert_to_mission(
                     state,
                     &mission_id,
-                    format!(
-                        "Planner `{planner}` is a lightweight model — coherently \
-                         planning {final_size} task assignments may exceed its \
-                         reasoning depth. Consider re-running with a sonnet/opus-tier \
-                         planner for swarms past ~{LIGHT_PLANNER_SWARM_THRESHOLD} agents."
-                    ),
+                    format!("Lightweight planner {planner} may miss tasks in complex requests."),
                 );
             }
             for dispatch in dispatches {
@@ -314,8 +308,10 @@ fn dispatch_to_selected_targets(
 
 pub(super) fn reset_chat_input_and_history_nav(state: &mut AppState) {
     state.agents.swarm_draft_target = None;
+    state.agents.composer_selection = None;
     state.agents.chat_input.clear();
     state.agents.chat_input_cursor = 0;
+    state.agents.chat_input_scroll = usize::MAX;
     state.agents.chat_input_selection_anchor = None;
     super::chat_history_reset_nav(state);
 }
@@ -1752,10 +1748,6 @@ pub(crate) fn submit_chat_input_and_dispatch(
         let prompt = text;
         let prompt_msg_idx = state.agents.messages.len();
         if let Some((mid, config)) = team {
-            if crate::swarm::ensure_swarm_agents_for_followup(state, mid, &config).is_empty() {
-                state.status = Some("Cannot restore the swarm roster. Draft kept.".into());
-                return false;
-            }
             record_chat_message(state, channel, &prompt, &raw);
             dispatch_swarm_followup(
                 state,
@@ -1990,7 +1982,6 @@ pub(super) fn record_chat_message(
         mark_ad_hoc_provenance_dirty(state, &agent_id);
     }
     state.agents.messages.push(message);
-    state.agents.swarm_draft_target = None;
     state.agents.diag_events.push(AgentDiagnosticEvent {
         severity: AgentAlertSeverity::Info,
         source: "thread".into(),
@@ -1998,10 +1989,7 @@ pub(super) fn record_chat_message(
         at: timestamp_label(state),
     });
     state.agents.console_scroll = CONSOLE_SCROLL_BOTTOM;
-    state.agents.chat_input.clear();
-    state.agents.chat_input_cursor = 0;
-    state.agents.chat_input_scroll = usize::MAX;
-    state.agents.chat_input_selection_anchor = None;
+    reset_chat_input_and_history_nav(state);
 }
 
 pub(super) fn slice_by_char(input: &str, start: usize, end: usize) -> String {

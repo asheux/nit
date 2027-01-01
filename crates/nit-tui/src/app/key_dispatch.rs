@@ -467,8 +467,14 @@ pub(super) fn handle_paste_event(
     }
 
     if state.fuzzy_search.open {
-        state.fuzzy_search.query.push_str(text);
-        fuzzy_runtime.run_search_for_mode(state);
+        // The picker is single-line. A trailing newline from the clipboard
+        // should not turn a valid path into an invisible, unmatchable query.
+        let query = text.lines().next().unwrap_or_default();
+        if !query.is_empty() {
+            let clean: String = query.chars().filter(|c| !c.is_control()).collect();
+            state.fuzzy_search.insert_query(&clean);
+            fuzzy_runtime.run_search_for_mode(state);
+        }
         return true;
     }
 
@@ -485,15 +491,6 @@ pub(super) fn handle_paste_event(
     if let Some(command_line) = state.command_line.as_mut() {
         command_line.append_paste(text);
         return true;
-    }
-
-    if state.agents.artifacts_popup_open {
-        let changed = insert_popup_chat_text(state, text);
-        if changed {
-            state.agents.note_event();
-            vitals.record_agent_event(Instant::now());
-        }
-        return changed;
     }
 
     if state.tree_focused() {
@@ -589,6 +586,12 @@ pub(super) fn map_key_to_action(
     state: &AppState,
     input: &mut InputState,
 ) -> Option<Action> {
+    // An approval chord, held key or paste must not discard an edit.
+    if state.prompt.is_some()
+        && (key.kind != KeyEventKind::Press || !KeyModifiers::SHIFT.contains(key.modifiers))
+    {
+        return None;
+    }
     // Prompt confirm takes precedence
     if let Some(Prompt::ConfirmQuit) = state.prompt {
         return match key.code {

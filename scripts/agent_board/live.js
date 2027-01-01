@@ -44,18 +44,24 @@ function matchesMail(m, filter, focus) {
     return !filter || filter === "mail" || filter === m.kind;
 }
 
-const short = (id) =>
-    id
+// Callsigns belong to the current task owner. A previous assignee may
+// still appear in history, so never apply a new owner's name to that ID.
+const short = (id, task) => {
+    const name = task?.agent_id === id && task.callsign;
+    const model = (name ? id.split("#")[0] : id)
         .replace(/#swarm-mis-\d+-clone-/, " · ")
         .replace(/^claude-/, "Claude ")
         .replace(/^gpt-/, "GPT-");
+    return name ? name + " · " + model : model;
+};
 
 const moved = (d) => d.from_agent !== d.to_agent;
 const reassigned = (task) => task.schedule?.some(moved) ?? false;
 const selfChecked = (task) =>
     task.schedule?.some((d) => d.reason === "Self-check") ?? false;
-const assignment = (d) =>
-    (moved(d) ? short(d.from_agent) + " → " : "") + short(d.to_agent);
+const assignment = (d, task) =>
+    (moved(d) ? short(d.from_agent, task) + " → " : "") +
+    short(d.to_agent, task);
 
 const working = (state) => state === "Approval" || state === "Running";
 const taskPriority = new Map([
@@ -83,10 +89,10 @@ function matchesTask(t, state, filter, query) {
             t.agent_id,
             t.excerpt,
             t.role,
-            short(t.agent_id),
+            short(t.agent_id, t),
         ) ||
         (t.schedule || []).some((d) =>
-            matches(d.from_agent, d.to_agent, d.reason, assignment(d)),
+            matches(d.from_agent, d.to_agent, d.reason, assignment(d, t)),
         )
     );
 }
@@ -385,7 +391,7 @@ function startBoard() {
         const firstThree = firstTasks.slice(0, 3);
         const filter = busy.length ? "working" : "Queued";
         const key = JSON.stringify([
-            firstThree.map((t) => [t.id, t.agent_id, t.title]),
+            firstThree.map((t) => [t.id, t.agent_id, t.callsign, t.title]),
             filter,
             visible.length,
             current.status,
@@ -393,14 +399,14 @@ function startBoard() {
         ]);
         if (key === activityKey) return;
         activityKey = key;
-        const lines = firstThree.map(({ id, agent_id, title }) => {
+        const lines = firstThree.map((task) => {
             const link = action(
-                id + " · " + short(agent_id),
-                () => focus(id),
+                task.id + " · " + short(task.agent_id, task),
+                () => focus(task.id),
                 "runningTask",
             );
-            link.title = title;
-            link.setAttribute("aria-label", link.textContent + " · " + title);
+            link.title = task.title;
+            link.setAttribute("aria-label", link.textContent + " · " + task.title);
             return link;
         });
         if (visible.length > 3)
@@ -673,6 +679,7 @@ function startBoard() {
             const key = JSON.stringify([
                 t.title,
                 t.agent_id,
+                t.callsign,
                 state,
                 decision,
                 opacity,
@@ -681,8 +688,8 @@ function startBoard() {
             const previousNode = nodes.get(t.id);
             if (previousNode?.key === key) continue;
             const agent = decision
-                ? assignment(decision) + " · " + decision.reason
-                : short(t.agent_id);
+                ? assignment(decision, t) + " · " + decision.reason
+                : short(t.agent_id, t);
             const group = svg(
                 "g",
                 {
@@ -732,9 +739,9 @@ function startBoard() {
             const compact = b.compact;
             const label = compact
                 ? id.length < 6
-                    ? id + "   " + tag
+                    ? id + "   " + (t.callsign || tag)
                     : id
-                : id + " · " + short(t.agent_id);
+                : id + " · " + short(t.agent_id, t);
             const available = b.align === "middle" ? step - 25 : 98;
             const limit = Math.floor(available / 7);
             const clipped =
@@ -833,7 +840,7 @@ function startBoard() {
             const link = peer
                 ? action(other, goToTask(other))
                 : el("span", other);
-            if (peer) link.title = peer.title + " · " + short(peer.agent_id);
+            if (peer) link.title = peer.title + " · " + short(peer.agent_id, peer);
             line.append(el("span", incoming ? "From" : "To"), link);
             const attempts = el("div");
             if (!l.history.length)
@@ -885,7 +892,7 @@ function startBoard() {
         const header = el("div", null, "line");
         for (const task of [m.from, m.to]) {
             const who = action(
-                short(task.agent_id),
+                short(task.agent_id, task),
                 goToTask(task.id),
                 task.agent_id.startsWith("claude") ? "claude" : "codex",
             );
@@ -916,7 +923,7 @@ function startBoard() {
         const broadcast = m.channel === "Broadcast";
         const model = el(
             "strong",
-            broadcast ? "nit · broadcast" : short(m.agent_id),
+            broadcast ? "nit · broadcast" : short(m.agent_id, task),
             broadcast
                 ? ""
                 : m.agent_id.startsWith("claude")
@@ -956,7 +963,7 @@ function startBoard() {
             task.id,
             task.agent_id,
             task.title,
-            short(task.agent_id),
+            short(task.agent_id, task),
         ];
         const add = (fields, build) => {
             const key = JSON.stringify(fields);
@@ -1001,7 +1008,7 @@ function startBoard() {
                     m.text,
                     m.task_id,
                     task?.title,
-                    short(m.agent_id),
+                    short(m.agent_id, task),
                 ];
                 if (!matches(...fields)) continue;
                 if (++shown > messageLimit) break;
@@ -1207,7 +1214,7 @@ function startBoard() {
         section.append(el("h3", "Assignment history"));
         for (const d of task.schedule) {
             const line = el("div", null, "line");
-            const route = el("em", assignment(d));
+            const route = el("em", assignment(d, task));
             route.title = moved(d)
                 ? d.from_agent + " → " + d.to_agent
                 : d.to_agent;
@@ -1258,7 +1265,7 @@ function startBoard() {
             const agent = el("div", null, "line");
             const model = el(
                 "span",
-                short(t.agent_id),
+                short(t.agent_id, t),
                 t.agent_id.startsWith("claude") ? "claude" : "codex",
             );
             model.title = t.agent_id;

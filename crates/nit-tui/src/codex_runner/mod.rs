@@ -2282,13 +2282,24 @@ fn append_stdout_line_capped(buf: &mut Vec<u8>, line: &[u8]) {
 
 use nit_core::agent_bus::failure_label;
 
-fn exec_error_message(payload: &serde_json::Value) -> Option<&str> {
-    payload
-        .pointer("/error/code")
-        .or_else(|| payload.get("code"))
-        .and_then(|code| failure_label(code.as_str()?))
-        .or_else(|| payload.get("message")?.as_str())
-        .or_else(|| payload.pointer("/error/message")?.as_str())
+// Exec and app-server can send either a typed rejection or just a message.
+// Keep the original numeric limit for Artifacts and Diag. A typed context
+// overflow must take precedence over what may be a quoted input rejection.
+fn codex_error_message(payload: &serde_json::Value) -> Option<&str> {
+    let error = payload.get("error").unwrap_or(payload);
+    let message = error
+        .get("message")
+        .and_then(|v| v.as_str())
+        .or_else(|| payload.get("message")?.as_str());
+    let label = ["codexErrorInfo", "code"]
+        .into_iter()
+        .find_map(|key| failure_label(error.get(key).or_else(|| payload.get(key))?.as_str()?));
+    if label.is_some_and(nit_core::agent_bus::input_too_long)
+        && message.is_some_and(nit_core::agent_bus::input_too_long)
+    {
+        return message;
+    }
+    label.or(message)
 }
 
 #[test]
@@ -2304,11 +2315,19 @@ fn structured_error_codes_override_provider_details() {
             "Failed · provider rate limit",
         ),
         (
+            json!({"error":{"code":"input_too_long","message":"Input exceeds the maximum length of 100 characters."}}),
+            "Input exceeds the maximum length of 100 characters.",
+        ),
+        (
+            json!({"error":{"code":"context_length_exceeded"}}),
+            "Failed · model context full",
+        ),
+        (
             json!({"error":{"code":"unknown","message":"original failure"}}),
             "original failure",
         ),
     ] {
-        assert_eq!(exec_error_message(&error), Some(expected));
+        assert_eq!(codex_error_message(&error), Some(expected));
     }
 }
 
@@ -2721,7 +2740,16 @@ fn run_exec_command(
                             }
                             let payload = value.get("payload").unwrap_or(&value);
                             if reply.failure.is_some() || payload["type"] == "error" {
-                                if let Some(msg) = exec_error_message(payload).or(reply.failure) {
+                                // Some versions repeat the error in turn.failed or
+                                // send an empty terminal event after the real error.
+                                let fallback = reply.failure.filter(|_| {
+                                    json_errors.is_empty() || payload["type"] != "turn.failed"
+                                });
+                                if let Some(msg) =
+                                    codex_error_message(payload).or(fallback).filter(|msg| {
+                                        json_errors.last().map(String::as_str) != Some(*msg)
+                                    })
+                                {
                                     push_json_error_capped(&mut json_errors, msg.to_string());
                                     let _ = event_tx.send(AgentBusEvent::TurnLog {
                                         agent_id: model.clone(),

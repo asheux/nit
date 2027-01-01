@@ -123,12 +123,13 @@ impl Page {
         self.anchor = row;
         self.column = self.rows[row].snap(col);
         self.goal = self.column;
-        self.original_line = None;
+        self.original_source = None;
         self.at_end = false;
         self.top = self.top.clamp((row + 1).saturating_sub(self.height), row);
     }
 
     pub(crate) fn vertical(&mut self, down: bool) {
+        self.clamp_cursor_to_page();
         let goal = self.goal;
         let row = self
             .anchor
@@ -139,6 +140,7 @@ impl Page {
     }
 
     pub(crate) fn horizontal(&mut self, right: bool) {
+        self.clamp_cursor_to_page();
         let (i, col) = self.point();
         let next = if right {
             self.rows[i]
@@ -157,7 +159,11 @@ impl Page {
     }
 
     pub(crate) fn clear_selection(&mut self) -> bool {
-        self.selection.take().is_some()
+        let selected = self.selection.take().is_some();
+        if selected {
+            self.clamp_cursor_to_page();
+        }
+        selected
     }
 
     pub(crate) fn extend(&mut self, from: Point) {
@@ -249,6 +255,9 @@ impl Page {
     }
 
     pub(crate) fn link(&self) -> Option<&str> {
+        if !self.anchor_visible() {
+            return None;
+        }
         document::link_at(self.rows.get(self.anchor)?, self.column)
     }
 
@@ -268,6 +277,7 @@ impl Page {
     }
 
     pub(crate) fn seek_link(&mut self, forward: bool) {
+        self.clamp_cursor_to_page();
         let stops = &self.link_starts;
         let next = if forward {
             let i = stops.partition_point(|p| *p <= self.point());

@@ -46,6 +46,29 @@ of eight places. The remaining three can take other work. Ten facts in
 a catalog can belong to one label. Give the team a list headed `Tickets:`
 only when you intend separate assignments.
 
+### Split a large review
+
+Give each worker a question that can be answered on its own. Say what
+evidence to return and what the reviewer should check. For example,
+try this in a folder with a catalog.
+
+```text
+@swarm 100 No edits. Check the dates in catalog.md. Group the entries by decade. Check each decade independently and cite the lines for each discrepancy. Have a separate reviewer check the findings against the catalog. Report missing dates, disagreements and corrections in chat.
+```
+
+For read-only work, the planner can give nit a shared instruction and a
+list of independent questions. nit removes blank entries and exact repeats
+within that list. It distributes the questions as workers become available.
+For a long list, separate workers combine small groups of results before
+one worker compares the groups. The reviewer receives that comparison.
+Open the individual tasks on the board to check the original evidence.
+
+This works best when each part has its own evidence. If every step depends
+on the previous one, extra workers may stay idle. A large team can also
+repeat the same mistake. Ask for sources and specify a way to check them.
+
+### Check who reviewed the work
+
 For a `check`, nit follows the inputs back through earlier tasks. If a
 worker wrote a draft and someone else summarized it, both contributed to
 the summary. nit looks for a third worker to check it. A worker who
@@ -182,6 +205,11 @@ that required sequential decisions. [Anthropic’s research workflow](https://ww
 also highlights the cost of agents duplicating a search. In nit, split the
 two labels because each has a different object. Read their shared source once.
 
+Two other ideas shape large reviews. [Dean and Ghemawat's MapReduce](https://research.google/pubs/mapreduce-simplified-data-processing-on-large-clusters/)
+separates work on individual inputs from combining their results.
+[Timothy Gowers's account of Polymath](https://gowers.wordpress.com/2009/03/24/can-polymath-be-scaled-up/)
+explains how much shared understanding even a small contribution can require.
+Each worker gets the original question alongside its own assignment.
 
 - **Use scarce options first.** Donald Knuth, *The Art of Computer
   Programming*, Vol. 4B, §7.2.2.1, Algorithm X, step X3 and exercises 9–10,

@@ -354,6 +354,7 @@ def check_board(workspace, inspection):
     metadata = missions.collect(sources)["missions"][0]
     assert mail(metadata) == dict.fromkeys(expected)
     assert all(text not in json.dumps(metadata) for text in expected.values())
+    return metadata
 
 
 def conversation(terminal, workspace, home, *, mode):
@@ -408,7 +409,7 @@ def conversation(terminal, workspace, home, *, mode):
         # Only test_recipe.py is eligible for automatic verification. The
         # recipe and unrelated workspace files must stay out of this scan.
         frame = terminal.wait(
-            "AGENT REPORT", "Reported by gpt-fixture", "1 file scanned",
+            "AGENT REPORT", "Reported by ", "1 file scanned",
             chat=("Team summary", ANSWERS[turn - 1], "Mission · Done"), steady=0.3
         )
         assert "Checking a mild dose." not in frame and "Checking a strong dose." not in frame
@@ -420,7 +421,13 @@ def conversation(terminal, workspace, home, *, mode):
             terminal.send("\x0f")
             terminal.wait(chat=("▸", "Team summary"))
         check_calls(home, turn, template, "workspace-write" if mode == "lab" else "danger-full-access")
-        check_board(workspace, inspection=turn == 2 and template == "lab")
+        board = check_board(workspace, inspection=turn == 2 and template == "lab")
+        # The second turn is read-only. The scan still belongs to the
+        # original writer, even when the next plan uses different workers.
+        if turn == 1:
+            writer = next(t for t in board["tasks"] if t["id"] == "integrate")
+            reporter = writer.get("callsign", writer["agent_id"])
+        terminal.wait(f"Reported by {reporter}", "1 file scanned", steady=0.1)
         for path, text in OUTPUTS.items():
             assert (workspace / path).read_text() == text
         assert ("Auto swarm chose lab with 4 agents" in frame) == (mode == "auto")

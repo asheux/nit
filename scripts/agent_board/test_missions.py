@@ -47,6 +47,21 @@ class MissionTests(unittest.TestCase):
         self.assertEqual(view["tasks"][-1]["deps"], ids)
         self.assertEqual(view["evidence"][0]["sources"], ids)
 
+    def test_optional_clone_names_survive_without_publishing_arbitrary_labels(self):
+        def view(name):
+            self.task["callsign"] = name
+            self.path.write_text(json.dumps(self.run))
+            return missions.collect(self.sources)["missions"][0]["tasks"][0]
+
+        self.assertNotIn("callsign", view("Kestrel"))
+        agent = "gpt#swarm-mis-001-clone-8100"
+        self.task["agent_id"] = agent
+        for name in ("Kestrel", "Arctic Kite", "Arctic Kite 2"):
+            row = view(name)
+            self.assertEqual((row["agent_id"], row["callsign"]), (agent, name))
+        for bad in ("Secret", "Private/path", "unexpected text", "", None, []):
+            self.assertNotIn("callsign", view(bad))
+
     def test_long_agent_ids_survive_reassignment_and_mail(self):
         owner = "vendor-model." * 10 + "v1#swarm-mis-001-clone-1099"
         self.task.update(agent_id=owner, schedule=[dict(

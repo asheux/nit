@@ -89,6 +89,21 @@ test("balanced lanes preserve the best fit for mixed stage sizes", () => {
     }
 });
 
+test("a worker callsign labels its own assignment and remains searchable", () => {
+    const task = {
+        id: "compare",
+        agent_id: "gpt-a#mp-pane-00#swarm-mis-001-clone-96",
+        callsign: "Arctic Kite",
+    };
+    const decision = {
+        from_agent: "claude-b#swarm-mis-001-clone-04",
+        to_agent: task.agent_id,
+    };
+    assert.equal(assignment(decision, task), "Claude b · 04 → Arctic Kite · GPT-a");
+    assert.ok(matchesTask(task, "Running", "", "arctic kite"));
+    assert.ok(matchesTask(task, "Running", "", task.agent_id));
+});
+
 test("self-check warnings survive retries without requiring a transfer", () => {
     const task = { id: "proof", agent_id: "a", role: "review" };
     const check = { from_agent: "a", to_agent: "a", reason: "Self-check" };

@@ -72,7 +72,7 @@ pub fn build_pane_thread_rows_with_breathers_for_pane(
     let ordered = visible_messages_grouped_for_pane(state, pane_idx, mission, agent);
     let pulse_on = pulse_on(state);
 
-    let pending = super::pending_by_message(state, &ordered.anchors);
+    let pending = super::pending_by_message(state, swarm, &ordered.anchors);
     let mut inline_shown = HashSet::<&str>::new();
     let mut combined: Vec<ThreadRow> = Vec::new();
     for (msg_idx, msg) in ordered.messages {
@@ -294,7 +294,7 @@ fn live_detail(text: &str, width: usize) -> ThreadRow {
 }
 
 /// One line when the task and its owner both fit. On smaller panes the
-/// task moves under the owner, keeping its distinguishing suffix visible.
+/// task moves under the owner and the worker name takes priority over the model.
 fn live_turn(
     rows: &mut Vec<ThreadRow>,
     width: usize,
@@ -340,19 +340,22 @@ fn live_turn(
         }
         _ => "Queued".to_owned(),
     };
-    let show_age = frame.is_some() || room >= age.width() + 6;
+    let callsign = badge.split_once(" · ").map(|(name, _)| name);
+    let show_age =
+        frame.is_some() || room >= age.width() + 2 + callsign.map_or(4, UnicodeWidthStr::width);
     let available = room.saturating_sub(if show_age { age.width() + 2 } else { 0 });
-    let (name, suffix) = badge
-        .rsplit_once("#clone-")
-        .map_or((badge, String::new()), |(name, n)| (name, format!(" #{n}")));
-    let owner_width = name.width() + suffix.width();
-    let name = if owner_width > available {
-        let prefix = super::finished::fit(name, available.saturating_sub(suffix.width() + 1));
-        format!("{prefix}…")
+    let owner = if badge.width() > available {
+        callsign.unwrap_or(badge)
     } else {
-        name.to_owned()
+        badge
     };
-    text.push_str(&super::finished::fit(&format!("{name}{suffix}"), available));
+    let owner_width = owner.width();
+    if owner_width > available && available > 0 {
+        text.push_str(&super::finished::fit(owner, available - 1));
+        text.push('…');
+    } else {
+        text.push_str(&super::finished::fit(owner, available));
+    }
     let title_end = text.len();
     let mut below = None;
     if !activity.is_empty() && !queued {
@@ -417,9 +420,22 @@ fn heading(
 ) -> ThreadRow {
     let mut text = format!("  {ecg}  {label}");
     if let Some((done, total, failed)) = progress {
-        let mut count = format!("{done}/{total} done");
-        if failed > 0 {
-            count.push_str(&format!(" · {failed} failed"));
+        let mut count = format!("Tasks {done}/{total}");
+        let failures = if failed > 0 {
+            format!(" · {failed} failed")
+        } else {
+            String::new()
+        };
+        if count.width() + failures.width() + " done".len() <= width {
+            count.push_str(" done");
+        }
+        if count.width() + failures.width() <= width {
+            count.push_str(&failures);
+        } else if failed > 0 {
+            count = format!("Tasks failed {failed}");
+        } else {
+            // Don't turn a clipped denominator into a smaller task count.
+            count = "Tasks".into();
         }
         let title = label.trim_end_matches(" ...");
         text = format!("  {ecg}  {title}");
@@ -443,6 +459,58 @@ fn heading(
     ThreadRow {
         text: super::finished::fit(&text, width),
         kind: ThreadRowKind::Breather,
+    }
+}
+
+// Only the team limit includes the planner. Worker usage spans the current
+// task graph, while active workers and queued turns are live counts.
+fn append_team_summary(
+    rows: &mut Vec<ThreadRow>,
+    width: usize,
+    limit: usize,
+    used: usize,
+    active: usize,
+    queued: usize,
+) {
+    let capacity = format!("Up to {limit} agents incl. planner");
+    // Keep complete labels and numbers together, even in split panes.
+    let indent = if width >= WIDE_TURN { "  " } else { "" };
+    let room = width - indent.len();
+    let usage = format!("{used} worker{} used", if used == 1 { "" } else { "s" });
+    let usage = if usage.len() <= room {
+        usage
+    } else {
+        format!("Used {used}")
+    };
+    let waiting = (queued > 0).then(|| {
+        let label = format!("{queued} queued turn{}", if queued == 1 { "" } else { "s" });
+        if label.len() <= room {
+            label
+        } else {
+            format!("{queued} queued")
+        }
+    });
+    let mut line = if capacity.len() <= room {
+        capacity
+    } else {
+        format!("Team max {limit}")
+    };
+    for part in [usage, format!("{active} active")]
+        .into_iter()
+        .chain(waiting)
+    {
+        if line.width() + 3 + part.len() <= room {
+            line.push_str(" · ");
+            line.push_str(&part);
+        } else {
+            if line.width() <= room {
+                rows.push(live_detail(&format!("{indent}{line}"), width));
+            }
+            line = part;
+        }
+    }
+    if line.width() <= room {
+        rows.push(live_detail(&format!("{indent}{line}"), width));
     }
 }
 
@@ -570,12 +638,14 @@ pub(super) fn breather_rows_for_user_prompt(
             .find(|m| m.id == mid && m.swarm)
     });
     let swarm_mission_id = mission.map(|m| m.id.as_str());
-    // assigned_agents is a reservation. It may include thousands of lanes
-    // that never receive a task. Show actual work, in stable roster order.
+    // Show actual work in stable roster order. The planning pool can be
+    // much larger than the number of agents that ever receive a task.
     let mut queued = HashSet::new();
+    let mut queued_turn_count = 0;
     for (agent, mid) in queued_turns(state) {
         if mission_ctx.is_none() || mid == mission_ctx || (!pane_isolate && mission.is_none()) {
             queued.insert(agent);
+            queued_turn_count += 1;
         }
     }
     let mut ordered_ids = Vec::new();
@@ -614,6 +684,8 @@ pub(super) fn breather_rows_for_user_prompt(
         if active && (in_context || include_others) {
             if state.agents.active_turns[id].stage.as_deref() == Some("queued") {
                 waiting.push(agent.id.clone());
+                // The provider has accepted this turn but hasn't started it.
+                queued_turn_count += 1;
             } else {
                 ordered_ids.push(agent.id.clone());
             }
@@ -621,7 +693,8 @@ pub(super) fn breather_rows_for_user_prompt(
             waiting.push(agent.id.clone());
         }
     }
-    let any_active = !ordered_ids.is_empty() || shadow_active;
+    let active_count = ordered_ids.len();
+    let any_active = active_count > 0 || shadow_active;
     let any_queued = !waiting.is_empty() || shadow_queued;
     ordered_ids.append(&mut waiting);
     if ordered_ids.is_empty() && mission.is_none() && !any_active && !any_queued {
@@ -725,6 +798,25 @@ pub(super) fn breather_rows_for_user_prompt(
         for task in runtime.running_tasks(mid) {
             writing |= task.writes;
             running.insert(task.agent_id.as_str(), task);
+        }
+        if let Some(team) = runtime
+            .session_config(mid)
+            .filter(|_| !swarm_mission_complete)
+        {
+            // Exclude the planner even if it reviews a task. A direct
+            // conversation or a gate check isn't a worker task either.
+            let active = ordered_ids[..active_count]
+                .iter()
+                .filter(|id| **id != team.planner_agent_id && running.contains_key(id.as_str()))
+                .count();
+            append_team_summary(
+                &mut rows,
+                width,
+                team.size,
+                runtime.dispatched_worker_count(mid),
+                active,
+                queued_turn_count,
+            );
         }
     }
     if mission.is_none() || writing {

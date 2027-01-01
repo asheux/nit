@@ -1,10 +1,10 @@
 use std::time::{Duration, Instant};
 
-use crate::swarm::SWARM_CLONE_INFIX;
+pub(super) use crate::swarm::compact_agent_display_id as compact_agent_id_for_log;
 use crate::vitals::{AgentVitalsState, DiagSeverity, LabVitalsSnapshot, VitalsState};
 use nit_core::{
     AgentAlertSeverity, AgentBusEvent, AgentDiagnosticEvent, AgentStatus, AppState,
-    McpConnectionState, OPERATOR_CANCEL_TURN_MESSAGE,
+    McpConnectionState,
 };
 
 use super::chat_cursor::timestamp_label;
@@ -46,8 +46,7 @@ pub(super) fn record_agent_bus_vitals(vitals: &mut VitalsState, event: &AgentBus
     match event {
         // Match the bus's soft-cancel path for operator and transport stops.
         AgentBusEvent::TurnFailed { message, .. }
-            if message == OPERATOR_CANCEL_TURN_MESSAGE
-                || nit_core::agent_bus::is_runner_internal_cancel(message) => {}
+            if nit_core::agent_bus::is_soft_cancel(message) => {}
         AgentBusEvent::TurnFailed { .. } => vitals.record_diag_event(now, DiagSeverity::Error),
         AgentBusEvent::TurnLog { message, .. } => {
             let lowered = message.to_ascii_lowercase();
@@ -66,29 +65,6 @@ pub(super) fn record_agent_bus_vitals(vitals: &mut VitalsState, event: &AgentBus
             AgentAlertSeverity::Info => {}
         },
         _ => {}
-    }
-}
-
-// Strip the `#swarm-<mission>-` segment so log output reads as
-// `claude-opus-4-7#clone-01` instead of
-// `claude-opus-4-7#swarm-mis-001-clone-01`. Mirrors the compaction used in
-// the signals/claims overlay.
-pub(super) fn compact_agent_id_for_log(id: &str) -> String {
-    let Some((base, rest)) = id.split_once(SWARM_CLONE_INFIX) else {
-        return id.to_string();
-    };
-    let Some(first_dash) = rest.find('-') else {
-        return id.to_string();
-    };
-    let after_first = &rest[first_dash + 1..];
-    let Some(second_dash_rel) = after_first.find('-') else {
-        return id.to_string();
-    };
-    let suffix = &after_first[second_dash_rel + 1..];
-    if suffix.is_empty() {
-        id.to_string()
-    } else {
-        format!("{base}#{suffix}")
     }
 }
 

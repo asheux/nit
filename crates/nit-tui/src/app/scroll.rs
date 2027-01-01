@@ -112,6 +112,24 @@ pub(super) fn adjust_fuzzy_scroll(state: &mut AppState, list_height: usize) {
     state.fuzzy_search.scroll_offset = scroll.min(max_scroll);
 }
 
+/// The wheel moves the viewport. Keep the same file selected until it leaves
+/// the visible rows, so the next redraw doesn't undo the movement.
+pub(super) fn scroll_tree_rows(
+    offset: &mut usize,
+    selected: &mut usize,
+    total: usize,
+    height: u16,
+    delta: i32,
+) {
+    let height = usize::from(height);
+    if height == 0 {
+        return;
+    }
+    bump_scroll_clamped(offset, delta, total.saturating_sub(height));
+    let last = (*offset + height).min(total).saturating_sub(1);
+    *selected = (*selected).clamp(*offset, last);
+}
+
 pub(super) fn adjust_file_tree_scroll(state: &mut AppState, editor_area: ratatui::layout::Rect) {
     let inner_height =
         crate::widgets::file_tree_view::rows_area(editor_area, state).height as usize;

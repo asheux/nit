@@ -174,7 +174,8 @@ fn git_check_ignore_drains_large_ignored_listings() {
     paths.push(b"visible.rs".to_vec());
     let (send, recv) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let result = super::git_check_ignore(root.path(), &paths);
+        let result =
+            super::git_check_ignore(root.path(), paths.iter().map(|p| (p.as_slice(), false)));
         send.send((result, paths)).unwrap();
     });
     let (result, paths) = recv
@@ -184,6 +185,136 @@ fn git_check_ignore_drains_large_ignored_listings() {
     assert_eq!(ignored.len(), paths.len() - 1);
     assert!(paths[..paths.len() - 1].iter().all(|p| ignored.contains(p)));
     assert!(!ignored.contains(b"visible.rs".as_slice()));
+}
+
+#[cfg(unix)]
+#[test]
+fn ignore_filter_uses_literal_raw_names_including_pathspec_punctuation() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(root.join(".gitignore"), b":magic\n*.tmp\nbuild/\n").unwrap();
+    for name in [":magic", ":(glob)*", "file.tmp", "keep.rs"] {
+        fs::write(root.join(name), "").unwrap();
+    }
+    fs::create_dir(root.join("build")).unwrap();
+    let mut list = super::collect_dir_entries(root, false).unwrap();
+    list.filter_ignored(root);
+    list.sort();
+    assert!(list
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .eq([":(glob)*", "keep.rs"]));
+
+    // Some filesystems (including APFS) only accept UTF-8 file names.
+    let raw = OsStr::from_bytes(b"file-\xff");
+    if fs::write(root.join(raw), "").is_ok() {
+        fs::write(root.join("file-�"), "").unwrap();
+        fs::write(root.join(".gitignore"), b"file-\xff\n").unwrap();
+        let mut list = super::collect_dir_entries(root, false).unwrap();
+        list.filter_ignored(root);
+        assert!(list.entries.iter().any(|e| e.path == root.join("file-�")));
+        assert!(list.entries.iter().all(|e| e.path != root.join(raw)));
+    }
+}
+
+#[test]
+fn metadata_only_changes_do_not_resend_listings_but_explicit_requests_still_do() {
+    use super::{TreeWatch, LISTING_RECHECK_DELAY};
+    let root = temp_root();
+    fs::write(root.join("keep.rs"), "").unwrap();
+    fs::write(root.join(".hidden"), "").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watch = TreeWatch::default();
+    watch.sync(1, vec![root.clone()], false, false);
+    let now = std::time::Instant::now();
+    watch.refresh_at(&tx, now);
+    assert_eq!(rx.try_iter().count(), 1);
+    watch.refresh_at(&tx, now + LISTING_RECHECK_DELAY);
+    fs::write(root.join(".temporary"), "").unwrap();
+    watch
+        .dirs
+        .get_mut(&root)
+        .unwrap()
+        .stamp
+        .as_mut()
+        .unwrap()
+        .modified = None;
+    watch.refresh_at(&tx, now + LISTING_RECHECK_DELAY);
+    assert!(rx.try_recv().is_err());
+    assert!(watch.dirs[&root].recheck.is_some());
+    watch.dirs.get_mut(&root).unwrap().requested = true;
+    watch.refresh_at(&tx, now + LISTING_RECHECK_DELAY);
+    assert_eq!(rx.try_iter().count(), 1);
+    cleanup(&root);
+}
+
+#[test]
+fn bursts_only_list_the_latest_tree_and_keep_requested_children() {
+    use super::{FileTreeCommand, FileTreeEvent};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let child = root.join("child");
+    fs::create_dir(&child).unwrap();
+    let (commands, input) = std::sync::mpsc::channel();
+    let (events, output) = std::sync::mpsc::channel();
+    for generation in [0, 1] {
+        commands
+            .send(FileTreeCommand::Watch {
+                generation,
+                dirs: vec![root.to_owned(), child.clone()],
+                requested: vec![root.to_owned(), child.clone()],
+                show_hidden: generation == 1,
+                show_ignored: true,
+            })
+            .unwrap();
+    }
+    // The next sync should include the first listing even with no new requests.
+    commands
+        .send(FileTreeCommand::Watch {
+            generation: 1,
+            dirs: vec![root.to_owned(), child.clone()],
+            requested: vec![],
+            show_hidden: true,
+            show_ignored: true,
+        })
+        .unwrap();
+    commands.send(FileTreeCommand::Shutdown).unwrap();
+    super::runner_loop(input, events);
+    let paths = output.try_iter().map(|event| match event {
+        FileTreeEvent::DirListed {
+            generation: 1, dir, ..
+        } => dir,
+        _ => panic!("unexpected or obsolete listing"),
+    });
+    assert!(paths.eq([root.to_owned(), child]));
+}
+
+#[test]
+fn folders_sort_first_with_deterministic_case_ties() {
+    let mut list = super::Listing::default();
+    for (name, is_dir) in [("z", false), ("a", false), ("A", false), ("Zed", true)] {
+        list.entries.push(nit_core::DirEntryModel {
+            name: name.into(),
+            path: name.into(),
+            is_dir,
+            is_symlink: false,
+        });
+    }
+    list.sort();
+    assert!(list
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .eq(["Zed", "A", "a", "z"]));
 }
 
 #[test]
@@ -264,6 +395,9 @@ fn ignore_changes_only_relist_the_affected_subtree() {
     watch.refresh(&tx);
     assert_eq!(rx.try_iter().count(), 4);
     fs::write(folder.join(".gitignore"), "*.tmp\n").unwrap();
+    // The mutation worker also requests a listing of the edited directory.
+    // That request must not discard its previous ignore stamp.
+    watch.dirs.get_mut(&folder).unwrap().requested = true;
     watch.refresh(&tx);
     let refreshed = rx.try_iter().map(|event| match event {
         super::FileTreeEvent::DirListed { dir, .. } => dir,

@@ -56,14 +56,15 @@ pub(super) fn map_job_output_mouse_with_swarm(
     screen: ratatui::layout::Rect,
     state: &AppState,
     clamp: bool,
-) -> Option<(usize, usize, usize, Vec<String>)> {
+) -> Option<(usize, usize, usize, agent_ops_view::Document)> {
     let layout = layout::split(screen);
     let text_area = job_output_text_area(layout.job);
     if !point_in_rect(mouse.column, mouse.row, text_area) && !clamp {
         return None;
     }
     let text_width = text_area.width as usize;
-    let lines = agent_ops_view::current_lines_for_width_with_swarm(state, Some(swarm), text_width);
+    let doc = agent_ops_view::document(state, Some(swarm), text_width, &Theme::default());
+    let lines = &doc.rows;
     if lines.is_empty() {
         return None;
     }
@@ -71,16 +72,21 @@ pub(super) fn map_job_output_mouse_with_swarm(
     let total = lines.len();
     let max_scroll = total.saturating_sub(height);
     let scroll = state.agents.ops_scroll.min(max_scroll);
+    // A fresh click in empty space must not select the last item. Drags
+    // still clamp at the document's end to allow selecting the final row.
+    if !clamp && scroll + usize::from(mouse.row.saturating_sub(text_area.y)) >= total {
+        return None;
+    }
     let start = scroll;
     let (line_idx, col) = map_mouse_to_line_col(
         mouse,
         text_area,
-        &lines,
+        lines,
         start,
         state.settings.editor.tab_width as usize,
         clamp,
     )?;
-    Some((line_idx, col, text_width, lines))
+    Some((line_idx, col, text_width, doc))
 }
 
 pub(super) fn map_help_popup_mouse(

@@ -26,6 +26,7 @@ pub(super) fn fallback_tasks(
             format!("The planner could not finish ({err}). Summarize the fallback results.")
         }),
         integrator_agent_id: None,
+        parts: Default::default(),
         warnings: Vec::new(),
     };
     let Some(writer) = integrator else {

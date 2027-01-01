@@ -132,8 +132,12 @@ fn unborn_detached_and_failed_status_remain_distinct_in_compact_layout() {
 }
 
 #[test]
-fn dirty_title_retains_porcelain_tracking_context() {
+fn changes_title_keeps_only_the_local_branch_when_files_change() {
     let mut state = fixture();
+    state.change_review.branch = "fix/swarm-demand-planning".into();
+    state.change_review.upstream = Some("origin/fix/swarm-demand-planning".into());
+    let clean = screen(&state, 100, 15);
+    assert!(clean.starts_with("┌ CHANGES  fix/swarm-demand-planning ─"));
     state
         .change_review
         .files
@@ -142,8 +146,9 @@ fn dirty_title_retains_porcelain_tracking_context() {
             index: 'M',
             worktree: ' ',
         });
-    let output = screen(&state, 70, 15);
-    assert!(output.contains("main...origin/main [ahead 2, behind 1]"));
+    let output = screen(&state, 100, 15);
+    assert_eq!(output.lines().next(), clean.lines().next());
+    assert!(output.contains("1 staged"));
     assert!(!output.contains("Recent commits"));
 }
 
@@ -172,39 +177,69 @@ fn git_colors_keep_patch_headers_distinct_from_source_and_indices() {
 }
 
 #[test]
-fn history_list_uses_roster_surface_and_patch_uses_main_canvas() {
-    let state = fixture();
+fn history_tints_only_file_navigation_and_keeps_the_commit_selection_distinct() {
+    let mut state = fixture();
+    state.change_review.commit_file_count = 4;
+    state
+        .change_review
+        .preview_files
+        .insert(0, "main.rs".into());
     let theme = Theme {
         background: Color::Rgb(9, 19, 29),
-        editor_background: Color::Rgb(70, 81, 92),
+        list_background: Color::Rgb(70, 81, 92),
         ..Theme::default()
     };
-    let mut term = Terminal::new(TestBackend::new(70, 17)).unwrap();
-    term.draw(|f| super::super::render(f, f.size(), &state, &theme))
-        .unwrap();
-    let buf = term.backend().buffer();
-    let r = layout(buf.area, &state.change_review);
-    for row in [r.summary.y, r.tracking.y, r.heading.y, r.commits.y + 1] {
-        assert_eq!(
-            buf.get(r.commits.right() - 1, row).bg,
-            theme.list_background()
-        );
-    }
-    assert_eq!(buf.get(r.commits.x, r.commits.y).bg, theme.selection_bg);
-    for area in [r.detail, r.patch] {
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                assert_eq!(buf.get(x, y).bg, theme.background);
+    for (height, expanded, ruled) in [(17, false, false), (24, false, true), (24, true, true)] {
+        let mut term = Terminal::new(TestBackend::new(70, height)).unwrap();
+        state.change_review.history_patch_open = expanded;
+        for loading in [false, true] {
+            state.change_review.preview_commit =
+                (!loading).then(|| state.change_review.commits[0].id.clone());
+            term.draw(|f| super::super::render(f, f.size(), &state, &theme))
+                .unwrap();
+            let buf = term.backend().buffer();
+            let r = layout(buf.area, &state.change_review);
+            assert_eq!(r.detail.y - r.commits.bottom(), u16::from(ruled));
+            assert_eq!(r.patch.y - r.path.bottom(), u16::from(ruled));
+            if ruled {
+                for y in [r.commits.bottom(), r.path.bottom()] {
+                    for x in r.path.x..r.path.right() {
+                        let cell = buf.get(x, y);
+                        assert_eq!(cell.symbol(), "─");
+                        assert_eq!(cell.fg, theme.border);
+                        assert_eq!(cell.bg, theme.list_background());
+                    }
+                }
+            }
+            if !expanded {
+                assert_eq!(buf.get(r.commits.x, r.commits.y).bg, theme.selection_bg);
+                assert_eq!(buf.get(r.commits.x, r.commits.y + 1).bg, theme.background);
+            }
+            for (area, background) in [
+                (r.summary, theme.background),
+                (r.tracking, theme.background),
+                (r.heading, theme.background),
+                (r.detail, theme.list_background()),
+                (r.path, theme.list_background()),
+                (r.patch, theme.background),
+                (r.footer, theme.background),
+            ] {
+                for y in area.y..area.bottom() {
+                    for x in area.x..area.right() {
+                        assert_eq!(buf.get(x, y).bg, background, "({x}, {y})");
+                    }
+                }
             }
         }
     }
-    assert_eq!(buf.get(r.footer.x, r.footer.y).bg, theme.background);
 }
 
 #[test]
 fn commit_dates_align_under_their_heading_and_yield_space_on_small_panes() {
-    let state = fixture();
-    for width in [28, 64] {
+    let mut state = fixture();
+    state.change_review.commits[0].date = "2026-11-23 19:17:02".into();
+    state.change_review.commits[1].date = "2026-11-23 19:09:50".into();
+    for width in [28, 53, 54, 64, 73, 74, 100] {
         let output = screen(&state, width, 16);
         let heading = output
             .lines()
@@ -214,14 +249,48 @@ fn commit_dates_align_under_their_heading_and_yield_space_on_small_panes() {
             .lines()
             .find(|line| line.contains("Commit 0"))
             .unwrap();
-        if width == 64 {
+        if width >= 54 {
             let column =
                 |line: &str, label: &str| line[..line.find(label).unwrap()].chars().count();
             assert_eq!(column(heading, "Date"), column(commit, "2026-11-23"));
+            assert!(heading.contains("newest first"));
+            assert_eq!(commit.contains("19:17:02"), width >= 74);
+            if width >= 74 {
+                assert!(output.find("19:17:02").unwrap() < output.find("19:09:50").unwrap());
+            }
         } else {
             assert!(!heading.contains("Date"));
             assert!(!commit.contains("2026-11-23"));
         }
+    }
+}
+
+#[test]
+fn newer_commits_link_returns_to_the_top_from_both_views() {
+    for (width, expanded) in [(32, false), (64, false), (24, true), (86, true)] {
+        let mut state = fixture();
+        let review = &mut state.change_review;
+        review.selected = 7;
+        review.preview_commit = Some(review.commits[7].id.clone());
+        review.scroll = 14;
+        review.history_patch_open = expanded;
+        review.commits[7].subject = "A long subject line covering the width of a small pane".into();
+        let output = screen(&state, width, 17);
+        let (y, row) = output
+            .lines()
+            .enumerate()
+            .find(|(_, row)| row.contains("↑ 7 newer"))
+            .unwrap();
+        assert_eq!(row.contains("Home"), !expanded && width == 64);
+        let x = row[..row.find('↑').unwrap()].chars().count() as u16;
+        let area = Rect::new(0, 0, width, 17);
+        let review = &mut state.change_review;
+        mouse_select(review, area, Position::new(x - 1, y as u16));
+        assert_eq!(review.selected, 7);
+        mouse_select(review, area, Position::new(x, y as u16));
+        assert_eq!((review.selected, review.scroll), (0, 0));
+        assert!(review.refresh && !review.history_patch_open && review.preview_commit.is_none());
+        assert!(!screen(&state, width, 17).contains("↑ 7 newer"));
     }
 }
 
