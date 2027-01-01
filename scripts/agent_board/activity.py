@@ -10,17 +10,21 @@ import time
 from collections import Counter
 
 
+# A callsign may include a modifier and a generation number. Narrow live
+# rows can omit the model, so match the full name before the separator.
+BADGE = r"[\w@#.:+-]+(?: [A-Z][a-z]+(?: [0-9]+)?)?"
+
 # Match nit's elapsed, heartbeat age and output age columns on a single
 # terminal row. A queued worker has "--" in the elapsed column.
 PROFILE = re.compile(
-    r"(?:^|[│┃])[ \t]*(?:[\w@#.:+-]+/)?([\w@#.:+-]+)[ \t]+"
+    rf"(?:^|[│┃])[ \t]*(?:[\w@#.:+-]+/)?({BADGE})(?: · [\w@#.:+-]+)?[ \t]+"
     r"([0-9]+(?:s|m[0-9]{2}s|h[0-9]{2}m))[ \t]+"
     r"(?:[0-9]+s|--)[ \t]+([0-9]+s|--)(?=[ \t│┃]|$)", re.M)
 # Live turns with a public update can put the agent and clock in the top
 # border. Require both corners so a time in a clipped title cannot match.
 LIVE = re.compile(
     r"(?:^|[│┃])[ \t]*(?P<frame>╭─)?●[ \t]+(?:[\w@#.:+ -]+/)?"
-    r"(?P<agent>[\w@#.:+-]+)(?: #(?P<clone>\d+))?"
+    rf"(?P<agent>{BADGE})(?: #(?P<clone>\d+))?"
     r"(?: · [^│┃\r\n]*[^│┃\s])?(?(frame) ─* |[ \t]{2,})"
     r"(?P<elapsed>[0-9]+(?:s|m[0-9]{2}s|h[0-9]{2}m))(?(frame)  ─╮)"
     r"(?=[ \t]*(?:[│┃]|$))",
@@ -106,16 +110,23 @@ def parse(screen, mission):
     for task in mission["tasks"]:
         if task["state"] in ("Queued", "Running", "Dispatched"):
             by_agent.setdefault(task["agent_id"], []).append(task)
-    badges = {agent: agent.replace("#swarm-" + mission["id"] + "-clone-", "#clone-").casefold()
-              for agent in by_agent}
-    counts = Counter(badges.values())
+    # Include older numbered badges in the same collision check. Approval
+    # dialogs are still attributed exclusively by the pinned routing ID.
+    badges = {}
+    for agent, tasks in by_agent.items():
+        legacy = agent.replace("#swarm-" + mission["id"] + "-clone-", "#clone-")
+        names = {t.get("callsign") for t in tasks}
+        badges[agent] = [legacy.casefold()]
+        if len(names) == 1 and None not in names:
+            badges[agent].append(names.pop().casefold())
+    counts = Counter(badge for group in badges.values() for badge in group)
     for agent, tasks in by_agent.items():
         candidates = [t for t in tasks if t["state"] == "Running"] or tasks
         if len(candidates) != 1:
             continue
         task = candidates[0]
-        badge = badges[agent]
-        timings = profiles.get(badge) if counts[badge] == 1 else None
+        matches = [profiles[b] for b in badges[agent] if counts[b] == 1 and b in profiles]
+        timings = matches[0] if len(matches) == 1 else None
         waiting = agent == pending_agent
         if timings or waiting:
             result["workers"].append(dict(id=task["id"], elapsed=timings[0] if timings else None,

@@ -6,7 +6,8 @@ Each GET /missions.json returns {"missions": [...]} in command-line order.
 A mission exposes its label, id, template, status, gate_selection, proof_required,
 proof_verdict, proof, report_status and tasks. A task exposes id, agent_id,
 role, title, state, deps (recorded task IDs), output_present and writes
-(booleans). Role, report status and proof verdict can be null.
+(booleans). Clones may include a display-only callsign. Role, report status
+and proof verdict can be null.
 Optional schedule entries list agent IDs, the recorded assignment reason
 and the remaining chain length at that decision, including the task itself.
 Newer missions include handoffs with source task ID, dispatch index,
@@ -301,6 +302,10 @@ def task_view(task, task_count):
                role=field(task["role"], nullable=True), title=title, state=field(task["state"]),
                deps=[field(dep, identifier=True) for dep in deps], output_present=task["output_present"],
                writes=task["writes"])
+    name = task.get("callsign")
+    if (valid_field(name) and re.search(r"#swarm-mis-[0-9]+-clone-[0-9]+$", row["agent_id"])
+            and re.fullmatch(r"[A-Z][a-z]+(?: [A-Z][a-z]+(?: [0-9]+)?)?", name)):
+        row["callsign"] = name
     if "schedule" in task:
         try:
             row["schedule"] = schedule_view(task["schedule"], row["agent_id"], task_count)

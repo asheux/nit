@@ -11,6 +11,30 @@ else:
 
 
 class ActivityTests(unittest.TestCase):
+    def test_callsigns_match_live_debug_and_narrow_rows_without_exposing_titles(self):
+        def worker(number, name):
+            return dict(id=str(number), agent_id=f"alpha#swarm-mis-001-clone-{number:02}",
+                        callsign=name, state="Running")
+
+        mission = dict(id="mis-001", tasks=[
+            worker(1, "Kestrel"), worker(92, "Arctic Kite"), worker(9000, "Arctic Kite 3")])
+        screen = ("nit\n3 agents active\n│mission=mis-001  ctx=98%\n"
+                  "│╭─●  Kestrel · alpha · Private title ──── 1m18s  ─╮ │\n"
+                  "│  ●  Arctic Kite          9s │\n"
+                  "│ Arctic Kite 3 · alpha    5s  0s  3s │\n"
+                  "Agent alpha#swarm-mis-001-clone-92 Approval required Allow once")
+        data = activity.parse(screen, mission)
+        self.assertEqual(data["workers"], [
+            dict(id="1", elapsed="1m18s", waiting=False, output_age=None),
+            dict(id="92", elapsed="9s", waiting=True, output_age=None),
+            dict(id="9000", elapsed="5s", waiting=False, output_age="3s")])
+        self.assertNotIn("Private", str(data))
+        # A real model can share a name, or two screen rows can name the
+        # same worker. In either case the clock is no longer attributable.
+        mission["tasks"].append(dict(id="base", agent_id="kestrel", state="Running"))
+        duplicate = screen + "\n│ alpha#clone-9000   8s  1s  0s │"
+        self.assertEqual(activity.parse(duplicate, mission)["workers"], data["workers"][1:2])
+
     def test_framed_progress_tracks_elapsed_without_parsing_the_message(self):
         mission = dict(id="mis-001", tasks=[
             dict(id="one", agent_id="alpha#swarm-mis-001-clone-01", state="Running"),
