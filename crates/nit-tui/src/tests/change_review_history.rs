@@ -172,33 +172,44 @@ fn git_colors_keep_patch_headers_distinct_from_source_and_indices() {
 }
 
 #[test]
-fn history_list_uses_roster_surface_and_patch_uses_main_canvas() {
-    let state = fixture();
+fn history_and_expanded_patches_keep_the_roster_background_while_loading() {
+    let mut state = fixture();
+    state
+        .change_review
+        .preview_files
+        .insert(0, "main.rs".into());
     let theme = Theme {
         background: Color::Rgb(9, 19, 29),
-        editor_background: Color::Rgb(70, 81, 92),
+        list_background: Color::Rgb(70, 81, 92),
         ..Theme::default()
     };
     let mut term = Terminal::new(TestBackend::new(70, 17)).unwrap();
-    term.draw(|f| super::super::render(f, f.size(), &state, &theme))
-        .unwrap();
-    let buf = term.backend().buffer();
-    let r = layout(buf.area, &state.change_review);
-    for row in [r.summary.y, r.tracking.y, r.heading.y, r.commits.y + 1] {
-        assert_eq!(
-            buf.get(r.commits.right() - 1, row).bg,
-            theme.list_background()
-        );
-    }
-    assert_eq!(buf.get(r.commits.x, r.commits.y).bg, theme.selection_bg);
-    for area in [r.detail, r.patch] {
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                assert_eq!(buf.get(x, y).bg, theme.background);
+    for expanded in [false, true] {
+        state.change_review.history_patch_open = expanded;
+        for loading in [false, true] {
+            state.change_review.preview_commit =
+                (!loading).then(|| state.change_review.commits[0].id.clone());
+            term.draw(|f| super::super::render(f, f.size(), &state, &theme))
+                .unwrap();
+            let buf = term.backend().buffer();
+            let r = layout(buf.area, &state.change_review);
+            if !expanded {
+                assert_eq!(buf.get(r.commits.x, r.commits.y).bg, theme.selection_bg);
+                assert_eq!(
+                    buf.get(r.commits.x, r.commits.y + 1).bg,
+                    theme.list_background()
+                );
             }
+            for area in [r.summary, r.tracking, r.heading, r.detail, r.path, r.patch] {
+                for y in area.y..area.bottom() {
+                    for x in area.x..area.right() {
+                        assert_eq!(buf.get(x, y).bg, theme.list_background(), "({x}, {y})");
+                    }
+                }
+            }
+            assert_eq!(buf.get(r.footer.x, r.footer.y).bg, theme.background);
         }
     }
-    assert_eq!(buf.get(r.footer.x, r.footer.y).bg, theme.background);
 }
 
 #[test]

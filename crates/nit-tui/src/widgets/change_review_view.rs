@@ -27,12 +27,18 @@ struct Regions {
     footer: Rect,
 }
 
+fn split_footer(mut body: Rect) -> (Rect, Rect) {
+    let height = u16::from(body.height >= 5);
+    body.height -= height;
+    let footer = Rect::new(body.x, body.bottom(), body.width, height);
+    (body, footer)
+}
+
 fn regions(area: Rect, count: usize) -> Regions {
-    let inner = Block::default().borders(Borders::ALL).inner(area);
+    let (inner, footer) = split_footer(Block::default().borders(Borders::ALL).inner(area));
     let row = |offset, height| Rect::new(inner.x, inner.y + offset, inner.width, height);
     let summary = row(0, inner.height.min(1));
-    let footer_height = u16::from(inner.height >= 5);
-    let body = inner.height.saturating_sub(summary.height + footer_height);
+    let body = inner.height - summary.height;
     // Keep actual entries and diff lines available in short panes.
     let heading_height = u16::from(body >= 6);
     let detail_height = u16::from(body >= 4);
@@ -47,7 +53,7 @@ fn regions(area: Rect, count: usize) -> Regions {
         files,
         detail,
         patch: row(detail.bottom() - inner.y, content - file_rows),
-        footer: row(inner.height - footer_height, footer_height),
+        footer,
     }
 }
 
@@ -156,34 +162,30 @@ fn branch_label(review: &ChangeReview) -> Cow<'_, str> {
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let review = &state.change_review;
     let focused = state.focus == PaneId::Changes;
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::ALL)
-            .style(Style::default().bg(theme.background).fg(theme.foreground))
-            .border_style(Style::default().fg(if focused {
-                theme.border_focused
-            } else {
-                theme.border
-            }))
-            .title(Line::styled(
-                format!(" CHANGES  {} ", branch_label(review)),
-                Style::default()
-                    .fg(theme.title)
-                    .add_modifier(Modifier::BOLD),
-            )),
-        area,
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(Style::default().bg(theme.background).fg(theme.foreground))
+        .border_style(Style::default().fg(if focused {
+            theme.border_focused
+        } else {
+            theme.border
+        }))
+        .title(Line::styled(
+            format!(" CHANGES  {} ", branch_label(review)),
+            Style::default()
+                .fg(theme.title)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let (body, _) = split_footer(block.inner(area));
+    frame.render_widget(block, area);
+    frame
+        .buffer_mut()
+        .set_style(body, Style::default().bg(theme.list_background()));
     if review.files.is_empty() {
         history::render(frame, area, state, theme);
         return;
     }
     let r = regions(area, review.files.len());
-    for area in [r.summary, r.heading, r.files] {
-        frame.render_widget(
-            Block::default().style(Style::default().bg(theme.list_background())),
-            area,
-        );
-    }
     let muted = theme.status_idle_style();
     let mut conflicts = 0;
     let mut staged = 0;
@@ -286,15 +288,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     }
     let current = interaction::ready(review);
     if let Some(message) = &review.message {
-        frame.render_widget(
-            Paragraph::new(visible(message)).style(muted.bg(theme.background)),
-            r.patch,
-        );
+        frame.render_widget(Paragraph::new(visible(message)).style(muted), r.patch);
     } else if !current {
-        frame.render_widget(
-            Paragraph::new("Loading diff…").style(muted.bg(theme.background)),
-            r.patch,
-        );
+        frame.render_widget(Paragraph::new("Loading diff…").style(muted), r.patch);
     } else {
         paint_patch(frame, state, r.patch, theme);
     }
@@ -510,7 +506,7 @@ mod tests {
     fn review_paints_the_theme_on_empty_and_populated_worktrees() {
         let theme = Theme {
             background: Color::Rgb(9, 19, 29),
-            editor_background: Color::Rgb(70, 81, 92),
+            list_background: Color::Rgb(70, 81, 92),
             ..Theme::default()
         };
         let mut state = state();
@@ -524,17 +520,14 @@ mod tests {
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let r = regions(buffer.area, state.change_review.files.len());
-            let list_area = if empty {
-                history::layout(buffer.area, &state.change_review).list_area()
-            } else {
-                r.summary.union(r.files)
-            };
+            // Leave the border and the bottom row of shortcuts on the main canvas.
+            let body = Rect::new(1, 1, buffer.area.width - 2, buffer.area.height - 3);
             for y in 0..buffer.area.height {
                 for x in 0..buffer.area.width {
                     let point = Position::new(x, y);
                     let expected = if !empty && r.files.contains(point) && y == r.files.y {
                         theme.selection_bg
-                    } else if list_area.contains(point) {
+                    } else if body.contains(point) {
                         theme.list_background()
                     } else {
                         theme.background
@@ -546,6 +539,39 @@ mod tests {
             assert_eq!(status.fg, theme.success);
             assert!(!status.modifier.contains(Modifier::DIM));
         }
+    }
+
+    #[test]
+    fn patch_selection_keeps_diff_colors_and_leaves_the_gutter_unselected() {
+        let mut state = state();
+        state.change_review.line_numbers = vec![(0, 0), (1, 0), (0, 1)];
+        state.ui_selection = Some(nit_core::UiSelection {
+            pane: nit_core::UiSelectionPane::ChangesPatch,
+            start_line: 1,
+            start_col: 0,
+            end_line: 2,
+            end_col: 2,
+        });
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(64, 15)).unwrap();
+        terminal
+            .draw(|f| render(f, f.size(), &state, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = interaction::patch_area(&state.change_review, buffer.area);
+        for (y, color) in [
+            (text.y + 1, theme.diff_deleted),
+            (text.y + 2, theme.diff_added),
+        ] {
+            let sign = buffer.get(text.x, y);
+            assert_eq!(sign.fg, color);
+            assert_eq!(sign.bg, theme.selection_bg);
+            assert_eq!(buffer.get(text.x - 1, y).bg, theme.list_background());
+        }
+        assert_eq!(
+            buffer.get(text.x + 3, text.y + 2).bg,
+            theme.list_background()
+        );
     }
 
     #[test]

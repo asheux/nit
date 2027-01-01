@@ -12,26 +12,9 @@ pub(super) struct Layout {
     pub(super) footer: Rect,
 }
 
-impl Layout {
-    pub(super) fn list_area(&self) -> Rect {
-        Rect::new(
-            self.summary.x,
-            self.summary.y,
-            self.summary.width,
-            self.summary.height + self.tracking.height + self.heading.height + self.commits.height,
-        )
-    }
-}
-
 pub(super) fn layout(area: Rect, review: &ChangeReview) -> Layout {
     let inner = Block::default().borders(Borders::ALL).inner(area);
-    let mut body = inner;
-    let footer = if body.height >= 5 {
-        body.height -= 1;
-        Rect::new(body.x, body.bottom(), body.width, 1)
-    } else {
-        Rect::default()
-    };
+    let (mut body, footer) = split_footer(inner);
     let mut take = |n: u16| {
         let h = n.min(body.height);
         let result = Rect::new(body.x, body.y, body.width, h);
@@ -264,12 +247,6 @@ pub(super) fn click(review: &mut ChangeReview, area: Rect, point: Position) -> b
 pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let review = &state.change_review;
     let r = layout(area, review);
-    if !review.history_patch_open {
-        frame.render_widget(
-            Block::default().style(Style::default().bg(theme.list_background())),
-            r.list_area(),
-        );
-    }
     let muted = theme.status_idle_style();
     let title = Style::default()
         .fg(theme.title)
@@ -465,7 +442,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
                         "Loading commit…"
                     },
                 )))
-                .style(muted.bg(theme.background)),
+                .style(muted),
                 if r.path.is_empty() { r.patch } else { r.path },
             );
         } else {
