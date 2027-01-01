@@ -423,7 +423,7 @@ def exercise_broadcast(terminal, workspace, home):
     terminal.quit()
 
 
-def exercise_swarm(terminal, home):
+def exercise_swarm(terminal, workspace, home):
     terminal.wait("READY")
     hold = home / "hold-summary"
     hold.touch()
@@ -441,8 +441,14 @@ def exercise_swarm(terminal, home):
     for detail in ("Private planner notes", "Private worker notes", "SWARM_TASK_COMPLETE", '"agent_id"'):
         assert detail not in thread, thread
     assert (home / "turns").read_text().splitlines() == ["plan", "worker", "summary"]
+    # The expanded team names the worker from this mission's task record.
+    snapshot, = workspace.glob(".nit/swarm/*/run.json")
+    worker, = json.loads(snapshot.read_text())["tasks"]
+    assert worker["id"] == "inspect" and worker["callsign"]
     terminal.send("\x0f")  # Ctrl+O
-    expanded = terminal.wait(chat=("▾ 2 team updates", "↳ Plan", "↳ Worker", "Team summary"))
+    expanded = terminal.wait(
+        chat=("▾ 2 team updates", "↳ Plan", f"↳ {worker['callsign']} · gpt-fixture", "Team summary")
+    )
     assert expanded.count("[Artifacts]") == 3, expanded
     terminal.send("\x0f")
     collapsed = terminal.wait(chat=("▸ 2 team updates", "Team summary"))
@@ -632,7 +638,7 @@ def exercise_proof(terminal, home):
 
 
 def run(
-    binary, base, cbmc=None, *, fallback=False, stall_probe=False, swarm=False,
+    binary, base, cbmc=None, *, fallback=False, stall_probe=False,
     codex=None, scenario=None, session=False, auto_swarm=False, second_agent=False, extra_args=(), runtime="exec",
     claude=False, hold_catalog=False, claude_fixture=None,
 ):
@@ -731,8 +737,6 @@ def run(
                     scenario(terminal, workspace, home)
                 elif cbmc:
                     exercise_proof(terminal, home)
-                elif swarm:
-                    exercise_swarm(terminal, home)
                 else:
                     (scenario or exercise)(terminal, workspace, home)
             finally:
@@ -759,7 +763,7 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as temp:
             run(nit, Path(temp).resolve(), fallback=True, stall_probe=stall_probe)
     with tempfile.TemporaryDirectory() as temp:
-        run(nit, Path(temp).resolve(), swarm=True)
+        run(nit, Path(temp).resolve(), scenario=exercise_swarm)
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve(), scenario=exercise_task_picker)
     with tempfile.TemporaryDirectory() as temp:
