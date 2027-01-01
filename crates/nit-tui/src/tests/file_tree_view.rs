@@ -49,9 +49,9 @@ fn selected_row_spans_the_tree_interior_and_retains_nested_alignment() {
             };
             assert!((1..width - 1).all(|x| buf.get(x, 2).bg == bg));
             assert_eq!(buf.get(1, 2).symbol(), if focused { "▸" } else { " " });
-            assert_eq!(buf.get(7, 2).symbol(), "l");
-            assert_eq!(buf.get(7, 3).symbol(), "t");
-            assert_eq!(buf.get(7, 3).bg, theme.background);
+            assert_eq!(buf.get(8, 2).symbol(), "l");
+            assert_eq!(buf.get(8, 3).symbol(), "t");
+            assert_eq!(buf.get(8, 3).bg, theme.background);
             assert_eq!(buf.get(0, 2).bg, theme.background);
             assert_eq!(buf.get(width - 1, 2).bg, theme.background);
         }
@@ -188,20 +188,29 @@ fn prompt_and_file_markers_respect_the_active_buffer() {
     let mut state = tree_state();
     let theme = Theme::default();
     let path = Path::new("project/a.rs");
-    assert_eq!(file_mark(path, &state, &theme), ("• ", theme.accent));
+    assert_eq!(
+        Markers::new(&state).mark(path, &theme).unwrap(),
+        ("•", theme.accent)
+    );
     state.change_review.root = "project".into();
     state.change_review.files.push(ChangedFile {
         path: "a.rs".into(),
         index: ' ',
         worktree: 'M',
     });
-    assert_eq!(file_mark(path, &state, &theme), ("M ", theme.diff_modified));
     assert_eq!(
-        file_mark(Path::new("project/sub/a.rs"), &state, &theme).0,
-        "  "
+        Markers::new(&state).mark(path, &theme).unwrap(),
+        ("M", theme.diff_modified)
+    );
+    assert_eq!(
+        Markers::new(&state).mark(Path::new("project/sub/a.rs"), &theme),
+        None
     );
     state.editor_buffer_mut().insert_char('x');
-    assert_eq!(file_mark(path, &state, &theme), ("● ", theme.warning));
+    assert_eq!(
+        Markers::new(&state).mark(path, &theme).unwrap(),
+        ("●", theme.warning)
+    );
     state.file_tree.prompt = Some(FileTreePrompt {
         kind: FileTreePromptKind::Rename,
         input: "long_name_for_renamed_file.rs".into(),
@@ -230,8 +239,8 @@ fn deeply_nested_files_with_matching_suffixes_stay_distinct() {
         })
         .collect();
     let buf = draw(&state, 18, 5);
-    assert!(line(&buf, 1).contains("auth….rs"));
-    assert!(line(&buf, 2).contains("data….rs"));
+    assert!(line(&buf, 1).contains("auth…n.rs"));
+    assert!(line(&buf, 2).contains("data…n.rs"));
     assert_eq!(short_name("名前の長い文書.rs", 8), "名前….rs");
 }
 
@@ -258,5 +267,130 @@ fn empty_tree_explains_how_to_reveal_filtered_entries() {
         let buf = terminal.backend().buffer();
         let text = buf.content.iter().map(|c| c.symbol()).collect::<String>();
         assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn every_registered_filename_and_extension_has_a_bounded_icon_in_both_modes() {
+    let theme = Theme::default();
+    for nerd in [false, true] {
+        let glyph = |name: &str| icons::file(name, nerd, &theme).glyph;
+        for info in nit_core::languages::LANGUAGES {
+            let names = info
+                .extensions
+                .iter()
+                .map(|ext| format!("sample.{ext}"))
+                .chain(info.filenames.iter().map(|&s| s.to_owned()));
+            for name in names {
+                let icon = glyph(&name);
+                assert_ne!(icon, glyph("unknown.format"), "{name}");
+                assert!((1..=2).contains(&icon.width()), "{name}");
+                assert_eq!(icon, glyph(&name.to_ascii_uppercase()), "{name}");
+            }
+        }
+        for (name, same) in [
+            ("Dockerfile.prod", "Dockerfile"),
+            (".env.local", ".env"),
+            ("jsconfig.json", "app.js"),
+            ("Cargo.lock", "yarn.lock"),
+            ("Makefile.local", "Makefile"),
+        ] {
+            assert_eq!(glyph(name), glyph(same));
+        }
+        assert_ne!(glyph("tsconfig.json"), glyph("other.json"));
+        assert_ne!(glyph("tsconfig.json"), glyph("jsconfig.json"));
+        assert_ne!(glyph("cargo.toml"), glyph("config.toml"));
+        assert_ne!(glyph("README.md"), glyph("manual.md"));
+        assert_ne!(
+            icons::directory(false, false, nerd, &theme).glyph,
+            icons::directory(true, false, nerd, &theme).glyph
+        );
+    }
+}
+
+#[test]
+fn status_does_not_move_icons_or_siblings_in_a_narrow_tree_and_search() {
+    let mut state = tree_state();
+    let theme = Theme::default();
+    state.file_tree.rows = ["a.rs", "b.rs"]
+        .into_iter()
+        .map(|name| FileTreeRow {
+            text: String::new(),
+            path: Path::new("project").join(name),
+            kind: FileTreeKind::File,
+            depth: 1,
+        })
+        .collect();
+    let icon = icons::file("a.rs", *icons::NERD, &theme);
+    let buf = draw(&state, 18, 5);
+    for (y, first) in [(1, "a"), (2, "b")] {
+        assert_eq!(buf.get(8, y).symbol(), first);
+        assert!(line(&buf, y).contains(icon.glyph));
+        assert_eq!(buf.get(5, y).fg, icon.color);
+    }
+    assert_eq!(buf.get(16, 1).symbol(), "•");
+    state.change_review.root = "project".into();
+    state
+        .change_review
+        .files
+        .push(nit_core::state::ChangedFile {
+            path: "a.rs".into(),
+            index: 'U',
+            worktree: 'U',
+        });
+    let buf = draw(&state, 18, 5);
+    assert_eq!(buf.get(16, 1).symbol(), "!");
+    assert_eq!(buf.get(16, 1).fg, theme.error);
+    state.editor_buffer_mut().insert_char('x');
+    let search = &mut state.fuzzy_search;
+    search.open = true;
+    search.in_tree = true;
+    search.file_results.push(SearchResultFile {
+        rel_path: "a.rs".into(),
+        abs_path: "project/a.rs".into(),
+        score: 0,
+        matched_indices: vec![0],
+    });
+    let buf = draw(&state, 18, 5);
+    assert!(line(&buf, 2).contains(icon.glyph));
+    assert_eq!(buf.get(6, 2).fg, theme.accent);
+    assert_eq!(buf.get(16, 2).symbol(), "●");
+    assert_eq!(buf.get(16, 2).fg, theme.warning);
+    assert_eq!(buf.get(17, 2).symbol(), "│");
+}
+
+#[test]
+fn control_characters_and_combining_matches_stay_in_their_own_cells() {
+    let mut state = tree_state();
+    let name = "a\t\r\n\u{85}e\u{301}.rs";
+    let shown = "a???·e\u{301}.rs";
+    assert_eq!(display_name(name), shown);
+    assert_eq!(name.len(), shown.len());
+    state.file_tree.rows.push(FileTreeRow {
+        text: String::new(),
+        path: Path::new("project").join(name),
+        kind: FileTreeKind::File,
+        depth: 0,
+    });
+    assert!(line(&draw(&state, 32, 5), 1).contains(shown));
+    let search = &mut state.fuzzy_search;
+    search.open = true;
+    search.in_tree = true;
+    search.file_results.push(SearchResultFile {
+        rel_path: name.into(),
+        abs_path: Path::new("project").join(name),
+        score: 0,
+        matched_indices: vec![name.find('\u{301}').unwrap(), name.find('r').unwrap()],
+    });
+    let buf = draw(&state, 32, 5);
+    assert!(line(&buf, 2).contains(shown));
+    for x in [11, 13] {
+        assert_eq!(buf.get(x, 2).fg, Theme::default().accent);
+    }
+    assert_eq!(buf.get(11, 2).symbol(), "e\u{301}");
+    assert_eq!(buf.get(12, 2).fg, Theme::default().foreground);
+    for w in 1..=18 {
+        assert!(short_name(shown, w).width() <= w);
+        draw(&state, w as u16, 5);
     }
 }

@@ -37,7 +37,9 @@ Shortcuts are case-sensitive. For `gg`, press lowercase **g** twice. To run a co
 
 ### Browse and organize files
 
-In **NITTree**, move with **↑** and **↓** or `k` and `j`. Click a file or press **Enter** to open it. The same controls expand or collapse a folder. Press **Esc** to return to the center pane.
+In **NITTree**, move with **↑** and **↓** or `k` and `j`. Click a file or press **Enter** to open it. The same controls expand or collapse a folder. Press **→** or `l` to expand a folder or move to its first child. Press **←** or `h` to collapse a folder or move to its parent. Press **Esc** to return to the center pane.
+
+The icon beside a name identifies the file type in both the tree and search results. The right edge shows unsaved changes (`●`), Git status (`M`, `A`, `D`, `R`, `?`, or `!` for a conflict), or the active file (`•`). If your terminal uses a Nerd Font, try `NIT_TREE_ICONS=nerd nit .` for language logos.
 
 - **Find a file in the list.** Press `/` and type part of its name or path. Search includes collapsed folders. Click a result or press **Enter** to open it. **Esc** returns to the list. Use **Tab** to search file contents. **F2**, **F3**, and **F5** work here too.
 - **Create a file or folder.** Select the folder to put it in, press **Home** for the project folder, or select a file to create an item alongside it. Press `n` for a file or `N` for a folder. Type or paste one name. Press **Enter** to confirm or **Esc** to cancel.

@@ -7,8 +7,15 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
     Frame,
 };
-use std::path::Path;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+mod icons;
 
 use crate::theme::Theme;
 
@@ -81,7 +88,7 @@ pub fn render(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 .to_string_lossy()
                 .into_owned()
         };
-        let mut summary = tail(&label, room);
+        let mut summary = tail(&display_name(&label), room);
         if !finding {
             for (on, tag) in [
                 (tree.show_hidden, " · hidden"),
@@ -114,6 +121,7 @@ pub fn render(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         return;
     }
 
+    let markers = Markers::new(state);
     if finding {
         render_input(f, bounds, "/", &search.query, theme);
         let rows = search_rows(area);
@@ -138,8 +146,7 @@ pub fn render(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .enumerate()
         {
             let selected = y + search.scroll_offset == search.selected;
-            let spans = search_path(item, width.saturating_sub(2), theme);
-            render_row(f, rows, y, spans, selected, focused, theme);
+            Row::new(f, rows, y, selected, focused, theme).search(item, &markers);
         }
         let max = search
             .file_results
@@ -174,8 +181,8 @@ pub fn render(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         .enumerate()
     {
         let index = y + tree.scroll_offset;
-        let spans = tree_row(row, index, width.saturating_sub(2), state, theme);
-        render_row(f, rows, y, spans, index == tree.selected, focused, theme);
+        Row::new(f, rows, y, index == tree.selected, focused, theme)
+            .tree(state, row, index, &markers);
     }
     let max = tree.rows.len().saturating_sub(rows.height as usize);
     super::scroll_indicator::draw_border(f, rows, tree.scroll_offset, max, theme);
@@ -238,7 +245,10 @@ fn render_input(f: &mut Frame, area: Rect, label: &str, value: &str, theme: &The
     let room = width.saturating_sub(prefix.width() + 1);
     let line = Line::from(vec![
         Span::styled(prefix, active),
-        Span::styled(tail(value, room), Style::default().fg(theme.foreground)),
+        Span::styled(
+            tail(&display_name(value), room),
+            Style::default().fg(theme.foreground),
+        ),
         Span::styled("▏", active),
     ]);
     f.render_widget(
@@ -247,141 +257,259 @@ fn render_input(f: &mut Frame, area: Rect, label: &str, value: &str, theme: &The
     );
 }
 
-fn render_row(
-    f: &mut Frame,
-    area: Rect,
-    y: usize,
-    mut spans: Vec<Span<'_>>,
-    selected: bool,
-    focused: bool,
-    theme: &Theme,
-) {
-    let style = if selected && focused {
-        Style::default()
-            .bg(theme.selection_bg)
-            .add_modifier(Modifier::BOLD)
-    } else if selected {
-        Style::default().bg(theme.cursor_line_bg)
-    } else {
-        Style::default().bg(theme.background)
-    };
-    let marker = if selected && focused { "▸ " } else { "  " };
-    spans.insert(0, Span::styled(marker, Style::default().fg(theme.accent)));
-    f.render_widget(
-        Paragraph::new(Line::from(spans)).style(style),
-        Rect::new(area.x, area.y + y as u16, area.width, 1),
-    );
+/// One bounded lookup per visible file. The Git worker indexes the current
+/// snapshot. Unsaved buffers can change between snapshots, so read them once
+/// per frame. A clean editor allocates no dirty-path set.
+struct Markers<'a> {
+    review: &'a nit_core::state::ChangeReview,
+    dirty: HashSet<&'a Path>,
+    active: Option<&'a Path>,
 }
 
-// Leave enough columns for the filename even when a deep folder is expanded.
-fn tree_row(
-    row: &FileTreeRow,
-    index: usize,
-    width: usize,
-    state: &AppState,
-    theme: &Theme,
-) -> Vec<Span<'static>> {
-    let tree = &state.file_tree;
-    let mut spans = Vec::new();
-    let depth = row.depth.min(width.saturating_sub(10) / 2);
-    if depth > 0 {
+impl<'a> Markers<'a> {
+    fn new(state: &'a AppState) -> Self {
+        Self {
+            review: &state.change_review,
+            dirty: state
+                .buffers
+                .iter()
+                .filter(|b| b.is_dirty())
+                .filter_map(|b| b.path().map(PathBuf::as_path))
+                .collect(),
+            active: state.editor_buffer().path().map(PathBuf::as_path),
+        }
+    }
+
+    fn mark(&self, path: &Path, theme: &Theme) -> Option<(&'static str, Color)> {
+        if self.dirty.contains(path) {
+            return Some(("●", theme.warning));
+        }
+        if let Some(file) = path
+            .strip_prefix(&self.review.root)
+            .ok()
+            .and_then(|rel| self.review.changed_file(rel))
+        {
+            if file.conflicted() {
+                return Some(("!", theme.error));
+            }
+            return Some(match (file.index, file.worktree) {
+                ('?', _) => ("?", theme.diff_added),
+                ('A', _) => ("A", theme.diff_added),
+                ('D', _) | (_, 'D') => ("D", theme.diff_deleted),
+                ('R', _) | (_, 'R') => ("R", theme.diff_modified),
+                _ => ("M", theme.diff_modified),
+            });
+        }
+        (self.active == Some(path)).then_some(("•", theme.accent))
+    }
+}
+
+/// Draw straight into the visible cells. Reserve the rightmost status column
+/// before fitting the filename, independently of the icon on the left.
+struct Row<'a> {
+    buffer: &'a mut ratatui::buffer::Buffer,
+    area: Rect,
+    theme: &'a Theme,
+}
+
+impl<'a> Row<'a> {
+    fn new(
+        frame: &'a mut Frame,
+        rows: Rect,
+        y: usize,
+        selected: bool,
+        focused: bool,
+        theme: &'a Theme,
+    ) -> Self {
+        let area = Rect::new(rows.x, rows.y + y as u16, rows.width, 1);
+        let buffer = frame.buffer_mut();
+        if selected {
+            let style = if focused {
+                Style::default()
+                    .bg(theme.selection_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().bg(theme.cursor_line_bg)
+            };
+            buffer.set_style(area, style);
+        }
+        let mut row = Self {
+            buffer,
+            area,
+            theme,
+        };
+        if rows.width >= 6 {
+            row.prefix(if selected && focused { "▸" } else { "" }, theme.accent, 2);
+        }
+        row
+    }
+
+    fn prefix(&mut self, text: &str, color: Color, width: u16) {
+        let cells = self.area.width.min(width);
+        if !text.is_empty() {
+            self.buffer.set_stringn(
+                self.area.x,
+                self.area.y,
+                text,
+                cells as usize,
+                Style::default().fg(color),
+            );
+        }
+        self.area.x += cells;
+        self.area.width -= cells;
+    }
+
+    fn status(&mut self, mark: Option<(&str, Color)>) {
+        if let Some((mark, color)) = mark {
+            if self.area.width >= 10 {
+                self.area.width -= 2;
+                self.buffer.set_stringn(
+                    self.area.right() + 1,
+                    self.area.y,
+                    mark,
+                    1,
+                    Style::default().fg(color),
+                );
+            }
+        }
+    }
+
+    fn icon(&mut self, icon: icons::Icon) {
+        if self.area.width >= 7 {
+            self.prefix(icon.glyph, icon.color, 3);
+        }
+    }
+
+    fn search(&mut self, item: &SearchResultFile, markers: &Markers) {
+        self.status(markers.mark(&item.abs_path, self.theme));
+        let name = item.rel_path.rsplit('/').next().unwrap_or_default();
+        self.icon(icons::file(name, *icons::NERD, self.theme));
+        let text = display_name(&item.rel_path);
+        let spans = search_path(
+            &text,
+            &item.matched_indices,
+            self.area.width as usize,
+            self.theme,
+        );
+        self.buffer.set_line(
+            self.area.x,
+            self.area.y,
+            &Line::from(spans),
+            self.area.width,
+        );
+    }
+
+    fn tree(&mut self, state: &AppState, row: &FileTreeRow, index: usize, markers: &Markers) {
+        let tree = &state.file_tree;
+        let theme = self.theme;
+        // Derive indentation from the same width for all siblings before
+        // reserving status cells, so opening a file never shifts its name.
+        // Drop the oldest guides first. Even very deep paths retain the
+        // distinguishing start of the name and its extension.
+        let depth = row
+            .depth
+            .min(self.area.width.saturating_sub(11) as usize / 2);
+        if row.kind == FileTreeKind::File {
+            self.status(markers.mark(&row.path, theme));
+        }
         let last = tree
             .rows
             .get(index + 1)
             .is_none_or(|next| next.depth < row.depth);
-        let mut guide = "│ ".repeat(depth - 1);
-        guide.push_str(if last { "└ " } else { "│ " });
-        spans.push(Span::styled(guide, Style::default().fg(theme.border)));
-    }
-    let mut style = Style::default().fg(theme.foreground);
-    let (icon, color) = match row.kind {
-        FileTreeKind::Root => {
-            spans.push(Span::styled(
-                short_name(&row.text, width),
-                Style::default().fg(theme.title),
-            ));
-            return spans;
+        for level in 0..depth {
+            self.prefix(
+                if last && level + 1 == depth {
+                    "└"
+                } else {
+                    "│"
+                },
+                theme.border,
+                2,
+            );
         }
-        FileTreeKind::Loading => {
-            let text = if tree.loading_dirs.contains(&row.path) {
-                "Loading…"
-            } else {
-                "Empty folder"
-            };
-            spans.push(Span::styled(format!("  {text}"), theme.status_idle_style()));
-            return spans;
-        }
-        FileTreeKind::Dir => {
-            style = style.fg(theme.title);
-            // A selected top-level folder already has a disclosure marker.
-            let arrow = if tree.loading_dirs.contains(&row.path) {
-                "… "
-            } else if tree.expanded_dirs.contains(&row.path) {
-                "▾ "
-            } else if row.depth == 0 && index == tree.selected && state.tree_focused() {
-                "  "
-            } else {
-                "› "
-            };
-            (arrow, theme.muted)
-        }
-        FileTreeKind::File => file_mark(&row.path, state, theme),
-    };
-    spans.push(Span::styled(icon, Style::default().fg(color)));
-    let name = row.path.file_name().unwrap_or_default().to_string_lossy();
-    spans.push(Span::styled(
-        short_name(&name, width.saturating_sub(depth * 2 + 2)),
-        style,
-    ));
-    spans
-}
-
-/// Only inspect the buffers and the last bounded Git snapshot while painting.
-fn file_mark(path: &Path, state: &AppState, theme: &Theme) -> (&'static str, Color) {
-    if state
-        .buffers
-        .iter()
-        .any(|b| b.is_dirty() && b.path().is_some_and(|p| p == path))
-    {
-        return ("● ", theme.warning);
-    }
-    let review = &state.change_review;
-    if let Some(file) = path
-        .strip_prefix(&review.root)
-        .ok()
-        .and_then(|rel| review.files.iter().find(|file| file.path == rel))
-    {
-        if file.conflicted() {
-            return ("! ", theme.error);
-        }
-        return match (file.index, file.worktree) {
-            ('?', _) => ("? ", theme.diff_added),
-            ('A', _) => ("A ", theme.diff_added),
-            _ => ("M ", theme.diff_modified),
+        let name = row.path.file_name().unwrap_or_default().to_string_lossy();
+        let (label, color) = match row.kind {
+            FileTreeKind::Root => (row.text.as_str(), theme.title),
+            FileTreeKind::Loading => {
+                let label = if tree.loading_dirs.contains(&row.path) {
+                    "Loading…"
+                } else {
+                    "Empty folder"
+                };
+                (label, theme.muted)
+            }
+            FileTreeKind::Dir => {
+                let open = tree.expanded_dirs.contains(&row.path);
+                let loading = tree.loading_dirs.contains(&row.path);
+                let mut icon = icons::directory(open, loading, *icons::NERD, theme);
+                if !open
+                    && !loading
+                    && !*icons::NERD
+                    && index == tree.selected
+                    && state.tree_focused()
+                    && depth == 0
+                {
+                    // The selection marker already points into this folder.
+                    icon.glyph = "";
+                }
+                self.icon(icon);
+                (&*name, if open { theme.foreground } else { theme.title })
+            }
+            FileTreeKind::File => {
+                self.icon(icons::file(&name, *icons::NERD, theme));
+                (&*name, theme.foreground)
+            }
         };
-    }
-    if state.editor_buffer().path().is_some_and(|p| p == path) {
-        ("• ", theme.accent)
-    } else {
-        ("  ", theme.muted)
+        let width = self.area.width as usize;
+        self.buffer.set_stringn(
+            self.area.x,
+            self.area.y,
+            short_name(&display_name(label), width),
+            width,
+            Style::default().fg(color),
+        );
     }
 }
 
-fn search_path<'a>(item: &'a SearchResultFile, width: usize, theme: &Theme) -> Vec<Span<'a>> {
-    let text = &item.rel_path;
+// File names may contain tabs, newlines or terminal controls. Substitute
+// only in the view. Preserve UTF-8 byte offsets for fuzzy search matches.
+fn display_name(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .map(|ch| match ch {
+                '\x00'..='\x1f' | '\x7f' => '?',
+                '\u{80}'..='\u{9f}' => '·',
+                _ => ch,
+            })
+            .collect(),
+    )
+}
+
+fn search_path<'a>(text: &'a str, matches: &[usize], width: usize, theme: &Theme) -> Vec<Span<'a>> {
     let start = tail_start(text, width);
-    let file = text.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let file = text.rfind('/').map_or(0, |i| i + 1);
     let muted = Style::default().fg(theme.muted);
     let mut spans = Vec::new();
     if start > 0 {
         spans.push(Span::styled("…", muted));
     }
     // The matcher returns byte offsets in the original, unshortened path.
+    let mut hit = matches.partition_point(|&offset| offset < start);
     let mut from = start;
     let mut style = muted;
-    for (relative, _) in text[start..].char_indices() {
+    for (relative, grapheme) in text[start..].grapheme_indices(true) {
         let index = start + relative;
-        let next = if item.matched_indices.binary_search(&index).is_ok() {
+        let before = hit;
+        while matches
+            .get(hit)
+            .is_some_and(|&offset| offset < index + grapheme.len())
+        {
+            hit += 1;
+        }
+        let next = if hit != before {
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD)
@@ -403,23 +531,26 @@ fn search_path<'a>(item: &'a SearchResultFile, width: usize, theme: &Theme) -> V
 }
 
 // Keep both the distinguishing prefix and the extension of long filenames.
-fn short_name(name: &str, width: usize) -> String {
-    if name.width() <= width || width < 5 {
-        return tail(name, width);
+fn short_name(name: &str, width: usize) -> Cow<'_, str> {
+    if name.len() <= width || name.width() <= width {
+        return Cow::Borrowed(name);
+    }
+    if width < 5 {
+        return Cow::Owned(tail(name, width));
     }
     let mut columns = 0;
-    for (index, ch) in name.char_indices() {
-        let next = columns + ch.width().unwrap_or(0);
+    for (index, ch) in name.grapheme_indices(true) {
+        let next = columns + ch.width();
         if next > width / 2 {
-            return format!(
+            return Cow::Owned(format!(
                 "{}{}",
                 &name[..index],
                 tail(&name[index..], width - columns)
-            );
+            ));
         }
         columns = next;
     }
-    name.to_owned()
+    Cow::Borrowed(name)
 }
 
 fn tail_start(text: &str, width: usize) -> usize {
@@ -427,9 +558,9 @@ fn tail_start(text: &str, width: usize) -> usize {
         return 0;
     }
     let mut room = width.saturating_sub(1);
-    for (i, ch) in text.char_indices().rev() {
-        let Some(left) = room.checked_sub(ch.width().unwrap_or(0)) else {
-            return i + ch.len_utf8();
+    for (i, ch) in text.grapheme_indices(true).rev() {
+        let Some(left) = room.checked_sub(ch.width()) else {
+            return i + ch.len();
         };
         room = left;
     }

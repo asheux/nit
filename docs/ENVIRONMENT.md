@@ -87,6 +87,7 @@ These steps leave your project files in place.
 | Variable | Default | What you can change |
 | --- | --- | --- |
 | `NIT_TUI_FPS` | About 60 frames per second | Choose 15 to 120 frames per second for the editor and grid. Other values use the default. |
+| `NIT_TREE_ICONS` | Portable symbols | Set to `nerd` for file and folder icons in NITTree and its search results. Select a Nerd Font v3 in your terminal first. |
 | `NIT_ASCII_FALLBACK` | Unset | Set to `1` to use simpler symbols in **Agent Ops**. |
 | `NIT_ROSTER_NO_TRUNCATE` | Unset | Set to `1` to show all agent rows, including team and chat activity. |
 | `NIT_LOG_PATH` | A file for each project under `logs/` in nit's user state folder | Choose where nit writes the session log. |

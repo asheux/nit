@@ -303,8 +303,12 @@ fn read_review(
             review.truncated = true;
             break;
         }
+        let path = os_path(path);
+        // A recreated file can be both staged for deletion and untracked.
+        // The later untracked record describes the entry visible in the tree.
+        review.file_by_path.insert(path.clone(), review.files.len());
         review.files.push(ChangedFile {
-            path: os_path(path),
+            path,
             index: char::from(if index == b'.' { b' ' } else { index }),
             worktree: char::from(if worktree == b'.' { b' ' } else { worktree }),
         });
@@ -481,6 +485,10 @@ mod tests {
         let mut cache = HistoryCache::default();
         let mut review = read_review(dir, None, false, &mut cache).unwrap();
         assert_eq!(review.files.len(), 2);
+        assert_eq!(
+            review.changed_file(Path::new("module.rs")).unwrap().index,
+            '?'
+        );
         for index in [1, 0, 1, 0, 1] {
             select(&mut review, index);
             assert!(!ready(&review));
@@ -590,6 +598,11 @@ mod tests {
             ('A', 'M')
         );
         assert_eq!(review.files[1].index, '?');
+        assert_eq!(review.changed_file(path), Some(&review.files[0]));
+        assert_eq!(
+            review.changed_file(Path::new("notes.md")),
+            Some(&review.files[1])
+        );
         let diff = review.preview.join("\n");
         assert!(diff.contains("Staged\n") && diff.contains("+staged"));
         assert!(diff.contains("Unstaged\n") && diff.contains("+updated"));
