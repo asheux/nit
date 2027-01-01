@@ -16,7 +16,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::mem;
-pub(super) use text::Text;
+pub(super) use text::{Text, Wrapping};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -44,6 +44,7 @@ pub(super) fn decoration(source: usize, line: Line<'static>) -> Row {
         content: 0..0,
         line,
         heading: false,
+        code_edge: false,
         links: Vec::new(),
         continuation: None,
     }
@@ -74,7 +75,8 @@ struct Document {
     prefixes: Vec<Prefix>,
     lists: Vec<Option<u64>>,
     heading_start: Option<usize>,
-    code: bool,
+    wrapping: Wrapping,
+    code_rail: Option<Span<'static>>,
     align: Vec<Alignment>,
     image_depth: usize,
     cells: Vec<(usize, Vec<Text>)>,
@@ -134,7 +136,7 @@ pub(super) fn render(source: &str, width: usize, theme: &Theme) -> Vec<Row> {
     let breaks: Vec<_> = source.match_indices('\n').map(|(i, _)| i).collect();
     let line_at = |offset| breaks.partition_point(|&i| i < offset);
     let mut doc = Document {
-        width: width.clamp(1, 512),
+        width: width.clamp(1, super::MAX_WIDTH),
         ..Document::default()
     };
     if tables_fit(source) {
@@ -184,7 +186,7 @@ pub(super) fn render(source: &str, width: usize, theme: &Theme) -> Vec<Row> {
             Event::Start(tag) => doc.start(tag, line, style, theme),
             Event::End(TagEnd::Item) => doc.end(TagEnd::Item, line, theme),
             Event::End(tag) => doc.end(tag, line_at(range.end.saturating_sub(1)), theme),
-            Event::Text(s) if doc.code => doc.literal(&s, line, style),
+            Event::Text(s) if doc.wrapping != Wrapping::Prose => doc.literal(&s, line, style),
             Event::Text(s) if doc.image_depth == 0 && doc.text.link.is_none() => {
                 let mut from = 0;
                 for url in links::web_links(&s) {
@@ -212,11 +214,7 @@ pub(super) fn render(source: &str, width: usize, theme: &Theme) -> Vec<Row> {
             }
             Event::DisplayMath(s) => doc.text.push(&s, style.fg(theme.hl.keyword), line),
             Event::Html(s) => doc.literal(&s, line, style.fg(theme.muted)),
-            Event::InlineHtml(s)
-                if doc.align.is_empty() && matches!(&*s, "<br>" | "<br/>" | "<br />") =>
-            {
-                doc.flush()
-            }
+            Event::InlineHtml(s) if doc.align.is_empty() && is_line_break(&s) => doc.flush(),
             Event::InlineHtml(s) => doc.text.push(&s, style.fg(theme.muted), line),
             Event::FootnoteReference(id) => {
                 doc.text
@@ -246,8 +244,44 @@ pub(super) fn render(source: &str, width: usize, theme: &Theme) -> Vec<Row> {
     doc.rows
 }
 
+fn is_line_break(tag: &str) -> bool {
+    tag.strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .is_some_and(|s| {
+            s.trim_end()
+                .trim_end_matches('/')
+                .trim_end()
+                .eq_ignore_ascii_case("br")
+        })
+}
+
 fn link_style(style: Style, theme: &Theme) -> Style {
     style.fg(theme.hl.link).add_modifier(Modifier::UNDERLINED)
+}
+
+fn code_title(width: usize, language: &str, theme: &Theme) -> Line<'static> {
+    if width < 4 {
+        return Line::styled("─".repeat(width), theme.border);
+    }
+    let mut title = Text::default();
+    title.push("╭─ ", Style::default().fg(theme.border), 0);
+    title.push(
+        language,
+        Style::default()
+            .fg(theme.hl.r#type)
+            .add_modifier(Modifier::BOLD),
+        0,
+    );
+    let remaining = width.saturating_sub(title.width());
+    if remaining < 3 {
+        return Line::styled(format!("╭{}╮", "─".repeat(width - 2)), theme.border);
+    }
+    let mut row = title.rows(width, Wrapping::Literal).next().unwrap().line;
+    row.push_span(Span::styled(
+        format!(" {}╮", "─".repeat(remaining - 2)),
+        theme.border,
+    ));
+    row
 }
 
 impl Document {
@@ -277,7 +311,7 @@ impl Document {
         if self.full() {
             return;
         }
-        if !self.prefixes.is_empty() {
+        if !self.prefixes.is_empty() || self.code_rail.is_some() {
             let mut room = self.width;
             let mut spans = Vec::new();
             for prefix in self.prefixes.iter_mut().rev() {
@@ -293,13 +327,18 @@ impl Document {
                 }
             }
             spans.reverse();
+            if let Some(rail) = &self.code_rail {
+                room -= rail.width();
+                spans.push(rail.clone());
+                row.code_edge = true;
+            }
             let indent = self.width - room;
             if let Some((skip, _)) = &mut row.continuation {
-                *skip = indent;
+                *skip += indent;
             }
-            if self.code || !row.content.is_empty() {
+            if self.wrapping != Wrapping::Prose || !row.content.is_empty() {
                 row.content.end += indent;
-                if self.code {
+                if self.wrapping != Wrapping::Prose {
                     row.content.start = indent;
                 }
             }
@@ -320,11 +359,11 @@ impl Document {
         if self.text.is_empty() || !self.align.is_empty() || self.full() {
             return;
         }
-        let width = self.available();
+        let width = self.available() - 2 * self.code_rail.as_ref().map_or(0, Span::width);
         let text = mem::take(&mut self.text);
         // A hard break can fall inside a link label.
         self.text.link = text.link.clone();
-        for mut row in text.rows(width, self.code) {
+        for mut row in text.rows(width, self.wrapping) {
             if self.full() {
                 break;
             }
@@ -423,20 +462,18 @@ impl Document {
                     CodeBlockKind::Indented => "code",
                 };
                 let width = self.available();
-                let mut title = Text::default();
-                title.push("╭─ ", Style::default().fg(theme.border), line);
-                title.push(language, bold.fg(theme.hl.r#type), line);
-                let mut row = title.rows(width, true).next().unwrap().line;
-                let room = width.saturating_sub(display_width(&row));
-                if room >= 2 {
-                    row.push_span(Span::styled(
-                        format!(" {}", "─".repeat(room - 1)),
-                        theme.border,
-                    ));
-                }
-                self.rule(line, row);
-                self.rail(theme.border);
-                self.code = true;
+                // Calculate both rails after the list and quote prefixes, so
+                // the same outer indentation fits on the title, body and end.
+                self.rule(line, code_title(width, language, theme));
+                self.code_rail = match width {
+                    0..=3 => None,
+                    4..=5 => Some(Span::styled("│", theme.border)),
+                    _ => Some(Span::styled("│ ", theme.border)),
+                };
+                self.wrapping = match language.to_ascii_lowercase().as_str() {
+                    "text" | "txt" | "plaintext" | "plain" | "prompt" => Wrapping::TextBlock,
+                    _ => Wrapping::Literal,
+                };
                 self.styles.push(
                     Style::default()
                         .fg(theme.foreground)
@@ -524,15 +561,22 @@ impl Document {
                     }
                 }
             }
-            TagEnd::BlockQuote(_) | TagEnd::CodeBlock => {
+            TagEnd::BlockQuote(_) => {
                 self.flush();
                 self.prefixes.pop();
                 self.styles.pop();
-                if tag == TagEnd::CodeBlock {
-                    self.code = false;
-                    let rule = format!("╰{}", "─".repeat(self.available() - 1));
-                    self.rule(line, Line::styled(rule, theme.border));
-                }
+            }
+            TagEnd::CodeBlock => {
+                self.flush();
+                self.styles.pop();
+                self.wrapping = Wrapping::Prose;
+                let width = self.available();
+                let rule = if self.code_rail.take().is_some() {
+                    format!("╰{}╯", "─".repeat(width - 2))
+                } else {
+                    "─".repeat(width)
+                };
+                self.rule(line, Line::styled(rule, theme.border));
             }
             TagEnd::TableCell => {
                 if let Some((_, cells)) = self.cells.last_mut() {

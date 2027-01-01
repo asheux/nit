@@ -1,5 +1,5 @@
 //! A physical row always points back to the record it came from.
-use super::document::{decoration, plain_row, Text, ROW_LIMIT};
+use super::document::{decoration, plain_row, Text, Wrapping, ROW_LIMIT};
 use super::Row;
 use crate::theme::Theme;
 use pulldown_cmark::Alignment;
@@ -22,7 +22,7 @@ pub(super) fn render(
     if width == 0 || rows.is_empty() {
         return Vec::new();
     }
-    let width = width.min(512);
+    let width = width.min(super::MAX_WIDTH);
     match column_widths(&rows, width) {
         Some(widths) => grid(rows, &widths, align, theme),
         None => stacked(rows, width, theme),
@@ -89,7 +89,7 @@ fn grid(rows: Vec<Record>, widths: &[usize], align: &[Alignment], theme: &Theme)
         let mut columns: Vec<_> = cells
             .iter()
             .zip(widths)
-            .map(|(cell, &w)| cell.rows(w, false).peekable())
+            .map(|(cell, &w)| cell.rows(w, Wrapping::Prose).peekable())
             .collect();
         loop {
             let mut row = plain_row(source, Line::default());
@@ -109,6 +109,11 @@ fn grid(rows: Vec<Record>, widths: &[usize], align: &[Alignment], theme: &Theme)
                     Some(Alignment::Right) => space,
                     _ => 0,
                 };
+                // A single column has one unambiguous reading order. Omit
+                // the visual alignment padding when rejoining its wraps.
+                if widths.len() == 1 {
+                    row.continuation = part.continuation.map(|(_, gap)| (left, gap));
+                }
                 if left > 0 {
                     row.line.push_span(Span::raw(" ".repeat(left)));
                 }
@@ -186,8 +191,9 @@ fn stacked(rows: Vec<Record>, width: usize, theme: &Theme) -> Vec<Row> {
             } else {
                 text.push("—", Style::default().fg(theme.muted), *source);
             }
-            for mut row in text.rows(width, false) {
-                row.continuation = None;
+            // Each field is one logical line. Keep its soft wraps so a
+            // triple-click and copy rejoin words and wrapped link labels.
+            for row in text.rows(width, Wrapping::Prose) {
                 out.push(row);
                 if out.len() > ROW_LIMIT {
                     return out;
@@ -322,6 +328,70 @@ mod tests {
                 .collect();
             assert_eq!(text, "KeyADetailslongdescriptionKeyBDetails—");
         }
+    }
+
+    #[test]
+    fn single_column_wraps_skip_alignment_padding_and_quote_prefix_on_copy() {
+        use super::super::{document, Page};
+
+        let mut page = Page {
+            height: 10,
+            rows: document::render(
+                "> | Name |\n> | ---: |\n> | [abcdefghijk](https://one.test) |",
+                10,
+                &Theme::default(),
+            ),
+            ..Page::default()
+        };
+        let last = page.rows.iter().rposition(|r| !r.links.is_empty()).unwrap();
+        assert_eq!(page.rows[last].line.to_string(), "│      ijk");
+        assert_eq!(document::link_at(&page.rows[last], 6), None);
+        assert_eq!(
+            document::link_at(&page.rows[last], 7),
+            Some("https://one.test")
+        );
+        page.select_line(last);
+        assert_eq!(page.selected_text().as_deref(), Some("│ abcdefghijk"));
+    }
+
+    #[test]
+    fn stacked_fields_keep_wrapped_words_and_links_together_when_copied() {
+        use super::super::{document, Page};
+
+        let mut page = Page {
+            height: 12,
+            rows: document::render(
+                "| Key | Details |\n| --- | --- |\n| A | [abcdefghijkl](https://one.test) next word |\n| B | last |",
+                9,
+                &Theme::default(),
+            ),
+            ..Page::default()
+        };
+        let linked_rows = page
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !row.links.is_empty())
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        assert!(linked_rows.len() > 1);
+        for i in linked_rows {
+            assert_eq!(page.rows[i].source, 2);
+            assert_eq!(
+                document::link_at(&page.rows[i], 0),
+                Some("https://one.test")
+            );
+            page.select_line(i);
+            assert_eq!(
+                page.selected_text().as_deref(),
+                Some("Details abcdefghijkl next word")
+            );
+        }
+        page.select_all();
+        assert_eq!(
+            page.selected_text().as_deref(),
+            Some("Key  A\nDetails abcdefghijkl next word\nKey  B\nDetails last")
+        );
     }
 
     #[test]

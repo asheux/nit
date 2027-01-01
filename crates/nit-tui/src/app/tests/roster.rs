@@ -168,3 +168,194 @@ fn painted_recipient_button_and_model_pick_leave_multiline_draft_unsent() {
     assert_eq!(state.agents.chat_input, draft);
     assert!(state.agents.messages.is_empty() && state.agents.active_turns.is_empty());
 }
+
+fn setup_effort_model(state: &mut AppState) {
+    state.focus = PaneId::JobOutput;
+    state.agents.dock_tab = AgentOpsTab::Roster;
+    state.agents.agents.push(nit_core::AgentLane {
+        id: "sonnet".into(),
+        role: "Sonnet".into(),
+        lane: "Claude".into(),
+        kind: nit_core::AgentLaneKind::Claude,
+        status: AgentStatus::Idle,
+        heartbeat_age_secs: 0,
+        queue_len: 0,
+        current_mission: None,
+        shadow: false,
+        last_message: String::new(),
+    });
+    state
+        .agents
+        .roster_expanded_backend_kinds
+        .insert(nit_core::AgentLaneKind::Claude);
+    state.agents.claude_supported_efforts.insert(
+        "sonnet".into(),
+        vec!["low".into(), "medium".into(), "high".into()],
+    );
+    state
+        .agents
+        .claude_default_effort
+        .insert("sonnet".into(), "medium".into());
+    sync_roster_selected_agent(state, 0);
+}
+
+fn click_roster_node(state: &mut AppState, node: agent_ops_view::RosterBodyNode, col: usize) {
+    let rows = agent_ops_view::current_lines_for_width(state, 72);
+    let start = agent_ops_view::roster_body_offset(state);
+    let idx = (start..rows.len())
+        .find(|&i| {
+            agent_ops_view::roster_meta_for_body_line(state, i - start)
+                .is_some_and(|meta| meta.node == node)
+        })
+        .unwrap();
+    apply_agent_ops_click_selection(state, idx, col, 72, &rows);
+}
+
+#[test]
+fn backend_keys_never_change_the_remembered_models_priority_or_context() {
+    use nit_core::AgentLaneKind::Claude;
+    let (_dir, mut state) = isolated_test_state();
+    setup_effort_model(&mut state);
+    state
+        .agents
+        .claude_session_ids
+        .insert("sonnet".into(), "keep".into());
+    select_roster_backend(&mut state, Claude);
+    let press = |state: &mut AppState, key| {
+        handle_agent_station_key(
+            KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+            state,
+            &mut VitalsState::default(),
+            None,
+            None,
+            &mut SwarmRuntime::default(),
+        )
+    };
+    for expanded in [false, true] {
+        assert!(!press(&mut state, 'c'));
+        assert_eq!(state.agents.claude_session_ids["sonnet"], "keep");
+        assert!(press(&mut state, ' '));
+        assert_eq!(
+            state.agents.roster_expanded_backend_kinds.contains(&Claude),
+            expanded
+        );
+        assert!(state.agents.swarm_priority_agent_ids.is_empty());
+        assert_eq!(state.agents.roster_selected_backend, Some(Claude));
+    }
+}
+
+#[test]
+fn priority_click_stops_at_the_bracket_and_first_model_click_keeps_efforts_open() {
+    use agent_ops_view::RosterBodyNode::Agent;
+    let mut state = state_for_test();
+    setup_effort_model(&mut state);
+    select_roster_backend(&mut state, nit_core::AgentLaneKind::Claude);
+    for col in 1..4 {
+        click_roster_node(&mut state, Agent, col);
+        assert_eq!(
+            state.agents.swarm_priority_agent_ids.contains("sonnet"),
+            col % 2 == 1
+        );
+        assert!(state.agents.roster_selected_backend.is_some());
+    }
+    click_roster_node(&mut state, Agent, 4);
+    assert!(state.agents.swarm_priority_agent_ids.contains("sonnet"));
+    assert!(state.agents.roster_selected_backend.is_none());
+    assert!(!state
+        .agents
+        .roster_tree_collapsed_agent_ids
+        .contains("sonnet"));
+    click_roster_node(&mut state, Agent, 5);
+    assert!(state
+        .agents
+        .roster_tree_collapsed_agent_ids
+        .contains("sonnet"));
+}
+
+#[test]
+fn claude_size_branch_follows_the_checked_effort_with_mouse_and_keyboard() {
+    use nit_core::RosterTreeBranch::Size;
+    let mut state = state_for_test();
+    setup_effort_model(&mut state);
+    for expected in [1, 2] {
+        if expected == 2 {
+            state
+                .agents
+                .claude_selected_effort
+                .insert("sonnet".into(), "high".into());
+        }
+        sync_roster_selected_agent(&mut state, 0);
+        click_roster_node(
+            &mut state,
+            agent_ops_view::RosterBodyNode::Branch { branch: Size },
+            6,
+        );
+        let chosen = state.agents.roster_tree_selected.unwrap();
+        assert_eq!(chosen.leaf_idx, expected);
+        assert_eq!(chosen.branch, Size);
+        sync_roster_selected_agent(&mut state, 0);
+        assert!(enter_roster_tree_cursor(&mut state));
+        assert_eq!(state.agents.roster_tree_selected, Some(chosen));
+    }
+}
+
+#[test]
+fn roster_reset_cannot_clear_the_previous_models_mission() {
+    let (_dir, mut state) = isolated_test_state();
+    setup_effort_model(&mut state);
+    let mut other = state.agents.agents[0].clone();
+    other.id = "opus".into();
+    other.role = "Opus".into();
+    state.agents.agents.push(other);
+    state.agents.agents[0].current_mission = Some("mis-123".into());
+    state
+        .agents
+        .claude_mission_session_ids
+        .entry("mis-123".into())
+        .or_default()
+        .insert("sonnet".into(), "saved".into());
+    sync_roster_selected_agent(&mut state, 0);
+    assert!(agent_ops_view::roster_reset_available(&state, 0));
+    sync_roster_selected_agent(&mut state, 1);
+    assert_eq!(state.agents.selected_context_mission(), Some("mis-123"));
+    assert!(!agent_ops_view::roster_reset_available(&state, 1));
+    assert!(handle_agent_station_key(
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        &mut state,
+        &mut VitalsState::default(),
+        None,
+        None,
+        &mut SwarmRuntime::default(),
+    ));
+    assert_eq!(
+        state.agents.claude_mission_session_ids["mis-123"]["sonnet"],
+        "saved"
+    );
+    assert!(state.status.as_deref().unwrap().contains("current chat"));
+}
+
+#[test]
+fn clicking_a_mission_after_a_wide_model_name_keeps_options_open() {
+    let mut state = state_for_test();
+    setup_effort_model(&mut state);
+    let lane = &mut state.agents.agents[0];
+    lane.role = "研究モデル".into();
+    lane.current_mission = Some("mis-123".into());
+    lane.status = AgentStatus::Running;
+    let rows = agent_ops_view::current_lines_for_width(&state, 47);
+    let index = rows
+        .iter()
+        .position(|row| row.contains("研究モデル"))
+        .unwrap();
+    let offset = rows[index].split_once("mis-123").unwrap().0.chars().count();
+    apply_agent_ops_click_selection(&mut state, index, offset, 47, &rows);
+    assert!(!state
+        .agents
+        .roster_tree_collapsed_agent_ids
+        .contains("sonnet"));
+    apply_agent_ops_click_selection(&mut state, index, 5, 47, &rows);
+    assert!(state
+        .agents
+        .roster_tree_collapsed_agent_ids
+        .contains("sonnet"));
+}

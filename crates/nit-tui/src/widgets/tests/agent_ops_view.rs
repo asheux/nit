@@ -7,14 +7,13 @@ use super::{
     append_swarm_artifact_lines, arrow_glyph, artifacts_history_entries,
     artifacts_history_visible_entries, current_lines_for_width, cursor_glyph,
     dag_lines_for_dashboard, diagnostics_lines, format_saved_run_relative_label_from_micros,
-    mission_visible_agent_lines, ops_styled_line, parse_roster_truncation_disabled,
-    roster_backend_total_counts, roster_body_offset, roster_column_widths,
-    roster_grouped_agent_indices, roster_inventory_backend_accent, roster_lane_backend_accent,
-    roster_multiway_button_hit, roster_multiway_buttons_line_idx, roster_multiway_mode_hit,
-    roster_multiway_mode_line_idx, roster_multiway_mood_hit, roster_multiway_mood_line_idx,
-    roster_running_priority, roster_styled_line, roster_swarm_mission_line_idx,
-    roster_swarm_template_line_idx, saved_run_detail_label, swarm_clone_display_label,
-    table_role_label, tree_closed_glyph, tree_open_glyph, BackendInventoryBackend,
+    mission_visible_agent_lines, parse_roster_truncation_disabled, roster_backend_total_counts,
+    roster_body_offset, roster_column_widths, roster_grouped_agent_indices,
+    roster_lane_backend_accent, roster_multiway_button_hit, roster_multiway_buttons_line_idx,
+    roster_multiway_mode_hit, roster_multiway_mode_line_idx, roster_multiway_mood_hit,
+    roster_multiway_mood_line_idx, roster_running_priority, roster_styled_line,
+    roster_swarm_mission_line_idx, roster_swarm_template_line_idx, saved_run_detail_label,
+    swarm_clone_display_label, table_role_label, tree_closed_glyph, tree_open_glyph,
     RosterMultiwayButton, MISSION_VISIBLE_AGENTS_MAX, ROSTER_VISIBLE_AGENTS_PER_BACKEND,
 };
 use crate::swarm::{
@@ -99,9 +98,9 @@ fn dag_lines_include_tasks_and_gates() {
     };
 
     let lines = dag_lines_for_dashboard(&dashboard, 80);
-    assert!(lines.iter().any(|line| line.contains("Status:")));
+    assert!(lines.iter().any(|line| line.ends_with("RUNNING")));
     assert!(lines.iter().any(|line| line.contains("t1")));
-    assert!(lines.iter().any(|line| line.contains("writer: yes")));
+    assert!(lines.iter().any(|line| line.contains("can write")));
     assert!(lines.iter().any(|line| line.contains("fmt")));
 }
 
@@ -156,6 +155,7 @@ fn dag_lines_wrap_instead_of_ellipsis() {
 #[test]
 fn artifact_lines_include_task_and_verify_paths() {
     let view = SwarmPersistenceView {
+        evidence: Vec::new(),
         proof: None,
         workspace: ".".into(),
         mission_id: "mis-011".into(),
@@ -179,6 +179,8 @@ fn artifact_lines_include_task_and_verify_paths() {
         report_output: Some("# Final Report\n\nShip it.\n".into()),
         tasks: vec![
             SwarmTaskPersistenceView {
+                schedule: vec![],
+                handoffs: Vec::new(),
                 id: "integrate".into(),
                 title: "Integrate artifacts tab".into(),
                 role: Some("integrate".into()),
@@ -209,6 +211,8 @@ fn artifact_lines_include_task_and_verify_paths() {
                 }),
             },
             SwarmTaskPersistenceView {
+                schedule: vec![],
+                handoffs: Vec::new(),
                 id: "review".into(),
                 title: "Review artifacts output".into(),
                 role: Some("review".into()),
@@ -516,59 +520,100 @@ fn role_label_canonicalizes_computational_research_display_only() {
 }
 
 #[test]
-fn swarm_clone_display_label_omits_mission_id_and_compacts_suffix() {
-    let label = swarm_clone_display_label("planner#swarm-mis-001-clone-01", Some("propose"))
-        .expect("clone label");
-    assert_eq!(label, "clone 01 [propose]");
-    assert!(!label.contains("mis-001"));
+fn swarm_clone_callsign_matches_roster_dag_and_artifact_without_changing_the_owner() {
+    let id = "codex-00#swarm-mis-001-clone-117";
+    let name = crate::swarm::clone_callsign(id).unwrap();
+    let label = swarm_clone_display_label(id, Some("propose")).unwrap();
+    assert_eq!(label, format!("{name} [propose]"));
+    assert_eq!(swarm_clone_display_label(id, None).unwrap(), name);
+    assert_eq!(
+        swarm_clone_display_label("codex-00#chat-clone-01", None),
+        None
+    );
+
+    let mut state = make_state_with_codex_lanes(1);
+    state
+        .agents
+        .agents
+        .push(idle_lane(id, "codex", AgentLaneKind::Codex));
+    state.agents.rebuild_agents_index();
+    state
+        .agents
+        .roster_expanded_backend_kinds
+        .insert(AgentLaneKind::Codex);
+    state.agents.dock_tab = AgentOpsTab::Roster;
+    let runtime = crate::swarm::test_runtime_with_running_tasks("mis-001", &[(id, "propose")]);
+    let lines = super::current_lines_for_width_with_swarm(&state, Some(&runtime), 96);
+    assert!(lines.iter().any(|line| line.contains(&label)), "{lines:?}");
+    let dashboard = runtime.swarm_dashboard(&state, "mis-001").unwrap();
+    let dag = dag_lines_for_dashboard(&dashboard, 96);
+    assert!(dag.iter().any(|line| line.trim_start().starts_with(&name)));
+    assert_eq!(dashboard.tasks[0].agent_id, id);
+
+    let card = super::ArtifactCard {
+        kind: "TASK",
+        at: "RUNNING".into(),
+        owner: id.into(),
+        preview: "Task".into(),
+        reference: super::ArtifactRef::SwarmTask {
+            mission_id: "mis-001".into(),
+            task_id: "task-00".into(),
+        },
+    };
+    let mut widths = super::artifact_list_widths(96);
+    super::fit_artifact_callsigns(&mut widths, std::slice::from_ref(&card));
+    let row = super::artifact_card_row(&card, &widths, true, None);
+    assert!(row.contains(&name) && !row.contains("#swarm-"));
+    assert_eq!(card.owner, id);
+    let (owner, search, _) = super::build_search_fields("REPLY", id, "mis-001", "Answer");
+    assert_eq!(owner, name);
+    assert!(search.contains(&name.to_ascii_lowercase()) && search.contains(id));
 }
 
 #[test]
-fn roster_header_uses_compact_template_and_backend_labels() {
-    let mut state = AppState::new(
-        std::env::temp_dir(),
-        Buffer::empty("x", None),
-        Buffer::empty("n", None),
-    );
-    state.agents.dock_tab = AgentOpsTab::Roster;
-
+fn roster_header_aligns_access_and_activity_and_leaves_missing_backends_inactive() {
+    let state = roster_state(false);
     let lines = current_lines_for_width(&state, 72);
-    assert_eq!(lines[1], "  Codex    not found  idle");
-    assert_eq!(lines[2], "  Claude   not found  idle");
-    assert_eq!(lines[3], "  Gemini   not found  idle");
-    assert_eq!(lines[4], "  Local    built-in  idle");
-    assert!(lines[roster_swarm_template_line_idx(&state)].starts_with(" Template:"));
-    assert!(lines[roster_swarm_mission_line_idx(&state)].starts_with(" Mission:"));
+    assert_eq!(
+        lines[0].split_whitespace().collect::<Vec<_>>(),
+        ["Backend", "Availability", "Activity"]
+    );
+    for (row, name) in lines[1..4].iter().zip(["Codex", "Claude", "Gemini"]) {
+        assert_eq!(row.split_whitespace().next(), Some(name));
+        assert!(row.contains("Not found"));
+        assert!(!row.contains("Idle"));
+    }
+    assert!(lines[4].contains("Built-in"));
+    assert!(lines[4].ends_with("Idle"));
+    assert!(lines[roster_swarm_template_line_idx(&state)].starts_with(" Template "));
+    assert!(lines[roster_swarm_mission_line_idx(&state)].starts_with(" Mission "));
 }
 
 #[test]
 fn roster_header_distinguishes_discovery_from_running_lanes() {
-    let mut state = AppState::new(
-        std::env::temp_dir(),
-        Buffer::empty("x", None),
-        Buffer::empty("n", None),
-    );
-    state.agents.dock_tab = AgentOpsTab::Roster;
+    let mut state = roster_state(false);
     state.agents.codex_cli_available = true;
     state.agents.claude_cli_available = true;
     state.agents.gemini_cli_available = true;
-
     let lines = current_lines_for_width(&state, 72);
-    assert_eq!(lines[1], "  Codex    available  idle");
-    assert_eq!(lines[2], "  Claude   available  idle");
-    assert_eq!(lines[3], "  Gemini   available  view only");
-    assert_eq!(
-        current_lines_for_width(&state, 25)[3],
-        " Gemini found  view"
-    );
-
-    state.agents.agents.push(AgentLane {
-        status: AgentStatus::Running,
-        ..idle_lane("codex", "Codex", AgentLaneKind::Codex)
-    });
+    assert!(lines[1].contains("Available") && lines[1].ends_with("Idle"));
+    assert!(lines[2].contains("Available") && lines[2].ends_with("Idle"));
+    assert!(lines[3].contains("Available") && lines[3].ends_with("View only"));
+    assert!(current_lines_for_width(&state, 25)[3].ends_with("View only"));
+    for id in ["a", "b"] {
+        state.agents.agents.push(AgentLane {
+            status: AgentStatus::Running,
+            ..idle_lane(id, "Codex", AgentLaneKind::Codex)
+        });
+    }
     let lines = current_lines_for_width(&state, 72);
-    assert_eq!(lines[1], "  Codex    available  active");
-    assert_eq!(lines[2], "  Claude   available  idle");
+    assert!(lines[1].ends_with("2 running"));
+    assert!(lines[2].ends_with("Idle"));
+    state.agents.agents[0].status = AgentStatus::Waiting;
+    state.agents.agents[1].status = AgentStatus::Error;
+    assert!(current_lines_for_width(&state, 72)[1].ends_with("1 waiting"));
+    state.agents.agents[0].status = AgentStatus::Idle;
+    assert!(current_lines_for_width(&state, 72)[1].ends_with("Error"));
 }
 
 #[test]
@@ -717,12 +762,14 @@ fn roster_lists_discovered_claude_and_gemini_models_as_rows() {
 
     let lines = current_lines_for_width(&state, 96);
 
-    assert!(lines
-        .iter()
-        .any(|line| line.contains("  Claude   available  idle")));
-    assert!(lines
-        .iter()
-        .any(|line| line.contains("  Gemini   available  view only")));
+    assert!(
+        lines[2].contains("Claude") && lines[2].contains("Available") && lines[2].ends_with("Idle")
+    );
+    assert!(
+        lines[3].contains("Gemini")
+            && lines[3].contains("Available")
+            && lines[3].ends_with("View only")
+    );
     assert!(lines.iter().any(|line| line.contains("claude-sonnet-4")));
     assert!(lines.iter().any(|line| line.contains("gemini-2.5-pro")));
 }
@@ -766,97 +813,62 @@ fn roster_shows_priority_checkbox_for_supported_backend_models() {
 
     let lines = current_lines_for_width(&state, 120);
 
-    assert!(lines.iter().any(|line| line.contains("[ ] gpt-5.4")));
-    assert!(lines
-        .iter()
-        .any(|line| line.contains("[ ] claude-sonnet-4")));
-    assert!(lines.iter().any(|line| line.contains("[ ] gemini-2.5-pro")));
+    let badge = if super::arrow_glyph() == super::ARROW_FALLBACK {
+        "[ ] "
+    } else {
+        " ◇  "
+    };
+    for name in ["gpt-5.4", "claude-sonnet-4", "gemini-2.5-pro"] {
+        assert!(lines
+            .iter()
+            .any(|line| line.contains(&format!("{badge}{name}"))));
+    }
 }
 
 #[test]
-fn roster_header_uses_bold_primary_color_for_active_codex_backend() {
-    let mut state = AppState::new(
-        std::env::temp_dir(),
-        Buffer::empty("x", None),
-        Buffer::empty("n", None),
-    );
-    state.agents.dock_tab = AgentOpsTab::Roster;
+fn roster_setup_uses_theme_colors_and_aligns_with_text_selection() {
+    let mut state = roster_state(false);
     state.agents.agents.push(AgentLane {
         status: AgentStatus::Running,
         ..idle_lane("codex", "Codex", AgentLaneKind::Codex)
     });
-
     let theme = Theme::default();
-    let lines = current_lines_for_width(&state, 72);
-    let styled = roster_styled_line(&state, 1, &lines[1], 72, &theme);
-
-    assert_eq!(styled.spans[1].style.fg, Some(theme.title));
-    assert!(styled.spans[1].style.add_modifier.contains(Modifier::BOLD));
-    assert_eq!(styled.spans[5].style.fg, Some(theme.title));
-    assert!(styled.spans[5].style.add_modifier.contains(Modifier::BOLD));
+    for width in 0..=120 {
+        let lines = current_lines_for_width(&state, width);
+        let setup = super::roster_header::setup(&state, width, &theme);
+        assert_eq!(setup.len(), roster_swarm_mission_line_idx(&state) + 1);
+        for (idx, line) in setup.iter().enumerate() {
+            assert!(line.width() <= width, "{width} {idx} {line}");
+            assert_eq!(line.to_string(), lines[idx]);
+        }
+        if width >= 36 {
+            let active = &setup[1];
+            assert_eq!(active.spans[1].style.fg, Some(theme.foreground));
+            assert!(active.spans[1].style.add_modifier.contains(Modifier::BOLD));
+            assert_eq!(active.spans[2].style.fg, Some(theme.success));
+            assert_eq!(active.spans.last().unwrap().style, theme.status_ok_style());
+            let offset = lines[0].find("Availability").unwrap();
+            assert_eq!(
+                lines[1].chars().position(|c| matches!(c, '●' | '+')),
+                Some(offset)
+            );
+        }
+    }
 }
 
 #[test]
-fn roster_header_line_1_is_not_misstyled_as_a_divider_by_ops_styled_line() {
-    let mut state = AppState::new(
-        std::env::temp_dir(),
-        Buffer::empty("x", None),
-        Buffer::empty("n", None),
-    );
-    state.agents.dock_tab = AgentOpsTab::Roster;
-    state.agents.codex_cli_available = true;
-
+fn roster_backend_palette_uses_readable_theme_text_colors() {
     let theme = Theme::default();
-    let lines = current_lines_for_width(&state, 72);
-    let styled = ops_styled_line(&state, 1, &lines[1], 72, &theme);
-
-    // A divider row would be a single span with dim border styling. The roster backend row is
-    // a multi-span line with an accented backend name.
-    assert!(styled.spans.len() > 1);
-    assert_eq!(styled.spans[1].style.fg, Some(theme.title));
-    assert!(styled.spans[1].style.add_modifier.contains(Modifier::BOLD));
-}
-
-#[test]
-fn roster_backend_palette_stays_on_primary_theme_colors() {
-    let theme = Theme::default();
-
-    assert_eq!(
-        roster_inventory_backend_accent(BackendInventoryBackend::Codex, &theme),
-        theme.title
-    );
-    assert_eq!(
-        roster_lane_backend_accent(nit_core::AgentLaneKind::Codex, &theme),
-        theme.title
-    );
-    assert_eq!(
-        roster_inventory_backend_accent(BackendInventoryBackend::Gemini, &theme),
-        theme.accent
-    );
-    assert_eq!(
-        roster_inventory_backend_accent(BackendInventoryBackend::Local, &theme),
-        theme.border
-    );
-    assert_eq!(
-        roster_lane_backend_accent(nit_core::AgentLaneKind::Gemini, &theme),
-        theme.accent
-    );
-    assert_eq!(
-        roster_lane_backend_accent(nit_core::AgentLaneKind::Mock, &theme),
-        theme.border
-    );
-    assert_ne!(
-        roster_inventory_backend_accent(BackendInventoryBackend::Codex, &theme),
-        theme.title_focused
-    );
-    assert_ne!(
-        roster_inventory_backend_accent(BackendInventoryBackend::Gemini, &theme),
-        theme.success
-    );
-    assert_ne!(
-        roster_inventory_backend_accent(BackendInventoryBackend::Local, &theme),
-        theme.accent_2
-    );
+    for (backend, ink) in [
+        (AgentLaneKind::Codex, theme.hl.link),
+        (AgentLaneKind::Claude, theme.accent),
+        (AgentLaneKind::Gemini, theme.accent),
+        (AgentLaneKind::Mock, theme.muted),
+        (AgentLaneKind::Unknown, theme.title),
+    ] {
+        assert_eq!(roster_lane_backend_accent(backend, &theme), ink);
+        assert_ne!(ink, theme.list_background(), "{backend:?}");
+    }
 }
 
 #[test]
@@ -908,7 +920,7 @@ fn diagnostics_view_summarizes_state_and_dedupes_runtime_info_noise() {
 fn roster_choices_fit_and_click_the_same_cells_at_each_width() {
     use super::RosterChoice;
     let mut state = roster_state(false);
-    for width in [25, 40, 65] {
+    for width in 18..=90 {
         for (kind, values) in [
             (RosterChoice::Template, &["lab", "parallel", "bulk"][..]),
             (
@@ -921,8 +933,7 @@ fn roster_choices_fit_and_click_the_same_cells_at_each_width() {
                     RosterChoice::Template => state.agents.swarm_default_template = selected.into(),
                     RosterChoice::Mission => state.agents.swarm_default_mission = selected.into(),
                 }
-                let row = kind.styled(&state, width, &Theme::default());
-                assert_eq!(row.to_string(), kind.plain(&state, width));
+                let row = kind.styled(&state, width, false, &Theme::default());
                 assert!(row.width() <= width);
                 let mut x = 0;
                 let mut targets = Vec::new();
@@ -943,18 +954,47 @@ fn roster_choices_fit_and_click_the_same_cells_at_each_width() {
                 assert_eq!(targets, values);
             }
         }
-        let footer = super::footer_line(&state, width, &Theme::default());
+        let footer = super::footer_line(
+            &state,
+            width,
+            &Theme::default(),
+            false,
+            super::roster_selected_row(&state),
+        );
         assert!(footer.width() <= width);
         assert!(footer.to_string().split("  ").all(|hint| matches!(
             hint,
-            "Tab tabs" | "j/k move" | "h/l size" | "Space set" | "c reset" | "Enter chat"
+            "Tab tabs"
+                | "j/k move"
+                | "l options"
+                | "Space priority"
+                | "Enter expand"
+                | "Enter collapse"
+                | "Space toggle"
+                | "c reset"
+                | "Enter chat"
         )));
-        let row = super::roster_backend_line("Claude", "available", "active", width);
-        assert!(row.len() <= width);
-        if width == 25 {
-            assert!(row.ends_with("ready  on"));
-        } else {
-            assert!(row.ends_with("available  active"));
+    }
+}
+
+#[test]
+fn narrow_roster_cycles_when_the_choices_cannot_fit() {
+    use super::RosterChoice;
+    let mut state = roster_state(false);
+    for width in 1..18 {
+        for (kind, count) in [(RosterChoice::Template, 3), (RosterChoice::Mission, 4)] {
+            let mut reached = std::collections::HashSet::new();
+            for _ in 0..count {
+                let line = kind.styled(&state, width, true, &Theme::default());
+                assert!(line.width() <= width);
+                let value = kind.hit(&state, line.width() - 1, width).unwrap();
+                match kind {
+                    RosterChoice::Template => state.agents.swarm_default_template = value.into(),
+                    RosterChoice::Mission => state.agents.swarm_default_mission = value.into(),
+                }
+                reached.insert(value);
+            }
+            assert_eq!(reached.len(), count);
         }
     }
 }
@@ -966,7 +1006,7 @@ fn roster_choices_fit_and_click_the_same_cells_at_each_width() {
 // on, a Mood row, a Mode row, and a Live view / Graph button row slot in after
 // Mission, and the column hit-tests map to the option drawn under the cursor.
 
-fn roster_state(multiway_enabled: bool) -> AppState {
+pub(super) fn roster_state(multiway_enabled: bool) -> AppState {
     let mut state = AppState::new(
         std::env::temp_dir(),
         Buffer::empty("x", None),
@@ -1199,8 +1239,10 @@ fn roster_multiway_graph_button_greyed_until_a_dag_exists() {
 fn roster_column_widths_prioritize_pri_role_with_stable_total_width() {
     let widths = roster_column_widths(80);
     assert_eq!(widths.len(), 5);
-    assert_eq!(widths.iter().sum::<usize>() + 4, 79);
-    assert_eq!(widths[4], 10);
+    // Cursor, four column gaps and the same right inset as Activity.
+    assert_eq!(1 + widths.iter().sum::<usize>() + 4 + 1, 80);
+    assert_eq!(widths[1], 10);
+    assert_eq!(widths[4], 9);
     assert!(widths[0] > widths[4]);
 }
 
@@ -1430,6 +1472,32 @@ fn make_state_with_codex_lanes(count: usize) -> AppState {
 }
 
 #[test]
+fn roster_labels_distinguish_visible_rows_from_backend_inventory() {
+    let mut state = make_state_with_codex_lanes(24);
+    state.agents.dock_tab = AgentOpsTab::Roster;
+    let group = roster_body_offset(&state);
+    let collapsed = current_lines_for_width(&state, 72);
+    assert!(collapsed[group].contains("Codex  24 models"));
+    assert!(!collapsed[group].contains("shown"));
+    state
+        .agents
+        .roster_expanded_backend_kinds
+        .insert(AgentLaneKind::Codex);
+    for (width, expected) in [
+        (72, "Codex  12 of 24 shown"),
+        (27, "Codex  12 of 24 shown"),
+        (20, "Codex 12/24 shown"),
+        (17, "Codex  12/24"),
+        (12, "Codex"),
+    ] {
+        let rows = current_lines_for_width(&state, width);
+        let styled = roster_styled_line(&state, group, &rows[group], width, &Theme::default());
+        assert!(styled.width() <= width);
+        assert!(styled.to_string().contains(expected), "{width}: {styled}");
+    }
+}
+
+#[test]
 fn roster_grouped_agent_indices_caps_visible_per_backend() {
     let state = make_state_with_codex_lanes(20);
     let groups = roster_grouped_agent_indices(&state);
@@ -1529,10 +1597,9 @@ fn roster_running_priority_orders_states_correctly() {
     assert_eq!(roster_running_priority(&state, 2), 0);
     // codex-01 has Running status, no active turn ⇒ priority 2.
     assert_eq!(roster_running_priority(&state, 1), 2);
-    // codex-00 is Idle ⇒ priority 3.
-    assert_eq!(roster_running_priority(&state, 0), 3);
-    // codex-03 is Error ⇒ priority 4 (lowest).
-    assert_eq!(roster_running_priority(&state, 3), 4);
+    // A failed lane needs attention before an idle one.
+    assert_eq!(roster_running_priority(&state, 3), 3);
+    assert_eq!(roster_running_priority(&state, 0), 4);
 }
 
 // Pins the bug where swarm clones from a non-first parent lane rendered
@@ -1651,123 +1718,39 @@ fn mission_visible_agent_lines_caps_above_threshold() {
 }
 
 #[test]
-fn dag_lines_show_per_dep_budget_for_full_output_with_high_fanin() {
-    // Regression: bulk-template judge/integrate tasks with many deps get
-    // their per-dep budget compressed below the per-dep ceiling, but the
-    // operator can't see that without running the swarm and watching
-    // proposals get truncated. The DAG dashboard now surfaces the budget
-    // directly so the cost is visible at plan time.
-    let dashboard = SwarmDashboardView {
-        mission_id: "mis-bulk-stress".into(),
-        template: "bulk".into(),
-        phase: "EXEC".into(),
-        done: 0,
-        failed: 0,
-        skipped: 0,
-        running: 1,
-        queued: 0,
-        pending: 12,
-        tasks: vec![SwarmTaskDashboardRow {
-            id: "judge-1".into(),
-            title: "Compare proposals".into(),
-            role: Some("judge".into()),
-            agent_id: "claude-opus-4-7".into(),
-            state: "Pending".into(),
-            deps: (0..12).map(|i| format!("propose-{i:02}")).collect(),
-            blocked_on: Vec::new(),
-            writes: false,
-            done_when: Some("Best proposal selected".into()),
-            output_present: false,
-        }],
-        gate_bundle: None,
-        gates: Vec::new(),
-    };
-    let lines = dag_lines_for_dashboard(&dashboard, 80);
-    // 12 deps on a judge role → 240_000 / 12 = 20_000 chars/dep = ~20KB.
-    assert!(
-        lines.iter().any(|l| l.contains("budget: ~20KB/dep")),
-        "expected per-dep budget annotation in DAG output, got: {lines:#?}"
-    );
-}
-
-#[test]
-fn dag_lines_flag_shallow_budget_when_critical() {
-    // 50 proposers compresses the per-dep budget to 4.8KB — well below the
-    // 8KB threshold where proposals carry usable reasoning. Surface the
-    // "shallow" warning so the operator knows the bulk run will be
-    // dominated by headers, not analysis.
-    let dashboard = SwarmDashboardView {
-        mission_id: "mis-bulk-overscale".into(),
-        template: "bulk".into(),
-        phase: "EXEC".into(),
-        done: 0,
-        failed: 0,
-        skipped: 0,
-        running: 1,
-        queued: 0,
-        pending: 50,
-        tasks: vec![SwarmTaskDashboardRow {
-            id: "integrate-1".into(),
-            title: "Integrate proposals".into(),
-            role: Some("integrate".into()),
-            agent_id: "claude-opus-4-7".into(),
-            state: "Pending".into(),
-            deps: (0..50).map(|i| format!("propose-{i:02}")).collect(),
-            blocked_on: Vec::new(),
-            writes: true,
-            done_when: Some("Changes integrated".into()),
-            output_present: false,
-        }],
-        gate_bundle: None,
-        gates: Vec::new(),
-    };
-    let lines = dag_lines_for_dashboard(&dashboard, 80);
-    assert!(
-        lines.iter().any(|l| l.contains("shallow")),
-        "expected shallow-budget warning in DAG output, got: {lines:#?}"
-    );
-}
-
-#[test]
-fn dag_lines_omit_budget_for_few_deps() {
-    // With ≤ 5 deps, the per-dep budget hits the per-dep ceiling (48KB).
-    // Showing "budget: ~48KB/dep" then would be noise — every dep gets
-    // the maximum, no truncation. Annotation must be suppressed.
-    let dashboard = SwarmDashboardView {
-        mission_id: "mis-small-bulk".into(),
-        template: "bulk".into(),
-        phase: "EXEC".into(),
-        done: 0,
-        failed: 0,
-        skipped: 0,
-        running: 1,
-        queued: 0,
-        pending: 4,
-        tasks: vec![SwarmTaskDashboardRow {
-            id: "judge-1".into(),
-            title: "Compare proposals".into(),
-            role: Some("judge".into()),
-            agent_id: "claude-opus-4-7".into(),
-            state: "Pending".into(),
-            deps: vec![
-                "propose-01".into(),
-                "propose-02".into(),
-                "propose-03".into(),
-                "propose-04".into(),
-            ],
-            blocked_on: Vec::new(),
-            writes: false,
-            done_when: Some("Best selected".into()),
-            output_present: false,
-        }],
-        gate_bundle: None,
-        gates: Vec::new(),
-    };
-    let lines = dag_lines_for_dashboard(&dashboard, 80);
-    assert!(
-        !lines.iter().any(|l| l.contains("budget:")),
-        "no budget annotation expected for small bulk runs, got: {lines:#?}"
-    );
+fn dag_does_not_infer_truncation_from_dependency_count() {
+    for (role, count) in [("judge", 4), ("judge", 12), ("integrate", 50)] {
+        let dashboard = SwarmDashboardView {
+            mission_id: "mis-bulk-stress".into(),
+            template: "bulk".into(),
+            phase: "EXEC".into(),
+            done: 0,
+            failed: 0,
+            skipped: 0,
+            running: 1,
+            queued: 0,
+            pending: count,
+            tasks: vec![SwarmTaskDashboardRow {
+                id: format!("{role}-1"),
+                title: "Compare proposals".into(),
+                role: Some(role.into()),
+                agent_id: "claude-opus-4-7".into(),
+                state: "Pending".into(),
+                deps: (0..count).map(|i| format!("propose-{i:02}")).collect(),
+                blocked_on: Vec::new(),
+                writes: role == "integrate",
+                done_when: Some("Best proposal selected".into()),
+                output_present: false,
+            }],
+            gate_bundle: None,
+            gates: Vec::new(),
+        };
+        let lines = dag_lines_for_dashboard(&dashboard, 80);
+        assert!(lines.iter().any(|line| line.contains("propose-00")));
+        assert!(!lines
+            .iter()
+            .any(|line| line.contains("budget:") || line.contains("shallow")));
+    }
 }
 
 #[test]
@@ -1790,42 +1773,20 @@ fn parse_roster_truncation_disabled_handles_common_inputs() {
 }
 
 #[test]
-fn tab_strip_keeps_selection_and_mouse_targets_inside_the_pane() {
-    use super::{tab_at_column, tab_line, OPS_TABS};
-    for active in OPS_TABS {
-        for width in 0..=76 {
-            let rendered = tab_line(active, width, &Theme::default());
-            assert!(rendered.width() <= width);
-            let mut x = 0;
-            let mut selected = false;
-            for span in rendered.spans {
-                let target = tab_at_column(x, width, active);
-                if span.style.add_modifier.contains(Modifier::UNDERLINED) {
-                    selected = true;
-                    assert_eq!(target, Some(active));
-                    if width >= active.label().len() {
-                        assert_eq!(span.content, active.label());
-                    }
-                }
-                if let Some(tab) = OPS_TABS.iter().find(|tab| tab.label() == span.content) {
-                    assert_eq!(target, Some(*tab));
-                    assert_eq!(tab_at_column(x + span.width() - 1, width, active), target);
-                }
-                x += span.width();
-            }
-            assert_eq!(selected, width > 0);
-            assert_eq!(tab_at_column(x, width, active), None);
-        }
-    }
-    let width = 40;
-    let first = tab_line(AgentOpsTab::Roster, width, &Theme::default());
-    assert!(first.to_string().ends_with('›'));
-    let next = tab_at_column(first.width() - 1, width, AgentOpsTab::Roster).unwrap();
-    assert!(!first.to_string().contains(next.label()));
-    let last = tab_line(AgentOpsTab::Scratchpad, width, &Theme::default());
-    assert!(last.to_string().starts_with('‹'));
-    let previous = tab_at_column(0, width, AgentOpsTab::Scratchpad).unwrap();
-    assert!(last.to_string().contains(previous.next().label()));
+fn ops_columns_and_word_wrap_respect_terminal_cells() {
+    use super::{fit_left, fit_right, split_at_cells, wrap_cell_text};
+    let mark = "a\u{301}";
+    let row = format!(">{} {}", fit_left("水a", 4), fit_right(mark, 3));
+    let (marker, rest) = split_at_cells(&row, 1);
+    let (model, status) = split_at_cells(rest, 4);
+    assert_eq!(marker, ">");
+    assert_eq!(model, "水a ");
+    assert_eq!(status, format!("   {mark}"));
+    assert_eq!(fit_left("水水水", 4), "水… ");
+    assert_eq!(wrap_cell_text("水水 水界", 4), ["水水", "水界"]);
+    assert_eq!(wrap_cell_text("one two three", 7), ["one two", "three"]);
+    assert_eq!(wrap_cell_text("水a", 1), ["…", "a"]);
+    assert_eq!(wrap_cell_text(&format!("{mark}bc"), 1), [mark, "b", "c"]);
 }
 
 #[test]
@@ -1847,13 +1808,21 @@ fn compact_roster_opens_on_models_and_keeps_setup_scrollable() {
     let scroll = state.agents.ops_scroll;
     assert!(scroll <= group && group + 1 < scroll + height);
     assert!(rows[group].starts_with(cursor_glyph()));
-    for (index, text) in [(group, "Codex (4)"), (group + 1, "GPT-6.2-Astra")] {
+    for (index, text) in [(group, "Codex"), (group + 1, "GPT-6.2-Astra")] {
         let styled =
             super::roster_styled_line(&state, index, &rows[index], width, &Theme::default());
         let visible: String = styled.to_string().chars().take(width).collect();
         assert!(visible.contains(text), "{visible:?}");
         if index > group {
-            assert!(visible.contains("IDLE"), "{visible:?}");
+            assert!(
+                !visible.contains("0s") && !visible.contains("--"),
+                "{visible:?}"
+            );
+        } else {
+            assert!(
+                visible.contains('4') && visible.contains("models"),
+                "{visible:?}"
+            );
         }
     }
     assert!(super::current_lines(&state)
@@ -1871,6 +1840,52 @@ fn compact_roster_opens_on_models_and_keeps_setup_scrollable() {
     assert!(roster_swarm_template_line_idx(&state) < height);
     super::position_compact_roster(&mut state, &rows, 28);
     assert_eq!(state.agents.compact_roster_anchor, None);
+}
+
+#[test]
+fn roster_follows_models_and_effort_rows_across_resizes_until_scrolled() {
+    let mut state = make_state_with_codex_lanes(12);
+    state.agents.dock_tab = AgentOpsTab::Roster;
+    state.agents.roster_selected_backend = None;
+    state
+        .agents
+        .roster_expanded_backend_kinds
+        .insert(AgentLaneKind::Codex);
+    let first = roster_body_offset(&state);
+    let height = first + 3;
+    for model in (0..12).chain((0..12).rev()) {
+        state.agents.roster_selected = model;
+        let rows = current_lines_for_width(&state, 72);
+        super::position_compact_roster(&mut state, &rows, height);
+        let start = state.agents.ops_scroll;
+        assert!((start..start + height).contains(&(first + model + 1)));
+    }
+    state.agents.roster_selected = 11;
+    state.agents.codex_supported_reasoning_efforts.insert(
+        "codex-11".into(),
+        vec!["low".into(), "medium".into(), "high".into()],
+    );
+    state.agents.roster_tree_selected = Some(nit_core::RosterTreeSelection {
+        branch: nit_core::RosterTreeBranch::Size,
+        leaf_idx: 2,
+    });
+    let rows = current_lines_for_width(&state, 72);
+    let selected = rows.iter().position(|row| row.contains("high")).unwrap();
+    for height in [1, 5, first + 2, first + 6, 3] {
+        super::position_compact_roster(&mut state, &rows, height);
+        let start = state.agents.ops_scroll;
+        assert!((start..start + height).contains(&selected));
+        state.agents.ops_scroll = 0;
+        super::position_compact_roster(&mut state, &rows, height);
+        assert_eq!(state.agents.ops_scroll, 0);
+    }
+    state.agents.roster_tree_selected = None;
+    let rows = current_lines_for_width(&state, 72);
+    super::position_compact_roster(&mut state, &rows, 3);
+    let start = state.agents.ops_scroll;
+    assert!((start..start + 3).contains(&(first + 12)));
+    super::position_compact_roster(&mut state, &rows, rows.len());
+    assert_eq!(state.agents.ops_scroll, 0);
 }
 
 #[test]
@@ -1906,5 +1921,71 @@ fn archived_replies_keep_their_prompt_and_delivery_receipts_stay_out_of_artifact
         assert_eq!(previews(&run), ["first", "late", "second", "fast"]);
         run.prompt_indices_local = false;
         assert_eq!(previews(&run), ["first", "second", "fast", "late"]);
+    }
+}
+
+#[test]
+fn roster_gemini_notice_preserves_model_and_local_hit_targets() {
+    use super::{roster_meta_for_body_line, RosterBodyNode};
+    let mut state = make_state_with_codex_lanes(0);
+    state.agents.dock_tab = AgentOpsTab::Roster;
+    state.agents.agents = vec![
+        idle_lane("gemini-one", "gemini", AgentLaneKind::Gemini),
+        idle_lane("local-one", "mock", AgentLaneKind::Mock),
+    ];
+    state
+        .agents
+        .roster_expanded_backend_kinds
+        .extend([AgentLaneKind::Gemini, AgentLaneKind::Mock]);
+    for loading in [true, false] {
+        state.agents.gemini_models_loading = loading;
+        let lines = current_lines_for_width(&state, 96);
+        let body = &lines[roster_body_offset(&state)..];
+        let model = 1 + usize::from(!loading);
+        if !loading {
+            assert!(body[1].contains("No Gemini runner"));
+            let notice = roster_meta_for_body_line(&state, 1).unwrap();
+            assert_eq!(notice.node, RosterBodyNode::BackendNotice);
+            assert_eq!(notice.agent_idx, None);
+        }
+        assert!(body[model].contains("gemini-one"));
+        assert!(body[model + 1].contains("Local"));
+        assert_eq!(
+            roster_meta_for_body_line(&state, model + 1).unwrap().node,
+            RosterBodyNode::Backend {
+                backend: AgentLaneKind::Mock
+            }
+        );
+        for (row, index) in [(model, 0), (model + 2, 1)] {
+            let meta = roster_meta_for_body_line(&state, row).unwrap();
+            assert_eq!(meta.node, RosterBodyNode::Agent);
+            assert_eq!(meta.agent_idx, Some(index));
+        }
+    }
+}
+
+#[test]
+fn roster_selected_clone_never_inserts_hidden_role_rows() {
+    for clone in ["codex-00#chat-clone-01", "codex-00#swarm-mis-001-clone-01"] {
+        let mut state = make_state_with_codex_lanes(2);
+        state.agents.dock_tab = AgentOpsTab::Roster;
+        state.agents.swarm_default_template = "parallel".into();
+        state
+            .agents
+            .agents
+            .push(idle_lane(clone, "codex", AgentLaneKind::Codex));
+        state.agents.roster_selected = 2;
+        state
+            .agents
+            .roster_expanded_backend_kinds
+            .insert(AgentLaneKind::Codex);
+        let lines = current_lines_for_width(&state, 96);
+        let body = &lines[roster_body_offset(&state)..];
+        assert!(body[3].contains("codex-01"));
+        for (row, index) in [(1, 0), (2, 2), (3, 1)] {
+            let meta = super::roster_meta_for_body_line(&state, row).unwrap();
+            assert_eq!(meta.node, super::RosterBodyNode::Agent);
+            assert_eq!(meta.agent_idx, Some(index));
+        }
     }
 }

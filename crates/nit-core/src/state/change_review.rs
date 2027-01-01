@@ -44,6 +44,9 @@ pub struct ChangeReview {
     pub file_list_limited: bool,
     pub patch_limited: bool,
     pub files: Vec<ChangedFile>,
+    /// Auxiliary index into the last Git snapshot. Keep the porcelain order
+    /// in `files` for Changes, but don't scan it for every visible tree row.
+    pub file_by_path: std::collections::HashMap<PathBuf, usize>,
     pub selected: usize,
     pub scroll: usize,
     pub horizontal_scroll: u16,
@@ -62,4 +65,15 @@ pub struct ChangeReview {
     pub message: Option<String>,
     pub truncated: bool,
     pub refresh: bool,
+}
+
+impl ChangeReview {
+    pub fn changed_file(&self, relative: &std::path::Path) -> Option<&ChangedFile> {
+        if self.file_by_path.is_empty() {
+            return self.files.iter().rev().find(|file| file.path == relative);
+        }
+        self.files
+            .get(*self.file_by_path.get(relative)?)
+            .filter(|file| file.path == relative)
+    }
 }

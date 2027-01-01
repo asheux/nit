@@ -24,7 +24,7 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-or-later"
-version = "0.2.27"
+version = "0.2.28"
 authors = ["nit contributors"]
 rust-version = "1.88.0"
 
@@ -56,6 +56,11 @@ unicode-width = "0.1"
 # VT/ANSI parser feeding the terminal pane/popup cell grid (pairs with
 # `portable-pty`). Without it, shell escape sequences render as garbage.
 vt100 = "0.16"
+
+# Full-screen diff and buffer resets run for every frame, even while typing.
+# Keep nit itself debuggable and leave debug assertions enabled.
+[profile.dev.package.ratatui]
+opt-level = 2
 
 [profile.release]
 debug = true

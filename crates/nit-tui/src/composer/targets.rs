@@ -186,7 +186,17 @@ fn tasks(runtime: &swarm::SwarmRuntime, mid: &str, kind: Kind, out: &mut Vec<Cho
             .filter(|c| !c.is_control())
             .take(120)
             .collect();
-        let aliases = format!("{role} {synonyms} {title} {mid}");
+        let mut aliases = format!("{role} {synonyms} {title} {mid}");
+        // A shared owner's name is only visible in the detail column.
+        // Mentions are one token, even for a multiword callsign.
+        if &name != owner {
+            aliases.push(' ');
+            aliases.push_str(&name.replace(' ', ""));
+            if name.contains(' ') {
+                aliases.push(' ');
+                aliases.push_str(&name.replace(' ', "-"));
+            }
+        }
         let unique = live && token(owner) && owners.get(owner.as_str()) == Some(&1);
         // One row per task. In the general picker show its owner first,
         // but bind to the task so a reassignment cannot redirect the note.
@@ -545,6 +555,7 @@ mod tests {
             mission_id: None,
             prompt: "".into(),
             prompt_msg_idx: None,
+            auto: None,
             operator_workspace: None,
         });
         a.queued_claude_turns.push_back(QueuedClaudeTurn {
@@ -553,6 +564,7 @@ mod tests {
             mission_id: None,
             prompt: "".into(),
             prompt_msg_idx: None,
+            auto: None,
             operator_workspace: None,
         });
         a.chat_input = "@".into();

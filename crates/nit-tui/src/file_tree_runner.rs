@@ -103,13 +103,16 @@ const LISTING_RECHECK_DELAY: Duration = Duration::from_secs(2);
 #[derive(PartialEq, Eq)]
 struct Stamp {
     modified: Option<SystemTime>,
-    ignore: Option<SystemTime>,
+    ignore: Option<(Option<SystemTime>, u64)>,
 }
 
 #[derive(Default)]
 struct WatchedDir {
     stamp: Option<Stamp>,
-    recheck: Option<(Instant, u64)>,
+    signature: Option<u64>,
+    recheck: Option<Instant>,
+    requested: bool,
+    has_git: bool,
     children: HashSet<PathBuf>,
     error: Option<String>,
 }
@@ -175,29 +178,38 @@ impl TreeWatch {
             } else {
                 fs::metadata(dir.join(".gitignore"))
                     .ok()
-                    .and_then(|m| m.modified().ok())
+                    .map(|m| (m.modified().ok(), m.len()))
             };
             let stamp = Stamp { modified, ignore };
-            let refresh_filters = inherited_change
+            let mut refresh_filters = inherited_change
                 || watch.error.is_some()
                 || watch
                     .stamp
                     .as_ref()
                     .is_some_and(|prev| prev.ignore != stamp.ignore);
-            let changed = refresh_filters || watch.stamp.as_ref() != Some(&stamp);
-            if changed || watch.recheck.is_some_and(|(at, _)| now >= at) {
+            let requested = std::mem::take(&mut watch.requested) || watch.stamp.is_none();
+            let changed = requested || refresh_filters || watch.stamp.as_ref() != Some(&stamp);
+            if changed || watch.recheck.is_some_and(|at| now >= at) {
                 // Sample before read_dir so a concurrent write retriggers the next poll.
-                let requested = watch.stamp.is_none();
                 watch.stamp = Some(stamp);
-                let previous = watch.recheck.take().map(|(_, hash)| hash);
+                watch.recheck = None;
                 match collect_dir_entries(dir, self.show_hidden) {
                     Ok(mut list) => {
-                        let hash = list.signature();
-                        if changed || previous != Some(hash) {
-                            watch.recheck = Some((now + LISTING_RECHECK_DELAY, hash));
+                        // Hidden temporary files and atomic editor saves can bump
+                        // mtime without changing a single row. Recheck on coarse
+                        // filesystems, but avoid running Git or resending the tree.
+                        let names_changed =
+                            watch.signature.replace(list.signature) != Some(list.signature);
+                        if changed || names_changed {
+                            watch.recheck = Some(now + LISTING_RECHECK_DELAY);
+                        }
+                        refresh_filters |= !self.show_ignored && watch.has_git != list.has_git;
+                        watch.has_git = list.has_git;
+                        if requested || refresh_filters || names_changed {
                             if !self.show_ignored {
                                 list.filter_ignored(dir);
                             }
+                            list.sort();
                             watch.children = list
                                 .entries
                                 .iter()
@@ -234,8 +246,11 @@ impl TreeWatch {
 
 fn runner_loop(cmd_rx: Receiver<FileTreeCommand>, event_tx: Sender<FileTreeEvent>) {
     let mut watch = TreeWatch::default();
+    let mut pending = None;
     loop {
-        let command = if watch.dirs.is_empty() {
+        let command = if let Some(command) = pending.take() {
+            command
+        } else if watch.dirs.is_empty() {
             match cmd_rx.recv() {
                 Ok(command) => command,
                 Err(_) => break,
@@ -264,8 +279,15 @@ fn runner_loop(cmd_rx: Receiver<FileTreeCommand>, event_tx: Sender<FileTreeEvent
                 // never stopped watching this directory.
                 for dir in requested {
                     if let Some(watched) = watch.dirs.get_mut(&dir) {
-                        watched.stamp = None;
+                        watched.requested = true;
                     }
+                }
+                // A burst of filter changes or expansions may arrive while
+                // Git is busy. Keep outstanding requests for retained paths
+                // but only read the final set. Mutations stay in queue order.
+                pending = cmd_rx.try_recv().ok();
+                if matches!(pending, Some(FileTreeCommand::Watch { .. })) {
+                    continue;
                 }
             }
             FileTreeCommand::Mutate {
@@ -289,7 +311,9 @@ fn runner_loop(cmd_rx: Receiver<FileTreeCommand>, event_tx: Sender<FileTreeEvent
                     continue;
                 }
                 if let Some(dir) = watch.dirs.get_mut(&parent) {
-                    dir.stamp = None;
+                    // Keep the previous filter stamp so renaming or creating
+                    // .gitignore also invalidates expanded descendants.
+                    dir.requested = true;
                 }
             }
             FileTreeCommand::Shutdown => break,
@@ -406,30 +430,34 @@ struct Listing {
     entries: Vec<DirEntryModel>,
     has_hidden: bool,
     has_ignored: bool,
+    has_git: bool,
+    signature: u64,
 }
 
 impl Listing {
-    // Include ignored entries so a probe can avoid git check-ignore entirely.
-    // Hash the sorted raw paths (not lossy labels) to keep the cache small.
-    fn signature(&self) -> u64 {
-        let mut hash = DefaultHasher::new();
-        self.has_hidden.hash(&mut hash);
-        for entry in &self.entries {
-            (entry.path.as_os_str(), entry.is_dir, entry.is_symlink).hash(&mut hash);
+    fn sort(&mut self) {
+        self.entries
+            .sort_by_cached_key(|e| (!e.is_dir, e.name.to_ascii_lowercase()));
+        // Preserve a stable order for case variants and lossy display names.
+        for ties in self
+            .entries
+            .chunk_by_mut(|a, b| a.is_dir == b.is_dir && a.name.eq_ignore_ascii_case(&b.name))
+        {
+            if ties.len() > 1 {
+                ties.sort_unstable_by(|a, b| entry_key(a).cmp(entry_key(b)));
+            }
         }
-        hash.finish()
     }
 
     fn filter_ignored(&mut self, dir: &Path) {
         if self.entries.is_empty() {
             return;
         }
-        let keys: Vec<Vec<u8>> = self.entries.iter().map(git_check_key).collect();
-        let ignored = git_check_ignore(dir, &keys).unwrap_or_default();
+        let keys = self.entries.iter().map(|e| (entry_key(e), e.is_dir));
+        let ignored = git_check_ignore(dir, keys).unwrap_or_default();
         if !ignored.is_empty() {
             self.has_ignored = true;
-            self.entries
-                .retain(|e| !ignored.contains(&git_check_key(e)));
+            self.entries.retain(|e| !ignored.contains(entry_key(e)));
         }
     }
 }
@@ -440,46 +468,64 @@ fn collect_dir_entries(dir: &Path, show_hidden: bool) -> Result<Listing, String>
     let mut list = Listing::default();
     for entry in read_dir {
         let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name();
         if name == ".git" {
+            list.has_git = true;
             continue;
         }
-        if !show_hidden && name.starts_with('.') {
+        if !show_hidden && name.as_encoded_bytes().starts_with(b".") {
             list.has_hidden = true;
             continue;
         }
-        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            // The directory may be changing during enumeration.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        // read_dir has no guaranteed order. Combine per-name hashes so we
+        // only sort visible entries, and only when sending a new listing.
+        let mut hash = DefaultHasher::new();
+        (name.as_os_str(), file_type.is_dir(), file_type.is_symlink()).hash(&mut hash);
+        list.signature = list.signature.wrapping_add(hash.finish());
         list.entries.push(DirEntryModel {
-            name,
+            name: name
+                .into_string()
+                .unwrap_or_else(|s| s.to_string_lossy().into_owned()),
             path: entry.path(),
             is_dir: file_type.is_dir(),
             is_symlink: file_type.is_symlink(),
         });
     }
-    list.entries
-        .sort_by_cached_key(|e| (!e.is_dir, e.name.to_ascii_lowercase()));
+    list.signature ^= u64::from(list.has_hidden);
     Ok(list)
 }
 
-fn git_check_key(entry: &DirEntryModel) -> Vec<u8> {
-    let mut key = entry.name.as_bytes().to_vec();
-    if entry.is_dir {
-        key.push(b'/');
-    }
-    key
+fn entry_key(entry: &DirEntryModel) -> &[u8] {
+    entry
+        .path
+        .file_name()
+        .unwrap_or_default()
+        .as_encoded_bytes()
 }
 
-fn git_check_ignore(dir: &Path, paths: &[Vec<u8>]) -> Result<HashSet<Vec<u8>>, String> {
+fn git_check_ignore<'a>(
+    dir: &Path,
+    paths: impl IntoIterator<Item = (&'a [u8], bool)>,
+) -> Result<HashSet<Vec<u8>>, String> {
     // Git can fill stdout before it finishes reading stdin. Stage the NUL
     // records in a private file with independent read and write offsets.
     let (input, writer) = crate::runner_output::private_output_stream()
         .map_err(|e| format!("git check-ignore stdin unavailable: {e}"))?;
     {
         let mut writer = std::io::BufWriter::new(writer);
-        for path in paths {
+        for (path, is_dir) in paths {
+            // Prefix literal names with ./ so leading : and pathspec magic
+            // cannot invalidate other records in the same check-ignore call.
             writer
-                .write_all(path)
-                .and_then(|_| writer.write_all(b"\0"))
+                .write_all(b"./")
+                .and_then(|_| writer.write_all(path))
+                .and_then(|_| writer.write_all(if is_dir { b"/\0" } else { b"\0" }))
                 .map_err(|e| format!("git check-ignore stdin write failed: {e}"))?;
         }
         writer
@@ -507,8 +553,8 @@ fn git_check_ignore(dir: &Path, paths: &[Vec<u8>]) -> Result<HashSet<Vec<u8>>, S
     Ok(output
         .stdout
         .split(|b| *b == 0)
-        .filter(|part| !part.is_empty())
-        .map(<[u8]>::to_vec)
+        .filter_map(|part| part.strip_prefix(b"./"))
+        .map(|part| part.strip_suffix(b"/").unwrap_or(part).to_vec())
         .collect())
 }
 

@@ -4,6 +4,7 @@ use super::constants::{
     NIT_PROMPT_TIERS_ENV, PROMPT_BUDGET_DEFAULT, PROMPT_BUDGET_INTEGRATE, PROMPT_BUDGET_JUDGE,
     PROMPT_BUDGET_PROPOSE, PROMPT_BUDGET_RESEARCH, PROMPT_BUDGET_REVIEW, PROMPT_BUDGET_TEST,
 };
+use super::types::{HandoffMode, SwarmHandoff};
 use super::{normalize_role_label, per_dep_budget, SwarmTask};
 
 #[derive(Clone, Debug)]
@@ -15,43 +16,45 @@ pub(crate) struct PromptBudgets {
     pub(crate) test: usize,
     pub(crate) research: usize,
     pub(crate) default: usize,
-    pub(crate) tiers_enabled: bool,
 }
 
 impl Default for PromptBudgets {
     fn default() -> Self {
-        Self {
-            integrate: PROMPT_BUDGET_INTEGRATE,
-            judge: PROMPT_BUDGET_JUDGE,
-            propose: PROMPT_BUDGET_PROPOSE,
-            review: PROMPT_BUDGET_REVIEW,
-            test: PROMPT_BUDGET_TEST,
-            research: PROMPT_BUDGET_RESEARCH,
-            default: PROMPT_BUDGET_DEFAULT,
-            tiers_enabled: true,
-        }
+        Self::from_settings(|_| None)
     }
 }
 
 impl PromptBudgets {
     pub(crate) fn from_env() -> Self {
-        let tiers_enabled = read_tiers_enabled();
+        Self::from_settings(|key| std::env::var(key).ok())
+    }
+
+    // Legacy tiers are opt-in. Explicit role budgets still work on their
+    // own and a mission can always override its own role budgets.
+    pub(super) fn from_settings(get: impl Fn(&str) -> Option<String>) -> Self {
+        let tiers = get(NIT_PROMPT_TIERS_ENV).is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        let limit = |role: &str, tier| {
+            get(&format!("NIT_PROMPT_BUDGET_{role}"))
+                .and_then(|raw| raw.trim().parse().ok())
+                .unwrap_or(if tiers { tier } else { usize::MAX })
+        };
         Self {
-            integrate: read_role_override("INTEGRATE", PROMPT_BUDGET_INTEGRATE),
-            judge: read_role_override("JUDGE", PROMPT_BUDGET_JUDGE),
-            propose: read_role_override("PROPOSE", PROMPT_BUDGET_PROPOSE),
-            review: read_role_override("REVIEW", PROMPT_BUDGET_REVIEW),
-            test: read_role_override("TEST", PROMPT_BUDGET_TEST),
-            research: read_role_override("RESEARCH", PROMPT_BUDGET_RESEARCH),
-            default: read_role_override("DEFAULT", PROMPT_BUDGET_DEFAULT),
-            tiers_enabled,
+            integrate: limit("INTEGRATE", PROMPT_BUDGET_INTEGRATE),
+            judge: limit("JUDGE", PROMPT_BUDGET_JUDGE),
+            propose: limit("PROPOSE", PROMPT_BUDGET_PROPOSE),
+            review: limit("REVIEW", PROMPT_BUDGET_REVIEW),
+            test: limit("TEST", PROMPT_BUDGET_TEST),
+            research: limit("RESEARCH", PROMPT_BUDGET_RESEARCH),
+            default: limit("DEFAULT", PROMPT_BUDGET_DEFAULT),
         }
     }
 
     pub(crate) fn for_role(&self, role: Option<&str>, writes: bool) -> usize {
-        if !self.tiers_enabled {
-            return usize::MAX;
-        }
         match role.and_then(normalize_role_label).as_deref() {
             Some("integrate") => self.integrate,
             Some("judge") => self.judge,
@@ -70,33 +73,12 @@ impl PromptBudgets {
         writes: bool,
         overrides: &HashMap<String, usize>,
     ) -> usize {
-        if !self.tiers_enabled {
-            return usize::MAX;
-        }
         if let Some(canonical) = role.and_then(normalize_role_label) {
             if let Some(&v) = overrides.get(canonical.as_str()) {
                 return v;
             }
         }
         self.for_role(role, writes)
-    }
-}
-
-fn read_tiers_enabled() -> bool {
-    match std::env::var(NIT_PROMPT_TIERS_ENV) {
-        Ok(raw) => !matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        ),
-        Err(_) => true,
-    }
-}
-
-fn read_role_override(role_token: &str, default: usize) -> usize {
-    let key = format!("NIT_PROMPT_BUDGET_{role_token}");
-    match std::env::var(&key) {
-        Ok(raw) => raw.trim().parse::<usize>().unwrap_or(default),
-        Err(_) => default,
     }
 }
 
@@ -138,190 +120,183 @@ pub(crate) fn parse_override_token(token: &str) -> Result<(String, usize), Strin
     Ok((canonical, resolved))
 }
 
-pub(crate) fn apply_prompt_budget(
-    prompt: &mut String,
-    budget: usize,
-    task: &SwarmTask,
-    effective_dep_count: usize,
-) {
-    if budget == usize::MAX || prompt.len() <= budget {
-        return;
+/// Keep upstream payloads separate from operator text, checklists and
+/// protocol fields. Neither arbitrary task IDs nor headings inside a reply
+/// can change which bytes get trimmed.
+pub(super) struct Dependency {
+    /// Position in task.deps, independent of omitted entries and label formatting.
+    pub index: usize,
+    pub label: String,
+    pub role: Option<String>,
+    pub text: String,
+}
+
+pub(super) struct DependencyContext<'a> {
+    pub claims: Vec<nit_core::substrate::evidence::Summary>,
+    pub handoffs: &'a mut [SwarmHandoff],
+    pub entries: Vec<Dependency>,
+    pub budget: usize,
+    pub input_room: usize,
+}
+
+const TRUNCATED: &str = "\n[…truncated under prompt budget…]";
+
+impl Dependency {
+    fn truncate(&mut self, receipt: &mut SwarmHandoff, bytes: usize, marker: &str) {
+        // A previous pass may have appended its own marker. Never cut
+        // through it, duplicate it, or credit its bytes to the sender.
+        let mut end = bytes.min(receipt.bytes);
+        while !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.truncate(end);
+        if end > 0 {
+            self.text.push_str(marker);
+        }
+        receipt.bytes = end;
+        receipt.mode = HandoffMode::Truncated;
     }
-    halve_dep_payloads(prompt, task, effective_dep_count);
-    for role in ["propose", "judge"] {
-        if prompt.len() <= budget {
+}
+
+impl DependencyContext<'_> {
+    pub fn append(mut self, out: &mut String, task: &SwarmTask, footer_len: usize) {
+        const SEP: &str = "\n---\nDEP: ";
+        let fixed = out.len()
+            + footer_len
+            + self
+                .entries
+                .iter()
+                .map(|entry| SEP.len() + entry.label.len() + 2)
+                .sum::<usize>();
+        let size: usize = self.entries.iter().map(|entry| entry.text.len()).sum();
+        let mail_room = if self.input_room < self.budget {
+            // Thousands of dependency labels can exceed the window even
+            // before the first body. Preserve room for reported failures.
+            let mandatory = out.len() + footer_len;
+            let room = self.input_room.saturating_sub(mandatory);
+            room - (fixed - mandatory + size).min(room / 2)
+        } else {
+            self.budget.saturating_sub(fixed)
+        };
+        let before = out.len();
+        super::task_mail::append(out, self.handoffs, &self.claims, mail_room);
+        let fixed = fixed + (out.len() - before);
+        if (self.input_room < self.budget && fixed + size > self.input_room)
+            || fixed > self.input_room
+        {
+            let room = self.input_room.saturating_sub(out.len() + footer_len);
+            let reports: Vec<_> = self
+                .entries
+                .iter()
+                .map(|entry| super::input::Report {
+                    header: if self.handoffs[entry.index].mode == HandoffMode::Truncated {
+                        format!("{SEP}{} [truncated]\n", entry.label)
+                    } else {
+                        format!("{SEP}{}\n", entry.label)
+                    },
+                    // Exclude the role budget's marker from any second cut.
+                    body: entry.text[..self.handoffs[entry.index].bytes].into(),
+                    priority: entry.role.as_deref() == Some("judge"),
+                })
+                .collect();
+            let sent = super::input::append(out, &reports, room);
+            for (entry, bytes) in self.entries.iter().zip(sent) {
+                let receipt = &mut self.handoffs[entry.index];
+                receipt.bytes = bytes.min(receipt.bytes);
+                if receipt.bytes == 0 {
+                    receipt.mode = HandoffMode::Omitted;
+                } else if bytes < entry.text.trim().len() {
+                    receipt.mode = HandoffMode::Truncated;
+                }
+            }
             return;
         }
-        drop_dep_payloads_matching(prompt, budget, role);
-    }
-}
-
-fn halve_dep_payloads(prompt: &mut String, task: &SwarmTask, effective_dep_count: usize) {
-    let per_dep = per_dep_budget(task.role.as_deref(), task.writes, effective_dep_count);
-    let halved = per_dep / 2;
-    if halved == 0 {
-        return;
-    }
-    let Some(section) = find_dep_section_bounds(prompt) else {
-        return;
-    };
-    let blocks = collect_dep_blocks(prompt, &section);
-    if blocks.is_empty() {
-        return;
-    }
-    let mut rebuilt = String::with_capacity(section.body_end - section.body_start);
-    rebuilt.push_str(&prompt[section.body_start..blocks[0].header_start]);
-    for block in &blocks {
-        rebuilt.push_str(&prompt[block.header_start..block.payload_start]);
-        let payload = &prompt[block.payload_start..block.end];
-        rebuilt.push_str(&truncate_with_marker(payload, halved));
-        if !rebuilt.ends_with('\n') {
-            rebuilt.push('\n');
+        if size > self.budget.saturating_sub(fixed) {
+            self.compact(task, fixed);
+        }
+        for entry in self.entries {
+            let body = entry.text.trim();
+            let receipt = &mut self.handoffs[entry.index];
+            // Track the surviving UTF-8 payload, excluding our own markers
+            // and the surrounding whitespace removed when emitting the body.
+            receipt.bytes = entry.text[..receipt.bytes]
+                .trim_start()
+                .len()
+                .min(body.len());
+            if receipt.bytes == 0 {
+                receipt.mode = HandoffMode::Omitted;
+            }
+            out.push_str(SEP);
+            out.push_str(&entry.label);
+            out.push('\n');
+            out.push_str(body);
+            out.push('\n');
         }
     }
-    let mut new_prompt = String::with_capacity(prompt.len());
-    new_prompt.push_str(&prompt[..section.body_start]);
-    new_prompt.push_str(&rebuilt);
-    new_prompt.push_str(&prompt[section.body_end..]);
-    *prompt = new_prompt;
-}
 
-fn drop_dep_payloads_matching(prompt: &mut String, budget: usize, role_filter: &str) {
-    let Some(section) = find_dep_section_bounds(prompt) else {
-        return;
-    };
-    let marker = format!(
-        "[Dropped {role_filter} dep payload — see .nit/swarm/<mission>/tasks/<dep>/output.md]\n"
-    );
-    let mut remaining = prompt.len();
-    let mut offset = 0;
-    let mut compact = String::new();
-    for block in collect_dep_blocks(prompt, &section) {
-        if remaining <= budget {
-            break;
+    fn compact(&mut self, task: &SwarmTask, fixed: usize) {
+        let available = self.budget.saturating_sub(fixed);
+        let limit = per_dep_budget(task.role.as_deref(), task.writes, self.entries.len()) / 2;
+        let mut size = 0;
+        for entry in &mut self.entries {
+            if entry.text.len() > limit {
+                entry.truncate(&mut self.handoffs[entry.index], limit, TRUNCATED);
+            }
+            size += entry.text.len();
         }
-        let length = block.end - block.payload_start;
-        if length <= marker.len() || !dep_label_role_matches(&block.label, role_filter) {
-            continue;
+        // Preserve the judge's verdict until all proposals have been compacted.
+        for role in ["propose", "judge"] {
+            if size <= available {
+                break;
+            }
+            let marker = format!(
+                "[Dropped {role} dep payload — see .nit/swarm/<mission>/tasks/<dep>/output.md]"
+            );
+            for entry in &mut self.entries {
+                if size <= available {
+                    break;
+                }
+                if entry.role.as_deref() == Some(role) && entry.text.len() > marker.len() {
+                    size -= entry.text.len() - marker.len();
+                    entry.text.clone_from(&marker);
+                    self.handoffs[entry.index].bytes = 0;
+                }
+            }
         }
-        compact.push_str(&prompt[offset..block.payload_start]);
-        compact.push_str(&marker);
-        offset = block.end;
-        remaining -= length - marker.len();
-    }
-    if offset > 0 {
-        compact.push_str(&prompt[offset..]);
-        *prompt = compact;
-    }
-}
-
-struct DepSection {
-    body_start: usize,
-    body_end: usize,
-}
-
-struct DepBlock {
-    header_start: usize,
-    payload_start: usize,
-    end: usize,
-    label: String,
-}
-
-const DEP_SECTION_MARKERS: &[&str] = &[
-    "\n## IMPLEMENTATION PLAN (BINDING — follow verbatim)",
-    "\nDependency outputs (",
-    "\nDependency outputs:",
-];
-
-const SECTION_TERMINATORS: &[&str] = &[
-    "\nRespond with:",
-    "\n## PREVIOUS RUN",
-    "\n## STRUCTURED ARTIFACTS",
-    "\n## SIGN-OFF",
-    "\n## GENOME LANDSCAPE",
-];
-
-fn find_dep_section_bounds(prompt: &str) -> Option<DepSection> {
-    let header_start = DEP_SECTION_MARKERS
-        .iter()
-        .filter_map(|m| prompt.find(m))
-        .min()?;
-    let body_start = prompt[header_start..]
-        .find('\n')
-        .map(|i| header_start + i + 1)
-        .unwrap_or(prompt.len());
-    let mut body_end = prompt.len();
-    for terminator in SECTION_TERMINATORS {
-        if let Some(rel) = prompt[body_start..].find(terminator) {
-            body_end = body_end.min(body_start + rel);
+        // When the mandatory prompt alone exceeds an override, keep the
+        // legacy best-effort context, but bound it to one compacted payload.
+        let room = self
+            .budget
+            .checked_sub(fixed)
+            .unwrap_or(limit + TRUNCATED.len())
+            .min(self.input_room.saturating_sub(fixed));
+        if size > room {
+            self.share_remaining(room);
         }
     }
-    Some(DepSection {
-        body_start,
-        body_end,
-    })
-}
 
-fn collect_dep_blocks(prompt: &str, section: &DepSection) -> Vec<DepBlock> {
-    const SEPARATOR: &str = "\n---\nDEP: ";
-    let body = &prompt[section.body_start..section.body_end];
-    let mut blocks = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(rel) = body[cursor..].find(SEPARATOR) {
-        let abs_match = section.body_start + cursor + rel;
-        let header_start = abs_match + 1;
-        let label_start = abs_match + SEPARATOR.len();
-        let label_end = prompt[label_start..]
-            .find('\n')
-            .map(|i| label_start + i)
-            .unwrap_or(section.body_end);
-        let payload_start = (label_end + 1).min(section.body_end);
-        let next_rel = body[(cursor + rel + 1)..].find(SEPARATOR);
-        let end = match next_rel {
-            Some(rel2) => section.body_start + cursor + rel + 1 + rel2,
-            None => section.body_end,
-        };
-        let label = prompt[label_start..label_end].trim().to_string();
-        blocks.push(DepBlock {
-            header_start,
-            payload_start,
-            end,
-            label,
-        });
-        let advance = end - section.body_start;
-        cursor = if advance > cursor {
-            advance
-        } else {
-            cursor + rel + 1
-        };
-        if cursor >= body.len() {
-            break;
+    fn share_remaining(&mut self, mut room: usize) {
+        // Short outputs give unused space to the larger ones. Sort only
+        // references so the prompt and receipts stay in dependency order.
+        let mut pending: Vec<_> = self.entries.iter_mut().collect();
+        pending.sort_unstable_by_key(|entry| entry.text.len());
+        let count = pending.len();
+        for (i, entry) in pending.into_iter().enumerate() {
+            let share = room / (count - i);
+            if entry.text.len() > share {
+                // Leave space for at least one Unicode scalar when possible.
+                let marker = if share >= TRUNCATED.len() + 4 {
+                    TRUNCATED
+                } else {
+                    ""
+                };
+                entry.truncate(
+                    &mut self.handoffs[entry.index],
+                    share - marker.len(),
+                    marker,
+                );
+            }
+            room -= entry.text.len();
         }
     }
-    blocks
-}
-
-fn dep_label_role_matches(label: &str, role_filter: &str) -> bool {
-    label
-        .split_whitespace()
-        .next()
-        .map(|first| first.to_ascii_lowercase().starts_with(role_filter))
-        .unwrap_or(false)
-}
-
-fn truncate_with_marker(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    let mut boundary = max_bytes;
-    while boundary > 0 && !text.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    let mut out = String::with_capacity(boundary + 32);
-    out.push_str(&text[..boundary]);
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str("[…truncated under prompt budget…]\n");
-    out
 }

@@ -591,45 +591,19 @@ fn chat_slash_abort_all_in_pane_only_kills_pane_missions() {
 }
 
 #[test]
-fn abort_with_shadow_respects_intake_target_and_pane() {
-    use crate::intake::{self, IntakeStartContext};
+fn abort_with_shadow_respects_the_focused_pane() {
     use crate::shadow::ShadowRuntime;
 
-    for (scope, intake_pane) in [
-        (AbortScope::All, 1),
-        (AbortScope::All, 0),
-        (AbortScope::Current, 1),
-        (AbortScope::Current, 0),
-        (AbortScope::Agent(format!("{CLAUDE_BACKEND}#mp-pane-00")), 0),
+    for scope in [
+        AbortScope::All,
+        AbortScope::Current,
+        AbortScope::Agent(format!("{CLAUDE_BACKEND}#mp-pane-00")),
     ] {
         let mut state = build_state(&[(0, "/p0"), (1, "/p1")]);
         let mut shadow = ShadowRuntime::new();
         let panes = &state.multipane.as_ref().unwrap().panes;
         let main = panes[0].agent_id.clone();
         let peer = panes[1].agent_id.clone();
-        let cwd = panes[intake_pane].cwd.clone();
-        let ctx = IntakeStartContext {
-            target_agent_id: panes[intake_pane].agent_id.clone(),
-            mission_id: None,
-            prompt_msg_idx: 1,
-            channel: AgentChannel::Agent,
-            force_new: false,
-        };
-        state.settings.intake_enabled = true;
-        let intake_lane = intake::start(&mut state, "classify request", &cwd, &ctx)
-            .unwrap()
-            .agent_id;
-        intake::stash_pending_intake(
-            &mut state,
-            intake_lane.clone(),
-            "classify request",
-            &cwd,
-            &ctx,
-        );
-        state
-            .agents
-            .active_turns
-            .insert(intake_lane.clone(), running_turn_state());
         for id in [&main, &peer] {
             for dispatch in shadow
                 .start(&mut state, id.clone(), "request".into(), None, None)
@@ -648,11 +622,6 @@ fn abort_with_shadow_respects_intake_target_and_pane() {
         assert!(aborted);
         assert!(!shadow.has_run_for(&main));
         assert!(shadow.has_run_for(&peer));
-        assert_eq!(state.agents.pending_intake.is_some(), intake_pane == 1);
-        assert_eq!(
-            state.agents.active_turns.contains_key(&intake_lane),
-            intake_pane == 1
-        );
         assert_ne!(
             state.status.as_deref(),
             Some("/abort all: no active work for this pane.")
@@ -1254,12 +1223,7 @@ fn pane_dispatch_augments_with_pane_cwd_not_workspace_root() {
     let buffer = nit_core::Buffer::empty("scratch", None);
     let notes = nit_core::Buffer::empty("notes", None);
     let mut state = AppState::new(PathBuf::from("/workspace"), buffer, notes);
-    // Intake-disabled path: the per-pane queue routing invariant this
-    // test pins is independent of intake routing — when intake is on
-    // the prompt lands on a synthetic intake lane instead of the pane
-    // lane queue, which would break the queue-len assertion below.
-    // Per-pane intake cwd plumbing has dedicated coverage in
-    // `tests/intake.rs::intake_uses_per_pane_cwd_in_multipane`.
+    // Exercise plain queue routing without local path hints.
     state.settings.intake_enabled = false;
     state.agents = AgentsState::default();
     state.agents.claude_cli_available = true;
@@ -1356,12 +1320,6 @@ fn pane_dispatch_augments_with_pane_cwd_not_workspace_root() {
     let pane0_prompt = &pane0_queue[0].prompt;
     let pane1_prompt = &pane1_queue[0].prompt;
 
-    // After the intake-agent migration, chat dispatch never augments
-    // the operator's prompt directly — that decision belongs to the
-    // intake agent (when `intake_enabled` is on). Pane isolation is
-    // still verified via the per-pane queue routing: pane 0's prompt
-    // lands on pane 0's lane, pane 1's on pane 1's. Per-pane intake
-    // cwd plumbing has dedicated coverage in `tests/intake.rs`.
     assert_eq!(
         pane0_prompt, "Update crates/foo to extract the iterator helper",
         "pane 0 prompt verbatim with intake off:\n{pane0_prompt}"

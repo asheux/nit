@@ -9,7 +9,7 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::swarm::SwarmRuntime;
+use crate::swarm::{compact_agent_display_id, SwarmRuntime};
 use crate::theme::Theme;
 use crate::widgets::agent_console_view;
 use crate::widgets::agent_ops_view;
@@ -487,31 +487,11 @@ pub fn render(
         })
         .collect();
 
-    let input_bg = {
-        let mut bg = agent_console_view::dim_bg_towards(theme.cursor_line_bg, theme.background, 75);
-        if bg == theme.selection_bg {
-            bg = theme.cursor_line_bg;
-        }
-        if bg == theme.selection_bg {
-            bg = theme.background;
-        }
-        bg
-    };
-    frame.render_widget(
-        Paragraph::new(input_visible).style(Style::default().fg(theme.foreground).bg(input_bg)),
-        input_area,
-    );
+    agent_console_view::render_input_text(frame, input_area, input_visible, true, false, theme);
 
-    // Cursor position. Gate on `cursor_visible` so the popup caret
-    // blinks at the same cadence as the chat-pane caret instead of
-    // sitting solid (which the operator perceived as a frozen UI).
     let cursor_in_window = cursor_line_all >= input_window_start
         && cursor_line_all < input_window_start.saturating_add(input_inner_height);
-    if cursor_in_window
-        && input_area.width > 0
-        && input_area.height > 0
-        && agent_console_view::cursor_visible(state)
-    {
+    if cursor_in_window && input_area.width > 0 && input_area.height > 0 {
         let cursor_line_visible = cursor_line_all.saturating_sub(input_window_start);
         let max_col = input_area.width.saturating_sub(1) as usize;
         let col = cursor_col_all.min(max_col) as u16;
@@ -570,7 +550,8 @@ fn build_message_lines(
     } else {
         "REPLY"
     };
-    let owner = message.agent_id.as_deref().unwrap_or("You");
+    let agent_id = message.agent_id.as_deref().unwrap_or("You");
+    let owner = compact_agent_display_id(agent_id);
     let at = if message.at.trim().is_empty() {
         "--"
     } else {
@@ -608,7 +589,7 @@ fn build_message_lines(
         label_style,
         value_style,
     ));
-    out.push(kv_line("agent:", owner, label_style, value_style));
+    out.push(kv_line("agent:", agent_id, label_style, value_style));
 
     out.push(Line::from(Span::styled(
         rule,
@@ -641,7 +622,11 @@ fn build_persisted_patch_lines(
 
     let mut out = Vec::new();
     out.push(popup_title_line(
-        &format!(" PATCH  {}  {}", patch.agent_id, patch.status),
+        &format!(
+            " PATCH  {}  {}",
+            compact_agent_display_id(&patch.agent_id),
+            patch.status
+        ),
         theme,
     ));
     out.push(popup_rule_line(width, theme));
@@ -706,7 +691,7 @@ fn build_persisted_evidence_lines(
     let value_style = Style::default().fg(theme.foreground);
 
     let mut out = Vec::new();
-    let owner = item.agent_id.as_deref().unwrap_or("system");
+    let owner = compact_agent_display_id(item.agent_id.as_deref().unwrap_or("system"));
     out.push(popup_title_line(&format!(" EVIDENCE  {owner}"), theme));
     out.push(popup_rule_line(width, theme));
     out.push(kv_line("title:", &item.title, label_style, value_style));

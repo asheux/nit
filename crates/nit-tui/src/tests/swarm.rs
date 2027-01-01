@@ -2,6 +2,17 @@ use super::*;
 use nit_core::{AgentLane, AgentLaneKind, Buffer};
 use std::path::PathBuf;
 
+#[path = "swarm_enforcement.rs"]
+mod enforcement;
+#[path = "swarm_review_mail.rs"]
+mod review_mail;
+#[path = "swarm_scheduling.rs"]
+mod scheduling;
+#[path = "swarm_selection.rs"]
+mod selection;
+#[path = "swarm_task_mail.rs"]
+mod task_mail_tests;
+
 fn new_state() -> AppState {
     let root = make_temp_workspace("swarm");
     std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
@@ -193,7 +204,7 @@ fn research_role_allowed_in_general_mission() {
     assert!(SwarmMissionKind::ComputationalResearch.allows_role("computational-research"));
 }
 
-fn make_lane(id: &str, role: &str) -> AgentLane {
+pub(super) fn make_lane(id: &str, role: &str) -> AgentLane {
     AgentLane {
         id: id.into(),
         role: role.into(),
@@ -286,7 +297,7 @@ fn auto_swarm_keeps_one_provider_and_skips_project_commands_even_on_followup() {
     state.agents.agents.push(other);
     state.agents.claude_cli_available = true;
     state.agents.swarm_priority_agent_ids.insert("other".into());
-    state.agents.codex_max_parallel_turns = 3;
+    state.agents.codex_max_parallel_turns = 1;
     let config_dir = state.workspace_root.join(".nit");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
@@ -304,7 +315,7 @@ fn auto_swarm_keeps_one_provider_and_skips_project_commands_even_on_followup() {
     let run = swarm.run_for_mission(&mid).unwrap();
     assert_eq!(run.template, SwarmTemplate::Lab);
     assert_eq!(run.root_prompt, request);
-    assert_eq!(run.agent_ids.len(), 3);
+    assert_eq!(run.agent_ids.len(), 4);
     assert!(run
         .agent_ids
         .iter()
@@ -323,7 +334,7 @@ fn auto_swarm_keeps_one_provider_and_skips_project_commands_even_on_followup() {
         .agents
         .messages
         .iter()
-        .any(|m| m.text.contains("Auto swarm chose lab with 3 agents")));
+        .any(|m| m.text.contains("Auto swarm chose lab with 4 agents")));
     assert_eq!(state.agents.chat_prompt_history, [request]);
     assert!(state.agents.chat_input.is_empty());
 
@@ -495,7 +506,7 @@ fn parallel_without_priorities_returns_planner_only() {
 }
 
 #[test]
-fn parallel_without_priorities_clones_planner_to_swarm_size() {
+fn parallel_without_priorities_reserves_clones_without_adding_lanes() {
     let mut state = new_state();
     state.agents.messages.clear();
     state.agents.missions.clear();
@@ -523,8 +534,10 @@ fn parallel_without_priorities_clones_planner_to_swarm_size() {
         .iter()
         .find(|mission| mission.id == mission_id)
         .expect("mission");
+    assert_eq!(mission.assigned_agents, ["planner"]);
+    assert_eq!(state.agents.agents.len(), 2);
     assert_eq!(
-        mission.assigned_agents,
+        swarm.runs[&mission_id].agent_ids,
         vec![
             "planner",
             "planner#swarm-mis-001-clone-01",
@@ -565,23 +578,15 @@ fn completed_swarm_cleans_up_mission_clone_lanes_from_roster() {
         .expect("swarm start");
 
     let clone_id = format!("planner#swarm-{mission_id}-clone-01");
-    assert!(state.agents.agents.iter().any(|lane| lane.id == clone_id));
-    assert!(state
+    assert!(state.agents.agents_get(&clone_id).is_none());
+    assert!(!state
         .agents
         .codex_effective_context_window_tokens
         .contains_key(&clone_id));
-    assert!(state
+    assert!(!state
         .agents
         .codex_selected_reasoning_effort
         .contains_key(&clone_id));
-
-    state.agents.selected_agent = Some(clone_id.clone());
-    state.agents.roster_selected = state
-        .agents
-        .agents
-        .iter()
-        .position(|lane| lane.id == clone_id)
-        .expect("clone roster index");
 
     let run = swarm.runs.get_mut(&mission_id).expect("active run");
     run.gate_bundle = None;
@@ -613,6 +618,24 @@ fn completed_swarm_cleans_up_mission_clone_lanes_from_roster() {
     let dispatches = swarm.handle_event(&mut state, &planner_event);
     assert_eq!(dispatches.len(), 1);
     assert_eq!(dispatches[0].agent_id, clone_id);
+
+    assert!(state.agents.agents.iter().any(|lane| lane.id == clone_id));
+    assert!(state
+        .agents
+        .codex_effective_context_window_tokens
+        .contains_key(&clone_id));
+    assert!(state
+        .agents
+        .codex_selected_reasoning_effort
+        .contains_key(&clone_id));
+
+    state.agents.selected_agent = Some(clone_id.clone());
+    state.agents.roster_selected = state
+        .agents
+        .agents
+        .iter()
+        .position(|lane| lane.id == clone_id)
+        .expect("clone roster index");
 
     let clone_event = AgentBusEvent::TurnCompleted {
         agent_id: clone_id.clone(),
@@ -706,8 +729,9 @@ fn parallel_priority_selection_clones_from_planner() {
         .iter()
         .find(|mission| mission.id == mission_id)
         .expect("mission");
+    assert_eq!(mission.assigned_agents, ["planner", "b", "d"]);
     assert_eq!(
-        mission.assigned_agents,
+        swarm.runs[&mission_id].agent_ids,
         vec!["planner", "b", "d", "planner#swarm-mis-001-clone-01",]
     );
 }
@@ -750,6 +774,28 @@ fn parallel_priority_ties_keep_priority_order() {
     let agents = select_swarm_agents(&state, "planner", SwarmSize::Count(3), Some("parallel"));
 
     assert_eq!(agents, vec!["planner", "a", "b"]);
+}
+
+#[test]
+fn a_limited_swarm_takes_the_shorter_queue_without_changing_roster_marks() {
+    let mut state = new_state();
+    state.agents.agents = ["planner", "a", "b", "outside"]
+        .into_iter()
+        .map(|id| make_lane(id, "worker"))
+        .collect();
+    state.agents.rebuild_agents_index();
+    let marked = ["a".to_string(), "b".to_string()];
+    state.agents.swarm_priority_agent_ids.extend(marked.clone());
+    for (a, b, expected) in [(2, 1, "b"), (1, 2, "a"), (2, 2, "a")] {
+        state.agents.agents_get_mut("a").unwrap().queue_len = a;
+        state.agents.agents_get_mut("b").unwrap().queue_len = b;
+        let agents = select_swarm_agents(&state, "planner", SwarmSize::Count(2), Some("lab"));
+        assert_eq!(agents, ["planner", expected]);
+        assert_eq!(
+            state.agents.swarm_priority_agent_ids,
+            marked.clone().into_iter().collect()
+        );
+    }
 }
 
 #[test]
@@ -1289,7 +1335,7 @@ fn lab_fallback_reserves_research_roles_for_external_research() {
         .iter()
         .find(|task| task.id == "design")
         .expect("design");
-    assert_eq!(recon.role, None);
+    assert_eq!(recon.role.as_deref(), Some("analyze"));
     assert_eq!(design.role.as_deref(), Some("propose"));
 }
 
@@ -1385,6 +1431,46 @@ Plan:
     assert!(parsed.tasks.iter().any(|t| t.id.starts_with("propose-")));
     assert!(parsed.tasks.iter().any(|t| t.id == "judge"));
     assert!(parsed.tasks.iter().any(|t| t.id == "integrate" && t.writes));
+}
+
+#[test]
+fn bulk_fallback_sizes_the_team_to_the_decision_with_one_writer() {
+    use std::collections::HashSet;
+    for count in [1, 2, 3, 4, 16, 159, 255] {
+        let workers: Vec<_> = (0..count).map(|i| format!("worker-{i}")).collect();
+        let writer = workers.last().unwrap();
+        let parsed = fallback_tasks(
+            SwarmTemplate::Bulk,
+            SwarmMissionKind::General,
+            "Fix the parser",
+            &workers,
+            Some("planner unavailable"),
+            Some(writer),
+        );
+        let tasks = &parsed.tasks;
+        let assigned: HashSet<_> = tasks.iter().map(|task| &task.agent_id).collect();
+        assert_eq!(assigned.len(), count.min(5), "{count} workers");
+        assert!(assigned.iter().all(|id| workers.contains(*id)));
+        let writers: Vec<_> = tasks.iter().filter(|task| task.writes).collect();
+        assert_eq!(writers.len(), 1);
+        assert_eq!(&writers[0].agent_id, writer);
+        let proposals = tasks
+            .iter()
+            .filter(|task| task.role.as_deref() == Some("propose"));
+        let prompts: HashSet<_> = proposals.clone().map(|task| &task.task_prompt).collect();
+        assert_eq!(prompts.len(), proposals.count(), "duplicate proposals");
+        let violations = validator::validate_plan(&validator::ValidationContext {
+            tasks,
+            available_agents: &workers,
+            integrator_agent_id: Some(writer),
+            role_hints: &Default::default(),
+            template: SwarmTemplate::Bulk,
+            mission_kind: SwarmMissionKind::General,
+            root_prompt: "Fix the parser",
+            intent: Default::default(),
+        });
+        assert!(violations.is_empty(), "{count} workers: {violations:?}");
+    }
 }
 
 #[test]
@@ -1596,6 +1682,10 @@ fn dag_scheduler_dispatches_after_deps() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
+        mail: Default::default(),
+        review_mail: None,
+        handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
         prior_followup_snapshot: None,
@@ -1718,6 +1808,10 @@ fn single_writer_limits_concurrent_write_tasks() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
+        mail: Default::default(),
+        review_mail: None,
+        handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
         prior_followup_snapshot: None,
@@ -1835,6 +1929,10 @@ fn parallel_template_dispatches_multiple_writers_concurrently() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
+        mail: Default::default(),
+        review_mail: None,
+        handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
         prior_followup_snapshot: None,
@@ -1869,8 +1967,8 @@ fn task_prompt_includes_role_contract_guidance() {
     );
 
     assert!(prompt.contains("ROLE CONTRACT:"));
-    assert!(prompt.contains("Act strictly as the assigned role"));
-    assert!(prompt.contains("Compare the dependency outputs"));
+    assert!(prompt.contains("ROLE: judge"));
+    assert!(prompt.contains("compare all proposals"));
 }
 
 #[test]
@@ -1966,9 +2064,9 @@ fn planner_prompt_describes_research_roles_as_topic_research() {
         &[],
     );
 
-    assert!(prompt.contains("web/paper/resource exploration"));
-    assert!(prompt.contains("not routine codebase recon"));
-    assert!(prompt.contains("simulations, modeling, numerical methods, optimization"));
+    assert!(prompt.contains("research for external sources"));
+    assert!(prompt.contains("analyze for codebase recon"));
+    assert!(prompt.contains("computational-research for reproducible experiments"));
 }
 
 #[test]
@@ -1988,11 +2086,11 @@ fn planner_prompt_describes_computational_research_mission_shape() {
         &[],
     );
 
-    assert!(prompt.contains("source survey -> modeling / experiments / analysis"));
+    assert!(prompt.contains("Rank strategies by evidence"));
     // computational-research is the default producer; research missions always
     // write their findings (no blanket read-only).
-    assert!(prompt.contains("is the DEFAULT producer role for this mission"));
-    assert!(prompt.contains("Producer roles WRITE the output"));
+    assert!(prompt.contains("read-only `role=computational-research`"));
+    assert!(prompt.contains("Persist findings in the requested format"));
 }
 
 // Research + parallel uses the two-judge / researchers-write / single-index
@@ -2025,11 +2123,13 @@ fn parallel_research_prompt_uses_single_index_not_multi_writer() {
         prompt.contains("RESEARCH PIPELINE (parallel)"),
         "missing research pipeline block:\n{prompt}"
     );
-    assert!(prompt.contains("TWO JUDGES ARE EXPECTED"));
+    assert!(
+        prompt.contains("judge-A maps topics") && prompt.contains("judge-B reconciles coverage")
+    );
     assert!(prompt.contains("Index integrator:"));
     // No contradictory multi-writer / general-fanout / propose-lens guidance.
     assert!(
-        !prompt.contains("additional `integrate` tasks may be assigned"),
+        !prompt.contains("each owning distinct files"),
         "research parallel prompt must not invite multi-writer fanout:\n{prompt}"
     );
     assert!(
@@ -2066,7 +2166,7 @@ fn bulk_planner_prompt_keeps_distinct_lens_guidance() {
         "bulk planner must still enforce distinct lenses per proposer"
     );
     assert!(
-        prompt.contains("judge task that depends on ALL proposer tasks"),
+        prompt.contains("One judge depends on all producers"),
         "bulk planner must still require judge fan-in"
     );
 }
@@ -2094,7 +2194,7 @@ fn parallel_planner_prompt_does_not_use_lab_parallelism_text() {
     );
 
     assert!(
-        !prompt.contains("PROPOSER PARALLELISM (lab)"),
+        !prompt.contains("`role=propose` tasks concurrently"),
         "parallel planner must not inherit lab-specific parallelism text"
     );
 }
@@ -2121,7 +2221,7 @@ fn lab_planner_prompt_tells_proposers_to_run_in_parallel() {
     );
 
     assert!(
-        prompt.contains("PROPOSER PARALLELISM (lab)"),
+        prompt.contains("`role=propose` tasks concurrently"),
         "lab planner must surface the proposer-parallelism rule"
     );
     assert!(
@@ -2129,7 +2229,7 @@ fn lab_planner_prompt_tells_proposers_to_run_in_parallel() {
         "lab planner must tell the LLM to use empty deps on proposers"
     );
     assert!(
-        prompt.contains("Do NOT chain them"),
+        prompt.contains("tasks concurrently with empty `deps`"),
         "lab planner must explicitly forbid chaining proposers"
     );
 }
@@ -2157,7 +2257,7 @@ fn lab_planner_prompt_teaches_distinct_lenses() {
     );
 
     assert!(
-        prompt.contains("PROPOSER LENSES (lab)"),
+        prompt.contains("a distinct lens in each prompt"),
         "lab planner must surface the lens-diversification rule"
     );
     // At least three concrete lenses named — the planner needs a menu,
@@ -2173,7 +2273,7 @@ fn lab_planner_prompt_teaches_distinct_lenses() {
     assert!(prompt.contains("architectural coherence"));
     // Instruction to actually embed the lens in task_prompt, not just
     // mention it in free-form planning text.
-    assert!(prompt.contains("task_prompt"));
+    assert!(prompt.contains("in each prompt"));
 }
 
 // Defensive repair: when the planner assigns multiple proposers without
@@ -2538,10 +2638,8 @@ fn normalize_lab_plan_is_noop_for_single_proposer() {
     );
 }
 
-// Lab-specific "PROPOSER PARALLELISM" text must not leak into bulk —
-// bulk has its own orchestration rules (distinct lens + judge fan-in).
 #[test]
-fn bulk_planner_prompt_does_not_use_lab_parallelism_text() {
+fn bulk_planner_compares_alternatives_without_filling_the_roster() {
     let prompt = build_planner_prompt(
         "root",
         SwarmTemplate::Bulk,
@@ -2557,10 +2655,8 @@ fn bulk_planner_prompt_does_not_use_lab_parallelism_text() {
         &[],
     );
 
-    assert!(
-        !prompt.contains("PROPOSER PARALLELISM (lab)"),
-        "bulk planner must not inherit lab-specific parallelism text"
-    );
+    assert!(prompt.contains("Leave spare workers idle"));
+    assert!(prompt.contains("Use at least two producers"));
 }
 
 // Shadow prompts (single-agent pipeline) have no planner and share no
@@ -2604,7 +2700,7 @@ fn shadow_prompts_do_not_inherit_lab_parallelism_text() {
 
     for d in &dispatches {
         assert!(
-            !d.prompt.contains("PROPOSER PARALLELISM (lab)"),
+            !d.prompt.contains("`role=propose` tasks concurrently"),
             "shadow proposer prompt must not inherit lab planner text"
         );
     }
@@ -2681,6 +2777,10 @@ fn deadlock_detection_skips_pending_tasks() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
+        mail: Default::default(),
+        review_mail: None,
+        handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
         prior_followup_snapshot: None,
@@ -2801,7 +2901,7 @@ Plan:
 }
 
 #[test]
-fn strict_dag_abort_cleans_up_mission_clone_lanes_from_roster() {
+fn strict_dag_abort_never_creates_mission_clone_lanes() {
     let mut state = new_state();
     state.agents.messages.clear();
     state.agents.missions.clear();
@@ -2823,7 +2923,7 @@ fn strict_dag_abort_cleans_up_mission_clone_lanes_from_roster() {
         .expect("swarm start");
 
     let clone_id = format!("planner#swarm-{mission_id}-clone-01");
-    assert!(state.agents.agents.iter().any(|lane| lane.id == clone_id));
+    assert!(state.agents.agents_get(&clone_id).is_none());
 
     let planner_message = format!(
         r#"
@@ -3144,6 +3244,10 @@ fn dashboard_distinguishes_pending_queued_and_skipped() {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
+        mail: Default::default(),
+        review_mail: None,
+        handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
         prior_followup_snapshot: None,
@@ -3491,6 +3595,10 @@ fn test_run(mission_id: &str, spawn_cwd: std::path::PathBuf) -> SwarmRun {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
+        mail: Default::default(),
+        review_mail: None,
+        handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
         prior_followup_snapshot: None,
@@ -3699,15 +3807,6 @@ fn default_role_contract_forbids_verification_unless_assigned() {
 }
 
 // ---------------------------------------------------------------------------
-// ensure_proposer_task safety net — guarantees that a parallel-template
-// general-mission plan never ends up with every agent assigned `integrate`.
-// Without this, large-scope refactors (>15 files) trip the multi-integrator
-// branch in build_planner_prompt and the LLM happily makes everyone a writer.
-// ---------------------------------------------------------------------------
-
-/// Build a minimal SwarmTask with the given id, agent, role, and writes flag.
-/// Used by the proposer-safety-net tests below. Distinct from `make_task`
-/// (defined earlier in this file) which sets `writes=false` unconditionally.
 fn make_writer_task(id: &str, agent: &str, role: Option<&str>, writes: bool) -> SwarmTask {
     SwarmTask {
         id: id.into(),
@@ -3729,787 +3828,6 @@ fn make_writer_task(id: &str, agent: &str, role: Option<&str>, writes: bool) -> 
         shard_index: None,
         pre_dispatch_file_state: std::collections::HashMap::new(),
     }
-}
-
-/// Structurally-relevant fields of a task, used by `task_fingerprint` to
-/// snapshot a plan for no-op assertions. Avoids needing `PartialEq` on
-/// `SwarmTask` (which would also force it on every nested type).
-type TaskFingerprint = (String, String, Option<String>, bool, Vec<String>);
-
-/// Snapshot of the structurally-relevant fields of a task list, used to assert
-/// that a no-op safety-net call leaves the plan untouched.
-fn task_fingerprint(tasks: &[SwarmTask]) -> Vec<TaskFingerprint> {
-    tasks
-        .iter()
-        .map(|t| {
-            (
-                t.id.clone(),
-                t.agent_id.clone(),
-                t.role.clone(),
-                t.writes,
-                t.deps.clone(),
-            )
-        })
-        .collect()
-}
-
-#[test]
-fn ensure_proposer_task_demotes_one_integrate_when_no_proposer_lane() {
-    // Reproduces the user's bug: parallel template, general mission, large-scope
-    // refactor where the planner emitted 4 integrate tasks (one per clone) and
-    // no propose/recon lane. The safety net should demote exactly one task —
-    // preferably one not on the designated integrator — and wire it as a dep
-    // for the remaining integrate tasks.
-    let mut tasks = vec![
-        make_writer_task("t1", "integrator-agent", Some("integrate"), true),
-        make_writer_task("t2", "clone-01", Some("integrate"), true),
-        make_writer_task("t3", "clone-02", Some("integrate"), true),
-        make_writer_task("t4", "clone-03", Some("integrate"), true),
-    ];
-
-    let warnings = ensure_proposer_task(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        Some("integrator-agent"),
-    );
-
-    let propose: Vec<&SwarmTask> = tasks
-        .iter()
-        .filter(|t| t.role.as_deref() == Some("propose"))
-        .collect();
-    assert_eq!(
-        propose.len(),
-        1,
-        "exactly one task should have been demoted to propose, tasks: {tasks:?}"
-    );
-    let demoted = propose[0];
-    assert!(!demoted.writes, "demoted task must be read-only");
-    assert_ne!(
-        demoted.agent_id, "integrator-agent",
-        "should prefer demoting a task NOT on the designated integrator agent"
-    );
-    let demoted_id = demoted.id.clone();
-
-    let integrators: Vec<&SwarmTask> = tasks
-        .iter()
-        .filter(|t| t.role.as_deref() == Some("integrate"))
-        .collect();
-    assert_eq!(
-        integrators.len(),
-        3,
-        "three integrate tasks should remain after demotion"
-    );
-    for task in &integrators {
-        assert!(
-            task.deps.contains(&demoted_id),
-            "integrate task '{}' should depend on the demoted propose task '{demoted_id}', deps: {:?}",
-            task.id,
-            task.deps
-        );
-    }
-    assert!(
-        warnings.iter().any(|w| w.contains("demoted")),
-        "safety net should emit a 'demoted' warning, got: {warnings:?}"
-    );
-}
-
-#[test]
-fn ensure_proposer_task_noop_when_propose_already_present() {
-    let mut tasks = vec![
-        make_writer_task("recon", "a1", Some("propose"), false),
-        make_writer_task("impl-1", "a2", Some("integrate"), true),
-        make_writer_task("impl-2", "a3", Some("integrate"), true),
-    ];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_proposer_task(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        Some("a2"),
-    );
-    assert!(
-        warnings.is_empty(),
-        "no-op when propose lane already exists, got: {warnings:?}"
-    );
-    assert_eq!(
-        task_fingerprint(&tasks),
-        before,
-        "task list should be unchanged when a propose lane already exists"
-    );
-}
-
-#[test]
-fn ensure_proposer_task_noop_when_only_one_integrate_task() {
-    // Demoting would leave zero writers — bail out instead.
-    let mut tasks = vec![
-        make_writer_task("impl", "integrator", Some("integrate"), true),
-        make_writer_task("test", "clone-01", Some("test"), false),
-    ];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_proposer_task(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        Some("integrator"),
-    );
-    assert!(warnings.is_empty(), "single integrate must be left alone");
-    assert_eq!(task_fingerprint(&tasks), before);
-}
-
-#[test]
-fn ensure_proposer_task_noop_for_lab_template() {
-    let mut tasks = vec![
-        make_writer_task("impl-1", "a1", Some("integrate"), true),
-        make_writer_task("impl-2", "a2", Some("integrate"), true),
-    ];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_proposer_task(
-        &mut tasks,
-        SwarmTemplate::Lab,
-        SwarmMissionKind::General,
-        Some("a1"),
-    );
-    assert!(
-        warnings.is_empty(),
-        "lab template handles single-writer via prompt; safety net is parallel-only"
-    );
-    assert_eq!(task_fingerprint(&tasks), before);
-}
-
-#[test]
-fn ensure_proposer_task_noop_for_research_mission() {
-    let mut tasks = vec![
-        make_writer_task("impl-1", "a1", Some("integrate"), true),
-        make_writer_task("impl-2", "a2", Some("integrate"), true),
-    ];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_proposer_task(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::Research,
-        Some("a1"),
-    );
-    assert!(
-        warnings.is_empty(),
-        "research missions already lean read-only; safety net is general-mission-only"
-    );
-    assert_eq!(task_fingerprint(&tasks), before);
-}
-
-#[test]
-fn ensure_proposer_task_falls_back_when_all_integrates_on_integrator() {
-    // Edge case: every integrate task is on the integrator agent (e.g. the
-    // planner only handed work to one agent). The safety net should still fire
-    // and demote the first integrate task — better one writer + one proposer
-    // than two writers and zero recon.
-    let mut tasks = vec![
-        make_writer_task("t1", "integrator", Some("integrate"), true),
-        make_writer_task("t2", "integrator", Some("integrate"), true),
-    ];
-    let warnings = ensure_proposer_task(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        Some("integrator"),
-    );
-    assert_eq!(tasks[0].role.as_deref(), Some("propose"));
-    assert!(!tasks[0].writes);
-    assert_eq!(tasks[1].role.as_deref(), Some("integrate"));
-    assert!(tasks[1].deps.contains(&"t1".to_string()));
-    assert!(!warnings.is_empty());
-}
-
-// ---------------------------------------------------------------------------
-// ensure_agent_coverage safety net — guarantees that a parallel-template
-// plan never leaves a provisioned clone without a task. Without this, the
-// LLM planner occasionally drops an agent it deems redundant, leaving the
-// clone stuck at `swarm_pending` and stalling the swarm.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn ensure_agent_coverage_injects_review_task_for_uncovered_general_agent() {
-    // Planner produced tasks for 2 of 3 available agents; the 3rd should get
-    // a synthesized review task so it isn't left idle.
-    let mut tasks = vec![
-        make_writer_task("t1", "agent-a", Some("propose"), false),
-        make_writer_task("t2", "agent-b", Some("integrate"), true),
-    ];
-    let available = vec![
-        "agent-a".to_string(),
-        "agent-b".to_string(),
-        "agent-c".to_string(),
-    ];
-    let warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        &available,
-    );
-    assert_eq!(tasks.len(), 3, "uncovered agent must receive a task");
-    let injected = tasks.last().expect("at least one injected task");
-    assert_eq!(injected.agent_id, "agent-c");
-    assert_eq!(injected.role.as_deref(), Some("review"));
-    assert!(!injected.writes, "injected task must be read-only");
-    assert!(
-        injected.deps.is_empty(),
-        "injected task should not add deps"
-    );
-    assert!(
-        warnings.iter().any(|w| w.contains("agent-c")),
-        "warning should name the uncovered agent, got: {warnings:?}"
-    );
-}
-
-#[test]
-fn ensure_agent_coverage_uses_research_role_for_research_missions() {
-    let mut tasks = vec![make_writer_task("t1", "agent-a", Some("research"), false)];
-    let available = vec!["agent-a".to_string(), "agent-b".to_string()];
-    let _warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::Research,
-        &available,
-    );
-    let injected = tasks.last().expect("one injected task");
-    assert_eq!(injected.agent_id, "agent-b");
-    assert_eq!(injected.role.as_deref(), Some("research"));
-}
-
-#[test]
-fn ensure_agent_coverage_uses_computational_research_for_that_mission() {
-    let mut tasks = vec![make_writer_task(
-        "t1",
-        "agent-a",
-        Some(COMPUTATIONAL_RESEARCH_ROLE),
-        false,
-    )];
-    let available = vec!["agent-a".to_string(), "agent-b".to_string()];
-    let _warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::ComputationalResearch,
-        &available,
-    );
-    let injected = tasks.last().expect("one injected task");
-    assert_eq!(injected.agent_id, "agent-b");
-    assert_eq!(injected.role.as_deref(), Some(COMPUTATIONAL_RESEARCH_ROLE));
-}
-
-#[test]
-fn ensure_agent_coverage_noop_when_all_agents_covered() {
-    let mut tasks = vec![
-        make_writer_task("t1", "agent-a", Some("propose"), false),
-        make_writer_task("t2", "agent-b", Some("integrate"), true),
-    ];
-    let available = vec!["agent-a".to_string(), "agent-b".to_string()];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        &available,
-    );
-    assert!(
-        warnings.is_empty(),
-        "no-op when every agent already has a task, got: {warnings:?}"
-    );
-    assert_eq!(task_fingerprint(&tasks), before);
-}
-
-#[test]
-fn ensure_agent_coverage_noop_for_lab_template() {
-    // Lab intentionally allows multiple tasks per agent and silent agents,
-    // so the safety net should not fire.
-    let mut tasks = vec![make_writer_task("t1", "agent-a", Some("integrate"), true)];
-    let available = vec![
-        "agent-a".to_string(),
-        "agent-b".to_string(),
-        "agent-c".to_string(),
-    ];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Lab,
-        SwarmMissionKind::General,
-        &available,
-    );
-    assert!(
-        warnings.is_empty(),
-        "lab template opts out of coverage fill"
-    );
-    assert_eq!(task_fingerprint(&tasks), before);
-}
-
-#[test]
-fn ensure_agent_coverage_noop_for_bulk_template() {
-    // Bulk has its own validate_bulk_plan check for proposer/judge/integrate
-    // roles; ensure_agent_coverage should not pile on.
-    let mut tasks = vec![
-        make_writer_task("propose-01", "agent-a", Some("propose"), false),
-        make_writer_task("judge", "agent-b", Some("judge"), false),
-        make_writer_task("integrate", "agent-c", Some("integrate"), true),
-    ];
-    let available = vec![
-        "agent-a".to_string(),
-        "agent-b".to_string(),
-        "agent-c".to_string(),
-        "agent-d".to_string(),
-    ];
-    let before = task_fingerprint(&tasks);
-    let warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Bulk,
-        SwarmMissionKind::General,
-        &available,
-    );
-    assert!(
-        warnings.is_empty(),
-        "bulk template opts out of coverage fill"
-    );
-    assert_eq!(task_fingerprint(&tasks), before);
-}
-
-#[test]
-fn ensure_agent_coverage_avoids_id_collision_with_existing_tasks() {
-    // If the planner already used `cover-01` as a task id, the injected task
-    // must pick a different id instead of silently dropping via duplicate-id
-    // filter downstream.
-    let mut tasks = vec![
-        make_writer_task("cover-01", "agent-a", Some("propose"), false),
-        make_writer_task("cover-02", "agent-b", Some("integrate"), true),
-    ];
-    let available = vec![
-        "agent-a".to_string(),
-        "agent-b".to_string(),
-        "agent-c".to_string(),
-    ];
-    let _warnings = ensure_agent_coverage(
-        &mut tasks,
-        SwarmTemplate::Parallel,
-        SwarmMissionKind::General,
-        &available,
-    );
-    let injected = tasks.last().expect("one injected task");
-    assert_eq!(injected.agent_id, "agent-c");
-    assert_ne!(injected.id, "cover-01");
-    assert_ne!(injected.id, "cover-02");
-}
-
-// ---------------------------------------------------------------------------
-// assign_clone_roles_for_parallel_coverage — proactively assigns role hints
-// to fresh clones so the parallel-template swarm covers a propose lane and a
-// review/test lane, mirroring the lab template's read-only worker structure.
-// The user's escape hatch: setting the planner role to `all` (or leaving it
-// unset) opts out of this enforcement and lets the LLM decide everything.
-// ---------------------------------------------------------------------------
-
-/// Build a fresh AppState with the given lanes and role hints already set up.
-/// Used by the clone-coverage tests below.
-fn make_coverage_state(lanes: &[(&str, &str)], role_hints: &[(&str, &str)]) -> AppState {
-    let mut state = new_state();
-    state.agents.messages.clear();
-    state.agents.missions.clear();
-    state.agents.agents.clear();
-    for (id, role) in lanes {
-        state.agents.agents.push(make_lane(id, role));
-    }
-    for (id, role) in role_hints {
-        state
-            .agents
-            .swarm_role_by_agent_id
-            .insert((*id).into(), (*role).into());
-    }
-    state
-}
-
-#[test]
-fn coverage_assigns_propose_and_review_when_planner_has_role_hint() {
-    // Planner has role=integrate (a deliberate non-`all` hint), 3 clones, no
-    // priority agents. Expected: clones get propose + review (one each), one
-    // clone left unassigned (the integrator candidate).
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-            ("planner#swarm-mis-001-clone-03", "c3"),
-        ],
-        &[("planner", "integrate")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-        "planner#swarm-mis-001-clone-03".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-
-    let map = &state.agents.swarm_role_by_agent_id;
-    let roles: Vec<Option<&str>> = agents
-        .iter()
-        .map(|id| map.get(id).map(String::as_str))
-        .collect();
-    // planner stays integrate; clone-01 (integrator) is untouched; clone-02
-    // and clone-03 get propose and review (in order).
-    assert_eq!(roles[0], Some("integrate"));
-    assert_eq!(
-        roles[1], None,
-        "integrator clone must NOT be assigned a role"
-    );
-    assert_eq!(roles[2], Some("propose"));
-    assert_eq!(roles[3], Some("review"));
-    assert_eq!(assignments.len(), 2);
-}
-
-#[test]
-fn coverage_assigns_when_planner_role_is_all() {
-    // Even when the planner is explicitly `all`, the helper still assigns
-    // sensible defaults so the swarm has propose + review/test coverage.
-    // The planner is always the synthesizer; we want a balanced worker mix.
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-            ("planner#swarm-mis-001-clone-03", "c3"),
-        ],
-        &[("planner", "all")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-        "planner#swarm-mis-001-clone-03".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        // clone-01 is the integrator → excluded from coverage assignment.
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    assert_eq!(assignments.len(), 2);
-    assert_eq!(
-        state
-            .agents
-            .swarm_role_by_agent_id
-            .get("planner#swarm-mis-001-clone-02")
-            .map(String::as_str),
-        Some("propose")
-    );
-    assert_eq!(
-        state
-            .agents
-            .swarm_role_by_agent_id
-            .get("planner#swarm-mis-001-clone-03")
-            .map(String::as_str),
-        Some("review")
-    );
-}
-
-#[test]
-fn coverage_assigns_when_planner_role_unset() {
-    // Default state — no role hints anywhere. The helper still ensures the
-    // swarm covers propose + review/test by assigning roles to clones.
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-            ("planner#swarm-mis-001-clone-03", "c3"),
-        ],
-        &[],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-        "planner#swarm-mis-001-clone-03".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    assert_eq!(assignments.len(), 2);
-    let assigned_roles: Vec<&str> = assignments.iter().map(|(_, r)| *r).collect();
-    assert!(assigned_roles.contains(&"propose"));
-    assert!(assigned_roles.contains(&"review"));
-}
-
-#[test]
-fn coverage_noop_when_priority_agents_already_cover_both_slots() {
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("priority-a", "a"),
-            ("priority-b", "b"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-        ],
-        &[
-            ("planner", "integrate"),
-            ("priority-a", "propose"),
-            ("priority-b", "review"),
-        ],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "priority-a".to_string(),
-        "priority-b".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    assert!(assignments.is_empty());
-    assert!(!state
-        .agents
-        .swarm_role_by_agent_id
-        .contains_key("planner#swarm-mis-001-clone-01"));
-}
-
-#[test]
-fn coverage_assigns_only_review_when_priority_already_covers_propose() {
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("priority-a", "a"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-        ],
-        &[("planner", "integrate"), ("priority-a", "propose")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "priority-a".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    assert_eq!(assignments.len(), 1);
-    assert_eq!(assignments[0].1, "review");
-    assert_eq!(
-        state
-            .agents
-            .swarm_role_by_agent_id
-            .get("planner#swarm-mis-001-clone-02")
-            .map(String::as_str),
-        Some("review")
-    );
-}
-
-#[test]
-fn coverage_research_role_satisfies_propose_slot() {
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("priority-a", "a"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-        ],
-        &[("planner", "integrate"), ("priority-a", "research")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "priority-a".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    // research counts as propose — only review needs to be added.
-    assert_eq!(assignments.len(), 1);
-    assert_eq!(assignments[0].1, "review");
-}
-
-#[test]
-fn coverage_test_role_satisfies_review_slot() {
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("priority-a", "a"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-        ],
-        &[("planner", "integrate"), ("priority-a", "test")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "priority-a".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    // test counts as review/test — only propose needs to be added.
-    assert_eq!(assignments.len(), 1);
-    assert_eq!(assignments[0].1, "propose");
-}
-
-#[test]
-fn coverage_noop_for_lab_template() {
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-        ],
-        &[("planner", "integrate")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Lab,
-        "planner",
-        None,
-        &agents,
-    );
-    assert!(
-        assignments.is_empty(),
-        "lab template handles role coverage via fallback_tasks; helper is parallel-only"
-    );
-}
-
-#[test]
-fn coverage_excludes_integrator_clone_from_assignment() {
-    // The integrator must stay a writer, so the helper must NOT assign a
-    // read-only role to the designated integrator clone.
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-            ("planner#swarm-mis-001-clone-03", "c3"),
-        ],
-        &[("planner", "integrate")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-        "planner#swarm-mis-001-clone-03".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        Some("planner#swarm-mis-001-clone-02"),
-        &agents,
-    );
-    let assigned_ids: Vec<&str> = assignments.iter().map(|(id, _)| id.as_str()).collect();
-    assert!(
-        !assigned_ids.contains(&"planner#swarm-mis-001-clone-02"),
-        "integrator clone must be excluded from coverage assignments, got: {assigned_ids:?}"
-    );
-    assert_eq!(assignments.len(), 2);
-}
-
-#[test]
-fn coverage_does_not_overwrite_clone_with_existing_role_hint() {
-    // A clone that already has a direct role hint (e.g. from a follow-up
-    // dispatch re-using clone IDs) must not be overwritten.
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-            ("planner#swarm-mis-001-clone-03", "c3"),
-        ],
-        &[
-            ("planner", "integrate"),
-            ("planner#swarm-mis-001-clone-01", "judge"),
-        ],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-        "planner#swarm-mis-001-clone-03".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        None,
-        &agents,
-    );
-    // clone-01 already has judge — must remain judge. propose + review go to
-    // clone-02 and clone-03.
-    assert_eq!(
-        state
-            .agents
-            .swarm_role_by_agent_id
-            .get("planner#swarm-mis-001-clone-01")
-            .map(String::as_str),
-        Some("judge")
-    );
-    assert_eq!(assignments.len(), 2);
-    let assigned_ids: Vec<&str> = assignments.iter().map(|(id, _)| id.as_str()).collect();
-    assert!(assigned_ids.contains(&"planner#swarm-mis-001-clone-02"));
-    assert!(assigned_ids.contains(&"planner#swarm-mis-001-clone-03"));
-}
-
-#[test]
-fn coverage_partial_assignment_when_not_enough_clones() {
-    // Only 1 unassigned clone available but 2 roles needed — fill the first
-    // (propose) and skip the second.
-    let mut state = make_coverage_state(
-        &[
-            ("planner", "p"),
-            ("planner#swarm-mis-001-clone-01", "c1"),
-            ("planner#swarm-mis-001-clone-02", "c2"),
-        ],
-        &[("planner", "integrate")],
-    );
-    let agents = vec![
-        "planner".to_string(),
-        "planner#swarm-mis-001-clone-01".to_string(),
-        "planner#swarm-mis-001-clone-02".to_string(),
-    ];
-    let assignments = assign_clone_roles_for_parallel_coverage(
-        &mut state,
-        SwarmTemplate::Parallel,
-        "planner",
-        // clone-01 is the integrator → only clone-02 is assignable.
-        Some("planner#swarm-mis-001-clone-01"),
-        &agents,
-    );
-    assert_eq!(assignments.len(), 1);
-    assert_eq!(assignments[0].1, "propose");
 }
 
 // -- Gate retry dispatch -----------------------------------------------------
@@ -4566,6 +3884,10 @@ fn make_verifying_run_with_fail_report() -> SwarmRun {
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
+        mail: Default::default(),
+        review_mail: None,
+        handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
         prior_followup_snapshot: None,
@@ -4583,6 +3905,7 @@ fn make_state_for_retry() -> nit_core::AppState {
     state.agents.agents.push(make_lane("planner", "planner"));
     state.agents.agents.push(make_lane("integ", "integrate"));
     state.agents.agents.push(make_lane("verify", "verify"));
+    state.agents.agents.push(make_lane("s1", "worker"));
     state
 }
 
@@ -4620,6 +3943,66 @@ fn gate_fail_dispatches_retry_to_integrator() {
     assert!(run.gate_report.is_none());
     assert!(run.gate_output.is_none());
     assert!(run.tasks.iter().any(|t| t.id == "gate-retry-1"));
+}
+
+#[test]
+fn gate_retry_keeps_planner_handoffs_separate() {
+    assert_retry_handoffs(
+        "gate-retry-1",
+        make_verifying_run_with_fail_report(),
+        FAILING_GATE_REPORT,
+    );
+}
+
+#[test]
+fn verifier_retry_keeps_planner_handoffs_separate() {
+    let mut run = make_verifying_run_with_fail_report();
+    run.stage = SwarmStage::Executing;
+    let mut review = make_task("verify-1", "verify", Some("review"), vec!["integrate"]);
+    review.state = SwarmTaskState::Dispatched;
+    run.tasks.push(review);
+    assert_retry_handoffs(
+        "verifier-retry-verify-1",
+        run,
+        &format!("{FINDINGS_MESSAGE}\n<SWARM_TASK_COMPLETE>"),
+    );
+}
+
+fn assert_retry_handoffs(id: &str, mut run: SwarmRun, message: &str) {
+    let mut state = make_state_for_retry();
+    let mut runtime = SwarmRuntime::default();
+    // A planner task already occupies the retry's preferred ID and has
+    // received a dependency payload. This history belongs to it alone.
+    let mut planned = make_task(id, "planner", Some("review"), vec!["integrate"]);
+    planned.state = SwarmTaskState::Ready;
+    run.tasks.push(planned);
+    assert_eq!(dispatch_ready_tasks(&mut run).len(), 1);
+    run.tasks.last_mut().unwrap().state = SwarmTaskState::Done;
+    let planned_index = run.tasks.len() - 1;
+    runtime.runs.insert("mis-retry".into(), run);
+    let event = AgentBusEvent::TurnCompleted {
+        agent_id: "verify".into(),
+        mission_id: Some("mis-retry".into()),
+        thread_id: None,
+        token_count: None,
+        message: message.into(),
+    };
+    let dispatches = runtime.handle_event(&mut state, &event);
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].agent_id, "integ");
+    let view = runtime.swarm_persistence("mis-retry").unwrap();
+    let planned = &view.tasks[planned_index];
+    assert_eq!(planned.id, id);
+    assert_eq!(planned.handoffs.len(), 1);
+    assert_eq!(planned.handoffs[0].from_task, "integrate");
+    let retry = &view.tasks[planned_index + 1];
+    assert_ne!(retry.id, planned.id);
+    if id.starts_with("verifier-retry-") {
+        assert_eq!(retry.handoffs.len(), 1);
+        assert_eq!(retry.handoffs[0].from_task, "verify-1");
+    } else {
+        assert!(retry.handoffs.is_empty());
+    }
 }
 
 #[test]
@@ -4960,7 +4343,7 @@ fn verifier_findings_trigger_integrator_retry() {
         mission_id: Some("mis-vretry".into()),
         thread_id: None,
         token_count: None,
-        message: FINDINGS_MESSAGE.into(),
+        message: format!("{FINDINGS_MESSAGE}\n<SWARM_TASK_COMPLETE>"),
     };
     let outcome = runtime.handle_event_outcome(&mut state, &event);
 
@@ -5018,7 +4401,7 @@ fn verifier_findings_no_retry_when_budget_exhausted() {
         mission_id: Some("mis-vretry-2".into()),
         thread_id: None,
         token_count: None,
-        message: FINDINGS_MESSAGE.into(),
+        message: format!("{FINDINGS_MESSAGE}\n<SWARM_TASK_COMPLETE>"),
     };
     let outcome = runtime.handle_event_outcome(&mut state, &event);
 
@@ -5065,7 +4448,7 @@ fn verifier_findings_no_retry_when_artifacts_lack_findings() {
         mission_id: Some("mis-vretry-3".into()),
         thread_id: None,
         token_count: None,
-        message: clean_message.into(),
+        message: format!("{clean_message}\n<SWARM_TASK_COMPLETE>"),
     };
     let outcome = runtime.handle_event_outcome(&mut state, &event);
 
@@ -5113,6 +4496,10 @@ fn make_run_with_tasks(template: SwarmTemplate, tasks: Vec<SwarmTask>) -> SwarmR
         repair_round: 0,
         last_plan_json: None,
         prior_violations: Vec::new(),
+        schedule: Default::default(),
+        mail: Default::default(),
+        review_mail: None,
+        handoffs: Default::default(),
         prompt_budget_defaults: super::budgets::PromptBudgets::default(),
         prompt_budgets: std::collections::HashMap::new(),
         prior_followup_snapshot: None,
@@ -5167,8 +4554,8 @@ fn collect_unresolved_deps_walks_all_tasks() {
         make_task("b", "ag", Some("integrate"), vec!["missing-1", "a"]),
         make_task("c", "ag", Some("integrate"), vec!["missing-2"]),
     ];
-    let run = make_run_with_tasks(SwarmTemplate::Parallel, tasks);
-    let unresolved = collect_unresolved_deps(&run);
+    let mut run = make_run_with_tasks(SwarmTemplate::Parallel, tasks);
+    let unresolved = collect_unresolved_deps(&mut run);
     assert_eq!(unresolved.len(), 2);
     let pairs: Vec<(&str, &str)> = unresolved
         .iter()
@@ -5179,14 +4566,49 @@ fn collect_unresolved_deps_walks_all_tasks() {
 }
 
 #[test]
+fn a_changed_plan_rechecks_missing_dependencies_until_they_resolve() {
+    let mut state = new_state();
+    let mut run = make_run_with_tasks(
+        SwarmTemplate::Parallel,
+        vec![make_task("a", "worker", Some("propose"), vec![])],
+    );
+    let warnings = |state: &AppState| {
+        state
+            .substrate
+            .signals
+            .values()
+            .filter(|s| s.payload["reason"] == "unresolved_dep")
+            .count()
+    };
+    emit_unresolved_dep_signals(&mut state, &mut run);
+    assert_eq!(warnings(&state), 0);
+    run.tasks
+        .push(make_task("check", "judge", Some("review"), vec!["a", "b"]));
+    emit_unresolved_dep_signals(&mut state, &mut run);
+    assert_eq!(warnings(&state), 1);
+    for _ in 0..6 {
+        state.substrate.advance_generation();
+    }
+    emit_unresolved_dep_signals(&mut state, &mut run);
+    assert_eq!(warnings(&state), 2);
+    run.tasks
+        .push(make_task("b", "worker", Some("propose"), vec![]));
+    for _ in 0..6 {
+        state.substrate.advance_generation();
+    }
+    emit_unresolved_dep_signals(&mut state, &mut run);
+    assert_eq!(warnings(&state), 2);
+}
+
+#[test]
 fn collect_unresolved_deps_empty_when_all_resolve() {
     let tasks = vec![
         make_task("a", "ag", Some("propose"), vec![]),
         make_task("b", "ag", Some("integrate"), vec!["a"]),
         make_task("c", "ag", Some("integrate"), vec!["a", "b"]),
     ];
-    let run = make_run_with_tasks(SwarmTemplate::Parallel, tasks);
-    assert!(collect_unresolved_deps(&run).is_empty());
+    let mut run = make_run_with_tasks(SwarmTemplate::Parallel, tasks);
+    assert!(collect_unresolved_deps(&mut run).is_empty());
 }
 
 #[test]
@@ -5316,10 +4738,8 @@ fn intended_size_all_clamps_empty_roster_to_one() {
 
 // --- per_dep_budget --------------------------------------------------------
 //
-// The DAG dashboard surfaces the per-dep character budget so operators see
-// when their bulk proposers are getting truncated. These tests pin the
-// formula so any tweak to the underlying constants surfaces in every
-// consumer that depends on them.
+// When an operator opts into a budget, preserve the per-dependency
+// allocation under pressure. Unlimited prompts bypass this helper.
 
 #[test]
 fn per_dep_budget_caps_at_full_ceiling_for_few_deps() {
@@ -5469,31 +4889,64 @@ fn failed_planner_cannot_grant_edit_access_on_a_read_only_request() {
 }
 
 #[test]
-fn operator_cancel_during_planning_never_starts_fallback_writers() {
+fn rejected_planner_does_not_start_fallback_writers() {
     let mut state = new_state();
-    let mut runtime = build_active_swarm_run(&mut state, "stop-plan", &["planner", "writer"]);
-    let run = runtime.runs.get_mut("stop-plan").unwrap();
+    let mid = "offline-plan";
+    let mut runtime = build_active_swarm_run(&mut state, mid, &["planner", "writer"]);
+    let run = runtime.runs.get_mut(mid).unwrap();
     run.stage = SwarmStage::Planning;
     run.tasks.clear();
     let output = runtime.handle_event(
         &mut state,
         &AgentBusEvent::TurnFailed {
             agent_id: "planner".into(),
-            mission_id: Some("stop-plan".into()),
+            mission_id: Some(mid.into()),
             thread_id: None,
             token_count: None,
-            message: nit_core::OPERATOR_CANCEL_TURN_MESSAGE.into(),
+            message: super::RUNNER_DISCONNECTED.into(),
         },
     );
     assert!(output.is_empty());
-    assert!(runtime.mission_was_aborted("stop-plan"));
-    assert!(runtime.completed_runs["stop-plan"].tasks.is_empty());
-    assert_eq!(state.agents.missions[0].status, "ABORTED");
-    assert!(state
-        .agents
-        .messages
-        .iter()
-        .any(|m| m.text.contains("Planning cancelled by operator")));
+    assert!(runtime.completed_runs[mid].tasks.is_empty());
+    assert_eq!(state.agents.missions[0].status, "ERROR");
+    assert_eq!(
+        runtime.completed_runs[mid].report_output.as_deref(),
+        Some(super::RUNNER_DISCONNECTED)
+    );
+}
+
+#[test]
+fn operator_cancel_during_planning_never_starts_fallback_writers() {
+    for reason in [
+        nit_core::OPERATOR_CANCEL_TURN_MESSAGE,
+        "Cancelled (MCP stop)",
+        "Cancelled (MCP reconnect)",
+    ] {
+        let mut state = new_state();
+        let mut runtime = build_active_swarm_run(&mut state, "stop-plan", &["planner", "writer"]);
+        let run = runtime.runs.get_mut("stop-plan").unwrap();
+        run.stage = SwarmStage::Planning;
+        run.tasks.clear();
+        let output = runtime.handle_event(
+            &mut state,
+            &AgentBusEvent::TurnFailed {
+                agent_id: "planner".into(),
+                mission_id: Some("stop-plan".into()),
+                thread_id: None,
+                token_count: None,
+                message: reason.into(),
+            },
+        );
+        assert!(output.is_empty());
+        assert!(runtime.mission_was_aborted("stop-plan"));
+        assert!(runtime.completed_runs["stop-plan"].tasks.is_empty());
+        assert_eq!(state.agents.missions[0].status, "ABORTED");
+        assert!(state
+            .agents
+            .messages
+            .iter()
+            .any(|m| m.text.contains("Planning cancelled by operator")));
+    }
 }
 
 #[test]
@@ -5515,6 +4968,7 @@ fn mcp_stop_connection_loss_does_not_retry_a_sibling_writer() {
             .queued_codex_turns
             .push_back(nit_core::QueuedCodexTurn {
                 session: Default::default(),
+                auto: None,
                 operator_workspace: None,
                 agent_id: "integ".into(),
                 mission_id: mission.map(str::to_owned),
@@ -5666,6 +5120,7 @@ fn abort_mission_drains_queued_turns_for_assigned_agents() {
         .queued_codex_turns
         .push_back(nit_core::QueuedCodexTurn {
             session: Default::default(),
+            auto: None,
             operator_workspace: None,
             agent_id: "a-1".into(),
             mission_id: Some("mis-001".into()),
@@ -5678,6 +5133,7 @@ fn abort_mission_drains_queued_turns_for_assigned_agents() {
         .queued_codex_turns
         .push_back(nit_core::QueuedCodexTurn {
             session: Default::default(),
+            auto: None,
             operator_workspace: None,
             agent_id: "outsider".into(),
             mission_id: Some("mis-other".into()),
@@ -5734,6 +5190,7 @@ fn abort_all_clears_ad_hoc_turns_before_the_runner_responds() {
         .queued_codex_turns
         .push_back(nit_core::QueuedCodexTurn {
             session: Default::default(),
+            auto: None,
             operator_workspace: None,
             agent_id: "standalone-codex".into(),
             mission_id: None,
@@ -5745,6 +5202,7 @@ fn abort_all_clears_ad_hoc_turns_before_the_runner_responds() {
         .queued_claude_turns
         .push_back(nit_core::QueuedClaudeTurn {
             session: Default::default(),
+            auto: None,
             operator_workspace: None,
             agent_id: "standalone-claude".into(),
             mission_id: None,
@@ -5786,32 +5244,6 @@ fn abort_all_aborts_every_active_run() {
     assert!(runtime.mission_is_complete("mis-002"));
 }
 
-#[test]
-fn fresh_prompt_gets_preamble_with_inline_test_rule() {
-    let preamble = code_hygiene_preamble("refactor crates/foo to extract helpers")
-        .expect("fresh prompt should get a preamble");
-    assert!(
-        preamble.contains("Do NOT add inline test modules"),
-        "preamble should carry the no-inline-tests rule:\n{preamble}",
-    );
-    assert!(preamble.starts_with(CODE_HYGIENE_OPEN_MARKER));
-}
-
-#[test]
-fn prompt_with_existing_marker_skips_preamble() {
-    let already_prefixed =
-        format!("{CODE_HYGIENE_OPEN_MARKER}\nfoo\n[/code hygiene]\n\nrun the task");
-    assert!(code_hygiene_preamble(&already_prefixed).is_none());
-}
-
-#[test]
-fn prompt_with_inline_no_padding_clause_skips_preamble() {
-    // The swarm `integrate` role contract inlines NO_PADDING_CLAUSE verbatim
-    // (no marker), so dedup must catch it without relying on the marker.
-    let role_contract = format!("Operator request:\n...\n\n{NO_PADDING_CLAUSE}\n");
-    assert!(code_hygiene_preamble(&role_contract).is_none());
-}
-
 // --- Structural-compliance retry + runtime sharding ---
 
 #[test]
@@ -5830,9 +5262,9 @@ fn structural_continuation_preamble_lists_missing_files() {
     assert!(out.contains("crates/nit-core/src/state.rs"));
     assert!(out.contains("crates/nit-core/src/buffer.rs"));
     assert!(!out.contains("did NOT modify"));
-    assert!(out.contains("Deferring any of these files as out-of-scope is a TASK FAILURE"));
+    assert!(out.contains("Finish each missing edit"));
     // Should not fall through to the generic continuation text.
-    assert!(!out.contains("Pick up where you left off and finish the ENTIRE scope"));
+    assert!(!out.contains("Resume the unfinished work"));
 }
 
 #[test]
@@ -5844,7 +5276,7 @@ fn signoff_continuation_preamble_used_when_no_compliance_gap() {
     let mut out = String::new();
     append_task_continuation_preamble(&mut out, &task);
     // Without compliance_missing_files, the generic continuation copy applies.
-    assert!(out.contains("did NOT complete the sign-off check"));
+    assert!(out.contains("Resume the unfinished work and complete the sign-off"));
     assert!(!out.contains("STRUCTURAL COMPLIANCE FAILURE"));
 }
 
@@ -5854,23 +5286,23 @@ fn integrate_role_contract_calls_out_deferral_as_failure() {
     let lines = role_contract_lines("integrate");
     let joined = lines.join(" || ");
     assert!(
-        joined.contains("DEFERRAL = TASK FAILURE"),
+        joined.contains("No deferrals"),
         "integrate role contract should explicitly call out the deferral failure mode; got: {joined}"
     );
-    assert!(joined.contains("non-structural portion"));
-    assert!(joined.contains("orchestrator detects the gap"));
+    assert!(joined.contains("Implement the full judge verdict"));
+    assert!(joined.contains("Explain conflicts"));
 }
 
 #[test]
-fn recommended_writer_count_clamps_to_policy_bands() {
+fn writer_shards_grow_with_file_scope() {
     use super::recommended_writer_count;
     assert_eq!(recommended_writer_count(0), 1);
     assert_eq!(recommended_writer_count(15), 1);
     assert_eq!(recommended_writer_count(16), 2);
     // 46 files (the historical mis-001 case) → ceil(46/12)=4 writers.
     assert_eq!(recommended_writer_count(46), 4);
-    // 200 files clamps to MAX_WRITERS=8.
-    assert_eq!(recommended_writer_count(200), 8);
+    assert_eq!(recommended_writer_count(200), 17);
+    assert_eq!(recommended_writer_count(12 * 512), 512);
 }
 
 #[test]
@@ -5907,6 +5339,20 @@ fn shard_integrate_skips_non_parallel_template() {
     assert_eq!(tasks.len(), 1);
     assert!(tasks[0].shard_index.is_none());
     assert!(warns.is_empty());
+}
+
+#[test]
+fn sharding_preserves_existing_addresses_and_large_indices() {
+    let mut tasks = vec![
+        dag_task("edit", "integrate", vec![], true),
+        dag_task("edit-shard-9", "review", vec!["edit"], false),
+    ];
+    super::shard_integrate_for_large_scope(&mut tasks, SwarmTemplate::Parallel, 12 * 512);
+    let ids: std::collections::HashSet<_> = tasks.iter().map(|t| &t.id).collect();
+    assert_eq!(ids.len(), 513);
+    assert_eq!(tasks[1].id, "edit-shard-9");
+    assert_eq!(tasks[1].deps, [tasks.last().unwrap().id.as_str()]);
+    assert_eq!(tasks.last().unwrap().shard_index, Some((512, 512)));
 }
 
 #[test]
@@ -5963,7 +5409,7 @@ fn shard_integrate_fans_single_integrate_into_n_sequential_shards() {
     }
 
     // shard_index stamps are 1-based and total=4.
-    let mut indices: Vec<u8> = shards
+    let mut indices: Vec<usize> = shards
         .iter()
         .filter_map(|s| s.shard_index.map(|p| p.0))
         .collect();
@@ -6459,7 +5905,7 @@ fn integrate_role_contract_calls_out_stub_files_as_failure() {
     use super::role_contract_lines;
     let lines = role_contract_lines("integrate");
     let joined = lines.join(" || ");
-    assert!(joined.contains("STUB FILES = TASK FAILURE"));
+    assert!(joined.contains("No deferrals, comment-only source files or incomplete splits"));
     assert!(joined.contains("comment-only source files"));
     assert!(joined.contains("incomplete splits"));
     assert!(joined.contains("Never pad files"));
@@ -6479,7 +5925,7 @@ fn collect_dependency_payload_skips_proposers_when_judge_present() {
     let mut propose_b = make_task("propose-b", "p2", Some("propose"), Vec::new());
     propose_b.state = SwarmTaskState::Done;
     propose_b.output = Some("propose-b raw output".into());
-    let mut judge = make_task("judge", "j1", Some("judge"), Vec::new());
+    let mut judge = make_task("judge", "j1", Some("judge"), vec!["propose-a", "propose-b"]);
     judge.state = SwarmTaskState::Done;
     judge.parsed_artifacts = Some(SwarmTaskArtifacts {
         summary: Some("consolidated".into()),
@@ -6580,7 +6026,7 @@ fn integrate_prompt_breadcrumbs_proposer_skip() {
     use super::SwarmTaskArtifacts;
     let mut propose_a = make_task("propose-a", "p1", Some("propose"), Vec::new());
     propose_a.state = SwarmTaskState::Done;
-    let mut judge = make_task("judge", "j1", Some("judge"), Vec::new());
+    let mut judge = make_task("judge", "j1", Some("judge"), vec!["propose-a"]);
     judge.state = SwarmTaskState::Done;
     judge.parsed_artifacts = Some(SwarmTaskArtifacts::default());
     let mut int_task = make_task(
@@ -6688,106 +6134,36 @@ fn nonsharded_integrate_prompt_keeps_file_checklist() {
 // build_task_prompt is private; this test helper recreates the call path
 // so we can assert end-to-end behavior including the filter signal.
 fn build_task_prompt_for_test_with_judge_filter(run: &SwarmRun, task: &SwarmTask) -> String {
-    use super::partition_files_for_shard;
-    // Replicate the proposer-skip predicate: integrate task with judge
-    // dep that has parsed_artifacts.
-    let needs_full = matches!(task.role.as_deref(), Some("integrate")) || task.writes;
-    let judge_with_artifacts = task.deps.iter().any(|dep_id| {
-        run.tasks
-            .iter()
-            .find(|t| &t.id == dep_id)
-            .map(|dep| dep.role.as_deref() == Some("judge") && dep.parsed_artifacts.is_some())
-            .unwrap_or(false)
-    });
-    let skip_proposers = needs_full && judge_with_artifacts;
-
-    let mut declared: Vec<String> = Vec::new();
-    let mut payload: Vec<(String, String)> = Vec::new();
-    for dep_id in task.deps.iter() {
-        let Some(dep) = run.tasks.iter().find(|t| &t.id == dep_id) else {
-            continue;
-        };
-        let role = dep.role.as_deref();
-        if matches!(role, Some("propose") | Some("judge")) {
-            if let Some(artifacts) = dep.parsed_artifacts.as_ref() {
-                for entry in artifacts.files.iter() {
-                    let p = entry.path.trim();
-                    if !p.is_empty() {
-                        declared.push(p.to_string());
-                    }
-                }
-            }
-        }
-        if skip_proposers && role == Some("propose") {
-            continue;
-        }
-        let label = format!("{} [DONE] (agent {})", dep.id, dep.agent_id);
-        let text = dep.output.clone().unwrap_or_default();
-        payload.push((label, text));
-    }
-    let role_kind = task.role.as_deref();
-    let effective_scope: Vec<String> = if role_kind == Some("integrate") && !declared.is_empty() {
-        let mut sorted = declared;
-        sorted.sort();
-        sorted.dedup();
-        sorted
-    } else {
-        run.scope_files.clone()
-    };
-    let shard_files: Option<Vec<String>> = task.shard_index.map(|(idx, total)| {
-        let source: Vec<String> = if !effective_scope.is_empty() {
-            effective_scope.clone()
-        } else {
-            run.scope_files.clone()
-        };
-        partition_files_for_shard(&source, idx, total)
-    });
-    let payload_slice: Option<&[(String, String)]> =
-        (!payload.is_empty()).then_some(payload.as_slice());
-    wrap_task_prompt(
-        &run.root_prompt,
-        run.mission_kind,
-        task,
-        payload_slice,
-        &effective_scope,
-        run.spawn_cwd.as_path(),
-        shard_files.as_deref(),
-        skip_proposers,
-    )
+    super::graph_exec::build_task_prompt(run, task)
 }
 
 #[test]
 fn propose_role_contract_calls_out_files_array_as_load_bearing() {
-    use super::role_contract_lines;
-    let lines = role_contract_lines("propose");
-    let joined = lines.join(" || ");
-    assert!(
-        joined.contains("FILES ARRAY = LOAD-BEARING HANDOFF"),
-        "propose contract should call out files array semantics; got: {joined}"
+    let task = make_task("plan", "a", Some("propose"), vec![]);
+    let prompt = wrap_task_prompt(
+        "fix",
+        SwarmMissionKind::General,
+        &task,
+        None,
+        &[],
+        std::path::Path::new("."),
+        None,
+        false,
     );
-    assert!(joined.contains("structural-compliance check"));
-    assert!(joined.contains("Files omitted"));
+    assert_eq!(
+        prompt
+            .matches("Include EVERY file the integrator must MODIFY or CREATE in `files`")
+            .count(),
+        1
+    );
+    assert!(prompt.contains("```json") && prompt.contains("swarm_artifacts"));
 }
 
 #[test]
 fn judge_role_contract_calls_out_files_array_as_scope_hint() {
-    use super::role_contract_lines;
-    let lines = role_contract_lines("judge");
-    let joined = lines.join(" || ");
-    assert!(
-        joined.contains("FILES ARRAY = SCOPE HINT"),
-        "judge contract should describe the files array as a scope hint; got: {joined}"
-    );
-    // New contract phrasing: verdict prose is authoritative, files array is advisory.
-    assert!(
-        joined.contains("VERDICT PROSE") && joined.contains("advisory"),
-        "judge contract should distinguish prose from files-array; got: {joined}"
-    );
-    // The mechanical opt-in for the old strict behaviour is surfaced.
-    assert!(
-        joined.contains("NIT_STRICT_CHECKLIST"),
-        "judge contract should mention the strict-mode opt-in; got: {joined}"
-    );
+    let text = role_contract_text("judge");
+    assert!(text.contains("files list is advisory"));
+    assert!(text.contains("NIT_STRICT_CHECKLIST enables retries"));
 }
 
 #[test]
@@ -6880,7 +6256,7 @@ fn parallel_template_planner_prompt_does_not_say_single_writer() {
         "parallel template must NOT use single-writer phrasing"
     );
     assert!(
-        !prompt.contains("only this agent may do workspace writes"),
+        !prompt.contains("Only the designated integrator may write"),
         "parallel template must NOT lock writes to one agent"
     );
     assert!(
@@ -6892,7 +6268,7 @@ fn parallel_template_planner_prompt_does_not_say_single_writer() {
         "parallel template should mark the chosen agent as PRIMARY, not SOLE"
     );
     assert!(
-        prompt.contains("additional `integrate` tasks may be assigned"),
+        prompt.contains("each owning distinct files"),
         "parallel header should explicitly permit multi-writer fan-out"
     );
 }
@@ -6914,19 +6290,19 @@ fn parallel_template_constraints_allow_multi_writer() {
         &[],
     );
     assert!(
-        !prompt.contains("exactly one task with `role=integrate`"),
+        !prompt.contains("then one integrate task implements"),
         "parallel must not require exactly one integrate task"
     );
     assert!(
-        prompt.contains("AT LEAST ONE task with `role=integrate`"),
-        "parallel should require AT LEAST ONE integrate task"
+        prompt.contains("Keep coupled changes with one writer"),
+        "a single output should not force competing writers"
     );
     assert!(
-        !prompt.contains("Treat `judge` and `integrate` as singleton roles"),
+        !prompt.contains("One judge depends on all producers, then one integrate task"),
         "parallel must not call integrate a singleton role"
     );
     assert!(
-        prompt.contains("`integrate` role MAY be split across multiple tasks"),
+        prompt.contains("each owning distinct files"),
         "parallel constraints should explicitly permit multiple integrate tasks"
     );
 }
@@ -6948,8 +6324,8 @@ fn lab_template_keeps_single_writer_constraint() {
         &[],
     );
     assert!(prompt.contains("Single-writer integrator: `a1`"));
-    assert!(prompt.contains("only this agent may do workspace writes"));
-    assert!(prompt.contains("exactly one task with `role=integrate`"));
+    assert!(prompt.contains("Only the designated integrator may write"));
+    assert!(prompt.contains("then one integrate task implements"));
 }
 
 #[test]
@@ -6969,9 +6345,9 @@ fn bulk_template_keeps_single_writer_constraint() {
         &[],
     );
     assert!(prompt.contains("Single-writer integrator: `a1`"));
-    assert!(prompt.contains("only this agent may do workspace writes"));
+    assert!(prompt.contains("Only the designated integrator may write"));
     assert!(
-        prompt.contains("Treat `judge` and `integrate` as singleton roles"),
+        prompt.contains("One judge depends on all producers, then one integrate task"),
         "bulk template should keep both judge and integrate as singletons"
     );
 }
@@ -7365,32 +6741,25 @@ fn compliance_flags_declared_file_written_then_deleted() {
 
 #[test]
 fn propose_role_contract_excludes_audit_only_files_from_array() {
-    use super::role_contract_lines;
-    let lines = role_contract_lines("propose");
-    let joined = lines.join(" || ");
-    assert!(joined.contains("FILES ARRAY = LOAD-BEARING HANDOFF"));
-    assert!(
-        joined.contains(
-            "Do NOT include files where you concluded \"audit only / no changes needed\""
-        ),
-        "propose contract should explicitly exclude audit-only files; got: {joined}"
+    let task = make_task("plan", "a", Some("propose"), vec![]);
+    let prompt = wrap_task_prompt(
+        "fix",
+        SwarmMissionKind::General,
+        &task,
+        None,
+        &[],
+        std::path::Path::new("."),
+        None,
+        false,
     );
-    assert!(joined.contains("false-positive re-dispatch"));
+    assert!(prompt.contains("Put paths read for context and AUDIT-ONLY decisions in `notes`"));
 }
 
 #[test]
 fn judge_role_contract_describes_verdict_prose_as_authoritative() {
-    use super::role_contract_lines;
-    let lines = role_contract_lines("judge");
-    let joined = lines.join(" || ");
-    assert!(joined.contains("FILES ARRAY = SCOPE HINT"));
-    // Under the v0.2.15 contract, the judge's verdict prose binds the
-    // integrator; the files array is advisory. The runtime no longer
-    // auto-re-dispatches the integrator for skipped files in soft mode.
-    assert!(
-        joined.contains("no longer auto-re-dispatches"),
-        "judge contract should state that missing-file re-dispatch is off by default; got: {joined}"
-    );
+    let text = role_contract_text("judge");
+    assert!(text.contains("Your verdict binds the writer"));
+    assert!(text.contains("advisory unless NIT_STRICT_CHECKLIST"));
 }
 
 // Helper: build a SwarmRun with a propose dep that has parsed_artifacts +
@@ -7755,9 +7124,6 @@ fn unknown_dep_does_not_create_phantom_cycle() {
 
 #[test]
 fn repair_breaks_two_cycle_via_back_edge() {
-    // Integration test for find_swarm_cycle_back_edge through repair_swarm_dag:
-    // the back-edge primitive must still produce the (task_idx, dep_id) payload
-    // that break_dependency_cycles consumes after the walker consolidation.
     let mut tasks = vec![
         dag_task("t1", "propose", vec!["t2"], false),
         dag_task("t2", "propose", vec!["t1"], false),
@@ -7771,9 +7137,42 @@ fn repair_breaks_two_cycle_via_back_edge() {
 }
 
 #[test]
-fn ceiling_saturates_at_max_when_fds_abundant() {
-    assert_eq!(compute_effective_max_swarm_size(65_536), MAX_SWARM_SIZE);
-    assert_eq!(compute_effective_max_swarm_size(usize::MAX), MAX_SWARM_SIZE);
+fn deep_plan_repairs_every_back_edge_without_losing_forward_dependencies() {
+    let count = 12_000;
+    let mut tasks: Vec<_> = (0..count)
+        .map(|i| {
+            let mut task = dag_task(&format!("step{i}"), "research", vec![], false);
+            if i + 1 < count {
+                task.deps.push(format!("step{}", i + 1));
+            }
+            task
+        })
+        .collect();
+    assert!(find_swarm_cycle_path(&tasks).is_none());
+    for i in (1..count).step_by(2) {
+        tasks[i].deps.insert(0, format!("step{}", i - 1));
+        if i > 1 {
+            tasks[i].deps.push("step0".into());
+        }
+    }
+    let cycle = find_swarm_cycle_path(&tasks).unwrap();
+    assert_eq!(cycle, ["step0", "step1", "step0"]);
+    let warnings = repair_swarm_dag(&mut tasks);
+    assert!(warnings.iter().any(|w| w.contains("11999 dep(s)")));
+    assert!(find_swarm_cycle_path(&tasks).is_none());
+    for pair in tasks.windows(2) {
+        assert_eq!(pair[0].deps, [pair[1].id.as_str()]);
+    }
+    assert!(tasks.last().unwrap().deps.is_empty());
+}
+
+#[test]
+fn active_turn_estimate_scales_with_open_files() {
+    assert_eq!(compute_effective_max_swarm_size(65_536), 16_376);
+    assert_eq!(
+        compute_effective_max_swarm_size(usize::MAX),
+        (usize::MAX - 32) / 4
+    );
 }
 
 #[test]
@@ -7804,10 +7203,10 @@ fn warn_threshold_fires_below_static_when_fd_bound() {
 
 #[test]
 fn warn_threshold_uses_static_when_fds_abundant() {
-    // ulimit -n 4096 → ceiling 256 (saturated) → static threshold 64.
+    // ulimit -n 4096 → ceiling 1016 → static threshold 64.
     assert_eq!(
         compute_large_swarm_warn_threshold(4096),
-        LARGE_SWARM_WARN_THRESHOLD
+        super::constants::LARGE_SWARM_WARN_THRESHOLD
     );
 }
 
@@ -7818,7 +7217,7 @@ fn warn_threshold_never_zero() {
 
 #[test]
 fn current_soft_limit_is_positive() {
-    assert!(current_fd_soft_limit() > NIT_BASELINE_FDS);
+    assert!(super::limits::current_fd_soft_limit() > NIT_BASELINE_FDS);
 }
 
 #[test]
@@ -7910,8 +7309,8 @@ fn judge_prompt_renders_proposer_declared_files_block_when_scope_present() {
         "judge prompt should render the proposer-nominated files header; got:\n{prompt}"
     );
     assert!(
-        prompt.contains("AUTHORITATIVE")
-            && prompt.contains("when non-empty, the runtime drops the proposer arrays entirely"),
+        prompt.contains("nonempty `files` array replaces this list")
+            && prompt.contains("An empty array falls back to the proposer union"),
         "judge prompt should explain the new authority semantics; got:\n{prompt}"
     );
     assert!(
@@ -7921,7 +7320,7 @@ fn judge_prompt_renders_proposer_declared_files_block_when_scope_present() {
         "judge prompt should enumerate every proposer-nominated file; got:\n{prompt}"
     );
     assert!(
-        prompt.contains("Files you REJECT"),
+        prompt.contains("omit rejected ones"),
         "judge prompt should describe the rejection lever; got:\n{prompt}"
     );
     // The FILE CHECKLIST framing is for integrators only — the judge gets
@@ -7962,7 +7361,7 @@ fn integrate_prompt_still_uses_file_checklist_after_judge_block_added() {
     // helper. The integrator still gets the strict "FILE CHECKLIST
     // (non-negotiable)" framing the runtime's structural-compliance check
     // is keyed to.
-    let task = make_task("integrate-01", "agent-i", Some("integrate"), Vec::new());
+    let task = make_writer_task("integrate-01", "agent-i", Some("integrate"), true);
     let scope = vec!["src/lib.rs".to_string(), "src/main.rs".to_string()];
     let prompt = wrap_task_prompt(
         "refactor",
@@ -8030,7 +7429,7 @@ mod scope_tests {
     #[test]
     fn returns_empty_when_no_token_resolves_to_dir() {
         let root = fresh_root("no_match");
-        let scope = enumerate_scope_files(&root, "rewrite Myproject/foo/myproject1/ to do X");
+        let scope = fixture_scope(&root, "rewrite Myproject/foo/myproject1/ to do X");
         assert!(scope.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
@@ -8041,7 +7440,7 @@ mod scope_tests {
         fs::create_dir_all(root.join("crates/foo/src")).unwrap();
         fs::write(root.join("crates/foo/src/lib.rs"), "// lib").unwrap();
         fs::write(root.join("crates/foo/src/notes.txt"), "skip me").unwrap();
-        let scope = enumerate_scope_files(&root, "edit crates/foo/");
+        let scope = fixture_scope(&root, "edit crates/foo/");
         assert!(scope.iter().any(|p| p.ends_with("lib.rs")));
         assert!(!scope.iter().any(|p| p.ends_with("notes.txt")));
         let _ = fs::remove_dir_all(&root);
@@ -8099,7 +7498,7 @@ mod scope_tests {
             .success());
         fs::write(root.join("plugins/a.py"), "# changed\n").unwrap();
 
-        let scope = enumerate_scope_files(&root, "refactor nonexistent/*");
+        let scope = fixture_scope(&root, "refactor nonexistent/*");
         assert!(
             scope.is_empty(),
             "unresolved path token must skip git-diff fallback, got {scope:?}"
@@ -8118,7 +7517,7 @@ mod scope_tests {
         fs::write(root.join("crates/foo/node_modules/dep/keep.rs"), "x").unwrap();
         fs::write(root.join("crates/foo/.cache/keep.rs"), "x").unwrap();
         fs::write(root.join("crates/foo/src/keep.rs"), "x").unwrap();
-        let scope = enumerate_scope_files(&root, "look at crates/foo/");
+        let scope = fixture_scope(&root, "look at crates/foo/");
         assert!(scope.iter().any(|p| p.ends_with("src/keep.rs")));
         for path in &scope {
             assert!(!path.contains("target/"), "leaked target/: {path}");
@@ -8156,7 +7555,7 @@ mod scope_tests {
         }
         fs::create_dir_all(&p).unwrap();
         fs::write(p.join("buried.rs"), "x").unwrap();
-        let scope = enumerate_scope_files(&root, "trace crates/deep/");
+        let scope = fixture_scope(&root, "trace crates/deep/");
         assert!(!scope.iter().any(|p| p.ends_with("buried.rs")));
         let _ = fs::remove_dir_all(&root);
     }
@@ -8169,7 +7568,7 @@ mod scope_tests {
         for i in 0..(SCOPE_WALK_MAX_FILES + 50) {
             fs::write(dir.join(format!("f{i}.rs")), "x").unwrap();
         }
-        let scope = enumerate_scope_files(&root, "process crates/many/");
+        let scope = fixture_scope(&root, "process crates/many/");
         assert_eq!(scope.len(), SCOPE_WALK_MAX_FILES);
         let _ = fs::remove_dir_all(&root);
     }
@@ -8202,9 +7601,9 @@ mod scope_tests {
         );
     }
 
-    // These assertions concern the contents of the result. The UI's
-    // 200 ms budget is independent of the speed of Git on a busy runner.
-    fn git_scope(root: &std::path::Path, prompt: &str) -> Vec<String> {
+    // Test the resulting paths independently of the user's timeout and
+    // the speed of directory walks or Git on a busy runner.
+    fn fixture_scope(root: &std::path::Path, prompt: &str) -> Vec<String> {
         enumerate_scope_files_with_deadline(root, prompt, Duration::from_secs(10))
     }
 
@@ -8237,7 +7636,7 @@ mod scope_tests {
             .success());
         fs::write(root.join("crates/foo/src/lib.rs"), "// changed\n").unwrap();
 
-        let scope = git_scope(&root, "fix the bug");
+        let scope = fixture_scope(&root, "fix the bug");
         assert!(
             scope.iter().any(|p| p.ends_with("crates/foo/src/lib.rs")),
             "expected git fallback to include the modified .rs file, got {scope:?}"
@@ -8269,7 +7668,7 @@ mod scope_tests {
         for path in &files {
             fs::write(path, "modified\n").unwrap();
         }
-        let actual = git_scope(&project, "review changes");
+        let actual = fixture_scope(&project, "review changes");
         let _ = fs::remove_dir_all(&root);
         assert_eq!(actual, paths);
     }
@@ -8301,7 +7700,7 @@ mod scope_tests {
         fs::write(root.join("crates/foo/src/keep.rs"), "changed").unwrap();
         fs::write(root.join("notes.txt"), "changed").unwrap();
 
-        let scope = git_scope(&root, "general cleanup");
+        let scope = fixture_scope(&root, "general cleanup");
         assert!(scope.iter().any(|p| p.ends_with("src/keep.rs")));
         for path in &scope {
             assert!(!path.contains("target/"), "leaked target/: {path}");
@@ -8335,7 +7734,7 @@ mod scope_tests {
         fs::write(root.join(".tmux.conf"), "set -g mouse off\n").unwrap();
         fs::write(root.join("README.md"), "# dotfiles updated\n").unwrap();
 
-        let scope = git_scope(&root, "general cleanup");
+        let scope = fixture_scope(&root, "general cleanup");
         assert!(scope.iter().any(|p| p.ends_with(".zshrc")));
         assert!(scope.iter().any(|p| p.ends_with("tmux-gpu.sh")));
         assert!(scope.iter().any(|p| p.ends_with(".tmux.conf")));
@@ -8346,7 +7745,7 @@ mod scope_tests {
     #[test]
     fn git_fallback_returns_empty_when_not_a_git_repo() {
         let root = fresh_root("not_a_repo");
-        let scope = git_scope(&root, "do something");
+        let scope = fixture_scope(&root, "do something");
         assert!(scope.is_empty(), "expected empty scope, got {scope:?}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -8422,7 +7821,7 @@ mod local_proof_tests {
             mission_id: Some(ID.into()),
             thread_id: None,
             token_count: None,
-            message: "All checks passed according to the agent. <SWARM_TASK_COMPLETE>".into(),
+            message: "All checks passed according to the agent.\n<SWARM_TASK_COMPLETE>".into(),
         }
     }
 
@@ -8508,10 +7907,11 @@ mod local_proof_tests {
         std::fs::write(new_dir.join("lib.rs"), "pub fn parser() {}").unwrap();
         runtime.runs.get_mut(ID).unwrap().scope_files = vec!["crates/first/src/lib.rs".into()];
         runtime.abort_mission(&mut state, ID);
-        assert!(runtime.reactivate_for_followup(
-            &mut state,
-            ID,
-            Some("Now fix crates/second/src/"),
+        assert!(with_walk_timeout(
+            std::time::Duration::from_secs(10),
+            || {
+                runtime.reactivate_for_followup(&mut state, ID, Some("Now fix crates/second/src/"))
+            }
         ));
         let run = &runtime.runs[ID];
         assert_eq!(run.scope_files.len(), 1);
@@ -8579,6 +7979,8 @@ mod local_proof_tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut runtime, mut state) = setup(dir.path(), true);
         state.settings.swarm.gate_retry_limit = 1;
+        // The planner may already have used the proof retry's preferred ID.
+        runtime.runs.get_mut(ID).unwrap().tasks[0].id = "proof-retry-1".into();
         let plan = runtime.proof.clone().unwrap();
         let attempt = |verdict| {
             proof::Pending::completed(nit_verify::Report {
@@ -8595,6 +7997,8 @@ mod local_proof_tests {
             .proofs_pending
             .insert(ID.into(), attempt(nit_verify::Verdict::Counterexample));
         assert!(wait(&mut runtime, &mut state).is_some());
+        let tasks = &runtime.runs[ID].tasks;
+        assert_ne!(tasks[0].id, tasks[1].id);
         assert_eq!(
             state.verification.history[0].verdict,
             VerificationVerdict::Counterexample
@@ -8694,4 +8098,127 @@ mod local_proof_tests {
             );
         }
     }
+}
+
+#[test]
+fn legacy_plans_keep_more_tasks_than_workers() {
+    let tasks = (0..4096)
+        .map(|i| {
+            serde_json::json!({
+                "agent_id": "worker", "title": format!("work {i}"), "prompt": "observe"
+            })
+        })
+        .collect::<Vec<_>>();
+    let raw = serde_json::json!({"tasks":tasks});
+    let parsed = parse_plan_from_planner(
+        &format!("```json\n{raw}\n```"),
+        SwarmTemplate::Lab,
+        SwarmMissionKind::General,
+        "scope",
+        &["worker".into()],
+        None,
+        false,
+        false,
+    );
+    assert_eq!(parsed.tasks.len(), 4096);
+    assert_eq!(parsed.tasks.last().unwrap().id, "task-4096");
+}
+
+#[test]
+fn aborting_a_mission_keeps_independent_work_on_shared_lanes() {
+    let mut state = new_state();
+    let mut runtime = build_active_swarm_run(&mut state, "mis-001", &["c", "d"]);
+    for mid in [Some("mis-001"), None, Some("mis-002")] {
+        state
+            .agents
+            .queued_codex_turns
+            .push_back(nit_core::QueuedCodexTurn {
+                session: Default::default(),
+                auto: None,
+                operator_workspace: None,
+                agent_id: "c".into(),
+                mission_id: mid.map(str::to_owned),
+                prompt: "test".into(),
+                prompt_msg_idx: None,
+            });
+        state
+            .agents
+            .queued_claude_turns
+            .push_back(nit_core::QueuedClaudeTurn {
+                session: Default::default(),
+                auto: None,
+                operator_workspace: None,
+                agent_id: "d".into(),
+                mission_id: mid.map(str::to_owned),
+                prompt: "test".into(),
+                prompt_msg_idx: None,
+            });
+    }
+    for id in ["c", "d"] {
+        let lane = state.agents.agents_get_mut(id).unwrap();
+        lane.status = nit_core::AgentStatus::Running;
+        lane.current_mission = if id == "c" {
+            None
+        } else {
+            Some("mis-002".into())
+        };
+        lane.queue_len = 3;
+    }
+    let cancelled = runtime.abort_mission(&mut state, "mis-001");
+    let expected = vec![None, Some("mis-002")];
+    assert_eq!(
+        state
+            .agents
+            .queued_codex_turns
+            .iter()
+            .map(|t| t.mission_id.as_deref())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        state
+            .agents
+            .queued_claude_turns
+            .iter()
+            .map(|t| t.mission_id.as_deref())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(cancelled.is_empty(), "must not cancel sibling active turns");
+    for id in ["c", "d"] {
+        assert_eq!(state.agents.agents_get(id).unwrap().queue_len, 2);
+    }
+    assert!(runtime.mission_is_complete("mis-001"));
+}
+
+#[test]
+fn rejected_writer_does_not_report_a_previous_turns_edits() {
+    let mut state = make_state_for_retry();
+    state
+        .genome_turn_modified
+        .entry("integ".into())
+        .or_default()
+        .insert("previous.rs".into());
+    let mut runtime = SwarmRuntime::default();
+    let mut run = make_verifying_run_with_fail_report();
+    run.stage = SwarmStage::Executing;
+    run.tasks[0].state = SwarmTaskState::Dispatched;
+    let mut peer = make_writer_task("peer", "reader", Some("research"), false);
+    peer.state = SwarmTaskState::Running;
+    run.tasks.push(peer);
+    runtime.runs.insert("mis-retry".into(), run);
+    let dispatches = runtime.handle_event(
+        &mut state,
+        &AgentBusEvent::TurnFailed {
+            agent_id: "integ".into(),
+            mission_id: Some("mis-retry".into()),
+            thread_id: None,
+            token_count: None,
+            message: super::RUNNER_DISCONNECTED.into(),
+        },
+    );
+    assert!(dispatches.is_empty());
+    let task = &runtime.runs["mis-retry"].tasks[0];
+    assert_eq!(task.state, SwarmTaskState::Failed);
+    assert_eq!(task.output.as_deref(), Some(super::RUNNER_DISCONNECTED));
 }

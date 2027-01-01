@@ -24,7 +24,7 @@ COLS, ROWS = 247, 72
 
 
 # Only the final reply is sent to Nit. No tool event, path or write hint.
-CLAUDE = r'''#!/bin/sh
+CLAUDE_PROBE = r'''#!/bin/sh
 set -eu
 case " $* " in
     *" --bare "*|*" --help "*)
@@ -37,6 +37,8 @@ case " $* " in
     *" -p "*) ;;
     *) exit 2 ;;
 esac
+'''
+CLAUDE = CLAUDE_PROBE + r'''
 [ "$(pwd -P)" = "$FIXTURE_ROOT" ] || exit 2
 case " $* " in
     *" --input-format stream-json "*) IFS= read -r prompt ;;
@@ -296,14 +298,18 @@ def exercise_earlier_model(terminal, workspace, home):
     terminal.wait("1 model · 1 passed", chat=("Fixture resume complete",))
     terminal.send("BreakEdge\r")
     current = ("SYNTAX", "1 file scanned", "Earlier model")
-    terminal.wait(*current, chat=("Fixture broken complete",))
+    # The PTY can split a repaint between the heading and the model path.
+    terminal.wait(*current, chat=("Fixture broken complete",), steady=0.15)
     overview = pane()
     assert "edge.c" in overview and "queue" in overview, overview
 
     terminal.send("ClaimProof\r")
     terminal.wait(*current, chat=("invented.nit-model.json passed.",), steady=0.3)
     terminal.send(":verification\rw")
-    terminal.wait("saved snapshot", "1 file scanned", "Reported paths", "Earlier model")
+    # The previous overview also says "Earlier model". Wait for the last
+    # detail unique to this report before checking the rows above it.
+    terminal.wait("saved snapshot", "1 file scanned", "Reported paths", "Earlier model",
+                  "Every stream reaches done within 1 event")
     report = pane()
     assert "edge.c" in report.partition("Reported paths")[2], report
     assert "queue.nit-model.json" in report.partition("Earlier model")[2], report
@@ -330,7 +336,7 @@ def exercise(terminal, workspace, home):
     hold.touch()
     try:
         terminal.send("ReadOnly\r")
-        terminal.wait("1 agent active", chat=("Fixture create complete", "ReadOnly", "Working", "ELAP", "HB", "OUT"), steady=0.4)
+        terminal.wait("1 agent active", chat=("Fixture create complete", "ReadOnly", "Working", "●", "Fixture Writer"), steady=0.4)
         header = next(row for row in terminal.screen.display if "1 agent active" in row)
         assert "Heartbeat " in header and "No heartbeat" not in header, header
     finally:
@@ -377,7 +383,7 @@ def exercise(terminal, workspace, home):
     hold.touch()
     try:
         terminal.send("ReadOnly\r")
-        terminal.wait("Recent error", chat=("Working", "Turn started"), steady=0.3)
+        terminal.wait("Recent error", chat=("Working", "●", "Fixture Writer"), steady=0.3)
         header = next(row for row in terminal.screen.display if "Recent error" in row)
         assert "1 agent active" in header and "Error · see diagnostics" not in "\n".join(terminal.screen.display[:3]), header
         terminal.send("/abort\r")
@@ -417,13 +423,13 @@ def exercise_broadcast(terminal, workspace, home):
     terminal.quit()
 
 
-def exercise_swarm(terminal, home):
+def exercise_swarm(terminal, workspace, home):
     terminal.wait("READY")
     hold = home / "hold-summary"
     hold.touch()
     try:
         terminal.send("@swarm 2 t=parallel Inspect the JavaScript guard.\r")
-        terminal.wait(chat=("Synthesizing", "AGENT", "ELAP", "HB", "OUT"))
+        terminal.wait(chat=("Synthesizing", "●", "Fixture Writer"))
     finally:
         hold.unlink()
     thread = terminal.wait(
@@ -435,8 +441,14 @@ def exercise_swarm(terminal, home):
     for detail in ("Private planner notes", "Private worker notes", "SWARM_TASK_COMPLETE", '"agent_id"'):
         assert detail not in thread, thread
     assert (home / "turns").read_text().splitlines() == ["plan", "worker", "summary"]
+    # The expanded team names the worker from this mission's task record.
+    snapshot, = workspace.glob(".nit/swarm/*/run.json")
+    worker, = json.loads(snapshot.read_text())["tasks"]
+    assert worker["id"] == "inspect" and worker["callsign"]
     terminal.send("\x0f")  # Ctrl+O
-    expanded = terminal.wait(chat=("▾ 2 team updates", "↳ Plan", "↳ Worker", "Team summary"))
+    expanded = terminal.wait(
+        chat=("▾ 2 team updates", "↳ Plan", f"↳ {worker['callsign']} · gpt-fixture", "Team summary")
+    )
     assert expanded.count("[Artifacts]") == 3, expanded
     terminal.send("\x0f")
     collapsed = terminal.wait(chat=("▸ 2 team updates", "Team summary"))
@@ -564,7 +576,7 @@ def exercise_silent_proof(terminal, workspace, home):
     hold.touch()
     try:
         terminal.send("ReadOnly\r")
-        terminal.wait("1 agent active", chat=("Working", "Turn started"))
+        terminal.wait("1 agent active", chat=("Working", "●", "Fixture Writer"))
         header.write_text("#define WIDTH 5\n")
         terminal.wait("1 agent active", chat=("Working",), steady=0.6)
         assert not starts.exists()
@@ -626,9 +638,9 @@ def exercise_proof(terminal, home):
 
 
 def run(
-    binary, base, cbmc=None, *, fallback=False, stall_probe=False, swarm=False,
+    binary, base, cbmc=None, *, fallback=False, stall_probe=False,
     codex=None, scenario=None, session=False, auto_swarm=False, second_agent=False, extra_args=(), runtime="exec",
-    claude=False, hold_catalog=False,
+    claude=False, hold_catalog=False, claude_fixture=None,
 ):
     workspace, home = base / "workspace", base / "home"
     for directory in ("workspace", "home", "codex-home", "bin", "tmp", "cache", "config", "state", "data"):
@@ -650,6 +662,10 @@ def run(
     fixture.parent.mkdir(parents=True, exist_ok=True)
     fixture.write_text(CLAUDE if claude else (codex if codex is not None else CODEX))
     fixture.chmod(0o700)
+    if claude_fixture is not None:
+        (base / "bin/claude").write_text(CLAUDE_PROBE + claude_fixture)
+        (base / "bin/claude").chmod(0o700)
+        provider = "all"
     if hold_catalog:
         fixture.with_suffix(".hold").touch()
     if stall_probe:
@@ -721,8 +737,6 @@ def run(
                     scenario(terminal, workspace, home)
                 elif cbmc:
                     exercise_proof(terminal, home)
-                elif swarm:
-                    exercise_swarm(terminal, home)
                 else:
                     (scenario or exercise)(terminal, workspace, home)
             finally:
@@ -749,7 +763,7 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as temp:
             run(nit, Path(temp).resolve(), fallback=True, stall_probe=stall_probe)
     with tempfile.TemporaryDirectory() as temp:
-        run(nit, Path(temp).resolve(), swarm=True)
+        run(nit, Path(temp).resolve(), scenario=exercise_swarm)
     with tempfile.TemporaryDirectory() as temp:
         run(nit, Path(temp).resolve(), scenario=exercise_task_picker)
     with tempfile.TemporaryDirectory() as temp:

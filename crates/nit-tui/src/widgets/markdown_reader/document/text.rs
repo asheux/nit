@@ -10,6 +10,16 @@ use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in super::super) enum Wrapping {
+    #[default]
+    Prose,
+    /// Source code and diagrams keep their original horizontal layout.
+    Literal,
+    /// A prompt or text sample keeps its whitespace but prefers whole words.
+    TextBlock,
+}
+
 #[derive(Default, Clone)]
 pub(in super::super) struct Text {
     pub(super) link: Option<Arc<str>>,
@@ -149,7 +159,7 @@ impl Text {
         }));
     }
 
-    pub fn rows(&self, width: usize, literal: bool) -> impl Iterator<Item = Row> + '_ {
+    pub fn rows(&self, width: usize, wrapping: Wrapping) -> impl Iterator<Item = Row> + '_ {
         let mut continuation = None;
         let mut start = 0;
         let mut run = 0;
@@ -158,7 +168,7 @@ impl Text {
             if rest.is_empty() {
                 return None;
             }
-            let (len, next) = split(rest, width, literal);
+            let (len, next) = split(rest, width, wrapping);
             let end = start + len;
             while self.runs[run].end <= start {
                 run += 1;
@@ -197,13 +207,13 @@ impl Text {
 
 // Return the end of the visible text and where to resume. Code keeps every
 // space and wraps only at the margin. Prose prefers a complete word.
-fn split(text: &str, width: usize, literal: bool) -> (usize, usize) {
+fn split(text: &str, width: usize, wrapping: Wrapping) -> (usize, usize) {
     let mut used = 0;
     let mut boundary = None;
     let mut in_space = false;
     let is_space = |glyph: &str| matches!(glyph, " " | "\u{3000}");
     for (at, glyph) in text.grapheme_indices(true) {
-        let space = !literal && is_space(glyph);
+        let space = wrapping != Wrapping::Literal && is_space(glyph);
         if space && !in_space && at > 0 {
             boundary = Some(at);
         }
@@ -214,6 +224,12 @@ fn split(text: &str, width: usize, literal: bool) -> (usize, usize) {
                 return (0, glyph.len());
             }
             if let Some(end) = boundary {
+                // For a text sample, restore just one ASCII word gap on
+                // copy. Keep the rest of the whitespace in the next row.
+                if wrapping == Wrapping::TextBlock {
+                    let skip = usize::from(text[end..].starts_with(' ') && end + 1 < text.len());
+                    return (end, end + skip);
+                }
                 // A space followed by a combining mark is a visible cluster.
                 let gap = text[end..]
                     .graphemes(true)

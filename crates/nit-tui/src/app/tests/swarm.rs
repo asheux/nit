@@ -219,11 +219,11 @@ fn swarm_auto_detects_plain_prompt_when_bulk_template_selected() {
 }
 
 #[test]
-fn swarm_autostart_uses_codex_max_parallel_turns_as_size_hint() {
+fn swarm_autostart_keeps_the_team_with_one_active_turn() {
     let (_workspace, mut state) = isolated_test_state();
     state.focus = PaneId::Notes;
     state.agents.swarm_default_template = "bulk".into();
-    state.agents.codex_max_parallel_turns = 6;
+    state.agents.codex_max_parallel_turns = 1;
     for idx in 0..6 {
         let id = if idx == 0 {
             "planner".to_string()
@@ -259,13 +259,9 @@ fn swarm_autostart_uses_codex_max_parallel_turns_as_size_hint() {
         None,
         &mut swarm
     ));
-    let assigned = state
-        .agents
-        .missions
-        .first()
-        .map(|mission| mission.assigned_agents.len())
-        .unwrap_or(0);
-    assert_eq!(assigned, 6);
+    let mission = state.agents.missions.first().unwrap();
+    assert_eq!(swarm.session_config(&mission.id).unwrap().size, 4);
+    assert_eq!(mission.assigned_agents, ["planner"]);
 }
 
 #[test]
@@ -863,76 +859,86 @@ fn swarm_all_without_marks_uses_only_the_selected_provider_and_excludes_helpers(
     state.agents.selected_agent = Some("planner".into());
     state.agents.chat_input = "@swarm all check the parser".into();
     let (runner, _commands) = crate::codex_runner::CodexRunner::test_channel();
+    let mut swarm = SwarmRuntime::default();
     submit_chat_input_and_dispatch(
         &mut state,
         &mut VitalsState::default(),
         Some(&runner),
         None,
-        &mut SwarmRuntime::default(),
+        &mut swarm,
         &mut crate::shadow::ShadowRuntime::default(),
     );
     let mission = state.agents.missions.first().expect("all starts a team");
-    assert_eq!(mission.assigned_agents.len(), 2);
-    assert_eq!(mission.assigned_agents[0], "planner");
-    assert!(mission.assigned_agents[1].starts_with("planner#swarm-"));
+    assert_eq!(swarm.session_config(&mission.id).unwrap().size, 2);
+    assert_eq!(mission.assigned_agents, ["planner"]);
+    assert_eq!(
+        crate::app::chat_input::broadcast_target_agents(&state, Some(&mission.id)),
+        ["planner"]
+    );
+    let global = crate::app::chat_input::broadcast_target_agents(&state, None);
+    assert_eq!(global, ["planner", "unmarked", "missing-runner"]);
 }
 
 #[test]
-fn swarm_all_honors_marks_and_bounds_unmarked_fanout_on_a_large_roster() {
-    use crate::swarm::{effective_max_swarm_size, BULK_PRACTICAL_MAX, DEFAULT_SWARM_SIZE};
+fn swarm_bulk_honors_explicit_sizes_and_marks_and_counts_all_runnable_lanes() {
+    use crate::swarm::DEFAULT_SWARM_SIZE;
     use nit_core::AgentLaneKind::{Claude, Codex};
-    for marked in [false, true] {
+    for (request, marked, expected) in [
+        ("template=bulk", 0, DEFAULT_SWARM_SIZE),
+        ("all template=bulk", 0, 21),
+        ("all template=bulk", 1, 2),
+        ("all template=bulk", 16, 17),
+        ("24 template=bulk", 0, 24),
+        ("1025 template=bo", 0, 1025),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state_for_test();
         state.workspace_root = dir.path().to_owned();
         state.agents.agents = vec![
             routing_lane("planner", Codex),
             routing_lane("missing-runner", Claude),
-            routing_lane("preferred", Codex),
         ];
-        for index in 0..=BULK_PRACTICAL_MAX {
-            state
-                .agents
-                .agents
-                .push(routing_lane(&format!("other-{index}"), Codex));
+        for index in 0..20 {
+            let id = format!("worker-{index}");
+            state.agents.agents.push(routing_lane(&id, Codex));
+            if index < marked {
+                state.agents.swarm_priority_agent_ids.insert(id);
+            }
         }
         state.agents.rebuild_agents_index();
         state.agents.codex_cli_available = true;
         state.agents.claude_cli_available = true;
-        if marked {
-            state
-                .agents
-                .swarm_priority_agent_ids
-                .insert("preferred".into());
+        if marked > 0 {
             state
                 .agents
                 .swarm_priority_agent_ids
                 .insert("missing-runner".into());
         }
         state.agents.selected_agent = Some("planner".into());
-        state.agents.chat_input = "@swarm all template=bulk review the parser".into();
+        state.agents.chat_input = format!("@swarm {request} review the parser");
         let (runner, _commands) = crate::codex_runner::CodexRunner::test_channel();
+        let mut swarm = SwarmRuntime::default();
         submit_chat_input_and_dispatch(
             &mut state,
             &mut VitalsState::default(),
             Some(&runner),
             None,
-            &mut SwarmRuntime::default(),
+            &mut swarm,
             &mut crate::shadow::ShadowRuntime::default(),
         );
-        let agents = &state.agents.missions.first().unwrap().assigned_agents;
-        if marked {
-            assert_eq!(agents, &["planner", "preferred"]);
-        } else {
-            assert_eq!(
-                agents.len(),
-                DEFAULT_SWARM_SIZE.min(effective_max_swarm_size())
-            );
-            assert_eq!(agents[0], "planner");
-            assert!(agents[1..]
-                .iter()
-                .all(|id| id.starts_with("planner#swarm-")));
+        let mission = state.agents.missions.first().unwrap();
+        assert_eq!(
+            swarm.session_config(&mission.id).unwrap().size,
+            expected,
+            "{request}"
+        );
+        let agents = &mission.assigned_agents;
+        assert_eq!(agents.len(), marked + 1);
+        assert_eq!(agents[0], "planner");
+        for (index, id) in agents[1..].iter().enumerate() {
+            assert_eq!(id, &format!("worker-{index}"));
         }
+        assert_eq!(state.agents.agents.len(), 22);
     }
 }
 

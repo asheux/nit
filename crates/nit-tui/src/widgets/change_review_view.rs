@@ -27,12 +27,36 @@ struct Regions {
     footer: Rect,
 }
 
+fn split_footer(mut body: Rect) -> (Rect, Rect) {
+    let height = u16::from(body.height >= 5);
+    body.height -= height;
+    let footer = Rect::new(body.x, body.bottom(), body.width, height);
+    (body, footer)
+}
+
+// Reserve both rules only when at least eight diff rows will remain.
+fn navigation_rule_height(patch_rows: u16) -> u16 {
+    u16::from(patch_rows >= 8 + 2)
+}
+
+fn paint_navigation(frame: &mut Frame, mut rows: Rect, patch: Rect, theme: &Theme) {
+    let mut block = Block::default().style(Style::default().bg(theme.list_background()));
+    // The layout leaves one row on each side, outside all mouse targets.
+    if rows.bottom() < patch.y {
+        rows.y -= 1;
+        rows.height += 2;
+        block = block
+            .borders(Borders::TOP | Borders::BOTTOM)
+            .border_style(Style::default().fg(theme.border));
+    }
+    frame.render_widget(block, rows);
+}
+
 fn regions(area: Rect, count: usize) -> Regions {
-    let inner = Block::default().borders(Borders::ALL).inner(area);
+    let (inner, footer) = split_footer(Block::default().borders(Borders::ALL).inner(area));
     let row = |offset, height| Rect::new(inner.x, inner.y + offset, inner.width, height);
     let summary = row(0, inner.height.min(1));
-    let footer_height = u16::from(inner.height >= 5);
-    let body = inner.height.saturating_sub(summary.height + footer_height);
+    let body = inner.height - summary.height;
     // Keep actual entries and diff lines available in short panes.
     let heading_height = u16::from(body >= 6);
     let detail_height = u16::from(body >= 4);
@@ -40,14 +64,18 @@ fn regions(area: Rect, count: usize) -> Regions {
     let file_rows = (content / 3).max(1).min(content).min(count.min(8) as u16);
     let heading = row(summary.height, heading_height);
     let files = row(summary.height + heading.height, file_rows);
-    let detail = row(files.bottom() - inner.y, detail_height);
+    let rule = navigation_rule_height(content - file_rows);
+    let detail = row(files.bottom() - inner.y + rule, detail_height);
     Regions {
         summary,
         heading,
         files,
         detail,
-        patch: row(detail.bottom() - inner.y, content - file_rows),
-        footer: row(inner.height - footer_height, footer_height),
+        patch: row(
+            detail.bottom() - inner.y + rule,
+            content - file_rows - 2 * rule,
+        ),
+        footer,
     }
 }
 
@@ -122,68 +150,29 @@ fn visible(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn branch_label(review: &ChangeReview) -> Cow<'_, str> {
-    let branch = visible(&review.branch);
-    if review.files.is_empty() {
-        return branch;
-    }
-    if review.detached {
-        return Cow::Borrowed("HEAD (no branch)");
-    }
-    if review.unborn {
-        return format!("No commits yet on {branch}").into();
-    }
-    let Some(upstream) = review.upstream.as_deref() else {
-        return branch;
-    };
-    let mut label = format!("{branch}...{}", visible(upstream));
-    let mut status = Vec::new();
-    if review.upstream_gone {
-        status.push("gone".into());
-    }
-    if review.ahead > 0 {
-        status.push(format!("ahead {}", review.ahead));
-    }
-    if review.behind > 0 {
-        status.push(format!("behind {}", review.behind));
-    }
-    if !status.is_empty() {
-        label.push_str(&format!(" [{}]", status.join(", ")));
-    }
-    label.into()
-}
-
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let review = &state.change_review;
     let focused = state.focus == PaneId::Changes;
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::ALL)
-            .style(Style::default().bg(theme.background).fg(theme.foreground))
-            .border_style(Style::default().fg(if focused {
-                theme.border_focused
-            } else {
-                theme.border
-            }))
-            .title(Line::styled(
-                format!(" CHANGES  {} ", branch_label(review)),
-                Style::default()
-                    .fg(theme.title)
-                    .add_modifier(Modifier::BOLD),
-            )),
-        area,
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(Style::default().bg(theme.background).fg(theme.foreground))
+        .border_style(Style::default().fg(if focused {
+            theme.border_focused
+        } else {
+            theme.border
+        }))
+        .title(Line::styled(
+            format!(" CHANGES  {} ", visible(&review.branch)),
+            Style::default()
+                .fg(theme.title)
+                .add_modifier(Modifier::BOLD),
+        ));
+    frame.render_widget(block, area);
     if review.files.is_empty() {
         history::render(frame, area, state, theme);
         return;
     }
     let r = regions(area, review.files.len());
-    for area in [r.summary, r.heading, r.files] {
-        frame.render_widget(
-            Block::default().style(Style::default().bg(theme.list_background())),
-            area,
-        );
-    }
     let muted = theme.status_idle_style();
     let mut conflicts = 0;
     let mut staged = 0;
@@ -282,19 +271,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         );
     }
     if let Some(file) = review.files.get(review.selected) {
+        paint_navigation(frame, r.detail, r.patch, theme);
         path_title(frame, r.detail, review, &file.path.to_string_lossy(), theme);
     }
     let current = interaction::ready(review);
     if let Some(message) = &review.message {
-        frame.render_widget(
-            Paragraph::new(visible(message)).style(muted.bg(theme.background)),
-            r.patch,
-        );
+        frame.render_widget(Paragraph::new(visible(message)).style(muted), r.patch);
     } else if !current {
-        frame.render_widget(
-            Paragraph::new("Loading diff…").style(muted.bg(theme.background)),
-            r.patch,
-        );
+        frame.render_widget(Paragraph::new("Loading diff…").style(muted), r.patch);
     } else {
         paint_patch(frame, state, r.patch, theme);
     }
@@ -510,11 +494,11 @@ mod tests {
     fn review_paints_the_theme_on_empty_and_populated_worktrees() {
         let theme = Theme {
             background: Color::Rgb(9, 19, 29),
-            editor_background: Color::Rgb(70, 81, 92),
+            list_background: Color::Rgb(70, 81, 92),
             ..Theme::default()
         };
         let mut state = state();
-        let mut terminal = Terminal::new(TestBackend::new(64, 15)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(64, 20)).unwrap();
         for empty in [false, true] {
             if empty {
                 state.change_review.files.clear();
@@ -524,17 +508,19 @@ mod tests {
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let r = regions(buffer.area, state.change_review.files.len());
-            let list_area = if empty {
-                history::layout(buffer.area, &state.change_review).list_area()
-            } else {
-                r.summary.union(r.files)
-            };
             for y in 0..buffer.area.height {
                 for x in 0..buffer.area.width {
                     let point = Position::new(x, y);
                     let expected = if !empty && r.files.contains(point) && y == r.files.y {
                         theme.selection_bg
-                    } else if list_area.contains(point) {
+                    } else if !empty && r.detail.contains(point) {
+                        theme.list_background()
+                    } else if !empty
+                        && (r.files.bottom()..r.patch.y).contains(&y)
+                        && (r.detail.x..r.detail.right()).contains(&x)
+                    {
+                        assert_eq!(buffer.get(x, y).symbol(), "─");
+                        assert_eq!(buffer.get(x, y).fg, theme.border);
                         theme.list_background()
                     } else {
                         theme.background
@@ -546,6 +532,36 @@ mod tests {
             assert_eq!(status.fg, theme.success);
             assert!(!status.modifier.contains(Modifier::DIM));
         }
+    }
+
+    #[test]
+    fn patch_selection_keeps_diff_colors_and_leaves_the_gutter_unselected() {
+        let mut state = state();
+        state.change_review.line_numbers = vec![(0, 0), (1, 0), (0, 1)];
+        state.ui_selection = Some(nit_core::UiSelection {
+            pane: nit_core::UiSelectionPane::ChangesPatch,
+            start_line: 1,
+            start_col: 0,
+            end_line: 2,
+            end_col: 2,
+        });
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(64, 15)).unwrap();
+        terminal
+            .draw(|f| render(f, f.size(), &state, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = interaction::patch_area(&state.change_review, buffer.area);
+        for (y, color) in [
+            (text.y + 1, theme.diff_deleted),
+            (text.y + 2, theme.diff_added),
+        ] {
+            let sign = buffer.get(text.x, y);
+            assert_eq!(sign.fg, color);
+            assert_eq!(sign.bg, theme.selection_bg);
+            assert_eq!(buffer.get(text.x - 1, y).bg, theme.background);
+        }
+        assert_eq!(buffer.get(text.x + 3, text.y + 2).bg, theme.background);
     }
 
     #[test]

@@ -1,454 +1,410 @@
-use nit_core::{AppState, SearchMode, SearchResultFile, SearchResultMatch};
+//! Project search and preview share one frame. Only visible rows are painted.
+use nit_core::{AppState, FuzzySearchState, SearchMode};
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    buffer::Buffer,
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Clear},
     Frame,
 };
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
+use super::file_tree_view::{display_name, render_file_results, tail};
+use super::scroll_indicator;
 use crate::fuzzy_preview_runner::PreviewModel;
 use crate::theme::Theme;
 
-const MIN_WIDTH: u16 = 68;
-const MIN_HEIGHT: u16 = 22;
-const POPUP_WIDTH_PCT: u16 = 80;
-const POPUP_HEIGHT_PCT: u16 = 76;
-const PREVIEW_ANCHOR_DIVISOR: usize = 3;
+mod layout;
+mod preview;
+mod results;
+pub use layout::preferred_size;
+use layout::Areas;
+pub(crate) use layout::{areas, Control};
+pub(crate) use preview::PreviewView;
 
-pub fn preferred_size(screen: Rect) -> (u16, u16) {
-    let width = (screen.width.saturating_mul(POPUP_WIDTH_PCT) / 100).max(MIN_WIDTH);
-    let height = (screen.height.saturating_mul(POPUP_HEIGHT_PCT) / 100).max(MIN_HEIGHT);
-    (width.min(screen.width), height.min(screen.height))
-}
-
-// `preview_scroll_delta` is clamped in place so reverse scrolling at edges
-// doesn't accumulate phantom overshoot.
-pub fn render(
+pub(crate) fn render(
     frame: &mut Frame,
     area: Rect,
     state: &AppState,
     theme: &Theme,
-    preview: Option<&PreviewModel>,
-    preview_scroll_delta: &mut i32,
-) {
+    preview: Result<Option<&PreviewModel>, &str>,
+    preview_view: &mut PreviewView,
+) -> Option<(u16, u16)> {
+    if area.width < 3 || area.height < 3 {
+        return None;
+    }
+    let search = &state.fuzzy_search;
+    let panes = areas(area, search.mode);
     frame.render_widget(Clear, area);
-    let block = popup_block(theme, " NIT FUZZY SEARCH ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-    render_query_line(frame, layout[0], state, theme);
-    render_status_line(frame, layout[1], state, theme);
-    render_body(
-        frame,
-        layout[2],
-        state,
-        theme,
-        preview,
-        preview_scroll_delta,
-    );
-    render_footer(frame, layout[3], theme);
-}
-
-fn popup_block(theme: &Theme, title: &str) -> Block<'static> {
-    Block::default()
+    let title = if area.width < 24 {
+        " Search "
+    } else {
+        " Project search "
+    };
+    let mut block = Block::default()
         .borders(Borders::ALL)
-        .title(Span::styled(
-            title.to_string(),
-            Style::default()
-                .fg(theme.title_focused)
-                .add_modifier(Modifier::BOLD),
-        ))
+        .title(Span::styled(title, bold(theme.title_focused)))
         .border_style(Style::default().fg(theme.border_focused))
-        .style(Style::default().bg(theme.background))
-}
-
-/// Top row: mode label + `>` + the query input. Dedicated to the query
-/// alone so long pasted paths can't collide with the status text — vim
-/// and fzf both keep the query on its own line for the same reason.
-fn render_query_line(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    let mode_label = match state.fuzzy_search.mode {
-        SearchMode::Files => "[FILES]",
-        SearchMode::Content => "[CONTENT]",
-    };
-    let line = Line::from(vec![
-        Span::styled(
-            mode_label.to_string(),
-            Style::default()
-                .fg(theme.title)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  > ", dim_style(theme)),
-        Span::styled(
-            state.fuzzy_search.query.clone(),
-            Style::default().fg(theme.foreground),
-        ),
-    ]);
-    frame.render_widget(
-        Paragraph::new(vec![line]).style(Style::default().bg(theme.background)),
-        area,
-    );
-}
-
-/// Second row: result count / search timing / `hidden:` / `ignored:`
-/// flags. Lives below the query so paste-induced query length never
-/// pushes the status off-screen or causes mid-line truncation.
-fn render_status_line(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    let status_style = if state.fuzzy_search.indexing || state.fuzzy_search.searching {
-        Style::default()
-            .fg(theme.warning)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.foreground)
-    };
-    let results = match state.fuzzy_search.mode {
-        SearchMode::Files => state.fuzzy_search.file_results.len(),
-        SearchMode::Content => state.fuzzy_search.match_results.len(),
-    };
-    let status = if state.fuzzy_search.status_msg.is_empty() {
-        format!("{results} results")
-    } else {
-        state.fuzzy_search.status_msg.clone()
-    };
-    let hidden = on_off(state.fuzzy_search.show_hidden);
-    let ignored = on_off(state.fuzzy_search.show_ignored);
-    let line = Line::from(vec![Span::styled(
-        format!("{status}  hidden:{hidden} ignored:{ignored}"),
-        status_style,
-    )]);
-    frame.render_widget(
-        Paragraph::new(vec![line]).style(Style::default().bg(theme.background)),
-        area,
-    );
-}
-
-fn render_body(
-    frame: &mut Frame,
-    area: Rect,
-    state: &AppState,
-    theme: &Theme,
-    preview: Option<&PreviewModel>,
-    preview_scroll_delta: &mut i32,
-) {
-    let halves = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(area);
-    render_results(frame, halves[0], state, theme);
-    render_preview(frame, halves[1], theme, preview, preview_scroll_delta);
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let hint =
-        "Enter open  Esc close  Tab mode  ↑↓ list  Ctrl+J/K list  Ctrl+↑/↓ preview  F2 hidden  F3 ignored  F5 refresh";
-    let line = Line::from(Span::styled(hint, dim_style(theme)));
-    frame.render_widget(
-        Paragraph::new(vec![line]).style(Style::default().bg(theme.background)),
-        area,
-    );
-}
-
-fn render_results(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(Span::styled(
-            " RESULTS ",
-            Style::default()
-                .fg(theme.title)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let height = inner.height as usize;
-    if height == 0 {
-        return;
-    }
-
-    let lines = match state.fuzzy_search.mode {
-        SearchMode::Files => results_lines(
-            &state.fuzzy_search.file_results,
-            state.fuzzy_search.scroll_offset,
-            state.fuzzy_search.selected,
-            height,
-            theme,
-            render_file_row,
-        ),
-        SearchMode::Content => results_lines(
-            &state.fuzzy_search.match_results,
-            state.fuzzy_search.scroll_offset,
-            state.fuzzy_search.selected,
-            height,
-            theme,
-            render_match_row,
-        ),
-    };
-    let paragraph = Paragraph::new(lines)
-        .style(Style::default().bg(theme.background))
-        .scroll((0, 0));
-    frame.render_widget(paragraph, inner);
-}
-
-fn results_lines<T>(
-    rows: &[T],
-    scroll: usize,
-    selected: usize,
-    height: usize,
-    theme: &Theme,
-    render_row: fn(&T, bool, &Theme) -> Line<'static>,
-) -> Vec<Line<'static>> {
-    if rows.is_empty() {
-        return vec![Line::from(Span::styled("No matches.", dim_style(theme)))];
-    }
-    let (scroll, selected) = scroll_state(rows.len(), scroll, selected, height);
-    let end = (scroll + height).min(rows.len());
-    rows.iter()
-        .enumerate()
-        .take(end)
-        .skip(scroll)
-        .map(|(idx, item)| render_row(item, idx == selected, theme))
-        .collect()
-}
-
-fn render_preview(
-    frame: &mut Frame,
-    area: Rect,
-    theme: &Theme,
-    preview: Option<&PreviewModel>,
-    preview_scroll_delta: &mut i32,
-) {
-    let truncated = preview.map(|p| p.truncated).unwrap_or(false);
-    let title = if truncated {
-        " PREVIEW [truncated] ".to_string()
-    } else {
-        " PREVIEW ".to_string()
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(theme.title)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.background));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let Some(model) = preview else {
-        let paragraph = Paragraph::new(vec![Line::from(Span::styled(
-            "Loading preview...",
-            dim_style(theme),
-        ))])
-        .style(Style::default().bg(theme.background));
-        frame.render_widget(paragraph, inner);
-        return;
-    };
-
-    let height = inner.height as usize;
-    let max_scroll = model.lines.len().saturating_sub(height.max(1));
-    let desired = model
-        .anchor_line
-        .saturating_sub(height / PREVIEW_ANCHOR_DIVISOR);
-    let base = desired.min(max_scroll) as i32;
-    let scroll = (base + *preview_scroll_delta).clamp(0, max_scroll as i32);
-    // Snap back to the clamped offset so edge scrolls don't accumulate overshoot:
-    // without this, reverse scrolling first has to work off the overshoot.
-    *preview_scroll_delta = scroll - base;
-
-    let paragraph = Paragraph::new(model.lines.clone())
-        .style(Style::default().bg(theme.background))
-        .scroll((scroll as u16, 0));
-    frame.render_widget(paragraph, inner);
-}
-
-fn render_file_row(item: &SearchResultFile, selected: bool, theme: &Theme) -> Line<'static> {
-    let row_style = row_style(theme, selected);
-    let hi_bg = highlight_bg(theme, selected);
-    let match_style = Style::default()
-        .fg(theme.accent)
-        .bg(hi_bg)
-        .add_modifier(Modifier::BOLD);
-
-    let mut spans: Vec<Span<'static>> = vec![Span::styled(prefix(selected).to_string(), row_style)];
-    if item.matched_indices.is_empty() {
-        spans.push(Span::styled(item.rel_path.clone(), row_style));
-        return Line::from(spans);
-    }
-
-    let mut highlight = item.matched_indices.clone();
-    highlight.sort_unstable();
-    let mut hi_pos = 0usize;
-    let mut cur_style = row_style;
-    let mut buf = String::new();
-    // Ratatui renders spans separately. Keep a base and its combining marks together.
-    for (pos, grapheme) in item.rel_path.grapheme_indices(true) {
-        let start = hi_pos;
-        while highlight
-            .get(hi_pos)
-            .is_some_and(|&idx| idx < pos + grapheme.len())
-        {
-            hi_pos += 1;
-        }
-        let next_style = if hi_pos != start {
-            match_style
+        .style(Style::default().bg(theme.background).fg(theme.foreground));
+    let status = &search.status_msg;
+    let busy = search.searching || (search.indexing && search.mode == SearchMode::Files);
+    let error = status.contains("error:") || status.contains("failed");
+    if !status.is_empty() && area.width as usize > title.len() + 9 {
+        let color = if error {
+            theme.error
+        } else if busy {
+            theme.warning
         } else {
-            row_style
+            theme.muted
         };
-        if next_style != cur_style {
-            if !buf.is_empty() {
-                spans.push(Span::styled(std::mem::take(&mut buf), cur_style));
+        let text = display_name(status);
+        let room = area.width as usize - title.len() - 6;
+        let label = if text.width() > room {
+            tail(&text, room)
+        } else {
+            text.into_owned()
+        };
+        block = block
+            .title(Line::styled(format!(" {label} "), Style::default().fg(color)).right_aligned());
+    }
+    frame.render_widget(block, area);
+    render_toolbar(frame.buffer_mut(), &panes, search, theme);
+    let cursor = render_query(frame.buffer_mut(), &panes, search, theme);
+    let (count, path) = match search.mode {
+        SearchMode::Files => (
+            search.file_results.len(),
+            search
+                .file_results
+                .get(search.selected)
+                .map(|item| item.rel_path.as_str()),
+        ),
+        SearchMode::Content => (
+            search.match_results.len(),
+            search
+                .match_results
+                .get(search.selected)
+                .map(|item| item.rel_path.as_str()),
+        ),
+    };
+    let position = if count > 0 {
+        format!("{} / {count}", search.selected + 1)
+    } else {
+        String::new()
+    };
+    header(
+        frame.buffer_mut(),
+        panes.results_header,
+        "Results",
+        &position,
+        theme,
+    );
+    let rows = panes.results;
+    if !rows.is_empty() {
+        if count == 0 {
+            let message = if error {
+                "Press F5 to retry"
+            } else if busy {
+                "Searching…"
+            } else if search.mode == SearchMode::Content && search.query.trim().is_empty() {
+                "One result per matching line"
+            } else if search.query.is_empty() {
+                "No files in this view"
+            } else {
+                "No matches"
+            };
+            notice(frame.buffer_mut(), rows, message, theme);
+        } else if search.mode == SearchMode::Files {
+            render_file_results(frame, rows, state, theme, true);
+        } else {
+            results::render(frame.buffer_mut(), rows, search, theme);
+        }
+        if panes.preview.x > rows.x {
+            for y in panes.results_header.y..rows.bottom() {
+                frame
+                    .buffer_mut()
+                    .get_mut(rows.right(), y)
+                    .set_char('│')
+                    .set_fg(theme.border);
             }
-            cur_style = next_style;
         }
-        buf.push_str(grapheme);
+        scroll_indicator::draw_border(
+            frame,
+            rows,
+            search.scroll_offset,
+            count.saturating_sub(rows.height.into()),
+            theme,
+        );
     }
-    if !buf.is_empty() {
-        spans.push(Span::styled(buf, cur_style));
-    }
-    Line::from(spans)
-}
-
-fn render_match_row(item: &SearchResultMatch, selected: bool, theme: &Theme) -> Line<'static> {
-    let row_style = row_style(theme, selected);
-    let hi_bg = highlight_bg(theme, selected);
-    let dim = Style::default().fg(theme.muted).bg(hi_bg);
-    let match_style = Style::default()
-        .fg(theme.accent)
-        .bg(hi_bg)
-        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-
-    let rel_path = &item.rel_path;
-    let line = item.line;
-    let col = item.col;
-    let mut spans: Vec<Span<'static>> = vec![
-        Span::styled(prefix(selected).to_string(), row_style),
-        Span::styled(format!("{rel_path}:{line}:{col}  "), dim),
-    ];
-
-    let snippet_len = item.snippet.chars().count();
-    let start = item.match_start.min(snippet_len);
-    let end = (item.match_start + item.match_len).min(snippet_len);
-    spans.extend(split_snippet_spans(
-        &item.snippet,
-        start,
-        end,
-        row_style,
-        match_style,
-    ));
-    Line::from(spans)
-}
-
-fn row_style(theme: &Theme, selected: bool) -> Style {
-    let base = Style::default().fg(theme.foreground).bg(theme.background);
-    if selected {
-        base.bg(theme.selection_bg).add_modifier(Modifier::BOLD)
-    } else {
-        base
-    }
-}
-
-fn highlight_bg(theme: &Theme, selected: bool) -> Color {
-    if selected {
-        theme.selection_bg
-    } else {
-        theme.background
-    }
-}
-
-fn dim_style(theme: &Theme) -> Style {
-    Style::default().fg(theme.muted)
-}
-
-fn prefix(selected: bool) -> &'static str {
-    if selected {
-        "› "
-    } else {
-        "  "
-    }
-}
-
-fn on_off(flag: bool) -> &'static str {
-    if flag {
-        "ON"
-    } else {
-        "OFF"
-    }
-}
-
-fn split_snippet_spans(
-    text: &str,
-    start: usize,
-    end: usize,
-    base: Style,
-    highlight: Style,
-) -> Vec<Span<'static>> {
-    if start >= end {
-        return vec![Span::styled(text.to_string(), base)];
-    }
-    let before = slice_by_char(text, 0, start);
-    let mid = slice_by_char(text, start, end);
-    let after = slice_by_char(text, end, text.chars().count());
-    let mut spans = Vec::new();
-    if !before.is_empty() {
-        spans.push(Span::styled(before, base));
-    }
-    if !mid.is_empty() {
-        spans.push(Span::styled(mid, highlight));
-    }
-    if !after.is_empty() {
-        spans.push(Span::styled(after, base));
-    }
-    spans
-}
-
-fn slice_by_char(input: &str, start: usize, end: usize) -> String {
-    if start >= end {
-        return String::new();
-    }
-    let mut start_byte = None;
-    let mut end_byte = None;
-    for (count, (idx, _)) in input.char_indices().enumerate() {
-        if count == start {
-            start_byte = Some(idx);
+    if !panes.preview.is_empty() {
+        let excerpt = preview.is_ok_and(|p| p.is_some_and(|p| p.truncated));
+        let mut detail = if excerpt {
+            "Excerpt".to_owned()
+        } else {
+            String::new()
+        };
+        if let Some(hit) = search
+            .match_results
+            .get(search.selected)
+            .filter(|_| search.mode == SearchMode::Content)
+        {
+            if !detail.is_empty() {
+                detail.push_str(" · ");
+            }
+            detail.push_str(&format!("{}:{}", hit.line, hit.col));
         }
-        if count == end {
-            end_byte = Some(idx);
+        let name = display_name(path.unwrap_or("Preview"));
+        header(
+            frame.buffer_mut(),
+            panes.preview_header,
+            &name,
+            &detail,
+            theme,
+        );
+        match (path, preview) {
+            (None, _) => {}
+            (_, Err(message)) => notice(
+                frame.buffer_mut(),
+                panes.preview,
+                &display_name(message),
+                theme,
+            ),
+            (_, Ok(None)) => notice(frame.buffer_mut(), panes.preview, "Loading preview…", theme),
+            (_, Ok(Some(model))) => {
+                preview_view.render(frame, panes.preview, model, search.mode, theme)
+            }
+        }
+    }
+    render_footer(frame.buffer_mut(), &panes, theme);
+    cursor
+}
+
+fn bold(color: Color) -> Style {
+    Style::default().fg(color).add_modifier(Modifier::BOLD)
+}
+
+fn render_toolbar(buf: &mut Buffer, panes: &Areas, search: &FuzzySearchState, theme: &Theme) {
+    if panes.toolbar.is_empty() {
+        return;
+    }
+    buf.set_style(panes.toolbar, Style::default().bg(theme.list_background()));
+    for (action, rect) in panes.controls() {
+        let (label, active) = match action {
+            Control::Mode(mode) => (
+                if mode == SearchMode::Files {
+                    " Files "
+                } else {
+                    " Content "
+                },
+                search.mode == mode,
+            ),
+            Control::Hidden => (
+                if search.show_hidden {
+                    "F2 ● Hidden"
+                } else {
+                    "F2 ○ Hidden"
+                },
+                search.show_hidden,
+            ),
+            Control::Ignored => (
+                if search.show_ignored {
+                    "F3 ● Ignored"
+                } else {
+                    "F3 ○ Ignored"
+                },
+                search.show_ignored,
+            ),
+            Control::Refresh => ("F5 Refresh", false),
+        };
+        let style = match (action, active) {
+            (Control::Mode(_), true) => bold(theme.accent).bg(theme.selection_bg),
+            (_, true) => bold(theme.accent),
+            _ => Style::default().fg(theme.muted),
+        };
+        let label = if panes.toolbar.width < 65 {
+            label
+                .strip_prefix("F2 ")
+                .or_else(|| label.strip_prefix("F3 "))
+                .unwrap_or(label)
+        } else {
+            label
+        };
+        buf.set_stringn(rect.x, rect.y, label, rect.width as usize, style);
+    }
+}
+
+/// Find the visible suffix before the caret by walking backwards. A large
+/// paste costs at most one row of grapheme measurements on the next paint.
+fn query_window(text: &str, caret: usize, room: usize) -> (usize, usize) {
+    // Leave context to the right when editing a long query in the middle.
+    let mut after = 0;
+    for cluster in text[caret..].graphemes(true) {
+        after += cluster.width();
+        if after >= room / 4 {
             break;
         }
     }
-    let start_byte = start_byte.unwrap_or(input.len());
-    let end_byte = end_byte.unwrap_or(input.len());
-    input[start_byte..end_byte].to_string()
+    let available = room.saturating_sub(after.max(1));
+    let mut used = 0;
+    for (byte, cluster) in text[..caret].grapheme_indices(true).rev() {
+        let next = used + cluster.width();
+        if next > available {
+            return (byte + cluster.len(), used);
+        }
+        used = next;
+    }
+    (0, used)
 }
 
-fn scroll_state(len: usize, scroll: usize, selected: usize, height: usize) -> (usize, usize) {
-    if len == 0 || height == 0 {
-        return (0, 0);
+impl Areas {
+    fn query_text(&self) -> Rect {
+        let pad = if self.query.width > 5 { 3 } else { 0 };
+        Rect::new(
+            self.query.x + pad,
+            self.query.y,
+            self.query.width - pad,
+            self.query.height,
+        )
     }
-    let selected = selected.min(len - 1);
-    let mut scroll = scroll.min(len.saturating_sub(1));
-    if selected < scroll {
-        scroll = selected;
-    } else if selected >= scroll + height {
-        scroll = selected.saturating_sub(height - 1);
+
+    pub(crate) fn query_hit(
+        &self,
+        search: &FuzzySearchState,
+        point: ratatui::layout::Position,
+    ) -> Option<usize> {
+        if !self.query.contains(point) {
+            return None;
+        }
+        let area = self.query_text();
+        let (start, _) = query_window(&search.query, search.cursor_byte(), area.width.into());
+        let mut col = usize::from(point.x.saturating_sub(area.x));
+        for (offset, cluster) in search.query[start..].grapheme_indices(true) {
+            let width = cluster.width();
+            if col < width {
+                return Some(start + offset);
+            }
+            col -= width;
+        }
+        Some(search.query.len())
     }
-    let max_scroll = len.saturating_sub(height);
-    scroll = scroll.min(max_scroll);
-    (scroll, selected)
+}
+
+fn render_query(
+    buf: &mut Buffer,
+    panes: &Areas,
+    search: &FuzzySearchState,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
+    let area = panes.query_text();
+    if area.is_empty() {
+        return None;
+    }
+    let x = area.x;
+    let room = usize::from(area.width);
+    let (start, col) = query_window(&search.query, search.cursor_byte(), room);
+    if area.x > panes.query.x {
+        buf.set_string(
+            panes.query.x + 1,
+            area.y,
+            if start == 0 { "›" } else { "…" },
+            bold(theme.accent),
+        );
+    }
+    if search.query.is_empty() {
+        let hint = match search.mode {
+            SearchMode::Files => "Find a file by name or path",
+            SearchMode::Content => "Find exact text in files",
+        };
+        buf.set_stringn(
+            x,
+            area.y,
+            hint,
+            room,
+            Style::default()
+                .fg(theme.muted)
+                .add_modifier(Modifier::ITALIC),
+        );
+    } else {
+        buf.set_stringn(
+            x,
+            area.y,
+            &search.query[start..],
+            room,
+            Style::default().fg(theme.foreground),
+        );
+    }
+    Some((x + col as u16, area.y))
+}
+
+fn header(buf: &mut Buffer, area: Rect, title: &str, detail: &str, theme: &Theme) {
+    if area.is_empty() {
+        return;
+    }
+    buf.set_style(area, Style::default().bg(theme.list_background()));
+    let mut room = usize::from(area.width.saturating_sub(2));
+    let width = detail.width();
+    if width > 0 && width + 10 <= room {
+        buf.set_string(
+            area.right() - 1 - width as u16,
+            area.y,
+            detail,
+            Style::default().fg(theme.muted),
+        );
+        room -= width + 2;
+    }
+    if room > 0 {
+        buf.set_string(area.x + 1, area.y, tail(title, room), bold(theme.title));
+    }
+}
+
+fn notice(buf: &mut Buffer, rows: Rect, text: &str, theme: &Theme) {
+    if rows.width > 1 {
+        buf.set_stringn(
+            rows.x + 1,
+            rows.y,
+            text,
+            (rows.width - 1) as usize,
+            Style::default().fg(theme.muted),
+        );
+    }
+}
+
+fn render_footer(buf: &mut Buffer, panes: &Areas, theme: &Theme) {
+    let area = panes.footer;
+    if area.is_empty() {
+        return;
+    }
+    let mut x = area.x + 1;
+    for (key, label) in [
+        ("Enter", "open"),
+        ("Esc", "close"),
+        ("Tab", "mode"),
+        ("↑↓", "select"),
+        ("Ctrl+↑↓", "preview"),
+        ("PgUp/PgDn", "page"),
+        ("←→", "edit query"),
+    ] {
+        if label == "preview" && panes.preview.is_empty() {
+            continue;
+        }
+        if x + (key.width() + label.len() + 1) as u16 >= area.right() {
+            break;
+        }
+        x = buf
+            .set_stringn(x, area.y, key, key.width(), bold(theme.title))
+            .0
+            + 1;
+        x =
+            buf.set_stringn(
+                x,
+                area.y,
+                label,
+                label.len(),
+                Style::default().fg(theme.muted),
+            )
+            .0 + 3;
+    }
 }
 
 #[cfg(test)]

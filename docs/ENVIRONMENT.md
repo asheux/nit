@@ -87,10 +87,31 @@ These steps leave your project files in place.
 | Variable | Default | What you can change |
 | --- | --- | --- |
 | `NIT_TUI_FPS` | About 60 frames per second | Choose 15 to 120 frames per second for the editor and grid. Other values use the default. |
+| `NIT_TERMINAL_STYLE` | `auto` | Set the current session’s title and supported colors while nit is open. Use `keep-tab` to preserve an iTerm2 tab color or `off` to leave the terminal title and colors alone. |
+| `NO_COLOR` | Unset | Any nonempty value disables ANSI colors and leaves the terminal palette and tab color alone. Underlining, emphasis and the workspace title still work. |
+| `NIT_TREE_ICONS` | Portable symbols | Set to `nerd` for file and folder icons in NITTree and its search results. Select a Nerd Font v3 in your terminal first. |
 | `NIT_ASCII_FALLBACK` | Unset | Set to `1` to use simpler symbols in **Agent Ops**. |
 | `NIT_ROSTER_NO_TRUNCATE` | Unset | Set to `1` to show all agent rows, including team and chat activity. |
 | `NIT_LOG_PATH` | A file for each project under `logs/` in nit's user state folder | Choose where nit writes the session log. |
 | `NIT_NO_VERSION_CHECK` | Unset | Set to `1` to skip the update check at startup. You can still run `nit update`. |
+
+### Terminal appearance
+
+On supported terminals, nit saves the title, shows `nit · project` using only the workspace folder name, then restores the title on exit. A workspace named `nit` shows just `nit`.
+
+- **[iTerm2 3.6 and later](https://iterm2.com/3.6/documentation-escape-codes.html)** applies nit’s background, text and selection colors to the current session and tints its tab. On exit, nit restores those session colors and resets the tab to its default color. If you set a custom tab color, start with `NIT_TERMINAL_STYLE=keep-tab nit .` to keep it.
+- **[kitty](https://sw.kovidgoyal.net/kitty/color-stack/) and [xterm patch 357 or later](https://invisible-island.net/xterm/xterm.log.html#xterm_357)** also follow the theme’s background and text colors. nit restores both on exit.
+- **Ghostty, Alacritty, VTE 0.56 and later, older xterm and older iTerm2** get the temporary title only.
+
+nit skips these changes inside tmux, GNU Screen and Zellij, with redirected output, or when it cannot identify a supported terminal. The editor theme still applies inside nit. Terminal profiles stay unchanged.
+
+**iTerm2 on macOS** controls the [window title bar](https://github.com/gnachman/iTerm2/blob/v3.6.10/sources/PseudoTerminal.m#L7716-L7788) and the [strip behind the tabs](https://github.com/gnachman/iTerm2/blob/v3.6.10/ThirdParty/PSMTabBarControl/source/PSMTahoeTabStyle.swift#L1605-L1622). nit can’t recolor either for a single window. To hide the title bar for the current window, choose **Window → Window Style → No Title Bar**. The tab strip can still appear. Choose **Normal** in the same menu to restore the title bar.
+
+**Windows Terminal** controls the tab bar. To open a [dedicated tab](https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments#new-tab-command) in the current folder with the default nit panel color, run this in PowerShell with `nit` on your PATH.
+
+```powershell
+wt new-tab -d . --title nit --suppressApplicationTitle --tabColor '#17242e' nit .
+```
 
 ## Manage agent resources and timeouts
 
@@ -101,7 +122,7 @@ An agent's **turn** starts when it takes a request and ends when it finishes or 
 | Variable | Default | What you can change |
 | --- | --- | --- |
 | `NIT_CLAUDE_POOL` | Off | Set to `1` to keep Claude programs running between turns and reuse them for compatible requests. |
-| `NIT_CLAUDE_POOL_SIZE` | One quarter of the team's effective size limit, with a minimum of 2 and a maximum of 8 | Choose how many Claude programs to keep available. Use a positive number. |
+| `NIT_CLAUDE_POOL_SIZE` | One quarter of the estimated number of simultaneous turns, with a minimum of 2 and a maximum of 8 | Choose how many Claude programs to keep available. Use a positive number. |
 | `NIT_CLAUDE_TURN_IDLE_TIMEOUT_SECS` | 900 seconds | Stop a turn after this long without new output. Once nit sees a recognized file-writing tool, the limit no longer applies to that turn. Use `0` to disable it. |
 
 Reuse depends on the agent, project, session, effort, permissions, and turn limit. A compatible chat can accept follow-ups while Claude works. Each idle program keeps some files and connections open, which can reduce how many other agents can run at once.
@@ -126,7 +147,7 @@ nit sets `NIT_MCP_AGENT_ID` and the connection address (`NIT_MCP_BACKCHANNEL_SOC
 | Variable | Default | What you can change |
 | --- | --- | --- |
 | `NIT_AUTO_SWARM` | On | Set to `0`, `false`, `no`, or `off` to stop nit from choosing a team automatically in single-pane chat. Your commands and agent selections still apply. |
-| `NIT_INTAKE_DISABLED` | Unset | Set to `1` or `true` to skip the [initial file checklist](INTAKE.md). The equivalent configuration setting is `intake_enabled = false`. |
+| `NIT_INTAKE_DISABLED` | Unset | Set to `1` or `true` to skip [local file hints in Claude chat](INTAKE.md). The equivalent configuration setting is `intake_enabled = false`. |
 | `NIT_SCOPE_WALK_TIMEOUT_MS` | 200 milliseconds | Limit how long nit spends finding files in folders named in a request before sending it. Use `0` to proceed immediately. |
 | `NIT_PLANNER_LEGACY` | Unset | Set to `1`, `true`, `yes`, or `on` to make a single plan and skip checking and repairing it. |
 
@@ -140,9 +161,11 @@ nit sets `NIT_MCP_AGENT_ID` and the connection address (`NIT_MCP_BACKCHANNEL_SOC
 
 ### Limit how much text each agent receives
 
-nit measures requests in bytes. Set `NIT_PROMPT_TIERS` to `0`, `false`, `no`, or `off` to turn off the limits for all roles. Otherwise, replace `<ROLE>` in `NIT_PROMPT_BUDGET_<ROLE>` with a name from the table.
+nit fits shared reports and the team summary request to the receiving model. When its context window is known, nit budgets two bytes per token and reserves 4 KiB for turn instructions. This estimate leaves space for tools and the reply. Codex also has a separate limit of 1,048,576 input characters. When the window is unknown, nit uses that ceiling in bytes, with room for framing. nit keeps your instructions intact.
 
-| Role | Default bytes |
+Role limits are optional. Set `NIT_PROMPT_TIERS=1` to use the limits below. To limit just one role, set `NIT_PROMPT_BUDGET_<ROLE>` with a role from the table. An explicit role limit works even when tiers are off. A higher role limit cannot raise the provider limit.
+
+| Role | Bytes with tiers enabled |
 | --- | ---: |
 | `INTEGRATE` | 480,000 |
 | `JUDGE` | 320,000 |

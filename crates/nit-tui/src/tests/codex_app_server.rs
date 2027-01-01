@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use crate::runner_output::workspace_change;
 
 fn target() -> CodexLiveTurn {
     CodexLiveTurn {
@@ -90,7 +92,7 @@ fn pending_initialization_reports_liveness_and_still_honors_cancellation() {
     cmd.args(["-c", "read -r request && read -r more"]);
     let mut rpc = Rpc::connect(cmd).unwrap();
     let stop = ExecStop::default();
-    let (events, pulses) = mpsc::channel();
+    let (events, pulses) = crossbeam_channel::unbounded();
     let task = Task {
         events: &events,
         agent: "writer",
@@ -153,7 +155,7 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"tur
         approval_policy: Some("on-request".into()),
         ..Default::default()
     };
-    let (events, _) = mpsc::channel();
+    let (events, _) = crossbeam_channel::unbounded();
     let task = Task {
         events: &events,
         agent: "model#swarm-1",
@@ -220,7 +222,7 @@ fn only_completed_workspace_changes_are_attributed_to_the_turn_once() {
         cwd: root.path().into(),
         ..target()
     };
-    let (events, out) = mpsc::channel();
+    let (events, out) = crossbeam_channel::unbounded();
     let (_, input) = mpsc::channel();
     let stop = ExecStop::default();
     let mut session = Session {
@@ -242,6 +244,9 @@ fn only_completed_workspace_changes_are_attributed_to_the_turn_once() {
     );
     assert!(out.try_recv().is_err());
     change["status"] = json!("completed");
+    session.observe_item(&json!({"type":"fileChange", "status":"completed", "is_error":true,"changes":[{"path":"denied.rs"}]}));
+    session.observe_item(&json!({"type":"fileChange", "status":"completed", "changes":[{"path":"skipped.rs","status":"failed"}]}));
+    assert!(out.try_recv().is_err());
     session.observe_item(&change);
     session.observe_item(&change);
     let paths = out
@@ -284,7 +289,7 @@ fn missing_sandbox_confirmation_stops_before_any_model_input() {
     let mut rpc = Rpc::connect(cmd).unwrap();
     let config = CodexRunnerConfig::default();
     let stop = ExecStop::default();
-    let (events, _) = mpsc::channel();
+    let (events, _) = crossbeam_channel::unbounded();
     let task = Task {
         events: &events,
         agent: "test",
@@ -321,7 +326,7 @@ read -r turn; echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
 "#, "fixture", response]);
         let mut rpc = Rpc::connect(cmd).unwrap();
         let config = CodexRunnerConfig::default();
-        let (events, _) = mpsc::channel();
+        let (events, _) = crossbeam_channel::unbounded();
         let task = Task {
             events: &events,
             agent: "writer",
@@ -395,9 +400,11 @@ fn progress_is_live_commentary_for_this_turn_only_and_not_replayed_from_the_snap
     }
     rpc.early
         .push_back(json!({"method":"turn/completed","params":{
-            "threadId":"thread","turn":{"id":"turn","status":"completed","items":[live, answer]}
+            "threadId":"thread","turn":{"id":"turn","status":"completed","items":[
+                live, {"type":"agentMessage","text":"legacy"}
+            ]}
         }}));
-    let (events, rx) = mpsc::channel();
+    let (events, rx) = crossbeam_channel::unbounded();
     let mut session = Session {
         target: &target(),
         events: &events,
@@ -452,4 +459,115 @@ fn tool_stages_follow_overlapping_items_and_clear_after_the_last_completion() {
     assert_eq!(stages.observe("item/completed", &done), Some("Working"));
     assert_eq!(stages.observe("item/completed", &done), None);
     assert_eq!(stages.observe("turn/completed", &list), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn commentary_streams_in_swarms_but_answer_deltas_stay_in_direct_chat() {
+    for direct in [true, false] {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "read -r request"]);
+        let mut rpc = Rpc::connect(cmd).unwrap();
+        let mut target = target();
+        if direct {
+            target.mission_id = None;
+        } else {
+            target.agent_id = "writer#swarm-mission-clone-01".into();
+        }
+        let mut emit = |method: &str, mut params: Value| {
+            params
+                .as_object_mut()
+                .unwrap()
+                .entry("threadId")
+                .or_insert(json!("thread"));
+            params
+                .as_object_mut()
+                .unwrap()
+                .entry("turnId")
+                .or_insert(json!("turn"));
+            rpc.early
+                .push_back(json!({"method":method, "params":params}));
+        };
+        let delta = "item/agentMessage/delta";
+        for (kind, phase) in [("agentMessage", "unknown"), ("reasoning", "commentary")] {
+            emit(
+                "item/started",
+                json!({"item":{"id":"hidden","type":kind,"phase":phase}}),
+            );
+            emit(delta, json!({"itemId":"hidden","delta":"private"}));
+        }
+        let note =
+            json!({"id":"note","type":"agentMessage","phase":"commentary","text":"Checking."});
+        emit(
+            "item/started",
+            json!({"item":{"id":"note","type":"agentMessage","phase":"commentary"}}),
+        );
+        emit(
+            delta,
+            json!({"itemId":"note","threadId":"other","delta":"wrong thread"}),
+        );
+        emit(
+            delta,
+            json!({"itemId":"note","turnId":"old","delta":"previous turn"}),
+        );
+        emit(delta, json!({"itemId":"other","delta":"wrong item"}));
+        // The first fragment must appear before completion, even for a worker.
+        emit(delta, json!({"itemId":"note","delta":"Check"}));
+        emit(delta, json!({"itemId":"note","delta":"ing."}));
+        emit("item/completed", json!({"item":note}));
+        emit(delta, json!({"itemId":"note","delta":"late"}));
+        emit(
+            "item/started",
+            json!({"item":{"type":"agentMessage","id":"legacy","phase":null}}),
+        );
+        emit(delta, json!({"itemId":"legacy","delta":"First words"}));
+        emit(
+            "item/started",
+            json!({"item":{"type":"agentMessage","id":"reply","phase":"final_answer"}}),
+        );
+        emit(delta, json!({"itemId":"reply","delta":"Full"}));
+        let answer =
+            json!({"type":"agentMessage","id":"reply","phase":"final_answer","text":"Full reply."});
+        emit(
+            "turn/completed",
+            json!({"turn":{"id":"turn","status":"completed","items":[note,answer]}}),
+        );
+        let (events, rx) = crossbeam_channel::unbounded();
+        let mut session = Session {
+            target: &target,
+            events: &events,
+            cancel: &ExecStop::default(),
+            incoming: mpsc::sync_channel(1).1,
+            tokens: None,
+            text: None,
+            written: Default::default(),
+            final_answer_seen: false,
+        };
+        assert_eq!(
+            session
+                .drive(&mut rpc, &CodexRunnerConfig::default())
+                .unwrap(),
+            "Full reply."
+        );
+        let updates: Vec<_> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                AgentBusEvent::TurnProgress {
+                    agent_id,
+                    mission_id,
+                    message,
+                } => {
+                    assert_eq!(agent_id, target.agent_id);
+                    assert_eq!(mission_id, target.mission_id);
+                    Some(message)
+                }
+                _ => None,
+            })
+            .collect();
+        if direct {
+            assert_eq!(updates, ["Check", "Checking.", "First words", "Full"]);
+        } else {
+            assert_eq!(updates, ["Check", "Checking."]);
+        }
+    }
 }

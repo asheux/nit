@@ -29,9 +29,9 @@ pub use agent_types::{
     AgentLane, AgentLaneKind, AgentMessage, AgentOpsTab, AgentStatus, AgentTurnProgress,
     AgentTurnReceipt, AgentTurnState, ConsoleAction, EvidenceItem, GenomeEvalBatch,
     GlobalArchiveEntry, GlobalArchiveSourceKind, McpConnectionState, McpStatus, MissionPhase,
-    MissionRecord, PatchProposal, PatchStatus, PendingIntake, QueuedClaudeTurn, QueuedCodexTurn,
-    ReplyTone, RosterTreeBranch, RosterTreeSelection, SavedRunHistoryFilter,
-    SavedRunHistoryPendingAction, TurnOutcome, TurnSession,
+    MissionRecord, PatchProposal, PatchStatus, QueuedClaudeTurn, QueuedCodexTurn, ReplyTone,
+    RosterTreeBranch, RosterTreeSelection, SavedRunHistoryFilter, SavedRunHistoryPendingAction,
+    TurnOutcome, TurnSession, UpdatePage,
 };
 pub use agents_state::{AgentsState, ComposerSelection, SwarmDraftTarget};
 pub use file_tree::{DirEntryModel, FileTreeKind, FileTreeRow, FileTreeState};
@@ -276,6 +276,7 @@ impl WorkspaceAccess {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoNotice {
     Enabled,
+    EnabledDuringTurn,
     Disabled,
     DisabledDuringTurn,
 }

@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
@@ -47,21 +48,16 @@ pub(crate) struct Cli {
     #[arg(long, value_enum)]
     pub codex_approval_policy: Option<CodexApprovalPolicyArg>,
 
-    /// Max concurrent in-flight agent turns across both Codex (MCP / Exec)
-    /// and Claude runners — they share this cap. Each runner holds at most
-    /// this many turns in its `active` set at once; turns beyond the cap
-    /// queue. Default 8 fits parallel-template swarms (6 to 7 proposers,
-    /// plus judge and integrate fan-out) without saturating typical FD
-    /// limits or provider rate caps. Lower if you're hitting 429s or OS
-    /// resource limits, raise toward 16 for large swarms on machines with
-    /// `ulimit -n` ≥ 4096.
+    /// Concurrent turns per provider for Codex and Claude. Use a positive integer.
+    /// nit shares the host's open-file allowance across enabled providers and
+    /// queues extra turns. This setting does not limit the number of agents.
     #[arg(
         long,
         alias = "codex-parallel",
-        default_value_t = 8u8,
-        value_parser = clap::value_parser!(u8).range(1..=16)
+        default_value = "8",
+        value_name = "TURNS"
     )]
-    pub codex_max_parallel_turns: u8,
+    pub codex_max_parallel_turns: NonZeroUsize,
 
     /// Check a C/C++ or Rust harness on request, on matching agent writes and before swarm completion
     #[arg(long, requires = "proof_source", value_name = "HARNESS")]

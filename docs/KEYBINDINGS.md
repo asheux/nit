@@ -8,6 +8,8 @@ Run `nit .` to open your project. The main screen, called the station, shows fil
 
 A blue-gray outline marks the active section of the screen, called a pane. Its name appears after **FOCUS** at the bottom. Press **F1** for help.
 
+Scroll over **Agent Chat**, **Editor**, or **NITTree** to move one row at a time. Hold **Shift** or **Ctrl** while scrolling for larger steps if your terminal passes the key through. A marker on the right border shows your position when more content is available. Scroll up in chat to read earlier messages. Return to the bottom to follow new replies.
+
 Shortcuts are case-sensitive. For `gg`, press lowercase **g** twice. To run a command that starts with `:`, press **Esc** in the editor, type the command, and press **Enter**.
 
 ## Find and open a file
@@ -21,21 +23,28 @@ Shortcuts are case-sensitive. For `gg`, press lowercase **g** twice. To run a co
 
 ### Search the project
 
-1. Press **Ctrl+P** and type part of a file name. Press **Tab** to switch between file names and file contents.
+1. Press **Ctrl+P** for a file name or path, or **Ctrl+F** for text inside files. Press **Tab** or click **Files** or **Content** to try the same query in the other mode.
 2. Click a result or select one with **↑** and **↓** or **Ctrl+K** and **Ctrl+J**. Use **PageUp** and **PageDown** to move by a page, or **Home** and **End** to jump to the first and last results.
 3. Press **Enter** to open the file at the match, or **Esc** to close the search.
 
 | While searching | Control |
 | --- | --- |
-| Delete a character or word | **Backspace** or **Ctrl+Backspace** |
+| Move the caret | Click in the query or press **←** and **→**. Pasting inserts the first line at the caret. |
+| Delete a character or the preceding word | **Backspace**, **Delete**, or **Ctrl+Backspace** |
 | Include or hide hidden files | **F2** or **Ctrl+.** |
 | Include or hide ignored files | **F3** or **Ctrl+G** |
-| Refresh results | **F5** or **Ctrl+R** |
-| Scroll the preview | Use the wheel, **Ctrl+Y** and **Ctrl+E** for single lines, or **Ctrl+U** and **Ctrl+D** for larger steps. |
+| Rebuild the file list and refresh previews | **F5** or **Ctrl+R** |
+| Scroll the preview | **Ctrl+↑** and **Ctrl+↓** or **Ctrl+Y** and **Ctrl+E** move one visible row. **Ctrl+U** and **Ctrl+D** move half a page. |
+
+Scroll over the results or preview to move just that pane. Hold **Shift** or **Ctrl** for larger steps. In a narrow window, the preview moves below the list. If space runs out, the list takes priority.
+
+**Files** shows up to 2,000 ranked paths. **Content** searches saved UTF-8 files up to 5 MiB for literal, case-sensitive text and lists the first 2,000 matching lines. Matches from the same file share a label. Each row still opens its own line. Long preview lines wrap at word boundaries where possible. A **↳** marks a continuation. The preview header shows the line and column of the first match on the selected line. Previews show up to 240 lines and include unsaved edits, so they can differ from the saved matches.
 
 ### Browse and organize files
 
-In **NITTree**, move with **↑** and **↓** or `k` and `j`. Click a file or press **Enter** to open it. The same controls expand or collapse a folder. Press **Esc** to return to the center pane.
+In **NITTree**, move with **↑** and **↓** or `k` and `j`. Click a file or press **Enter** to open it. The same controls expand or collapse a folder. Press **→** or `l` to expand a folder or move to its first child. Press **←** or `h` to collapse a folder or move to its parent. Press **Esc** to return to the center pane.
+
+The icon beside a name identifies the file type in both the tree and search results. The right edge shows unsaved changes (`●`), Git status (`M`, `A`, `D`, `R`, `?`, or `!` for a conflict), or the active file (`•`). If your terminal uses a Nerd Font, try `NIT_TREE_ICONS=nerd nit .` for language logos.
 
 - **Find a file in the list.** Press `/` and type part of its name or path. Search includes collapsed folders. Click a result or press **Enter** to open it. **Esc** returns to the list. Use **Tab** to search file contents. **F2**, **F3**, and **F5** work here too.
 - **Create a file or folder.** Select the folder to put it in, press **Home** for the project folder, or select a file to create an item alongside it. Press `n` for a file or `N` for a folder. Type or paste one name. Press **Enter** to confirm or **Esc** to cancel.
@@ -151,7 +160,11 @@ Press **Enter** to open the selected file. For a practice project, [compare stag
 
 ### Browse recent commits
 
-When you have no local changes, **Changes** shows up to 24 recent commits. The ahead and behind counts compare your branch with Git's last local record of the branch it tracks.
+When you have no local changes, **Changes** shows up to 24 commits, newest first. Widen the pane to see when each commit landed in your local time.
+
+Leave the first row selected to follow new commits. Open a patch, scroll through it or select an older commit to keep your place. Click **↑ 2 newer** to jump to the latest commit, or press **Home** in the list. The number counts all commits above the one you're reading.
+
+The ahead and behind counts compare your branch with Git's last local record of the branch it tracks.
 
 Press **Enter** or **→** to expand a commit's changes. Press **Esc** or **←** to return. Within a commit, use `,` and `.` for the previous and next file, `<` and `>` to move ten files, or `g` and `G` for the first and last file.
 
@@ -203,11 +216,14 @@ To read the guide in a shell, run the command shown at the top of the guide.
 
 ### Choose an agent
 
-1. Open **Agent Ops**. Use **←** and **→** to switch tabs and **↑** and **↓** or `k` and `j` to select a row.
-2. In **Roster**, press `l` to expand a model or `h` to collapse it. On a standard launch, the Codex group starts expanded.
-3. Use **Space** or **Enter** to choose a role or how much time the model spends reasoning. On a model row, **Space** changes its priority and **Enter** opens its chat.
+1. Open **Agent Ops**. Click a tab or press **Tab** to go forward and **Shift+Tab** to go back. In a narrow pane, look for a second row of tabs or click the arrows at the ends of the row.
+2. In **Roster**, press **Enter** or **Space** on a provider to expand or collapse it. The heading counts models and workers, including any hidden rows. It also shows activity and errors when the pane has room.
+3. Press **Enter** on a model to open its chat. Click **◇** or press **Space** to give that model priority for team work. **◆** marks a priority model. In ASCII mode, these appear as `[ ]` and `[x]`.
+4. On a model with options, press `l` to choose a reasoning effort or role, **Space** or **Enter** to apply it, and `h` to return to the model.
 
-For a [team of agents](SWARM.md), keys `1` through `3` select the lab, parallel, and bulk team setups. Keys `4` through `7` select auto, general, research, and computational research.
+Use **↑** and **↓** or `k` and `j` to move between rows. **←** and **→** switch tabs except while typing in **Scratchpad**, where they move the caret. **Scratchpad** follows the editor’s `:set wrap` and `:set nowrap` settings. Press **Ctrl+S** to save your notes.
+
+For a [team of agents](SWARM.md), click a **Template** or **Mission** option in **Roster**. Keys `1` through `3` select lab, parallel and bulk. Keys `4` through `7` select auto, general, research and computational research.
 
 ### Address a message
 
@@ -254,9 +270,12 @@ For a team, check which task nit selects for a message such as `Review the error
 ### Read updates and replies
 
 - Scroll with **Ctrl+↑** or **Ctrl+↓**. In the center chat, **PageUp** and **PageDown** move by a page. **Ctrl+PageDown** returns to the latest reply.
-- Click **team updates** to show or hide a group. **Ctrl+O** shows or hides the last visible group.
-- Each agent's latest update appears under its name until the turn ends. nit marks updates it shortens at 16 KiB (16,384 bytes). A heartbeat means the program is responding. nit counts edits from the agent's file reports. A change on disk could come from another editor.
-- Click **Artifacts** beside a reply to read the original. In the **Artifacts** tab, click a result or press **Enter**. Scroll with **↑** and **↓** or `k` and `j`. Press **Esc** or `q` to close.
+- Press **Ctrl+O** or click **team updates** to show or hide recent reports. The list fits about a third of the chat pane. Click **Older** or **Newer**, or press **Alt+PageUp** or **Alt+PageDown**, to read the rest. Your draft stays in place.
+- During planning you see the planner. Once work begins, the bar counts finished tasks. Only agents with work appear. **●** means running, **○** means queued and **!** means the agent missed a heartbeat. Press **Ctrl+B** to see elapsed time, time since the last heartbeat and time since the last output.
+- A public progress message appears under the agent’s name as it arrives. Some agents send only a final answer. Press **Ctrl+O** to read each worker’s last update after it finishes. These updates stay in memory until you close nit.
+- In direct chat, the final reply replaces the live text. nit marks live updates it shortens at 16 KiB (16,384 bytes).
+- nit counts edits from the agent's file reports. A change on disk could come from another editor.
+- Click **Artifacts** beside a reply to read the original. In the **Artifacts** tab, click a prompt’s triangle or press **Enter** on the prompt to hide or show its replies. Item numbers stay the same. **Enter** on a prompt without replies opens its full text. Click a result or press **Enter** on it to read it. Press **Esc** to close the viewer or `q` on a read-only prompt. Press `r` in the list to browse saved runs.
 
 ### Stop work or reconnect
 

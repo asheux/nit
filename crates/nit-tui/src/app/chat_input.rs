@@ -14,26 +14,24 @@ pub(crate) use recipient::{
 };
 
 use crate::claude_runner::{ClaudeCommand, ClaudeRunner};
-use crate::codex_runner::{CodexCommand, CodexRunner, CodexRunnerConfig};
-use crate::intake::{self, IntakeStartContext};
+use crate::codex_runner::{CodexCommand, CodexRunner};
 use crate::multiway::dispatch as multiway_dispatch;
 use crate::shadow::{parse_shadow_command, should_auto_enable_shadows, ShadowRuntime};
 use crate::swarm::{
-    create_chat_clone, current_fd_soft_limit, detect_swarm_mission_kind_from_prompt,
-    drain_queued_turns_for_agent_pub, effective_max_swarm_size,
-    explicit_swarm_mission_kind_from_prompt, is_agent_busy, is_agent_family_busy,
-    is_chat_clone_agent_id, is_light_planner, large_swarm_warn_threshold, parse_swarm_command,
-    parse_swarm_mission_kind, push_system_alert_to_mission, select_swarm_agents,
-    swarm_intended_size, SwarmCommand, SwarmLaunch, SwarmMissionKind, SwarmRuntime, SwarmSize,
-    BULK_PRACTICAL_MAX, DEFAULT_SWARM_SIZE, LARGE_SWARM_WARN_THRESHOLD,
-    LIGHT_PLANNER_SWARM_THRESHOLD,
+    create_chat_clone, detect_swarm_mission_kind_from_prompt, drain_queued_turns_for_agent_pub,
+    effective_max_swarm_size, explicit_swarm_mission_kind_from_prompt, is_agent_busy,
+    is_agent_family_busy, is_chat_clone_agent_id, is_light_planner, large_swarm_warn_threshold,
+    parse_swarm_command, parse_swarm_mission_kind, push_system_alert_to_mission,
+    select_runnable_swarm_agents, swarm_intended_size, SwarmCommand, SwarmLaunch, SwarmMissionKind,
+    SwarmRuntime, SwarmSize, LIGHT_PLANNER_SWARM_THRESHOLD,
 };
 use crate::vitals::VitalsState;
 
 use super::dispatch::{
     dispatch_agent_prompt, dispatch_swarm_prompt, enqueue_claude_turn, enqueue_codex_turn,
     estimate_codex_context_tokens, maybe_dispatch_claude_turn, maybe_dispatch_codex_turn,
-    maybe_dispatch_next_queued_claude_turn, maybe_dispatch_next_queued_codex_turn, TurnPrompt,
+    maybe_dispatch_next_queued_claude_turn, maybe_dispatch_next_queued_codex_turn, TurnOrigin,
+    TurnPrompt,
 };
 use super::{
     chat_current_line_indent, chat_cursor_move_word_left, chat_cursor_move_word_right,
@@ -67,30 +65,20 @@ fn try_dispatch_swarm_command(
         .map(str::to_owned);
 
     if let Some(planner) = planner {
-        let original_size = cmd.size;
-        let bulk_template = matches!(cmd.template.as_deref(), Some("bulk") | Some("bo"));
-        let intended_count = swarm_intended_size(state, original_size);
-        let mut bulk_capped_from = None;
-        if bulk_template && original_size != SwarmSize::All && intended_count > BULK_PRACTICAL_MAX {
-            cmd.size = SwarmSize::Count(BULK_PRACTICAL_MAX);
-            bulk_capped_from = Some(intended_count);
-        }
+        let intended_count = swarm_intended_size(state, cmd.size);
         // A plain request is addressed to the selected model only. Do not
         // bring a different provider into the conversation via priority marks.
-        let mut agents = match launch {
+        let agents = match launch {
             SwarmLaunch::Inferred(_) => vec![planner.clone()],
             SwarmLaunch::Requested => {
-                select_swarm_agents(state, &planner, cmd.size, cmd.template.as_deref())
+                select_runnable_swarm_agents(state, &planner, cmd.size, |id| {
+                    recipient::runner_available(state, id, codex, claude)
+                })
             }
         };
-        agents.retain(|id| recipient::runner_available(state, id, codex, claude));
-        if bulk_template && agents.len() > BULK_PRACTICAL_MAX {
-            bulk_capped_from = Some(agents.len());
-            agents.truncate(BULK_PRACTICAL_MAX);
-        }
         // "all" normally joins the marked roster. Without marks, use only
-        // the selected model, keeping the ordinary unmarked team-size bound.
-        let unmarked_all = original_size == SwarmSize::All
+        // the selected model. Count each runnable base lane once.
+        let unmarked_all = cmd.size == SwarmSize::All
             && agents.len() == 1
             && state.agents.swarm_priority_agent_ids.is_empty();
         if unmarked_all {
@@ -101,12 +89,12 @@ fn try_dispatch_swarm_command(
                 .filter(|lane| !crate::swarm::is_any_clone_agent_id(&lane.id))
                 .filter(|lane| !crate::multipane::agent_id::is_multipane_pane_id(&lane.id))
                 .filter(|lane| recipient::runner_available(state, &lane.id, codex, claude))
-                .take(DEFAULT_SWARM_SIZE)
-                .count();
+                .filter(|lane| !lane.shadow)
+                .map(|lane| &lane.id)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
             cmd.size = SwarmSize::Count(count);
         }
-        let agent_count = agents.len();
-        let size = cmd.size;
         let prompt = cmd.prompt.clone();
         if let Some((mission_id, dispatches)) =
             swarm.start_command(state, planner.clone(), agents, cmd, launch)
@@ -115,81 +103,42 @@ fn try_dispatch_swarm_command(
             state.agents.chat_input = prompt;
             sync_cursor_to_input_end(state);
             let _ = push_chat_message(state);
-            let warn_threshold = large_swarm_warn_threshold();
-            let ceiling = effective_max_swarm_size();
-            let fd_limit = current_fd_soft_limit();
-            let final_size = match size {
-                SwarmSize::Default => DEFAULT_SWARM_SIZE.min(ceiling).max(1),
-                SwarmSize::All => agent_count,
-                SwarmSize::Count(n) => n.clamp(1, ceiling),
-            };
-            let was_clamped = intended_count > final_size;
-            let fd_bound_clamp = was_clamped && bulk_capped_from.is_none() && final_size == ceiling;
+            let team_limit = swarm
+                .session_config(&mission_id)
+                .map_or(0, |team| team.size);
             if unmarked_all {
                 push_system_alert_to_mission(
                     state,
                     &mission_id,
-                    format!("No models marked. Started {final_size} agents using {planner} only."),
+                    format!("No models marked. Using {planner} only."),
                 );
-            } else if let Some(intended_bulk) = bulk_capped_from {
+            } else if intended_count > team_limit {
                 push_system_alert_to_mission(
                     state,
                     &mission_id,
-                    format!(
-                        "Bulk template capped at {BULK_PRACTICAL_MAX} proposers \
-                         (requested {intended_bulk}, started {final_size}). The \
-                         judge's per-dep budget is 240KB total / N proposers; past \
-                         {BULK_PRACTICAL_MAX} each proposal is truncated below ~20KB \
-                         and contributes headers, not reasoning. Use `template=parallel` \
-                         for larger fan-outs where each agent owns its own write region."
-                    ),
+                    format!("Requested {intended_count} agents. Only {team_limit} are eligible."),
                 );
-            } else if fd_bound_clamp {
-                push_system_alert_to_mission(
-                    state,
-                    &mission_id,
-                    format!(
-                        "Requested {intended_count} agents, started {final_size} \
-                         (effective ceiling {ceiling}; `ulimit -n` is {fd_limit}). \
-                         Bump `ulimit -n 4096` and restart nit for more headroom."
-                    ),
-                );
-            } else if was_clamped {
-                push_system_alert_to_mission(
-                    state,
-                    &mission_id,
-                    format!(
-                        "Requested {intended_count} agents, started {final_size} \
-                         (only {final_size} eligible agents in the roster)."
-                    ),
-                );
-            } else if final_size >= warn_threshold {
-                let msg = if ceiling < LARGE_SWARM_WARN_THRESHOLD {
-                    format!(
-                        "Large swarm ({final_size} agents). Process FD limit \
-                         is {fd_limit} (`ulimit -n`); effective swarm ceiling \
-                         ~{ceiling}. Run `ulimit -n 4096` and restart nit for \
-                         more headroom."
-                    )
-                } else {
-                    format!(
-                        "Large swarm ({final_size} agents). Each agent spawns a \
-                         Codex/Claude subprocess (~4 fds, ~50–200 MB each). \
-                         Verify the host has spare RAM/CPU before continuing."
-                    )
-                };
-                push_system_alert_to_mission(state, &mission_id, msg);
             }
-            if final_size > LIGHT_PLANNER_SWARM_THRESHOLD && is_light_planner(&planner) {
+            // Live chat reports the actual queue. A large team by itself
+            // doesn't imply that any turns will need to wait.
+            if team_limit >= large_swarm_warn_threshold() {
+                let ceiling = effective_max_swarm_size();
+                if team_limit > ceiling {
+                    let noun = if ceiling == 1 { "turn" } else { "turns" };
+                    push_system_alert_to_mission(
+                        state,
+                        &mission_id,
+                        format!(
+                            "This host can run about {ceiling} {noun} at once. Extra turns queue."
+                        ),
+                    );
+                }
+            }
+            if team_limit > LIGHT_PLANNER_SWARM_THRESHOLD && is_light_planner(&planner) {
                 push_system_alert_to_mission(
                     state,
                     &mission_id,
-                    format!(
-                        "Planner `{planner}` is a lightweight model — coherently \
-                         planning {final_size} task assignments may exceed its \
-                         reasoning depth. Consider re-running with a sonnet/opus-tier \
-                         planner for swarms past ~{LIGHT_PLANNER_SWARM_THRESHOLD} agents."
-                    ),
+                    format!("Lightweight planner {planner} may miss tasks in complex requests."),
                 );
             }
             for dispatch in dispatches {
@@ -256,66 +205,6 @@ fn try_dispatch_shadow_pipeline(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_dispatch_intake(
-    state: &mut AppState,
-    vitals: &mut VitalsState,
-    codex: Option<&CodexRunner>,
-    claude: Option<&ClaudeRunner>,
-    selected_agent: Option<&str>,
-    prompt: &str,
-    mission_id: &Option<String>,
-    prompt_msg_idx: usize,
-    channel: AgentChannel,
-    force_new: bool,
-) -> bool {
-    let Some(target_agent_id) = selected_agent else {
-        return false;
-    };
-    let target_cwd = crate::app::resolve_dispatch_cwd(state, target_agent_id);
-    let ctx = IntakeStartContext {
-        mission_id: mission_id.clone(),
-        prompt_msg_idx,
-        channel,
-        force_new,
-        target_agent_id: target_agent_id.to_string(),
-    };
-    let Some(dispatch) = intake::start(state, prompt, target_cwd.as_path(), &ctx) else {
-        return false;
-    };
-    let intake_agent_id = dispatch.agent_id.clone();
-    dispatch_agent_prompt(
-        state,
-        vitals,
-        codex,
-        claude,
-        dispatch.agent_id,
-        dispatch.mission_id,
-        dispatch.prompt,
-    );
-    // Set-after-enqueue: stash pending state ONLY after the dispatch
-    // landed in `active_turns`. A dead runner channel emits a Warn diag
-    // from `dispatch_agent_prompt`'s send-failure path and removes the
-    // optimistic active-turns entry; in that case we must NOT stash a
-    // `pending_intake` that would block every subsequent chat submit
-    // for 30s waiting on a `TurnCompleted` that will never arrive. The
-    // caller falls through to `dispatch_to_selected_targets` and the
-    // operator's prompt lands raw.
-    if !state.agents.active_turns.contains_key(&intake_agent_id) {
-        // Tear down the synthetic intake lane the dispatch path
-        // inserted — `pending_intake` is not yet set so
-        // `cancel_pending_intake` would no-op. Without this cleanup the
-        // lane lingers as a phantom row in the agent ops view until the
-        // next chat submit.
-        intake::cleanup_intake_lane_after_failed_dispatch(state, &intake_agent_id);
-        return false;
-    }
-    intake::stash_pending_intake(state, intake_agent_id, prompt, target_cwd.as_path(), &ctx);
-    maybe_dispatch_next_queued_codex_turn(state, vitals, codex);
-    maybe_dispatch_next_queued_claude_turn(state, vitals, claude);
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
 fn dispatch_to_selected_targets(
     state: &mut AppState,
     vitals: &mut VitalsState,
@@ -341,10 +230,6 @@ fn dispatch_to_selected_targets(
             continue;
         }
 
-        // The intake agent (when `state.settings.intake_enabled`) owns
-        // the FILE CHECKLIST decision now; chat dispatch hands the
-        // operator's prompt to the runner verbatim. The legacy
-        // `is_real_work` heuristic was deleted along with this branch.
         let target_prompt = if force_new {
             TurnPrompt::fresh(prompt.to_owned())
         } else {
@@ -423,8 +308,10 @@ fn dispatch_to_selected_targets(
 
 pub(super) fn reset_chat_input_and_history_nav(state: &mut AppState) {
     state.agents.swarm_draft_target = None;
+    state.agents.composer_selection = None;
     state.agents.chat_input.clear();
     state.agents.chat_input_cursor = 0;
+    state.agents.chat_input_scroll = usize::MAX;
     state.agents.chat_input_selection_anchor = None;
     super::chat_history_reset_nav(state);
 }
@@ -455,7 +342,7 @@ fn dispatch_agent_turn_for_model_kind(
             Some(agent_id.to_string()),
             mission_id.clone(),
             prompt,
-            true,
+            TurnOrigin::Direct,
         );
     } else {
         state
@@ -469,7 +356,7 @@ fn dispatch_agent_turn_for_model_kind(
             Some(agent_id.to_string()),
             mission_id.clone(),
             prompt,
-            true,
+            TurnOrigin::Direct,
         );
     }
 }
@@ -1086,12 +973,18 @@ pub(crate) fn handle_abort(
     scope: AbortScope,
 ) -> bool {
     let multipane_focus = state.multipane.as_ref().map(|mp| mp.focused);
-    // Resolve a targeted shadow stop before the broader mission fallback.
-    // No runner event is guaranteed when review is waiting for the writer.
+    // A selected team can be waiting behind a shadow on the same main
+    // lane. Only an explicit agent stop should target that shadow instead.
+    let current = scope == AbortScope::Current;
+    let selected = state
+        .agents
+        .selected_context_mission()
+        .filter(|mid| current && swarm.is_active_mission(mid))
+        .map(str::to_owned);
     let shadow_agent = match &scope {
-        AbortScope::Current => state.agents.selected_context_agent(),
+        AbortScope::Current if selected.is_none() => state.agents.selected_context_agent(),
         AbortScope::Agent(id) => Some(id.as_str()),
-        AbortScope::All => None,
+        AbortScope::Current | AbortScope::All => None,
     };
     if let Some(main) = shadow_agent
         .filter(|id| {
@@ -1099,12 +992,8 @@ pub(crate) fn handle_abort(
         })
         .and_then(|id| shadow.run_id_for_agent(id))
     {
-        let mut targets = shadow.abort_run(state, &main);
+        let targets = shadow.abort_run(state, &main);
         state.status = Some(format!("Aborted shadow run for {main}."));
-        targets.extend(cancel_pending_intake_for_scope(
-            state,
-            &AbortScope::Agent(main),
-        ));
         return cancel_targets(codex, claude, swarm, &targets);
     }
     // Route a mission-wide `/abort` (or `/abort all`) to any in-flight multiway
@@ -1114,13 +1003,9 @@ pub(crate) fn handle_abort(
     if state.agents.multiway_enabled && matches!(scope, AbortScope::Current | AbortScope::All) {
         state.agents.pending_multiway_abort = true;
     }
-    // Cancel any in-flight intake before resolving mission scopes — a
-    // stranded `pending_intake` would still drive the deferred dispatch
-    // even after the operator aborted.
-    let intake_lane = cancel_pending_intake_for_scope(state, &scope);
     let abort_pane = multipane_focus.is_some() && scope == AbortScope::All;
     let agents_to_cancel = match scope {
-        AbortScope::Current => resolve_current_abort(state, swarm, multipane_focus),
+        AbortScope::Current => resolve_current_abort(state, swarm, multipane_focus, selected),
         AbortScope::All => {
             let mut targets = shadow.abort_all(state, multipane_focus);
             targets.extend(
@@ -1130,14 +1015,13 @@ pub(crate) fn handle_abort(
             targets.dedup();
             Some(targets)
         }
-        AbortScope::Agent(agent_id) => resolve_agent_abort(state, agent_id, multipane_focus),
+        AbortScope::Agent(agent_id) => resolve_agent_abort(state, swarm, agent_id, multipane_focus),
     };
-    let mut targets = agents_to_cancel.unwrap_or_default();
-    if let Some(lane) = intake_lane {
-        if !targets.iter().any(|id| id == &lane) {
-            targets.push(lane);
-        }
+    // An aborted mission may have been queued entirely behind other work.
+    if current && agents_to_cancel.as_ref().is_some_and(Vec::is_empty) {
+        return true;
     }
+    let targets = agents_to_cancel.unwrap_or_default();
     if abort_pane && targets.is_empty() {
         state.status = Some("/abort all: no active work for this pane.".into());
     }
@@ -1176,23 +1060,6 @@ pub(super) fn cancel_targets(
     !targets.is_empty()
 }
 
-fn cancel_pending_intake_for_scope(state: &mut AppState, scope: &AbortScope) -> Option<String> {
-    let pending = state.agents.pending_intake.as_ref()?;
-    if state.multipane.as_ref().is_some_and(|mp| {
-        !crate::multipane::agent_id::pane_owns_agent(&pending.target_agent_id, mp.focused)
-    }) {
-        return None;
-    }
-    let should_cancel = match scope {
-        AbortScope::Current | AbortScope::All => true,
-        AbortScope::Agent(id) => id == &pending.intake_agent_id || id == &pending.target_agent_id,
-    };
-    if !should_cancel {
-        return None;
-    }
-    intake::cancel_pending_intake(state)
-}
-
 /// Resolve `AbortScope::Current` to the list of agent ids whose runners
 /// still need a stop request. Returns `None` (with a `state.status`
 /// message attached) when there's nothing to abort. In multipane the
@@ -1203,12 +1070,8 @@ fn resolve_current_abort(
     state: &mut AppState,
     swarm: &mut SwarmRuntime,
     multipane_focus: Option<usize>,
+    selected: Option<String>,
 ) -> Option<Vec<String>> {
-    let selected = state
-        .agents
-        .selected_context_mission()
-        .map(|s| s.to_string())
-        .filter(|mid| swarm.is_active_mission(mid));
     // A direct conversation has a live runner but no swarm mission.
     // Scope cancellation to its recipient even if a background team is busy.
     let mission_target = if selected.is_some() {
@@ -1231,7 +1094,7 @@ fn resolve_current_abort(
         } else {
             format!("Cancelled {removed} queued turn(s) for {agent}.")
         });
-        return None;
+        return (removed > 0).then(Vec::new);
     } else if multipane_focus.is_some() {
         let agent = state
             .agents
@@ -1253,14 +1116,7 @@ fn resolve_current_abort(
         );
         return None;
     };
-    let aborted = swarm.abort_mission(state, &mission_id);
-    if aborted.is_empty() {
-        state.status = Some(format!(
-            "/abort: mission `{mission_id}` is not active (already complete or unknown)."
-        ));
-        return None;
-    }
-    Some(aborted)
+    Some(swarm.abort_mission(state, &mission_id))
 }
 
 /// Resolve `AbortScope::All`. Single-pane is global (`swarm.abort_all` +
@@ -1292,6 +1148,7 @@ fn resolve_all_abort(
 /// can't kill sibling-pane work via the surgical path.
 fn resolve_agent_abort(
     state: &mut AppState,
+    swarm: &SwarmRuntime,
     agent_id: String,
     multipane_focus: Option<usize>,
 ) -> Option<Vec<String>> {
@@ -1309,7 +1166,12 @@ fn resolve_agent_abort(
             return None;
         }
     }
-    drain_queued_turns_for_agent_pub(state, &agent_id);
+    // An active team's queued planner or task is already dispatched in
+    // its graph. Only the running turn will receive a cancellation event.
+    // Leave other teams queued until explicitly stopped by mission.
+    crate::swarm::drain_matching_turns(state, &agent_id, |mid| {
+        !mid.is_some_and(|mid| swarm.is_active_mission(mid))
+    });
     Some(vec![agent_id])
 }
 
@@ -1325,37 +1187,37 @@ fn abort_all_for_pane(
     use crate::multipane::agent_id::pane_owns_agent;
 
     let pane_missions = collect_pane_missions(state, swarm, pane_idx);
-    let mut aborted: Vec<String> = Vec::new();
+    // The caller combines and deduplicates these IDs with shadow stops.
+    let mut aborted = Vec::new();
     for mid in &pane_missions {
-        for agent in swarm.abort_mission(state, mid) {
-            if !aborted.contains(&agent) {
-                aborted.push(agent);
-            }
-        }
+        aborted.extend(swarm.abort_mission(state, mid));
     }
-    let pane_lanes: Vec<String> = state
-        .agents
+    // Scan each queue once even if the pane has thousands of agent lanes.
+    let agents = &state.agents;
+    let queued: std::collections::HashSet<_> = agents
+        .queued_codex_turns
+        .iter()
+        .map(|t| t.agent_id.as_str())
+        .chain(
+            agents
+                .queued_claude_turns
+                .iter()
+                .map(|t| t.agent_id.as_str()),
+        )
+        .collect();
+    let pane_lanes: Vec<_> = agents
         .agents
         .iter()
-        .filter(|lane| pane_owns_agent(&lane.id, pane_idx))
-        // An intake override may clone this pane's backend for another
-        // pane. Intake ownership was already resolved using its target.
         .filter(|lane| {
-            state
-                .agents
-                .pending_intake
-                .as_ref()
-                .is_none_or(|pending| pending.intake_agent_id != lane.id)
+            pane_owns_agent(&lane.id, pane_idx)
+                && (lane.status == AgentStatus::Running
+                    || agents.active_turns.contains_key(&lane.id)
+                    || queued.contains(lane.id.as_str()))
         })
         .map(|lane| lane.id.clone())
         .collect();
-    for lane_id in pane_lanes {
-        if aborted.contains(&lane_id) || !lane_has_in_flight_turn(state, &lane_id) {
-            continue;
-        }
-        drain_queued_turns_for_agent_pub(state, &lane_id);
-        aborted.push(lane_id);
-    }
+    crate::swarm::drain_queued_turns_for_agents(state, &pane_lanes, None);
+    aborted.extend(pane_lanes);
     aborted
 }
 
@@ -1422,7 +1284,6 @@ fn dispatch_swarm_followup(
     prompt: &str,
     prompt_msg_idx: usize,
 ) {
-    crate::swarm::ensure_swarm_agents_for_followup(state, mid, &config);
     swarm.reactivate_for_followup(state, mid, Some(prompt));
     if let Some(mission) = state.agents.missions.iter_mut().find(|m| m.id == mid) {
         mission.status = "PLAN".into();
@@ -1432,36 +1293,47 @@ fn dispatch_swarm_followup(
     let plan_prompt = swarm
         .build_followup_planner_prompt(state, mid, prompt)
         .unwrap_or_else(|| prompt.to_string());
-    let planner_is_claude = state
+    let is_claude = state
         .agents
-        .agents
-        .iter()
-        .find(|lane| lane.id == planner)
+        .agents_get(&planner)
         .is_some_and(|lane| lane.is_claude());
-    if planner_is_claude {
-        state
-            .agents
-            .claude_turn_prompt_idx
-            .insert(planner.clone(), prompt_msg_idx);
+    if is_agent_busy(state, &planner) {
+        // A busy planner can still be answering another conversation. Keep
+        // this operator prompt with its queued turn until the lane is free.
+        let enqueue = if is_claude {
+            enqueue_claude_turn
+        } else {
+            enqueue_codex_turn
+        };
+        enqueue(
+            state,
+            vitals,
+            Some(planner),
+            Some(mid.to_owned()),
+            TurnPrompt::fresh_read_only(plan_prompt),
+            Some(prompt_msg_idx),
+        );
     } else {
-        state
-            .agents
-            .codex_turn_prompt_idx
-            .insert(planner.clone(), prompt_msg_idx);
+        let active = if is_claude {
+            &mut state.agents.claude_turn_prompt_idx
+        } else {
+            &mut state.agents.codex_turn_prompt_idx
+        };
+        active.insert(planner.clone(), prompt_msg_idx);
+        dispatch_swarm_prompt(
+            state,
+            vitals,
+            codex,
+            claude,
+            crate::swarm::SwarmDispatch {
+                read_only: true,
+                agent_id: planner,
+                mission_id: mid.to_string(),
+                task_role: None,
+                prompt: plan_prompt,
+            },
+        );
     }
-    dispatch_swarm_prompt(
-        state,
-        vitals,
-        codex,
-        claude,
-        crate::swarm::SwarmDispatch {
-            read_only: true,
-            agent_id: planner,
-            mission_id: mid.to_string(),
-            task_role: None,
-            prompt: plan_prompt,
-        },
-    );
     maybe_dispatch_next_queued_codex_turn(state, vitals, codex);
     maybe_dispatch_next_queued_claude_turn(state, vitals, claude);
 }
@@ -1889,8 +1761,7 @@ pub(crate) fn submit_chat_input_and_dispatch(
                 prompt_msg_idx,
             );
         }
-        // Both shadow review and intake can add provider calls. An explicit
-        // single-agent turn must reach only the selected model.
+        // Explicit single-agent turns bypass automatic routing and local intake.
         let pipeline_eligible = !single
             && !direct_address
             && !completed_team
@@ -1912,31 +1783,15 @@ pub(crate) fn submit_chat_input_and_dispatch(
                 prompt_msg_idx,
             );
 
-        // Intake gate: when enabled, an LLM-based classifier runs
-        // before the real dispatch and may append a FILE CHECKLIST.
-        // The deferred dispatch resumes via
-        // `event_drain::drain_intake_outcome` on the intake turn's
-        // `TurnCompleted` / `TurnFailed`.
-        let intake_handled = pipeline_eligible
-            && !shadow_handled
-            && selected_agent.is_some()
-            && try_dispatch_intake(
-                state,
-                vitals,
-                codex,
-                claude,
-                selected_agent.as_deref(),
-                &prompt,
-                &mission_id,
-                prompt_msg_idx,
-                channel,
-                force_new,
-            );
-
-        let targets = if completed_team || shadow_handled || intake_handled {
+        let targets = if completed_team || shadow_handled {
             Vec::new()
         } else {
             targets
+        };
+        // Keep the operator's original words in the transcript and history.
+        let scoped = match targets.as_slice() {
+            [agent] if pipeline_eligible => crate::intake::prepare(state, agent, &prompt),
+            _ => None,
         };
         // An idle @new reuses the lane. Give it a distinct synthetic chat
         // so replies to older artifacts still resume their original thread.
@@ -1960,13 +1815,13 @@ pub(crate) fn submit_chat_input_and_dispatch(
             codex,
             claude,
             targets,
-            &prompt,
+            scoped.as_deref().unwrap_or(&prompt),
             &dispatch_mission,
             prompt_msg_idx,
             force_new,
         );
         if !completed_team {
-            if !shadow_handled && !intake_handled && !recipient::accepted(state, prompt_msg_idx) {
+            if !shadow_handled && !recipient::accepted(state, prompt_msg_idx) {
                 state.status =
                     Some("Draft kept. The selected agent did not accept this turn.".into());
                 return false;
@@ -2010,42 +1865,6 @@ pub(crate) fn chat_history_remember(state: &mut AppState, raw: &str) {
     }
 }
 
-// Append a per-file refactor checklist when the operator's prompt names a
-// directory the agent should sweep. Chat-dispatch gating moved to the
-// intake agent (`crates/nit-tui/src/intake.rs`); the helper is retained
-// as a `pub(crate)` API for swarm prompt builders that may need to
-// stitch a checklist onto a downstream task without round-tripping
-// through the LLM. Returns the prompt unchanged when no scope files
-// resolve, so callers don't need a separate gate.
-#[allow(dead_code)]
-pub(crate) fn augment_with_module_file_checklist(cwd: &std::path::Path, prompt: String) -> String {
-    let scope = crate::swarm::enumerate_scope_files(cwd, &prompt);
-    if scope.is_empty() {
-        return prompt;
-    }
-    let mut out = prompt;
-    out.push_str("\n\n## FILE CHECKLIST (non-negotiable)\n");
-    out.push_str("\"Refactor module\" = refactor EVERY file below. No exceptions, no skipping.\n");
-    out.push_str(
-        "Process this checklist in order. Open each file, read it, refactor it, then move to the next.\n",
-    );
-    out.push_str("Even if a file looks clean, improve naming, docs, structure, or consistency.\n");
-    out.push_str(
-        "COMMENTS: Trim doc comments that restate the type/function name, \
-         echo visible type signatures, or describe obvious behavior (e.g. \
-         \"/// Returns the value\" on fn value()). Keep comments that explain \
-         WHY something is done, document non-obvious constraints, safety \
-         invariants, or algorithmic choices. A comment worth keeping tells \
-         the reader something the code alone cannot.\n",
-    );
-    out.push_str("Your task is NOT complete until every file has been modified.\n\n");
-    for (i, path) in scope.iter().enumerate() {
-        out.push_str(&format!("{}. {path}\n", i + 1));
-    }
-    out.push_str("\nAfter finishing, list every file and what you changed in each.\n");
-    out
-}
-
 pub(crate) fn chat_input_byte_index(input: &str, char_idx: usize) -> usize {
     if char_idx == 0 {
         return 0;
@@ -2061,8 +1880,9 @@ pub(crate) fn broadcast_target_agents(state: &AppState, mission_id: Option<&str>
     if let Some(mission_id) = mission_id {
         if let Some(mission) = state.agents.missions.iter().find(|m| m.id == mission_id) {
             let mut targets = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for agent_id in mission.assigned_agents.iter() {
-                if targets.iter().any(|id| id == agent_id) {
+                if !seen.insert(agent_id) {
                     continue;
                 }
                 // Skip @new chat clones — they should not receive @all broadcasts.
@@ -2071,10 +1891,8 @@ pub(crate) fn broadcast_target_agents(state: &AppState, mission_id: Option<&str>
                 }
                 let is_dispatchable = state
                     .agents
-                    .agents
-                    .iter()
-                    .find(|agent| agent.id == *agent_id)
-                    .is_some_and(|agent| agent.is_codex() || agent.is_claude());
+                    .agents_get(agent_id)
+                    .is_some_and(|agent| !agent.shadow && (agent.is_codex() || agent.is_claude()));
                 if is_dispatchable {
                     targets.push(agent_id.clone());
                 }
@@ -2094,7 +1912,10 @@ pub(crate) fn broadcast_target_agents(state: &AppState, mission_id: Option<&str>
         .agents
         .iter()
         .filter(|agent| {
-            if !(agent.is_codex() || agent.is_claude()) || is_chat_clone_agent_id(&agent.id) {
+            if !(agent.is_codex() || agent.is_claude())
+                || agent.shadow
+                || crate::swarm::is_any_clone_agent_id(&agent.id)
+            {
                 return false;
             }
             match focused_pane {
@@ -2161,7 +1982,6 @@ pub(super) fn record_chat_message(
         mark_ad_hoc_provenance_dirty(state, &agent_id);
     }
     state.agents.messages.push(message);
-    state.agents.swarm_draft_target = None;
     state.agents.diag_events.push(AgentDiagnosticEvent {
         severity: AgentAlertSeverity::Info,
         source: "thread".into(),
@@ -2169,10 +1989,7 @@ pub(super) fn record_chat_message(
         at: timestamp_label(state),
     });
     state.agents.console_scroll = CONSOLE_SCROLL_BOTTOM;
-    state.agents.chat_input.clear();
-    state.agents.chat_input_cursor = 0;
-    state.agents.chat_input_scroll = usize::MAX;
-    state.agents.chat_input_selection_anchor = None;
+    reset_chat_input_and_history_nav(state);
 }
 
 pub(super) fn slice_by_char(input: &str, start: usize, end: usize) -> String {
@@ -2288,15 +2105,9 @@ fn detect_implicit_swarm_command(state: &AppState, raw: &str) -> Option<SwarmCom
             }
         })?;
 
-    let size = if state.agents.codex_max_parallel_turns
-        != CodexRunnerConfig::default().max_parallel_turns
-    {
-        SwarmSize::Count(state.agents.codex_max_parallel_turns)
-    } else {
-        SwarmSize::Default
-    };
+    // Provider queues pace turns independently of the requested team.
     Some(SwarmCommand {
-        size,
+        size: SwarmSize::Default,
         template: Some(template),
         mission_kind: effective_swarm_mission_kind(state, raw, None),
         prompt: raw.to_string(),

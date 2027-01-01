@@ -4,11 +4,11 @@ use nit_core::AppState;
 
 use super::types::FollowupTaskSnapshot;
 use super::{
-    dashboard_gate_rows, enumerate_scope_files, is_cargo_workspace, normalize_role_label,
-    run_gates_label, task_artifacts_summary_for_prompt, truncate_chars, FollowupContext,
-    FollowupMessage, GateReport, SwarmMissionKind, SwarmRun, SwarmTask, SwarmTaskState,
-    SwarmTemplate, COMPUTATIONAL_RESEARCH_ROLE, FINDINGS_RETRY_CLAUSE, NO_PADDING_CLAUSE,
-    SWARM_VERIFY_MAX_CHARS, TEST_DISCIPLINE_CLAUSE,
+    dashboard_gate_rows, is_cargo_workspace, normalize_role_label, run_gates_label,
+    task_artifacts_summary_for_prompt, truncate_chars, FollowupContext, FollowupMessage,
+    GateReport, SwarmMissionKind, SwarmRun, SwarmTask, SwarmTaskState, SwarmTemplate,
+    COMPUTATIONAL_RESEARCH_ROLE, FINDINGS_RETRY_CLAUSE, NO_PADDING_CLAUSE, SWARM_VERIFY_MAX_CHARS,
+    TEST_DISCIPLINE_CLAUSE,
 };
 
 /// Machine-checked sign-off sentinel. Swarm agents must emit this line exactly
@@ -23,17 +23,8 @@ pub(super) const TASK_COMPLETE_SENTINEL: &str = "<SWARM_TASK_COMPLETE>";
 /// weigh tradeoffs explicitly. Without distinct lenses, proposers produce
 /// correlated output and the judge has nothing to choose between.
 const PROPOSER_LENS_TABLE: &str = "\
-LENS A: minimal-diff; LENS B: architectural coherence; LENS C: reversible stages; \
+LENS A: minimal-diff; LENS B: architectural coherence; LENS C: fit for the audience; \
 LENS D: measured performance and structural signals; LENS E: invariants and edge cases.\n";
-
-/// Floor at which the parallel template upgrades from a single-recon shape
-/// to multi-proposer + judge + integrators. Below this, integrators
-/// directly consume the recon document; at or above, the extra lens
-/// diversity is worth the proposer/judge budget. Operator-observed: lab
-/// and bulk consistently produce higher-quality refactors than the
-/// single-recon parallel shape, and the missing ingredient is lens
-/// diversity feeding the writers.
-const PARALLEL_MULTI_PROPOSER_FLOOR: usize = 3;
 
 /// Returns `Some(reason)` when an agent's output looks like an early exit /
 /// human-style "should I proceed?" stop rather than a real task completion.
@@ -44,7 +35,7 @@ pub(super) fn detect_incomplete_signoff(message: &str) -> Option<&'static str> {
     if trimmed.is_empty() {
         return Some("empty output");
     }
-    if !trimmed.contains(TASK_COMPLETE_SENTINEL) {
+    if !super::runtime_events::has_final_signoff(trimmed) {
         // Fallback heuristic: catch pre-sentinel deployments + agents that
         // strip it. Look for interrogatives in the tail of the output.
         let tail = tail_without_json_block(trimmed);
@@ -106,6 +97,7 @@ fn tail_contains_interactive_prose(tail: &str) -> bool {
     false
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_planner_prompt(
     root_prompt: &str,
@@ -121,8 +113,7 @@ pub(super) fn build_planner_prompt(
     prior_context: Option<&FollowupContext>,
     recent_messages: &[FollowupMessage],
 ) -> String {
-    let intent = super::intent::detect_intent(root_prompt);
-    build_planner_prompt_with_intent(
+    build_scoped_planner_prompt(
         root_prompt,
         template,
         mission_kind,
@@ -135,12 +126,52 @@ pub(super) fn build_planner_prompt(
         memory_hits,
         prior_context,
         recent_messages,
-        &intent,
+        &super::enumerate_scope_files(workspace_root, root_prompt),
     )
 }
 
+/// Compress only the contiguous, canonical pool created for this mission.
+/// Named workers, gaps and arbitrary model names must survive verbatim.
+pub(super) fn worker_labels(ids: &[String]) -> Vec<std::borrow::Cow<'_, str>> {
+    let mut labels = Vec::new();
+    let mut rest = ids;
+    while let Some((first, tail)) = rest.split_first() {
+        rest = tail;
+        let Some(prefix) = first
+            .strip_suffix("-clone-01")
+            .filter(|s| s.contains(super::SWARM_CLONE_INFIX))
+        else {
+            labels.push(first.as_str().into());
+            continue;
+        };
+        let count = tail
+            .iter()
+            .enumerate()
+            .take_while(|(i, next)| {
+                let Some(suffix) = next
+                    .strip_prefix(prefix)
+                    .and_then(|s| s.strip_prefix("-clone-"))
+                else {
+                    return false;
+                };
+                let n = i + 2;
+                suffix.len() == (n.ilog10() as usize + 1).max(2)
+                    && suffix.as_bytes()[0].is_ascii_digit()
+                    && suffix.parse::<usize>() == Ok(n)
+            })
+            .count();
+        if count >= 8 {
+            labels.push(format!("{first} through {} (inclusive)", tail[count - 1]).into());
+            rest = &tail[count..];
+        } else {
+            labels.push(first.as_str().into());
+        }
+    }
+    labels
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_planner_prompt_with_intent(
+pub(super) fn build_scoped_planner_prompt(
     root_prompt: &str,
     template: SwarmTemplate,
     mission_kind: SwarmMissionKind,
@@ -153,295 +184,99 @@ fn build_planner_prompt_with_intent(
     memory_hits: &[nit_core::MissionHit],
     prior_context: Option<&FollowupContext>,
     recent_messages: &[FollowupMessage],
-    intent: &super::intent::OperatorIntent,
+    scope_files: &[String],
 ) -> String {
-    let available = agent_ids
+    let read_only = super::intent::read_only_request(root_prompt);
+    let mut out = String::with_capacity(2048 + root_prompt.len());
+    out.push_str(&format!(
+        "You are the SWARM PLANNER inside nit. NitSkill swarm-plan\nTemplate: `{}`\nMission focus: `{}`\n",
+        template.label(),
+        mission_kind.label()
+    ));
+    if !read_only {
+        if let Some(id) = integrator_agent_id {
+            let label = match (template, mission_kind) {
+                (SwarmTemplate::Parallel, SwarmMissionKind::General) => "Primary integrator",
+                (SwarmTemplate::Parallel, _) => "Index integrator",
+                _ => "Single-writer integrator",
+            };
+            out.push_str(&format!("{label}: `{id}`\n"));
+        }
+    }
+    out.push_str("- Only assign tasks to these agent ids:\n");
+    let workers = agent_ids
         .iter()
         .filter(|id| id.as_str() != planner_agent_id)
-        .cloned()
-        .collect::<Vec<_>>();
-    let scope_files = enumerate_scope_files(workspace_root, root_prompt);
-    let large_scope = scope_files.len() > 15;
-    let mut out = String::new();
-    append_planner_header(&mut out, template, mission_kind, integrator_agent_id);
-    append_planner_constraints(
-        &mut out,
-        template,
-        mission_kind,
-        integrator_agent_id,
-        &available,
-        role_hints,
-        priority_agent_ids,
-        &scope_files,
-        large_scope,
-    );
-    append_template_specific_constraints(&mut out, template, mission_kind, intent, agent_ids.len());
-    out.push_str(
-        "- When the operator request involves refactoring or modifying a module/directory, the plan MUST cover ALL files in that scope. Assign a recon or propose task to survey the full directory tree first, and ensure the integrate task prompt lists every affected file.\n",
-    );
-    out.push_str(
-        "- Each task prompt should be specific about which files or areas to focus on, not generic. The more concrete the prompt, the better the agent output.\n",
-    );
-    append_planner_validator_invariants(&mut out, template, mission_kind);
+        .count();
+    for id in worker_labels(agent_ids) {
+        if id == planner_agent_id {
+            continue;
+        }
+        out.push_str("  - ");
+        out.push_str(&id);
+        out.push('\n');
+    }
+    let mut assigned_roles = role_hints
+        .iter()
+        .filter(|(_, role)| role != "all" && !(read_only && role == "integrate"))
+        .peekable();
+    if assigned_roles.peek().is_some() {
+        out.push_str("- Give these workers only matching tasks. Other workers are flexible.\n");
+        for (id, role) in assigned_roles {
+            out.push_str(&format!("  - {id}: {role}\n"));
+        }
+    }
+    if template != SwarmTemplate::Lab && !priority_agent_ids.is_empty() {
+        out.push_str("- Priority agents: ");
+        out.push_str(&worker_labels(priority_agent_ids).join(", "));
+        out.push('\n');
+    }
+    out.push_str("- Use unique task ids and acyclic deps on existing ids. Give inputs and success criteria.\n");
+    out.push_str(&format!("- {workers} workers available. Split independent outputs and batch related cases. Leave spare workers idle. Use only as much parallel work as the evidence warrants.\n"));
+    if read_only && workers > 1 {
+        out.push_str("- For independent questions sharing one method, an analyze task with no deps can add \"parts\":[\"distinct question A\",\"distinct question B\"] and one common prompt. nit distributes these and combines the findings under the original task id. Use this for distinct sources, cases or claims. Never duplicate work to fill slots.\n");
+        out.push_str("- For open questions, separate assumptions, evidence and counterexamples. Give reviewers the relevant inputs. Preserve disagreement and unresolved gaps. Never infer correctness from votes.\n");
+    }
+    out.push_str("- Read-only roles: analyze facts or data, draft content in a reply, check against criteria. Use propose for alternatives, judge to choose, integrate to save files, review for critique and test for executable checks. Only use needed stages.\n");
+    if read_only {
+        out.push_str(
+            "This turn is read-only. Set writes=false on every task. For content, use draft followed by check. Return the requested result in the answer.\n",
+        );
+    } else {
+        let intent = super::intent::writer_intent(root_prompt);
+        append_template_specific_constraints(
+            &mut out,
+            template,
+            mission_kind,
+            &intent,
+            workers.max(1),
+        );
+        for line in super::validator::planner_invariants_for_prompt(template, mission_kind) {
+            out.push_str("- ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
     append_planner_output_format(&mut out, template);
-    append_planner_scope_section(&mut out, &scope_files);
+    if !scope_files.is_empty() {
+        out.push_str(&format!(
+            "\nScope — files in the referenced module/directory ({} files):\n",
+            scope_files.len()
+        ));
+        for path in scope_files {
+            out.push_str("  - ");
+            out.push_str(path);
+            out.push('\n');
+        }
+        out.push_str("For related checks give all tasks the same short claim label and file. Have workers send structured evidence to direct dependents and forward received checks when relevant.\n");
+        out.push_str("Cover the requested scope. Treat the list as context, not a mandate to change every file.\n");
+    }
     append_planner_memory_hits(&mut out, memory_hits, workspace_root);
     append_followup_context_prelude(&mut out, prior_context, recent_messages);
-
-    if super::intent::read_only_request(root_prompt) {
-        out.push_str("\nThis turn is read-only. This overrides writer instructions and earlier requests. Assign analysis only and set writes=false on every task. Return all findings in the answer.\n");
-    }
     out.push_str("\nOperator request:\n");
     out.push_str(root_prompt.trim());
     out.push('\n');
     out
-}
-
-fn append_planner_header(
-    out: &mut String,
-    template: SwarmTemplate,
-    mission_kind: SwarmMissionKind,
-    integrator_agent_id: Option<&str>,
-) {
-    out.push_str(
-        "You are the SWARM PLANNER inside nit. Plan tasks under the supplied constraints. NitSkill swarm-plan covers dependency design and proposal lenses.\n\n",
-    );
-    out.push_str(&format!("Template: `{}`\n\n", template.label()));
-    out.push_str(&format!("Mission focus: `{}`\n\n", mission_kind.label()));
-    // Parallel template's runtime allows multi-writer dispatch (the
-    // single-writer queue is removed for it). Saying "Single-writer
-    // integrator: only this agent may do writes" would contradict the
-    // runtime and force the planner to under-utilise the template — so
-    // for parallel we mark the agent as "primary" and explicitly permit
-    // additional integrate tasks. Lab and Bulk are convergence templates
-    // and keep the single-writer invariant.
-    match (template, integrator_agent_id) {
-        (SwarmTemplate::Parallel, Some(integrator_agent_id))
-            if matches!(mission_kind, SwarmMissionKind::General) =>
-        {
-            out.push_str(&format!(
-                "Primary integrator: `{integrator_agent_id}` (additional `integrate` tasks may be assigned to other agents when the work splits naturally — e.g., topical subareas covered by different proposers. The runtime allows multi-writer dispatch under the parallel template.).\n\n"
-            ));
-        }
-        (SwarmTemplate::Parallel, Some(integrator_agent_id)) => {
-            // Research / computational-research: the researchers are the writers;
-            // the single `integrate` task writes only the master index.
-            out.push_str(&format!(
-                "Index integrator: `{integrator_agent_id}` (research mission — the researchers write their own findings files; this single `integrate` task writes the master index over them).\n\n"
-            ));
-        }
-        (SwarmTemplate::Lab | SwarmTemplate::Bulk, Some(integrator_agent_id)) => {
-            out.push_str(&format!(
-                "Single-writer integrator: `{integrator_agent_id}` (only this agent may do workspace writes, and only this agent may receive the `integrate` role).\n\n"
-            ));
-        }
-        (SwarmTemplate::Lab | SwarmTemplate::Bulk, None) => {
-            out.push_str("Single-writer integrator: (none)\n\n");
-        }
-        (SwarmTemplate::Parallel, None) => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_planner_constraints(
-    out: &mut String,
-    template: SwarmTemplate,
-    mission_kind: SwarmMissionKind,
-    integrator_agent_id: Option<&str>,
-    available: &[String],
-    role_hints: &[(String, String)],
-    priority_agent_ids: &[String],
-    scope_files: &[String],
-    large_scope: bool,
-) {
-    out.push_str("Constraints:\n");
-    out.push_str("- Only assign tasks to these agent ids:\n");
-    for id in available.iter() {
-        out.push_str(&format!("  - {id}\n"));
-    }
-    if matches!(template, SwarmTemplate::Parallel | SwarmTemplate::Bulk) && !role_hints.is_empty() {
-        out.push_str("- Agent role hints (from roster; 'all' means no constraint):\n");
-        for (id, role) in role_hints.iter() {
-            out.push_str(&format!("  - {id}: {role}\n"));
-        }
-        out.push_str(
-            "- REQUIRED: when an agent has a specific role hint (anything other than `all`), you MUST assign that agent a task with the matching `role`. These hints reflect the swarm's deliberate role coverage — propose/recon, review/test, and integrate lanes are reserved this way to keep the swarm balanced. Do not reassign or ignore them. Agents with `all` are unconstrained and can take any role you find useful.\n",
-        );
-    }
-    out.push_str(
-        "- Role guide: use `research` for web/paper/resource exploration and idea discovery; use `computational-research` for tool-assisted or quantitative research, experiments, and evidence gathering.\n",
-    );
-    out.push_str(
-        "- Reserve `research`/`computational-research` for topic investigation and strategy discovery, not routine codebase recon, unless the operator explicitly wants outside research.\n",
-    );
-    out.push_str(
-        "- `computational-research` is the broad computation-heavy lane: simulations, modeling, numerical methods, optimization, data/model fitting, pattern or network analysis, reproducibility, and research-computing workflows across technical domains.\n",
-    );
-    out.push_str(
-        "- If you assign `research` or `computational-research`, ensure the task output asks for sources, methods, assumptions, and ranked strategy recommendations.\n",
-    );
-    append_mission_kind_lines(out, mission_kind);
-    // Bulk converges through one integrator; parallel allows multi-writer
-    // dispatch (the runtime even removes the single-writer queue for
-    // parallel). So `integrate` is singleton only for Bulk; for Parallel
-    // the planner is free to fan out integrate across agents when work
-    // splits topically.
-    match template {
-        SwarmTemplate::Bulk => out.push_str(
-            "- Treat `judge` and `integrate` as singleton roles: assign at most one task for each role unless the operator explicitly asks for duplicates.\n",
-        ),
-        SwarmTemplate::Parallel if matches!(mission_kind, SwarmMissionKind::General) => out
-            .push_str(
-                "- Treat `judge` as a singleton role. The `integrate` role MAY be split across multiple tasks when the work splits naturally — e.g., one integrate task per topical subarea covered by a different proposer. The runtime allows multi-writer dispatch under parallel; use it when topical coherence beats alphabetical sharding. If you keep one integrate task, the runtime will auto-shard it for large scopes.\n",
-            ),
-        SwarmTemplate::Parallel => out.push_str(
-            "- Research mission: the `integrate` role is the SINGLE master-index writer (research producers write their own files). Two `role=judge` tasks are expected here (map + reconcile); do not split `integrate`.\n",
-        ),
-        SwarmTemplate::Lab => {}
-    }
-    append_integrator_constraints(
-        out,
-        template,
-        mission_kind,
-        integrator_agent_id,
-        scope_files,
-        large_scope,
-    );
-    if matches!(template, SwarmTemplate::Parallel | SwarmTemplate::Bulk)
-        && !priority_agent_ids.is_empty()
-    {
-        out.push_str("- Priority agents (from roster):\n");
-        for id in priority_agent_ids.iter() {
-            out.push_str(&format!("  - {id}\n"));
-        }
-        out.push_str(
-            "- When multiple assignments are viable, prefer priority agents for the most critical/high-impact work.\n",
-        );
-    }
-}
-
-fn append_mission_kind_lines(out: &mut String, mission_kind: SwarmMissionKind) {
-    match mission_kind {
-        SwarmMissionKind::General => out.push_str(
-            "- This mission is not research-oriented, so avoid `research` / `computational-research` roles unless the operator explicitly changes the mission focus.\n",
-        ),
-        SwarmMissionKind::Research => {
-            out.push_str(
-                "- This is a research mission: prefer a workflow like source survey -> evidence comparison -> synthesis / ranked strategy recommendation.\n",
-            );
-            out.push_str(
-                "- `research` is the primary mission-specific role here; only use `computational-research` if the mission clearly needs simulations, modeling, or quantitative analysis.\n",
-            );
-            out.push_str(
-                "- Producer roles WRITE the output: research missions ALWAYS persist findings to files. On the PARALLEL template the researchers write their own topic files (`writes=true`); on BULK the single `integrate` writes the consolidated output. Do not just answer in chat without producing the file(s).\n",
-            );
-            out.push_str(
-                "- OUTPUT FORMAT: if the operator named a file or extension (e.g. `Links.nb`, `notes.md`), use exactly that. Otherwise match the project's obvious convention — a Wolfram/Mathematica project writes `.nb`, a docs/markdown repo writes `.md` — and when there's no clear convention, default to Markdown (`.md`).\n",
-            );
-        }
-        SwarmMissionKind::ComputationalResearch => {
-            out.push_str(
-                "- This is a computational-research mission: prefer a workflow like source survey -> modeling / experiments / analysis -> synthesis / ranked strategy recommendation.\n",
-            );
-            out.push_str(
-                "- `computational-research` is the DEFAULT producer role for this mission (both the survey lenses and the writers); reserve `research` for at most one pure literature/prior-art lens, and `research` lenses MUST NOT outnumber `computational-research` lenses.\n",
-            );
-            out.push_str(
-                "- Producer roles WRITE the output: research missions ALWAYS persist findings to files. On the PARALLEL template the researchers write their own topic files (`writes=true`); on BULK the single `integrate` writes the consolidated output. Do not just answer in chat without producing the file(s).\n",
-            );
-            out.push_str(
-                "- OUTPUT FORMAT: if the operator named a file or extension (e.g. `Links.nb`, `notes.md`), use exactly that. Otherwise match the project's obvious convention — a Wolfram/Mathematica project writes `.nb`, a docs/markdown repo writes `.md` — and when there's no clear convention, default to Markdown (`.md`).\n",
-            );
-        }
-    }
-}
-
-fn append_integrator_constraints(
-    out: &mut String,
-    template: SwarmTemplate,
-    mission_kind: SwarmMissionKind,
-    integrator_agent_id: Option<&str>,
-    _scope_files: &[String],
-    _large_scope: bool,
-) {
-    let Some(integrator_agent_id) = integrator_agent_id else {
-        return;
-    };
-    // Lab/Bulk converge through one writer — say so explicitly. Parallel
-    // permits multi-writer; the planner picks how many integrate tasks to
-    // emit based on topical fit.
-    match template {
-        SwarmTemplate::Lab | SwarmTemplate::Bulk => {
-            out.push_str(&format!(
-                "- If code changes are needed, assign `writes=true` and `role=integrate` only to `{integrator_agent_id}`.\n"
-            ));
-        }
-        SwarmTemplate::Parallel if matches!(mission_kind, SwarmMissionKind::General) => {
-            out.push_str(&format!(
-                "- Code changes require `writes=true` and `role=integrate`. The PRIMARY integrator is `{integrator_agent_id}`; you MAY assign additional `integrate` tasks to other agents when work splits naturally (each with `writes=true`). Each integrate task's `task_prompt` MUST clearly state which files it owns.\n"
-            ));
-        }
-        SwarmTemplate::Parallel => {
-            // Research / computational-research: single index integrator (the
-            // researchers write their own files).
-            out.push_str(&format!(
-                "- The `integrate` role is EXACTLY ONE task, assigned to `{integrator_agent_id}`, writing only the master index over the research producers' own files. Do not fan out `integrate`.\n"
-            ));
-        }
-    }
-    if !matches!(mission_kind, SwarmMissionKind::General) {
-        return;
-    }
-    match template {
-        SwarmTemplate::Lab | SwarmTemplate::Bulk => {
-            out.push_str(&format!(
-                "- REQUIRED: for code-change, refactoring, or implementation requests you MUST include exactly one task with `role=integrate` and `writes=true` assigned to `{integrator_agent_id}`. Without an integrate task, no workspace edits will be made and the swarm will produce no changes.\n"
-            ));
-        }
-        SwarmTemplate::Parallel => {
-            out.push_str(&format!(
-                "- REQUIRED: for code-change, refactoring, or implementation requests you MUST include AT LEAST ONE task with `role=integrate` and `writes=true`. The primary integrator is `{integrator_agent_id}`; additional integrate tasks may go to other agents. Without any integrate task, no workspace edits will be made and the swarm will produce no changes.\n"
-            ));
-        }
-    }
-}
-
-// The research / computational-research + parallel pipeline: survey lenses →
-// judge-A (map) → researcher-writers → judge-B (reconcile) → one index
-// integrator → review. The researchers ARE the writers, two judges are
-// expected (the only shape that allows >1 judge), and research always persists
-// findings to files. Mirrors the validator's research-aware invariants.
-fn append_research_parallel_pipeline(out: &mut String, mission_kind: SwarmMissionKind) {
-    let (default_role, role_note) = match mission_kind {
-        SwarmMissionKind::ComputationalResearch => (
-            "computational-research",
-            "Use `computational-research` as the DEFAULT producer role for both the survey lenses and the writers; at most ONE lens may be `role=research` for a pure literature/prior-art survey, and `research` lenses must not outnumber `computational-research` lenses.",
-        ),
-        _ => (
-            "research",
-            "Use `role=research` for the lenses and writers; reserve `computational-research` only for lenses that are genuinely quantitative / tool-driven.",
-        ),
-    };
-    out.push_str(
-        "OPERATOR INTENT: research mission — the RESEARCHERS are the writers (each writes its own findings file), with TWO judges (map + reconcile) and ONE master index. Research missions ALWAYS persist findings to files, even when the operator only asked for a summary.\n",
-    );
-    out.push_str(&format!(
-        "- RESEARCH PIPELINE (parallel) — MUST produce EXACTLY this DAG, in order:\n  \
-         (1) SURVEY LENSES — 2-4 `role={default_role}` tasks, READ-ONLY (`writes=false`), empty `deps`, each surveying the SAME scope through a distinct LENS (use the lens table below or invent a sharper axis). {role_note}\n  \
-         (2) JUDGE-A (MAP) — exactly ONE `role=judge` task whose `deps` are ALL the survey lenses. It dedups the survey and assigns each topic/source to exactly ONE output file → a per-file content map (this is what stops the writers from overlapping).\n  \
-         (3) WRITERS — one `role={default_role}` task per output file, `writes=true`, `deps`=[judge-A]. Each writes ONLY its assigned file per the map. The producers ARE the writers (never a separate integrator fleet), and writers MUST NOT outnumber the survey lenses. Name each task's owned file in its `prompt` and `swarm_artifacts.files`.\n  \
-         (4) JUDGE-B (RECONCILE) — exactly ONE MORE `role=judge` task whose `deps` are ALL the writer tasks. It reads the written files, fixes cross-file duplication / coverage gaps / conflicts, and specs the master index.\n  \
-         (5) INDEX — exactly ONE `role=integrate` task, `writes=true`, `deps`=[judge-B], writing ONLY the master index file (the entry-point the operator named) that links every writer's file.\n  \
-         (6) REVIEW — one `role=review` task, `deps`=[index], validating syntax / full coverage / no cross-file duplication / index correctness.\n",
-    ));
-    out.push_str(
-        "- TWO JUDGES ARE EXPECTED here (judge-A map + judge-B reconcile) — this is the ONLY shape where more than one `role=judge` is allowed; do not collapse them, and do not emit a separate `propose` lane.\n",
-    );
-    out.push_str(
-        "- DISTINCT FILES: every writer (each producer + the index) owns a DISTINCT file so they never race.\n",
-    );
-    out.push_str("- Lens framings for the survey lenses (step 1):\n");
-    out.push_str(PROPOSER_LENS_TABLE);
 }
 
 fn append_template_specific_constraints(
@@ -449,218 +284,56 @@ fn append_template_specific_constraints(
     template: SwarmTemplate,
     mission_kind: SwarmMissionKind,
     intent: &super::intent::OperatorIntent,
-    agent_count: usize,
+    writer_budget: usize,
 ) {
-    match template {
-        SwarmTemplate::Parallel => {
-            // Research / computational-research take the dedicated two-judge
-            // writers-and-index pipeline, NOT the general multi-writer fanout.
-            if !matches!(mission_kind, SwarmMissionKind::General) {
-                append_research_parallel_pipeline(out, mission_kind);
-                return;
-            }
-            // Compute the fanout floor up front so the planner sees the
-            // exact integer it MUST hit, not just "split the work".
-            // This number is the same one the validator's
-            // INV-17 parallel_min_integrators enforces. When operator
-            // intent exceeds capacity we explicitly switch the planner
-            // into bundling mode rather than asking for unbounded
-            // fanout.
-            let writer_budget = agent_count.saturating_sub(1).max(1);
-            let floor = super::validator::parallel_integrate_floor(intent, writer_budget);
-            let over_capacity =
-                super::validator::parallel_intent_exceeds_capacity(intent, writer_budget);
-            let intent_block = match intent.ticket_count {
-                Some(n) if intent.structured_list && over_capacity => format!(
-                    "OPERATOR INTENT: {n} distinct tickets detected — exceeds capacity ({floor} writer slots). Plan in BUNDLE MODE: group related tickets into {floor} integrators by shared file scope / module / domain. Each integrator's `task_prompt` MUST quote ALL tickets in its bundle and list the union of their files.\n",
-                ),
-                Some(n) if intent.structured_list => format!(
-                    "OPERATOR INTENT: {n} distinct tickets detected in the prompt (bullets / numbered items / `T<n>.` headers / `Files:` blocks). Capacity is sufficient ({writer_budget} writer slots) — one integrator per ticket.\n",
-                ),
-                _ => String::from(
-                    "OPERATOR INTENT: no explicit ticket count detected; prompt may be a single deliverable or unstructured prose.\n",
-                ),
-            };
-            out.push_str(&intent_block);
-            out.push_str(&format!(
-                "- PARALLEL FANOUT — MUST: produce AT LEAST {floor} `role=integrate` tasks (each `writes=true`). Under-fanned plans (`integrate_count < {floor}`) are auto-rejected by the post-parse validator (INV-17 parallel_min_integrators). Upper bound: {floor} (the writer budget caps fanout — beyond this the marginal integrator costs more than it saves).\n",
-            ));
-            if over_capacity {
-                out.push_str(
-                    "- BUNDLING — MUST: tickets exceed writer capacity. Group related tickets into bundles such that integrator_count = floor, and put the bundling rationale in each integrator's `task_prompt` (e.g. \"this integrator owns tickets T13 + T14 + T17 because they all touch editor_view.rs\"). Group by: shared file scope first, shared module second, shared semantic domain last. Avoid splitting a single ticket across integrators (the rebases will collide).\n",
-                );
-            } else {
-                out.push_str(
-                    "- ONE TICKET PER INTEGRATOR — MUST: do NOT consolidate multiple tickets into a single integrator. If the operator asked for N tickets, produce N integrators, each with `task_prompt` quoting its specific ticket text and listing the files that ticket owns. Consolidation is the most common parallel-template plan failure.\n",
-                );
-            }
-            out.push_str(
-                "- DISTINCT SCOPE: each integrate task's `task_prompt` MUST clearly state which files / which ticket(s) it owns. Two integrators with overlapping scope is a plan failure (the integrators race on the same files).\n",
-            );
-            // Switch the proposer shape on fanout. Small parallel runs (1-2
-            // integrators) don't justify the lens-divergence budget — one
-            // recon document is fine. At PARALLEL_MULTI_PROPOSER_FLOOR
-            // (currently 3) and above, the upstream lens-diversity work
-            // pays off in the integrators' output quality. Operator
-            // observation: lab/bulk consistently beat single-recon parallel
-            // on the same prompt because the integrators get a
-            // judge-synthesised view of multiple lenses, not one recon's
-            // single perspective.
-            if floor >= PARALLEL_MULTI_PROPOSER_FLOOR {
-                out.push_str(
-                    "- LENS PROPOSERS — MUST: produce 2-3 `role=propose` tasks (max 3) running in parallel before the integrators. Each proposer surveys the SAME scope but commits to a distinct LENS framing so the judge synthesises across orthogonal axes instead of three samples of the same view. Proposers are read-only; their `deps` MUST be empty. Use these lenses (pick the 2-3 that fit the scope; invent a sharper axis if none of the canned ones apply):\n",
-                );
-                out.push_str(PROPOSER_LENS_TABLE);
-                out.push_str(
-                    "  Bake the lens name AND a one-line restatement of its axis into the first paragraph of each proposer's `task_prompt`. The judge and integrators need the axis explicit so they can weigh tradeoffs.\n",
-                );
-                out.push_str(
-                    "- JUDGE LANE — MUST: produce exactly ONE `role=judge` task. Its `deps` MUST include EVERY propose task id. The judge synthesises the proposers into a unified per-area recommendation (which lens wins where, what's the consolidated file map, what conflicts surfaced). Without a judge, integrators consume raw multi-lens output and have to merge it themselves — exactly the failure mode this shape is designed to avoid.\n",
-                );
-                out.push_str(
-                    "- INTEGRATOR DEPS (parallel multi-proposer): every `role=integrate` task's `deps` MUST be `[judge]` (and ONLY judge — do not also depend on the proposers; the judge already covers them). Integrators consume the judge's synthesis, not the raw proposals.\n",
-                );
-            } else {
-                // Small-fanout shape: preserved verbatim for 1-2 integrator
-                // runs where lens divergence is overkill.
-                out.push_str(
-                    "- RECON LANE: reserve ONE non-integrate lane for a `propose` (or `research` / `recon`) task that surveys the target scope first. The integrators depend on it (so they share a consistent view of the codebase) but the integrators themselves run in parallel after recon completes.\n",
-                );
-            }
-            out.push_str(
-                "- Prefer tasks that can run in parallel (deps should usually be empty), except where the recon / propose / judge lanes feed the integrate tasks.\n",
-            );
-            out.push_str(
-                "- If you assign producer/consumer-style roles (e.g. research or computational-research → judge), use deps to express required ordering.\n",
-            );
-            out.push_str(
-                "- VERIFIER ORDERING (parallel): every `test` and `review` task MUST set `deps` to ALL `integrate` task ids. Verifiers cannot run before writers have produced output — a `test` task with empty deps will fire alongside the proposers and report nothing-to-test. The runtime auto-repairs missing deps as a safety net, but plans should set them explicitly so the dependency intent is visible in the DAG.\n",
-            );
-            out.push_str(
-                "- JUDGE ORDERING (parallel): every `judge` task MUST set `deps` to ALL `propose` / `research` task ids it's evaluating. A judge with empty deps would fire concurrently with the proposers and have no output to compare.\n",
-            );
+    let producer = match mission_kind {
+        SwarmMissionKind::General => {
+            out.push_str("Use analyze for codebase recon, research for external sources and computational-research for reproducible experiments.\n");
+            "propose"
         }
-        SwarmTemplate::Lab => {
-            out.push_str(
-                "- You MAY assign multiple tasks to the same agent id (they run sequentially).\n",
-            );
-            out.push_str("- Use deps to express ordering (DAG). Avoid cycles.\n");
-            out.push_str("- Only the integrator agent may have `writes=true` tasks.\n");
-            out.push_str(
-                "- Use read-only proposal/review tasks for codebase work. Use a `research` role task (one or more, parallel) whenever the best approach for a ticket is non-obvious and benefits from comparing prior art, surveying related implementations in other editors/libraries, or surfacing competing patterns — research clones are read-only and feed their findings into the proposer/integrator dependencies. Reserve `computational-research` for missions that need simulations/numerical work.\n",
-            );
-            out.push_str(
-                "- PROPOSER PARALLELISM (lab): if you assign multiple propose tasks, they MUST have empty `deps` and run concurrently. Do NOT chain them (propose-02 depending on propose-01 etc.) — proposers are independent investigators, not a pipeline. A judge task then fans in via `deps = [propose-01, propose-02, ...]` and waits for all of them in parallel, not serially. Sequential proposers just waste wall-clock time; the judge has to wait for the last one regardless.\n",
-            );
-            out.push_str(
-                "- PROPOSER LENSES (lab): if you assign multiple propose tasks, each one's `task_prompt` MUST open with a distinct LENS framing so the proposers diverge on a real optimisation axis instead of producing three samples of the same prompt. Without distinct lenses, correlated output gives the judge nothing to choose between. Use one of these framings per proposer (pick the ones that fit the request, or invent a sharper axis for the specific scope):\n",
-            );
-            out.push_str(PROPOSER_LENS_TABLE);
-            out.push_str(
-                "Bake the lens name AND a one-line restatement of its axis into the first paragraph of the task's `task_prompt`. The judge and integrator need to see the axis the proposer was optimising for so they can weigh tradeoffs.\n",
-            );
-        }
-        SwarmTemplate::Bulk => {
-            if !matches!(mission_kind, SwarmMissionKind::General) {
-                let default_role =
-                    if matches!(mission_kind, SwarmMissionKind::ComputationalResearch) {
-                        "computational-research"
-                    } else {
-                        "research"
-                    };
-                out.push_str(&format!(
-                    "- RESEARCH (bulk) — the producer lenses are `role={default_role}` (read-only survey, one distinct lens each), NOT `propose`; use ids like `survey-01`, `survey-02`. They converge through ONE `role=judge` (`deps` = ALL lenses) and ONE `role=integrate` (`writes=true`, `deps`=[judge]) that writes the consolidated output the operator asked for; then a `role=review` (`deps`=[integrate]). SINGLE WRITER — bulk converges to one integrator, and research missions ALWAYS produce the output file. Follow the bulk rules below, reading each `propose` as your research lens.\n",
-                ));
-            }
-            out.push_str(
-                "- Bulk orchestration: explore multiple solution candidates in parallel, then converge.\n",
-            );
-            out.push_str(
-                "- Prefer ONE proposer task per agent id (except the integrator), each with a distinct lens.\n",
-            );
-            out.push_str(
-                "- Use ids `propose-01`, `propose-02`, ... plus `judge` and `integrate` so the workflow is easy to track.\n",
-            );
-            out.push_str(
-                "- OPTIONAL `research` lane: when the request involves non-obvious design choices that benefit from prior-art comparison (other editors / libraries / RFCs / docs), prepend one or more `research` tasks (e.g. `research-01`, `research-02`) with empty `deps`. Make the proposers' `deps` include the research task ids so each proposer can build on the surfaced findings instead of duplicating the survey. Research clones are read-only and feed the proposer/integrator chain.\n",
-            );
-            out.push_str(
-                "- Create a judge task that depends on ALL proposer tasks and selects the best approach.\n",
-            );
-            out.push_str(
-                "- Create an integrator task assigned to the integrator agent with `writes=true`, depending on the judge.\n",
-            );
-            out.push_str("- Use deps to express ordering (DAG). Avoid cycles.\n");
-            out.push_str("- Only the integrator agent may have `writes=true` tasks.\n");
-        }
+        SwarmMissionKind::Research => "research",
+        SwarmMissionKind::ComputationalResearch => COMPUTATIONAL_RESEARCH_ROLE,
+    };
+    if mission_kind.allows_research_roles() {
+        out.push_str("Rank strategies by evidence. Persist findings in the requested format or follow project conventions.\n");
     }
-}
-
-// Pulls the validator's MustFix invariant list directly so the planner sees
-// the same rules the post-parse check enforces. Single source of truth:
-// editing `validator::planner_invariants_for_prompt` updates both the prompt
-// and the check.
-fn append_planner_validator_invariants(
-    out: &mut String,
-    template: SwarmTemplate,
-    mission_kind: SwarmMissionKind,
-) {
-    let lines = super::validator::planner_invariants_for_prompt(template, mission_kind);
-    if lines.is_empty() {
-        return;
-    }
-    out.push_str(
-        "\nDeterministic plan invariants (your output is auto-checked; failing plans are repaired and re-dispatched):\n",
-    );
-    for line in lines {
-        out.push_str(&format!("- {line}\n"));
+    if template != SwarmTemplate::Parallel {
+        if template == SwarmTemplate::Lab && mission_kind == SwarmMissionKind::General {
+            out.push_str("For alternatives only, run `role=propose` tasks concurrently with empty `deps` and a distinct lens in each prompt. A judge compares alternatives, then one integrate task implements requested edits (writes=true).\n");
+        } else {
+            out.push_str(&format!("Run independent read-only `role={producer}` tasks concurrently with empty `deps`. Assign a distinct lens in each prompt. One judge depends on all producers, then one integrate task implements the verdict (writes=true).\n"));
+        }
+        out.push_str(PROPOSER_LENS_TABLE);
+    } else if mission_kind.allows_research_roles() {
+        out.push_str(&format!(
+            "RESEARCH PIPELINE (parallel), each stage depends on the preceding stage:\n\
+             Separate read-only `role={producer}` tasks by question -> judge-A maps topics to files -> `role={producer}` writers (one per file, writes=true) -> judge-B reconciles coverage -> integrate writes only the master index -> review checks links, syntax and duplication.\n"
+        ));
+        out.push_str(PROPOSER_LENS_TABLE);
+    } else {
+        let floor = super::validator::parallel_integrate_floor(intent, writer_budget);
+        if let Some(n) = intent.ticket_count {
+            out.push_str(&format!("OPERATOR INTENT: {n} distinct tickets. "));
+            if super::validator::parallel_intent_exceeds_capacity(intent, writer_budget) {
+                out.push_str(&format!("BUNDLE MODE: group related tickets into {floor} disjoint bundles. Cover every ticket.\n"));
+            } else {
+                out.push_str("One ticket per integrator.\n");
+            }
+        }
+        if intent.ticket_count.is_some() {
+            out.push_str(&format!("Cover the explicit tickets with at least {floor} `role=integrate` tasks when their files are disjoint.\n"));
+        }
+        out.push_str("PARALLEL FANOUT: independent writers may use writes=true, each owning distinct files. Keep coupled changes with one writer. Review and test after the relevant edits.\n");
     }
 }
 
 fn append_planner_output_format(out: &mut String, template: SwarmTemplate) {
-    out.push_str("\nOutput format:\n");
-    out.push_str("1) 3-6 bullets summarizing the plan.\n");
-    out.push_str("2) A JSON plan in a ```json code block with this schema (v2):\n");
-    out.push_str("{\n");
-    out.push_str("  \"version\": 2,\n");
-    out.push_str(&format!("  \"template\": \"{}\",\n", template.label()));
-    out.push_str("  \"integrator_agent_id\": \"(optional)\",\n");
-    out.push_str("  \"tasks\": [\n");
-    out.push_str("    {\n");
-    out.push_str("      \"id\": \"task-id\",\n");
-    out.push_str("      \"agent_id\": \"one-of-the-listed-agent-ids\",\n");
-    out.push_str("      \"role\": \"(optional: propose|judge|research|computational-research|integrate|review|test)\",\n");
-    out.push_str("      \"title\": \"short title\",\n");
-    out.push_str("      \"prompt\": \"task instructions\",\n");
-    out.push_str("      \"deps\": [\"task-id\"],\n");
-    out.push_str("      \"writes\": false,\n");
-    out.push_str(
-        "      \"artifacts\": [\"(optional keys: files, diffs, commands, risks, notes)\"],\n",
-    );
-    out.push_str("      \"done_when\": \"(optional completion contract)\"\n");
-    out.push_str("    }\n");
-    out.push_str("  ],\n");
-    out.push_str(
-        "  \"synthesis_prompt\": \"(optional extra guidance for the final synthesis step)\"\n",
-    );
-    out.push_str("}\n");
-}
-
-fn append_planner_scope_section(out: &mut String, scope_files: &[String]) {
-    if scope_files.is_empty() {
-        return;
-    }
-    out.push_str("\nScope — files in the referenced module/directory (");
-    out.push_str(&format!("{} files):\n", scope_files.len()));
-    for path in scope_files.iter() {
-        out.push_str(&format!("  - {path}\n"));
-    }
-    out.push_str("\nSCOPE RULES:\n");
-    out.push_str("- \"Refactor module\" means refactor EVERY file listed above. No file may remain unchanged.\n");
-    out.push_str("- Each integrate task prompt MUST embed the exact file paths it is responsible for as a numbered checklist, e.g.:\n");
-    out.push_str("  \"Refactor the following files. Open each file, read it, and apply improvements. Check off each file as you go:\\n1. <path/to/first/file>\\n2. <path/to/second/file>\\n...\"\n");
-    out.push_str("- Distribute ALL files across integrate tasks so every file is assigned to exactly one task.\n");
-    out.push_str("- If there is one integrate task, it must list all files. If there are multiple, split them into disjoint subsets.\n");
+    out.push_str("Return a single JSON plan in a ```json block. Optional fields: integrator_agent_id and synthesis_prompt. Use this task shape:\n");
+    out.push_str(&format!(
+        r#"{{"version":2,"template":"{}","tasks":[{{"id":"t1","agent_id":"<listed id>","role":"<role>","title":"<title>","prompt":"<assignment>","deps":[],"writes":false,"artifacts":[],"done_when":"<criterion>"}}]}}"#,
+        template.label()
+    ));
+    out.push('\n');
 }
 
 fn append_planner_memory_hits(
@@ -832,73 +505,60 @@ fn append_followup_messages(out: &mut String, messages: &[FollowupMessage]) {
     }
 }
 
+const REPLY_ONLY: &str = "Read-only. Inspect referenced workspace files with a file reader or read-only commands such as cat. Do not edit files, run project code or take external actions. Identify missing inputs instead of guessing.";
+
 pub(crate) fn role_contract_lines(role: &str) -> &'static [&'static str] {
     match role {
+        "analyze" => &[
+            "Trace your assigned case or transform the input into the requested result. Show how the evidence leads to each conclusion. Separate observed facts from assumptions.",
+            REPLY_ONLY,
+        ],
+        "draft" => &[
+            "Write the requested content in your reply. Follow the intended audience, format and length. Mark unresolved details for the next person.",
+            REPLY_ONLY,
+        ],
+        "check" => &[
+            "Compare the result with each acceptance criterion. Read the original inputs yourself when available. Report met, unmet or unknown with supporting evidence or a concrete counterexample. This is advisory. Do not start verification or request a retry.",
+            "Check the actual drafts, including task-specific updates. Give findings, not a replacement draft. Flag uncertainty about later details rather than removing them.",
+            REPLY_ONLY,
+        ],
         "propose" => &[
-            "Advance one concrete candidate from your assigned lens. Name files, commands and risks. Build on dependency outputs. Do not judge or implement.",
-            "ROLE DISCIPLINE: Read-only. Do NOT run tests, builds, type-checkers, lints, formatters or other verification commands. Suggest commands as text.",
-            "GENOME-AWARE PROPOSAL: Use a GENOME LANDSCAPE to select functions for inspection. Cite paths, lines, behavior and relevant tests.",
-            "RECOMMENDATION COVERAGE: Inspect changed branches, boundary cases, duplicated behavior and unclear responsibilities. Report only findings supported by the source.",
-            "STRUCTURAL SPLITS: Propose a split only if concrete responsibilities or tests justify it within scope.",
-            "FILES ARRAY = LOAD-BEARING HANDOFF: List every existing edit and new path in swarm_artifacts.files for the structural-compliance check. Files omitted can be skipped. Do NOT include files where you concluded \"audit only / no changes needed\"; use notes to avoid false-positive re-dispatch. See NitSkill swarm-propose for examples.",
+            "GENOME-AWARE PROPOSAL: propose one alternative for the intended audience. For code, check any GENOME LANDSCAPE against source and tests.",
+            "RECOMMENDATION COVERAGE: Report only findings supported by the source. Give key tradeoffs and a way to check the result.",
+            "Read-only. Do NOT run tests, builds, type-checkers, formatters or lints. Leave selection and implementation to others.",
         ],
         "research" => &[
-            "Compare papers, docs, web resources and upstream findings. Hand off the best strategy candidates with evidence. See NitSkill research-evidence.",
-            "Read-only survey. Do NOT run tests, builds, lints, formatters or CI. Cite upstream work and leave implementation and final selection to downstream roles.",
+            "Compare papers, docs, web resources and prior findings. Cite evidence for the best strategy candidates. Read-only survey. Do NOT run tests, builds, lints, formatters or CI.",
         ],
         COMPUTATIONAL_RESEARCH_ROLE => &[
-            "Use simulations, modeling, numerical methods, optimization or other reproducible research workflows to compare strategies. Report commands, assumptions, sources and measurements. See NitSkill research-experiment.",
-            "Read-only analysis. Do NOT run project tests, builds, lints or CI. Use tools only for the assigned computation and build on upstream evidence.",
+            "Use simulations, modeling, numerical methods, optimization or other reproducible research workflows. Report commands and results. Read-only analysis. Do NOT run project tests, builds, lints or CI.",
         ],
         "judge" => &[
-            "Compare the dependency outputs and choose the best path. State the decision, acceptance criteria and recommended verification steps.",
-            "ROLE DISCIPLINE: Text analysis only. Do not edit. Do NOT run tests, builds, lints, formatters or any verification. Do not repeat upstream investigation.",
-            "DECISION AXES: Rank every proposal on correctness, landscape fit, parsimony, blast radius, realistic failure handling and useful novelty. Penalize unnecessary defenses and artificial variety. Identify overlooked risks where proposals agree. Where they differ, name the axis and cite a reason. Avoid position bias.",
-            "LANDSCAPE-AWARE JUDGING: Check proposed improvements against the affected source and tests. Prefer the smallest justified fix.",
-            "FILES ARRAY = SCOPE HINT: VERDICT PROSE binds the writer; swarm_artifacts.files is advisory. List expected edits, including adjacent wiring. The runtime no longer auto-re-dispatches for missed hints unless NIT_STRICT_CHECKLIST=1; stub and incomplete-split checks still apply. See NitSkill swarm-judge for worked examples.",
+            "DECISION AXES: compare all proposals on correctness, scope, failure modes and simplicity. Pick one plan with acceptance criteria and verification steps.",
+            "LANDSCAPE-AWARE JUDGING: weigh the evidence against the requested criteria. For code, check source and tests. Your verdict binds the writer. The files list is advisory unless NIT_STRICT_CHECKLIST enables retries.",
+            "Text analysis only. Do not edit. Do NOT run tests, builds, lints, formatters or any verification.",
         ],
         "integrate" => &[
-            "Implement the selected plan as sole writer. The judge’s verdict prose is authoritative. Without a judge, follow the proposer. Preserve approved paths, identifiers, constants, architecture and ordering. Do not restart ideation.",
-            "FILE CHECKLIST: Open and read each listed file. Edit when required by the verdict. Report unmodified hints under `audit-only` with a reason. Missing-file retries require NIT_STRICT_CHECKLIST=1.",
-            "DEFERRAL = TASK FAILURE: Deliver the whole accepted plan, not just its non-structural portion. The orchestrator detects the gap. Deviate only for a direct conflict with the operator request or genuine technical impossibility. Attempt risky changes in compiling steps. For a blocker, leave progress on disk, name completed and remaining files and record the exact failure per file in swarm_artifacts.risks.",
-            "STUB FILES = TASK FAILURE. Implement the requested behavior. Nit checks for empty files, comment-only source files and incomplete splits. Keep valid short files compact. Never pad files. For a split, move the implementation, repair imports and verify each step.",
-            "Complete end-to-end wiring outside the checklist when needed. List each under `out-of-scope edits` with a reason. Do not revive rejected changes, add unrelated features or refactor incidental code. Report exact files and validation results.",
-            "Inspect changed branches and their tests. See NitSkill swarm-integrate.",
+            "Combine the supplied work into the requested deliverable. Resolve inconsistencies, preserve sources and flag unsupported claims. Apply the following code guidance only to code changes.",
+            "Implement the full judge verdict or proposal within your assignment. Preserve approved names and paths. Wire changes end to end. Inspect changed branches and their tests. No deferrals, comment-only source files or incomplete splits. Never pad files. Explain conflicts, audit-only paths and necessary out-of-scope edits.",
             TEST_DISCIPLINE_CLAUSE,
             NO_PADDING_CLAUSE,
         ],
         "review" => &[
-            "Review correctness, UX, maintainability, regressions and missing tests. Report findings without editing. See NitSkill swarm-review.",
+            "Check the result against the request and its sources without editing. Report omissions, contradictions and unsupported claims in notes. Apply the following code guidance only to code changes.",
+            "Review correctness, UX, maintainability, regressions and missing tests. Cite locations, behavior and test evidence. Report unknowns without editing.",
             TEST_DISCIPLINE_CLAUSE,
-            "For structural findings cite source locations, behavior, evidence and a relevant test. Note any unknowns.",
             FINDINGS_RETRY_CLAUSE,
         ],
         "test" => &[
-            "Verify expected results and edge cases. Separate confirmed outcomes from unrun commands. Report failures without editing; suggest design changes only when a failure requires one. See NitSkill swarm-test.",
+            "Verify expected results and edge cases. Separate confirmed outcomes from unrun commands. Report failures without editing.",
             TEST_DISCIPLINE_CLAUSE,
             FINDINGS_RETRY_CLAUSE,
         ],
-        _ => &[
-            "Stay within the assigned task scope.",
-            "Do not silently switch into a different swarm role.",
-            "UNKNOWN ROLE: the orchestrator didn't recognise your role name, so the strict role contract didn't apply. Default to read-only behaviour: do NOT edit the workspace, do NOT run tests/builds/lints/formatters/CI commands, and do NOT run workspace-wide commands under any circumstance. Produce text output only. If your task actually needs write access or verification, that's a plan bug — surface it in your reply so the operator can fix the role assignment.",
-        ],
+        _ => &["UNKNOWN ROLE: stay within scope and read-only. Do NOT edit. Do NOT run tests, builds or verification commands."],
     }
 }
 
-fn role_response_format_lines(role: &str) -> Option<&'static [&'static str]> {
-    match role {
-        "research" | COMPUTATIONAL_RESEARCH_ROLE => Some(&[
-            "Sources: list the key papers, docs, web resources, or datasets you relied on.",
-            "Methods: explain how you searched, compared, computed, simulated, or evaluated the topic.",
-            "Assumptions: call out the main assumptions, uncertainties, and missing information.",
-            "Ranked strategies: provide the best options in ranked order with brief rationale and tradeoffs.",
-        ]),
-        _ => None,
-    }
-}
-
-/// Detect a provider 429 rate-limit failure from the TurnFailed message.
 /// Claude CLI surfaces these as "api_error_status:429" alongside prose like
 /// "You've hit your limit · resets ...". Codex uses similar wording. When
 /// the quota is exhausted, retrying in-window just burns the task retry
@@ -910,10 +570,22 @@ pub(crate) fn is_provider_rate_limit_failure(message: &str) -> bool {
         || lower.contains("status: 429")
         || lower.contains("status 429")
         || lower.contains("you've hit your limit")
+        || named_model_limit(&lower)
         || lower.contains("rate limit")
         || lower.contains("rate-limited")
         || lower.contains("rate_limit")
         || lower.contains("429 too many requests")
+}
+
+// Some CLI banners include the model name between "your" and "limit".
+// Require the reset marker. Discussion of a model limit is ordinary work.
+fn named_model_limit(lower: &str) -> bool {
+    lower.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("you've hit your ")
+            .and_then(|text| text.split_once(" limit · resets "))
+            .is_some_and(|(model, reset)| !model.is_empty() && !reset.trim().is_empty())
+    })
 }
 
 /// Narrower variant for matching CLI-emitted quota-exhaustion banners that
@@ -927,6 +599,7 @@ pub(crate) fn is_provider_rate_limit_failure(message: &str) -> bool {
 pub(crate) fn is_provider_quota_exhausted_in_result(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     (lower.contains("you've hit your limit") && lower.contains("resets"))
+        || named_model_limit(&lower)
         || lower.contains("api_error_status\":429")
         || lower.contains("api_error_status: 429")
         || lower.contains("429 too many requests")
@@ -959,61 +632,76 @@ pub(super) fn wrap_task_prompt(
     root_prompt: &str,
     mission_kind: SwarmMissionKind,
     task: &SwarmTask,
-    deps: Option<&[(String, String)]>,
+    deps: Option<super::budgets::DependencyContext<'_>>,
     scope_files: &[String],
     spawn_cwd: &Path,
     shard_files: Option<&[String]>,
     proposers_skipped: bool,
 ) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(root_prompt.len() + task.task_prompt.len() + 1024);
+    let role = task.role.as_deref().and_then(normalize_role_label);
+    let role = role.as_deref();
+    // A proposal or decision can be the requested answer. Only implementation
+    // handoffs need the writer's file checklist and mandatory artifacts.
+    let reply_handoff = matches!(role, Some("propose" | "judge"))
+        && !task.writes
+        && super::intent::read_only_request(root_prompt);
     append_task_continuation_preamble(&mut out, task);
     append_task_header(&mut out, task);
     append_task_execution_mode(&mut out, task);
     append_task_mission_contract(&mut out, mission_kind);
-    append_task_role_contract(&mut out, task);
+    if reply_handoff {
+        let instruction = if role == Some("judge") {
+            "Compare the proposals against the requested criteria. Explain the decision and flag unsupported claims."
+        } else {
+            "Present one alternative. Explain the evidence, assumptions and tradeoffs."
+        };
+        out.push_str(&format!("ROLE CONTRACT:\n{instruction}\n{REPLY_ONLY}\n"));
+    } else {
+        append_task_role_contract(&mut out, task.writes, role);
+    }
     append_task_done_and_artifacts(&mut out, task);
 
     out.push_str("\nOperator request:\n");
     out.push_str(root_prompt.trim());
     out.push('\n');
 
-    // Inject the scope file list BEFORE the task prompt so the agent sees
-    // the full file checklist first, then the task instructions. Prevents
-    // the agent from forming a plan that ignores files. Sharded integrate
-    // tasks skip the FILE CHECKLIST — the YOUR SHARD section that follows
-    // already lists the partition; rendering both would just bloat the
-    // prompt without adding signal.
-    let role_kind = task.role.as_deref().and_then(normalize_role_label);
-    let is_sharded_integrate =
-        role_kind.as_deref() == Some("integrate") && task.shard_index.is_some();
-    if !is_sharded_integrate {
-        append_task_scope_section(&mut out, task, scope_files, spawn_cwd);
+    // A shard replaces the full checklist. A read-only integrator may
+    // evaluate the plan but must never be told to implement it.
+    if role != Some("integrate") || task.writes {
+        if task.shard_index.is_some() && task.writes {
+            append_task_shard_section(&mut out, task, shard_files);
+        } else {
+            append_task_scope_section(&mut out, role, scope_files, spawn_cwd, reply_handoff);
+        }
     }
-    append_task_shard_section(&mut out, task, shard_files);
 
     out.push_str("\nYour task:\n");
     out.push_str(task.task_prompt.trim());
     out.push('\n');
 
-    append_task_dependency_outputs(&mut out, task, deps, proposers_skipped);
-    append_task_structured_artifacts(&mut out, task);
-
-    out.push_str("\nRespond with:\n- Findings / recommendations\n- Concrete file paths / commands where relevant\n");
-
-    // Machine-checked sign-off. Orchestrator scans for it on TurnCompleted
-    // and auto-retries tasks that omit it. Kept verbatim — do not
-    // paraphrase, quote, or wrap in backticks.
-    out.push_str(&format!(
-        "\n## SIGN-OFF (REQUIRED)\n\
-         After the structured artifacts JSON block above, on its own final line, emit the literal sentinel:\n\
-         {TASK_COMPLETE_SENTINEL}\n\
-         Do not paraphrase it, do not wrap it in code fences, do not comment on it. Its presence is how the orchestrator knows you are done. Its absence triggers an automatic continuation turn with your partial output.\n"
-    ));
-
+    let footer_start = out.len();
+    append_task_structured_artifacts(&mut out, task, role, reply_handoff);
     if task.writes {
         out.push_str(&super::delivery::blocked_instruction());
     }
-
+    out.push_str(
+        "\nReport results and evidence. On completion emit this once, alone on the final line:\n",
+    );
+    out.push_str(TASK_COMPLETE_SENTINEL);
+    out.push('\n');
+    if let Some(deps) = deps {
+        let footer = out.split_off(footer_start);
+        append_task_dependency_header(
+            &mut out,
+            role,
+            task.writes,
+            deps.entries.len(),
+            proposers_skipped,
+        );
+        deps.append(&mut out, task, footer.len());
+        out.push_str(&footer);
+    }
     out
 }
 
@@ -1032,22 +720,11 @@ pub(super) fn append_task_continuation_preamble(out: &mut String, task: &SwarmTa
             out.push_str(&format!("- {file}\n"));
         }
         out.push_str(
-            "\n- Deferring any of these files as out-of-scope is a TASK FAILURE, not a graceful stopping point.\n\
-             - Open each listed file and apply the blueprint's edits. If the blueprint marks a file `audit only` / `no changes`, you may skip it but say so explicitly per file in your final summary.\n\
-             - If a specific file genuinely cannot be modified (compile error blocks the change, missing dep, etc.), emit a per-file blocker entry in your structured artifacts JSON `risks` field with the exact file path and the technical reason — do not silently skip.\n\
-             - Do not re-plan, do not summarize what you already did, do not ask what to do next. Just finish the listed files.\n",
+            "Finish each missing edit. Explain audit-only decisions and list blockers per file.\n",
         );
-        out.push_str(&format!(
-            "- End your response with the {TASK_COMPLETE_SENTINEL} sentinel (see SIGN-OFF at the bottom).\n",
-        ));
     } else {
         out.push_str(&format!(
-            "## CONTINUATION (attempt {})\n\
-             Your previous attempt on this task did NOT complete the sign-off check — either the {TASK_COMPLETE_SENTINEL} sentinel was missing, or your output ended by asking for approval / offering options. That is a task failure, not a valid stopping point.\n\
-             - Treat this turn as a CONTINUATION of your prior work, not a fresh start.\n\
-             - Pick up where you left off and finish the ENTIRE scope.\n\
-             - Do not re-plan, do not summarize what you already did, do not ask what to do next. Just do the remaining work.\n\
-             - End your response with the {TASK_COMPLETE_SENTINEL} sentinel (see SIGN-OFF at the bottom).\n",
+            "## CONTINUATION (attempt {})\nResume the unfinished work and complete the sign-off below.\n",
             task.retries + 1
         ));
     }
@@ -1076,85 +753,52 @@ fn append_task_header(out: &mut String, task: &SwarmTask) {
 }
 
 fn append_task_execution_mode(out: &mut String, task: &SwarmTask) {
-    // Sentinel below is how the orchestrator detects completion; missing
-    // it triggers an automatic continuation turn.
-    out.push_str(
-        "EXECUTION MODE: non-interactive (autonomous swarm — no human reviewer between turns).\n\
-         - Complete the ENTIRE scope described below before returning; do not stop halfway.\n\
-         - Never ask for approval, never offer options, never request permission to proceed.\n\
-         - When the request is ambiguous, pick the safer option (narrower scope, smaller diff) and proceed; note the choice in your summary.\n\
-         - \"Want me to proceed?\", \"Shall I continue?\", \"Should I do X or Y?\", \"Pause here for review?\" are all task failures.\n\
-         - The orchestrator parses your output for a machine-checked completion sentinel (see SIGN-OFF section at the end). Missing the sentinel is treated as an incomplete task and you will be re-dispatched with your partial output as context.\n",
-    );
+    out.push_str("EXECUTION MODE: non-interactive. Finish the assignment or report blockers.\n");
     if task.writes {
-        out.push_str("MODE: single-writer integrator. Check write access first. If this workspace is read-only, report the blocker immediately using the blocked sign-off below. Work only within the configured permissions. Confirm deliverables on disk in this workspace. Never use an external upload as a substitute for local delivery.\n");
+        out.push_str("MODE: writer. Check write access first. Preserve unrelated changes.\n");
     } else {
         out.push_str("MODE: read-only (do not edit the workspace)\n");
     }
 }
 
 fn append_task_mission_contract(out: &mut String, mission_kind: SwarmMissionKind) {
-    if !mission_kind.allows_research_roles() {
-        return;
-    }
-    out.push_str(&format!("MISSION FOCUS: {}\n", mission_kind.label()));
-    out.push_str("MISSION CONTRACT:\n");
-    match mission_kind {
-        SwarmMissionKind::Research => out.push_str(
-            "- This is a research mission: prioritize external sources, evidence, and ranked strategy discovery over routine code implementation.\n",
-        ),
-        SwarmMissionKind::ComputationalResearch => out.push_str(
-            "- This is a computational-research mission: prioritize modeling, experiments, quantitative evidence, and reproducible analysis over routine code implementation.\n",
-        ),
-        SwarmMissionKind::General => {}
+    if mission_kind.allows_research_roles() {
+        out.push_str(&format!("MISSION FOCUS: {}\n", mission_kind.label()));
     }
 }
 
-// Role contract for a `research` / `computational-research` producer that WRITES
-// its own findings file (parallel research, step 3 — see validator INV-06).
-// Keeps the no-verification discipline of the read-only research contract but
-// flips the deliverable: investigate AND persist the findings to the file this
-// task owns, leaving the master index to the single `integrate` task.
-fn research_writer_contract_lines() -> &'static [&'static str] {
-    &[
-        "You are a research WRITER: investigate your assigned topic AND write your findings to the output file this task owns. Produce real, well-sourced content in the file — not just notes for a downstream writer.",
-        "Use your file-writing tools to create or update ONLY your assigned file (named in your task / the FILE CHECKLIST below). Do NOT write, edit, or delete any other file — the `integrate` task owns the master index, and your peers own their own files.",
-        "Follow the judge's per-file content map: write exactly the sources/topics assigned to your file, structured so the index integrator can link to it. Surface sources, methods, assumptions, and the strongest findings with evidence.",
-        "ROLE DISCIPLINE: Do NOT run tests, builds, lints, formatters, or any CI / verification commands — that belongs to the review agent. Do NOT duplicate investigation an upstream dependency already produced; cite it and build on it.",
-    ]
-}
-
-fn append_task_role_contract(out: &mut String, task: &SwarmTask) {
-    let Some(role) = task.role.as_deref().and_then(normalize_role_label) else {
-        return;
-    };
+fn append_task_role_contract(out: &mut String, writes: bool, role: Option<&str>) {
+    let Some(role) = role else { return };
     out.push_str("ROLE CONTRACT:\n");
-    out.push_str("- Act strictly as the assigned role for this task.\n");
-    // A research / computational-research producer that writes its own findings
-    // (parallel research) gets the writer contract instead of the read-only one.
-    let research_writer =
-        task.writes && matches!(role.as_str(), "research" | COMPUTATIONAL_RESEARCH_ROLE);
-    let contract_lines = if research_writer {
-        let guide = if role == COMPUTATIONAL_RESEARCH_ROLE {
-            "research-experiment"
-        } else {
-            "research-evidence"
-        };
-        out.push_str(&format!(
-            "- See NitSkill {guide} for the evidence workflow.\n"
-        ));
-        research_writer_contract_lines()
-    } else {
-        role_contract_lines(role.as_str())
+    let skill = match role {
+        "propose" => "swarm-propose",
+        "judge" => "swarm-judge",
+        "integrate" => "swarm-integrate",
+        "review" => "swarm-review",
+        "test" => "swarm-test",
+        "research" => "research-evidence",
+        COMPUTATIONAL_RESEARCH_ROLE => "research-experiment",
+        _ => "",
     };
-    for line in contract_lines {
-        out.push_str(&format!("- {line}\n"));
+    if !skill.is_empty() {
+        out.push_str(&format!("NitSkill {skill}\n"));
     }
-    if let Some(lines) = role_response_format_lines(role.as_str()) {
-        out.push_str("RESPONSE FORMAT:\n");
-        for line in lines {
-            out.push_str(&format!("- {line}\n"));
+    match (role, writes) {
+        ("research" | COMPUTATIONAL_RESEARCH_ROLE, true) => {
+            out.push_str("Research WRITER: follow the judge's map. Update ONLY your assigned file with sourced findings. Leave the index to the integrator. Do NOT run project tests, builds, lints or CI.\n");
         }
+        ("integrate", false) => {
+            out.push_str("Combine the supplied results into the requested answer in your reply. Resolve conflicts and explain uncertainty. Do not edit files.\n")
+        }
+        _ => {
+            for line in role_contract_lines(role) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    if matches!(role, "research" | COMPUTATIONAL_RESEARCH_ROLE) {
+        out.push_str("RESPONSE FORMAT:\nSources: cite references\nMethods: give reproducible steps\nAssumptions: note uncertainty\nRanked strategies: explain tradeoffs\n");
     }
 }
 
@@ -1178,16 +822,20 @@ fn append_task_done_and_artifacts(out: &mut String, task: &SwarmTask) {
 
 fn append_task_scope_section(
     out: &mut String,
-    task: &SwarmTask,
+    role_kind: Option<&str>,
     scope_files: &[String],
     spawn_cwd: &Path,
+    reply_handoff: bool,
 ) {
     if scope_files.is_empty() {
         return;
     }
-    let role = task.role.as_deref().and_then(normalize_role_label);
-    let role_kind = role.as_deref();
-    if role_kind == Some("integrate") {
+    if reply_handoff || matches!(role_kind, Some("analyze" | "draft" | "check")) {
+        out.push_str("\nRead-only references. Use only those relevant to your assigned item.\n");
+        for path in scope_files {
+            out.push_str(&format!("- {path}\n"));
+        }
+    } else if role_kind == Some("integrate") {
         append_task_integrate_checklist(out, scope_files);
     } else if role_kind == Some("judge") {
         append_task_judge_checklist(out, scope_files);
@@ -1198,29 +846,16 @@ fn append_task_scope_section(
     }
 }
 
-// When a task carries a shard_index, override the agent's view of "what to
-// do" with the shard's own slice of the file list. Comes AFTER the full
-// scope checklist so the agent still sees the broader context but is
-// unambiguous that only the shard subset is its responsibility for this
-// turn.
 fn append_task_shard_section(out: &mut String, task: &SwarmTask, shard_files: Option<&[String]>) {
     let Some((idx, total)) = task.shard_index else {
         return;
     };
-    let Some(files) = shard_files else {
+    out.push_str(&format!("\n## YOUR SHARD ({idx}/{total})\n"));
+    let Some(files) = shard_files.filter(|files| !files.is_empty()) else {
+        out.push_str("Empty shard. Report the missing assignment without editing.\n");
         return;
     };
-    out.push_str(&format!(
-        "\n## YOUR SHARD ({idx}/{total}) — non-negotiable\n"
-    ));
-    out.push_str("The runtime split this large-scope refactor into sequential shards on the same writer agent. ");
-    out.push_str("You are responsible for the file slice below. The earlier FILE CHECKLIST shows the full scope for context, but for THIS turn you must:\n");
-    out.push_str("- Modify ONLY the files in the shard list below.\n");
-    out.push_str("- Modify EVERY file in the shard list. \"Deferred\" / \"out of scope\" are task failures (orchestrator re-dispatches with the gap as a continuation).\n");
-    if files.is_empty() {
-        out.push_str("\n(Empty shard — propose/judge dependencies have not yet declared files. Pull from the FILE CHECKLIST above using your shard index, sorted alphabetically.)\n");
-        return;
-    }
+    out.push_str("Modify ONLY the files in the shard list below. Account for each file.\n");
     out.push_str(&format!(
         "\nShard files ({} total in this shard):\n",
         files.len()
@@ -1232,11 +867,12 @@ fn append_task_shard_section(out: &mut String, task: &SwarmTask, shard_files: Op
 
 fn append_task_integrate_checklist(out: &mut String, scope_files: &[String]) {
     out.push_str("\n## FILE CHECKLIST (informational hint)\n");
-    out.push_str("Scope comes from propose/judge `swarm_artifacts.files`. Follow the JUDGE'S VERDICT end-to-end. Inspect these candidate files. Record untouched paths under `audit-only` and necessary additional edits under `out-of-scope edits`, with reasons. Missing paths are advisory unless NIT_STRICT_CHECKLIST=1. Stub and incomplete-split checks still apply. Keep tests in dedicated test files and preserve comments that explain invariants. See NitSkill workspace-scope.\n");
+    out.push_str(
+        "Inspect candidates from propose/judge `swarm_artifacts.files` against the verdict. Explain unchanged files under `audit-only`.\n",
+    );
     for (i, path) in scope_files.iter().enumerate() {
         out.push_str(&format!("{}. {path}\n", i + 1));
     }
-    out.push_str("\nAfter finishing, list every file you actually changed and what you changed in each. Out-of-scope edits and audit-only decisions go in their own sub-sections so the reviewer can audit.\n");
 }
 
 fn append_task_propose_scope(out: &mut String, scope_files: &[String]) {
@@ -1279,18 +915,10 @@ fn append_task_judge_checklist(out: &mut String, scope_files: &[String]) {
         return;
     }
     out.push_str("\n## PROPOSER-NOMINATED FILES (your authoritative selection set)\n");
-    out.push_str("Every path below was nominated by an upstream proposer's `swarm_artifacts.files` array. Your `swarm_artifacts.files` is AUTHORITATIVE: when non-empty, the runtime drops the proposer arrays entirely and uses ONLY your list as the integrator's FILE CHECKLIST. The structural-compliance check, the prompt the integrator sees, and the re-dispatch logic all consult the same selection.\n");
-    out.push('\n');
+    out.push_str("Your nonempty `files` array replaces this list. Include accepted and new paths, omit rejected ones. An empty array falls back to the proposer union.\n");
     for (i, path) in scope_files.iter().enumerate() {
         out.push_str(&format!("{}. {path}\n", i + 1));
     }
-    out.push('\n');
-    out.push_str("Your levers on this list:\n");
-    out.push_str("- Files you ACCEPT: include them in your `swarm_artifacts.files`. The integrator will be required to modify each one.\n");
-    out.push_str("- Files you REJECT (e.g. a proposer split-plan you didn't adopt, an audit-only file the proposer mistakenly included): leave them OUT of your `swarm_artifacts.files`. The runtime will not include them in the integrator's checklist, and the integrator will not be re-dispatched for failing to touch them. Call the rejection out in your `notes` so the integrator and the operator understand the reasoning.\n");
-    out.push_str("- Files you want to ADD that no proposer mentioned (e.g. a callsite the proposers missed): include the path in your `swarm_artifacts.files`. It enters the checklist via your authority.\n");
-    out.push('\n');
-    out.push_str("If you publish an EMPTY `files` array — or omit the field — the runtime falls back to the proposer union as a backward-compat safety net. Always publish a deliberate selection; an empty array means \"defer to the proposers\", not \"no files are required\".\n");
 }
 
 // Inject the exact crate scope so test/review agents can't drift into
@@ -1330,84 +958,51 @@ fn append_task_cargo_scope(out: &mut String, scope_files: &[String], is_test: bo
     );
 }
 
-fn append_task_dependency_outputs(
+fn append_task_dependency_header(
     out: &mut String,
-    task: &SwarmTask,
-    deps: Option<&[(String, String)]>,
+    role_kind: Option<&str>,
+    writes: bool,
+    count: usize,
     proposers_skipped: bool,
 ) {
-    let Some(deps) = deps.filter(|d| !d.is_empty()) else {
-        return;
-    };
-    let role_kind = task.role.as_deref().and_then(normalize_role_label);
-    let role_kind = role_kind.as_deref();
-    // Header phrasing signals how the integrator should treat the payload.
-    // "Dependency outputs" reads as informational; for integrate we
-    // escalate to "IMPLEMENTATION PLAN (BINDING)" so the writer knows
-    // the proposer choices aren't suggestions.
     if role_kind == Some("judge") {
         out.push_str(&format!(
-            "\nDependency outputs ({} proposals to evaluate — read ALL of them carefully before choosing):\n",
-            deps.len()
+            "\nDependency outputs ({count} proposals to evaluate):\n"
         ));
-    } else if role_kind == Some("integrate") {
-        out.push_str(
-            "\n## IMPLEMENTATION PLAN (BINDING — follow verbatim)\n\
-             The proposer/judge output(s) below are the authoritative plan for this task. \
-             Treat specific file paths, identifiers, constants, and ordering as fixed \
-             requirements, not suggestions. See your ROLE \
-             CONTRACT above for when a deviation is allowed and how to report it.\n",
-        );
+    } else if role_kind == Some("integrate") && writes {
+        out.push_str("\n## IMPLEMENTATION PLAN (BINDING within your assigned scope)\n");
         if proposers_skipped {
             out.push_str(
-                "Proposer outputs are intentionally omitted — the judge below has consolidated them into a single binding plan, and reading both would duplicate content and crowd out tool-use budget. The raw proposer reports are still on disk under `.nit/swarm/<mission>/tasks/propose-*/output.md` if you need to consult them; do NOT try to re-derive proposer detail from the judge's verdict on your own.\n",
+                "Proposer outputs are intentionally omitted. Use the consolidated verdict. Originals: .nit/swarm/<mission>/tasks/propose-*\n",
             );
         }
     } else {
         out.push_str("\nDependency outputs:\n");
     }
-    for (label, output) in deps.iter() {
-        out.push_str(&format!("\n---\nDEP: {label}\n"));
-        out.push_str(output.trim());
-        out.push('\n');
-    }
 }
 
-fn append_task_structured_artifacts(out: &mut String, task: &SwarmTask) {
-    // Propose/judge tasks always emit the structured-artifacts block so
-    // downstream integrators can parse the declared `files` array (the
-    // substrate's structural-compliance check diffs this against on-disk
-    // writes). Other read-only roles get the block only when the planner
-    // explicitly requested it via task.artifacts.
-    let role_kind = task.role.as_deref().and_then(normalize_role_label);
-    let role_kind = role_kind.as_deref();
-    let is_propose_or_judge = matches!(role_kind, Some("propose") | Some("judge"));
-    if task.artifacts.is_empty() && !is_propose_or_judge && !task.writes {
+fn append_task_structured_artifacts(
+    out: &mut String,
+    task: &SwarmTask,
+    role: Option<&str>,
+    reply_handoff: bool,
+) {
+    let handoff = !reply_handoff && matches!(role, Some("propose" | "judge"));
+    let verifier = matches!(role, Some("test" | "review"));
+    if task.artifacts.is_empty() && !handoff && !task.writes && !verifier {
         return;
     }
-    out.push_str("\n## STRUCTURED ARTIFACTS (REQUIRED)\n");
-    out.push_str("You MUST include a ```json code block at the END of your response with this exact structure:\n");
-    out.push_str("```\n");
-    out.push_str("{\n");
-    out.push_str("  \"type\": \"swarm_artifacts\",\n");
-    out.push_str("  \"version\": 1,\n");
-    out.push_str(&format!("  \"task_id\": \"{}\",\n", task.id));
-    out.push_str("  \"summary\": \"one-line summary of what you did or found\",\n");
-    out.push_str("  \"artifacts\": {\n");
-    out.push_str("    \"files\": [\"path/to/file\"],\n");
-    out.push_str("    \"diffs\": [{\"path\": \"path/to/file\", \"summary\": \"what changed\"}],\n");
-    out.push_str("    \"commands\": [\"<project test command>\"],\n");
-    out.push_str("    \"risks\": [\"potential issue\"],\n");
-    out.push_str("    \"notes\": [\"additional context\"],\n");
-    out.push_str("    \"findings\": [{\"file\": \"path/to/file\", \"line\": 42, \"severity\": \"error\", \"issue\": \"one-line description\", \"category\": \"fmt|clippy|test|other\", \"suggestion\": \"concrete fix text\"}]\n");
-    out.push_str("  }\n");
-    out.push_str("}\n");
-    out.push_str("```\n");
-    out.push_str("Use the relevant keys. Test/review roles alone emit actionable `findings` for one integrator retry. Writers use `files`, `diffs` and `notes`. See NitSkill swarm-handoff for examples.\n");
+    out.push_str("\n## STRUCTURED ARTIFACTS (REQUIRED)\nInclude a JSON block before sign-off (NitSkill swarm-handoff). Use relevant keys only.\n```json\n");
+    let id = serde_json::to_string(&task.id).expect("string id");
+    let findings = if verifier { r#","findings":[]"# } else { "" };
+    out.push_str(&format!(r#"{{"type":"swarm_artifacts","version":1,"task_id":{id},"summary":"<result>","artifacts":{{"files":[],"diffs":[],"commands":[],"risks":[],"notes":[]{findings}}}}}"#));
+    out.push_str("\n```\n");
     if task.writes {
-        out.push_str("List only created or updated workspace-relative files in `files`. Record deletions, audit-only paths and legitimate no-ops in `notes`.\n");
-    } else if is_propose_or_judge {
-        out.push_str("Include EVERY file the integrator must MODIFY or CREATE in `files`. Put paths read for context and AUDIT-ONLY decisions in `notes`. The judge selects the final scope hints.\n");
+        out.push_str("List only created or updated workspace-relative paths in `files`. Give path and summary per diff. Put deletions, audits and no-ops in `notes`.\n");
+    } else if handoff {
+        out.push_str("Include EVERY file the integrator must MODIFY or CREATE in `files`. Put paths read for context and AUDIT-ONLY decisions in `notes`.\n");
+    } else if reply_handoff || matches!(role, Some("analyze" | "draft" | "check")) {
+        out.push_str("Keep the result in your reply. Put evidence and open questions in `notes`. Leave `files`, `diffs` and `commands` empty.\n");
     }
 }
 
@@ -1418,24 +1013,68 @@ pub(super) fn build_synthesis_prompt(state: &AppState, run: &SwarmRun) -> String
     out.push_str("Operator request:\n");
     out.push_str(run.root_prompt.trim());
     out.push_str("\n\nAgent outputs:\n");
-    for task in run.tasks.iter() {
-        append_synthesis_agent_output(&mut out, run, task);
+    let summarized = super::work_groups::summarized(run);
+    if !summarized.is_empty() {
+        out.push_str("Combined reports summarize their inputs. Treat these as reported findings and flag evidence gaps.\n");
     }
-    append_synthesis_gates(&mut out, state, run);
+    let mut reports = Vec::new();
+    for task in &run.tasks {
+        if summarized.contains(task.id.as_str())
+            && task.state == SwarmTaskState::Done
+            && !task.failed
+            && !task.expected_artifacts_missing
+            && !run.mail.updated_by_operator.contains(&task.id)
+        {
+            continue;
+        }
+        reports.push(synthesis_report(run, task));
+    }
+    let room = super::input::room(Some(state), &run.planner_agent_id);
+    let mut footer = String::new();
+    append_synthesis_footer(&mut footer, state, run, room);
+    let mut space = room.saturating_sub(out.len() + footer.len());
+    let mut board = String::new();
+    // Only checks explicitly addressed to the board may reach this
+    // prompt. Direct task mail is private to its designated successor.
+    if !run.tasks.iter().any(|t| t.id == "board") {
+        let checks = run.mail.board_checks();
+        let mut check_room = super::input::auxiliary_room(space, &reports);
+        super::evidence::append(&mut board, &mut [], &checks, &mut check_room);
+        space -= board.len();
+    }
+    super::input::append(&mut out, &reports, space);
+    out.push_str(&board);
+    out.push_str(&footer);
+    out
+}
+
+fn append_synthesis_footer(out: &mut String, state: &AppState, run: &SwarmRun, room: usize) {
+    append_synthesis_gates(out, state, run, room);
     if let Some(extra) = run.synthesis_prompt.as_deref() {
         out.push_str("\n\nSynthesis notes:\n");
         out.push_str(extra.trim());
         out.push('\n');
     }
+    if !run.mail.updated_by_operator.is_empty() {
+        let mut updated = run
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.state == SwarmTaskState::Done && run.mail.updated_by_operator.contains(&t.id)
+            })
+            .peekable();
+        if updated.peek().is_some() {
+            out.push_str("\nThe operator gave later instructions to these tasks:");
+            for task in updated {
+                out.push(' ');
+                out.push_str(&task.id);
+            }
+            out.push_str(". Preserve their updated details only in the corresponding outputs. Use the revised drafts as the source for final wording, even when a check omits a detail. Flag unresolved conflicts. A follow-up is not proof of correctness.\n");
+        }
+    }
     out.push_str(
-        "\nResponse requirements (TEXT ONLY — no tool calls, no edits, no commands):\n\
-        - Produce a cohesive synthesis of what the agents actually did and found.\n\
-        - Be decisive about the outcome: what worked, what didn't, what's still open.\n\
-        - If follow-up work or code changes are needed, DESCRIBE them in prose — do NOT perform them and do NOT produce diffs/patches. The operator will decide what to do next.\n\
-        - If gates failed or tests are missing, REPORT that as a finding in the synthesis. Do NOT attempt to fix or rerun anything.\n\
-        - Remember: you are a read-only text summarizer. Every tool call you make is a bug.\n",
+        "\nReport actual results, failed gates, missing tests and open work. Text only.\n",
     );
-    out
 }
 
 fn run_has_reviewer_role(run: &SwarmRun) -> bool {
@@ -1451,29 +1090,16 @@ fn run_has_reviewer_role(run: &SwarmRun) -> bool {
 }
 
 fn append_synthesis_constraints(out: &mut String, has_reviewer: bool) {
-    out.push_str(
-        "You are the SWARM SYNTHESIZER. Your ONLY job is to produce a text report that combines the agent outputs below into a single cohesive answer for the operator.\n\n",
-    );
-    out.push_str(
-        "ABSOLUTE CONSTRAINTS (these override any other instruction you may have received):\n\
-        1. DO NOT USE ANY TOOLS that edit files, write files, create files, delete files, move files, apply patches, or modify the workspace in any way. You are a pure read-only text summarizer.\n\
-        2. DO NOT USE ANY TOOLS that run shell commands, bash, tests, builds, linters, formatters, type-checkers, CI pipelines, `cargo`/`npm`/`just`/`make`/`python -m pytest`/etc. — whatever this project's toolchain uses. Verification has ALREADY happened upstream.\n\
-        3. DO NOT re-read source files, re-investigate the codebase, or call any code-search/grep/glob/find tools. The agent reports below are your ONLY source of truth.\n\
-        4. DO NOT call any MCP tools or external integrations. Text output only.\n\
-        5. DO NOT attempt to \"fix\" anything you notice in the reports — if you notice a problem, REPORT it in your synthesis as a known issue for the operator to decide on. You are not the integrator, not the reviewer, not the test runner.\n\n",
-    );
+    out.push_str("You are the SWARM SYNTHESIZER. Answer from the reports below. No tools, commands, edits or patches. Distinguish verified outcomes from claims.\n");
     if has_reviewer {
-        out.push_str(
-            "A dedicated review/test agent already ran in this swarm — its output is in the agent reports below. Treat its verification findings as authoritative. If its findings are missing, ambiguous, or contradict another agent, note the gap in your synthesis text — DO NOT run verification yourself to resolve it.\n\n",
-        );
+        out.push_str("Include the review/test agent's findings and any gaps.\n");
     } else {
-        out.push_str(
-            "This swarm did not include a dedicated review/test agent. If verification is missing from the agent reports below, SURFACE THAT AS A GAP in your synthesis text (e.g. \"tests were not run by any agent — operator should verify manually\"). DO NOT run verification yourself. DO NOT edit files to fix issues. Your output is text only.\n\n",
-        );
+        out.push_str("No dedicated review/test agent. Flag missing verification.\n");
     }
 }
 
-fn append_synthesis_agent_output(out: &mut String, run: &SwarmRun, task: &SwarmTask) {
+fn synthesis_report<'a>(run: &SwarmRun, task: &'a SwarmTask) -> super::input::Report<'a> {
+    let mut out = String::new();
     out.push_str(&format!(
         "\n---\nAGENT: {}\nTASK: {} ({})\n",
         task.agent_id,
@@ -1492,18 +1118,22 @@ fn append_synthesis_agent_output(out: &mut String, run: &SwarmRun, task: &SwarmT
         "STATUS: {}\n",
         task_state_synthesis_label(task.state)
     ));
+    let mut body = task
+        .output
+        .as_deref()
+        .map(super::task_mail::ordinary)
+        .unwrap_or_else(|| "(no output)".into());
     if let Some(summary) = task_artifacts_summary_for_prompt(task, &run.mission_id) {
-        out.push_str("ARTIFACTS:\n");
-        out.push_str(summary.trim());
-        out.push('\n');
+        body = format!("ARTIFACTS:\n{}\n{}", summary.trim(), body.trim()).into();
     } else if task.expected_artifacts_missing {
         out.push_str("ARTIFACTS: expected but missing parseable swarm_artifacts JSON block\n");
     }
-    if let Some(output) = task.output.as_deref() {
-        out.push_str(output.trim());
-        out.push('\n');
-    } else {
-        out.push_str("(no output)\n");
+    super::input::Report {
+        header: out,
+        body,
+        priority: task.state == SwarmTaskState::Failed
+            || task.role.as_deref() == Some("judge")
+            || run.mail.updated_by_operator.contains(&task.id),
     }
 }
 
@@ -1519,32 +1149,42 @@ fn task_state_synthesis_label(state: SwarmTaskState) -> &'static str {
     }
 }
 
-fn append_synthesis_gates(out: &mut String, state: &AppState, run: &SwarmRun) {
+fn append_synthesis_gates(out: &mut String, state: &AppState, run: &SwarmRun, room: usize) {
     let Some(label) = run_gates_label(run) else {
         return;
     };
     out.push_str("\n\nVerification gates:\n");
     out.push_str(&format!("Bundle: {label}\n"));
-    for gate in dashboard_gate_rows(state, run).iter() {
+    // One copy of each command and result. Bound optional logs so a
+    // verbose verifier cannot displace the judge or the source reports.
+    let gates = dashboard_gate_rows(state, run);
+    let log_chars = SWARM_VERIFY_MAX_CHARS.min(room / 32);
+    let per_gate = log_chars / gates.len().max(1);
+    for gate in &gates {
         out.push_str(&format!(
             "- {}: {} ({})\n",
             gate.name, gate.status, gate.command
         ));
+        if let Some(note) = gate.notes.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push_str(&truncate_chars(note.trim(), per_gate));
+            out.push('\n');
+        }
     }
     if let Some(report) = run.gate_report.as_ref() {
-        out.push_str("Structured report:\n```json\n");
-        if let Ok(json) = serde_json::to_string_pretty(report) {
-            out.push_str(&json);
-        } else {
-            out.push_str("{\"overall_ok\":false}");
-        }
-        out.push_str("\n```\n");
+        out.push_str(&format!(
+            "Overall verification passed: {}\n",
+            report.overall_ok
+        ));
     } else {
         out.push_str("Structured report: (missing)\n");
-    }
-    if let Some(output) = run.gate_output.as_deref() {
-        out.push_str("\nVerifier raw output (truncated):\n");
-        out.push_str(&truncate_chars(output, SWARM_VERIFY_MAX_CHARS));
-        out.push('\n');
+        if let Some(output) = run.gate_output.as_deref() {
+            out.push_str("\nVerifier raw output (truncated):\n");
+            out.push_str(&truncate_chars(output, log_chars));
+            out.push('\n');
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/swarm_general_roles.rs"]
+mod general_roles;

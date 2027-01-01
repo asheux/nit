@@ -368,6 +368,71 @@ impl Editor {
 }
 
 #[test]
+fn markdown_reader_wheel_keeps_visible_links_and_selection_in_document_coordinates() {
+    let mut editor = Editor::new(&format!(
+        "Top\n\nSome [linked](#last) text\n\n{}\n# Last",
+        "more content\n\n".repeat(18)
+    ));
+    let source = editor.state.editor_buffer().cursor;
+    assert!(editor.key(KeyCode::Char('n')));
+    let link = editor.reader.page.point();
+    let cursor = editor.reader.cursor().unwrap();
+    assert!(editor.mouse(MouseEventKind::ScrollDown, 55, 5));
+    assert_eq!(editor.reader.page.point(), link);
+    assert_eq!(editor.reader.page.link(), Some("#last"));
+    assert_eq!(editor.reader.cursor().unwrap().y, cursor.y - 1);
+    assert!(editor.click(55, 5));
+    assert_eq!(editor.reader.page.point(), link);
+    assert!(editor.click(cursor.x, cursor.y - 1));
+    editor.drag(cursor.x + 5, cursor.y - 1);
+    assert!(editor.up(cursor.x + 5, cursor.y - 1));
+    assert_eq!(
+        editor.reader.page.selected_text().as_deref(),
+        Some("linked")
+    );
+    assert!(editor.event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 20,
+        row: 5,
+        modifiers: KeyModifiers::SHIFT,
+    })));
+    editor.draw(56, 14);
+    assert!(editor.reader.cursor().is_none());
+    assert!(editor.reader.page.link().is_none());
+    assert_eq!(
+        editor.reader.page.selected_text().as_deref(),
+        Some("linked")
+    );
+    assert!(editor.key(KeyCode::Esc));
+    assert!(editor.reader.page.selected_text().is_none());
+    assert_eq!(editor.reader.cursor().unwrap().y, 1);
+    assert!(editor.key(KeyCode::Down));
+    assert_eq!(editor.reader.cursor().unwrap().y, 2);
+    assert_eq!(editor.state.editor_buffer().cursor, source);
+}
+
+#[test]
+fn markdown_reader_indicator_tracks_the_last_visible_page_across_reflow() {
+    let mut editor = Editor::new(&"word ".repeat(120));
+    let marker = |editor: &mut Editor, width, height| {
+        let page = editor.draw(width, height);
+        page.chars().position(|ch| ch == '█').map(|pos| {
+            assert_eq!(pos % width as usize, width as usize - 1);
+            pos / width as usize
+        })
+    };
+    assert_eq!(marker(&mut editor, 42, 10), Some(1));
+    assert!(editor.mouse(MouseEventKind::ScrollDown, 20, 2));
+    assert_eq!(marker(&mut editor, 42, 10), Some(2));
+    assert!(editor.key(KeyCode::End));
+    assert_eq!(marker(&mut editor, 42, 10), Some(8));
+    assert_eq!(marker(&mut editor, 27, 7), Some(5));
+    assert!(editor.mouse(MouseEventKind::ScrollUp, 20, 2));
+    assert_eq!(marker(&mut editor, 27, 7), Some(4));
+    assert_eq!(marker(&mut editor, 92, 24), None);
+}
+
+#[test]
 fn markdown_reader_default_preserves_explicit_edit_and_respects_source_jumps() {
     let mut e = Editor::new("note");
     assert!(e.reader.reading);

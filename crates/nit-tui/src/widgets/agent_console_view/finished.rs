@@ -4,12 +4,18 @@ use super::*;
 use nit_core::state::{ConsoleAction, ReplyTone, TurnOutcome};
 use unicode_segmentation::UnicodeSegmentation;
 
-fn failed(msg: &AgentMessage) -> Option<&'static str> {
-    match msg.turn.map(|t| t.outcome) {
-        Some(TurnOutcome::Failed) => {
-            Some(nit_core::agent_bus::provider_failure(&msg.text).unwrap_or("Failed"))
-        }
-        Some(TurnOutcome::Aborted) => Some("Aborted locally · stop requested"),
+fn failed(msg: &AgentMessage, artifact: Option<usize>) -> Option<String> {
+    match msg.turn.as_ref().map(|t| t.outcome) {
+        Some(TurnOutcome::Failed) => Some(
+            nit_core::agent_bus::provider_failure_reason(&msg.text).unwrap_or_else(|| {
+                if artifact.is_some() {
+                    "Failed · open Artifacts for details".into()
+                } else {
+                    "Failed · see Agent Ops → Diag".into()
+                }
+            }),
+        ),
+        Some(TurnOutcome::Aborted) => Some("Aborted locally · stop requested".into()),
         _ => None,
     }
 }
@@ -22,7 +28,7 @@ pub(super) fn work_kind(state: &AppState, msg: &AgentMessage) -> Option<&'static
         || src == "swarm"
         || crate::swarm::is_chat_clone_agent_id(src)
         || matches!(
-            msg.turn.map(|t| t.outcome),
+            msg.turn.as_ref().map(|t| t.outcome),
             Some(TurnOutcome::Failed | TurnOutcome::Aborted)
         )
     {
@@ -63,7 +69,10 @@ pub(super) fn updates(first: usize, count: usize, open: bool, width: usize) -> T
     };
     ThreadRow {
         text,
-        kind: ThreadRowKind::TeamUpdates { first },
+        kind: ThreadRowKind::TeamUpdates {
+            first,
+            pages: Vec::new(),
+        },
     }
 }
 
@@ -74,19 +83,23 @@ pub(super) fn rows(
     artifact: Option<usize>,
 ) -> Vec<ThreadRow> {
     let src = msg.agent_id.as_deref().unwrap_or("Agent");
-    let agent = state
-        .agents
-        .agents_get(src)
-        .map(|a| a.role.trim())
-        .filter(|role| !role.is_empty())
+    let clone = swarm_clone_label(src);
+    let agent = clone
+        .as_deref()
+        .or_else(|| state.agents.agents_get(src).map(|a| a.role.trim()))
+        .filter(|name| !name.is_empty())
         .unwrap_or(src);
-    let elapsed = msg.turn.and_then(|turn| turn.elapsed_ms).map(|ms| {
-        if ms < 1000 {
-            "<1s".into()
-        } else {
-            format_duration_compact(Duration::from_millis(ms))
-        }
-    });
+    let elapsed = msg
+        .turn
+        .as_ref()
+        .and_then(|turn| turn.elapsed_ms)
+        .map(|ms| {
+            if ms < 1000 {
+                "<1s".into()
+            } else {
+                format_duration_compact(Duration::from_millis(ms))
+            }
+        });
     if msg.kind.as_deref() == Some("compile-retry") && msg.turn.is_none() {
         return vec![header(
             &format!("  ↳ Compile retry · {agent}"),
@@ -96,16 +109,24 @@ pub(super) fn rows(
         )];
     }
     if let Some(kind) = work_kind(state, msg) {
-        let name = compact_swarm_clone_label(src).unwrap_or_else(|| agent.to_owned());
-        return vec![header(
-            &format!("    ↳ {kind} · {name}"),
-            elapsed.as_deref(),
-            width,
-            artifact,
-        )];
+        let indent = if width < super::breather::WIDE_TURN {
+            ""
+        } else {
+            "    "
+        };
+        let label = if clone.is_some() {
+            format!("{indent}↳ {agent}")
+        } else {
+            format!("{indent}↳ {kind} · {agent}")
+        };
+        let mut rows = vec![header(&label, elapsed.as_deref(), width, artifact)];
+        if let Some(note) = msg.turn.as_ref().and_then(|t| t.team_update.as_deref()) {
+            super::progress::append_finished(&mut rows, agent, note, width);
+        }
+        return rows;
     }
     let mut rows = if state.multipane.is_some() {
-        let outcome = match msg.turn.map(|turn| turn.outcome) {
+        let outcome = match msg.turn.as_ref().map(|turn| turn.outcome) {
             Some(TurnOutcome::Failed) => "Failed",
             Some(TurnOutcome::Aborted) => "Aborted",
             _ => "Done",
@@ -138,8 +159,16 @@ pub(super) fn rows(
     if state.multipane.is_some() && width < 60 {
         return rows;
     }
-    if let Some(reason) = failed(msg) {
-        rows.push(notice(&format!("  ↳ {reason}"), width));
+    if let Some(reason) = failed(msg, artifact) {
+        let (mut prefix, indent) = if width >= 16 {
+            ("  ↳ ", "    ")
+        } else {
+            ("", "")
+        };
+        for line in wrap_visual_line(&reason, width.saturating_sub(indent.len())) {
+            rows.push(notice(&format!("{prefix}{line}"), width));
+            prefix = indent;
+        }
     } else {
         let (body, truncated) = reply::body(&msg.text, width);
         if body.is_empty() && !truncated {
@@ -160,7 +189,7 @@ fn notice(text: &str, width: usize) -> ThreadRow {
     }
 }
 
-fn fit(text: &str, width: usize) -> String {
+pub(super) fn fit(text: &str, width: usize) -> String {
     let mut left = width;
     text.graphemes(true)
         .filter(|s| !s.chars().any(char::is_control))
@@ -272,7 +301,20 @@ pub(super) fn remember(state: &mut AppState, row: &ThreadRow, line: usize, area:
             row.text[..action_start(&row.text)].width(),
             ConsoleAction::Artifact(idx),
         ),
-        ThreadRowKind::TeamUpdates { first } => (0, ConsoleAction::TeamUpdates(first)),
+        ThreadRowKind::TeamUpdates { first, ref pages } => {
+            // The specific page buttons take precedence over the disclosure.
+            for (range, page) in pages {
+                let start = row.text[..range.start].width() as u16;
+                let end = row.text[..range.end].width() as u16;
+                state.agents.console_rows_cache.remember_button(
+                    area.x + start..area.x + end,
+                    y,
+                    line,
+                    ConsoleAction::UpdatePage(*page),
+                );
+            }
+            (0, ConsoleAction::TeamUpdates(first))
+        }
         _ => return,
     };
     state.agents.console_rows_cache.remember_button(

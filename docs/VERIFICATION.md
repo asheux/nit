@@ -15,7 +15,7 @@ If you already have nit, CBMC and a copy of the repository, [find a counterexamp
 1. [Install nit](../README.md#install) and open a new terminal. Get the example files if you need a checkout.
 
    ```sh
-   git clone --depth 1 --branch v0.2.27 https://github.com/asheux/nit.git nit-examples
+   git clone --depth 1 --branch v0.2.28 https://github.com/asheux/nit.git nit-examples
    cd nit-examples
    ```
 
@@ -71,7 +71,7 @@ Expect **Verified**. The class keeps valid indexes unchanged and limits every re
 
 ### Verify swarm size with Kani
 
-The [Rust example](../examples/verification/swarm_size.rs) checks [how many agents nit can start](../crates/nit-tui/src/swarm/capacity.rs) for every open-file limit the computer can store as a Rust `usize`.
+The [Rust example](../examples/verification/swarm_size.rs) checks [how many agent turns can run at once](../crates/nit-tui/src/swarm/capacity.rs) for every open-file limit the computer can store as a Rust `usize`.
 
 1. On a [supported macOS or Linux host](https://model-checking.github.io/kani/install-guide.html), install Kani. You can skip the CBMC installation.
 
@@ -88,17 +88,21 @@ The [Rust example](../examples/verification/swarm_size.rs) checks [how many agen
 
    Expect **Verified**. If nit reports an incompatible format, check the `kani` executable on `PATH`. nit reads Kani 0.69.x reports in format 0.1.0.
 
-The calculation reserves 32 slots for open files and connections, called **file descriptors**, plus four per agent. It allows 1 to 256 agents.
+The roster has no fixed size. When more agents are ready than can run at once, the others wait for a free slot. The calculation reserves 32 open files and connections, called **file descriptors**, for nit. Each active turn needs four more in this model.
 
-| Open-file limit | Agent cap | Calculation |
+| Open-file limit | Active turns | Calculation |
 | --- | --- | --- |
 | 35 | 1 | Below 36, the fallback applies even if the budget is too small. |
 | 36 | 1 | Four descriptors remain. |
 | 40 | 2 | Eight descriptors remain. |
 | 1,024 | 248 | 992 descriptors remain. |
-| 1,056 or more | 256 | The maximum applies. |
+| 1,056 | 256 | 1,024 descriptors remain. |
+| 4,096 | 1,016 | 4,064 descriptors remain. |
+| 16,416 | 4,096 | 16,384 descriptors remain. |
 
-In the editor, **Proof passed · Swarm size** confirms this calculation. Actual use may differ. Open **Evidence** for proof inputs or **Scan report** for separate findings.
+In the editor, **Proof passed · Swarm size** confirms the arithmetic. From 36 descriptors up, the estimated turns fit and fewer than four descriptors remain unused. Below 36, nit still tries one turn. Open **Evidence** for proof inputs or **Scan report** for separate findings.
+
+The proof covers the calculation alone. Other open files, memory and provider limits can affect how many agents actually start. When the system reports no finite open-file limit, nit estimates one turn per available CPU.
 
 ## Interpret a result
 

@@ -18,8 +18,9 @@ pub(crate) fn build_swarm_task_lines(
     width: usize,
 ) -> Vec<Line<'static>> {
     let mut out = Vec::new();
+    let owner = crate::swarm::compact_agent_display_id(&task.agent_id);
     out.push(popup_title_line(
-        &format!(" TASK  {}  {}", task.agent_id, task.state),
+        &format!(" TASK  {owner}  {}", task.state),
         theme,
     ));
     out.push(popup_rule_line(width, theme));
@@ -76,12 +77,13 @@ pub(crate) fn build_swarm_task_lines(
             theme,
         ));
     }
+    let directory = crate::swarm::task_directory(&task.id);
     push_wrapped_detail_lines(
         &mut out,
         "artifact",
         &format!(
             ".nit/swarm/{}/tasks/{}/artifacts.json",
-            view.mission_id, task.id
+            view.mission_id, directory
         ),
         theme,
         width,
@@ -95,7 +97,10 @@ pub(crate) fn build_swarm_task_lines(
     push_wrapped_detail_lines(
         &mut out,
         "output",
-        &format!(".nit/swarm/{}/tasks/{}/output.md", view.mission_id, task.id),
+        &format!(
+            ".nit/swarm/{}/tasks/{}/output.md",
+            view.mission_id, directory
+        ),
         theme,
         width,
     );

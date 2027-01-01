@@ -23,7 +23,7 @@ struct PoolState {
 
 enum IdleClaim {
     Reused(PoolWorker),
-    Dead(Box<WorkerInner>),
+    Retire(Box<WorkerInner>),
     Empty,
 }
 
@@ -66,11 +66,14 @@ impl ClaudePool {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().ok()?;
         loop {
+            if self.shutting_down.load(Ordering::Acquire) {
+                return None;
+            }
             match self.take_idle(&mut state, key, agent_id) {
                 IdleClaim::Reused(worker) => return Some(worker),
-                IdleClaim::Dead(dead) => {
+                IdleClaim::Retire(slot) => {
                     drop(state);
-                    dead.shutdown();
+                    slot.shutdown();
                     state = self.state.lock().ok()?;
                     continue;
                 }
@@ -88,7 +91,7 @@ impl ClaudePool {
     }
 
     /// Claim the affinity-preferred idle slot for `key` while the state lock is
-    /// held. `Reused` has already incremented `busy`; `Dead` is a slot that died
+    /// held. `Reused` has already incremented `busy`; `Retire` is a slot that became stale
     /// while parked and must be shut down off-lock (it blocks) before the scan
     /// retries; `Empty` falls through to the spawn path.
     fn take_idle(
@@ -98,11 +101,30 @@ impl ClaudePool {
         agent_id: &str,
     ) -> IdleClaim {
         let Some(idx) = find_idle_match(&state.idle, key, agent_id) else {
+            if let Some(session) = &key.session {
+                // Changed effort or permissions make a parked copy of this
+                // session stale as soon as another worker resumes it.
+                if let Some(idx) = state.idle.iter().position(|slot| {
+                    slot.key
+                        .session
+                        .as_ref()
+                        .is_some_and(|old| old.id == session.id)
+                }) {
+                    return IdleClaim::Retire(state.idle.remove(idx).expect("parked session"));
+                }
+                // Don't spend the next hour cold-starting a new conversation
+                // just because unrelated chats filled all the idle slots.
+                if state.busy + state.idle.len() >= self.cap {
+                    if let Some(oldest) = state.idle.pop_front() {
+                        return IdleClaim::Retire(oldest);
+                    }
+                }
+            }
             return IdleClaim::Empty;
         };
         let mut candidate = state.idle.remove(idx).expect("idx valid");
         if candidate.dead.load(Ordering::Acquire) {
-            return IdleClaim::Dead(candidate);
+            return IdleClaim::Retire(candidate);
         }
         candidate.agent_affinity = agent_id.to_string();
         candidate.last_used_at = Instant::now();
@@ -162,12 +184,13 @@ impl ClaudePool {
         inner.detach_receiver();
         let alive = matches!(inner.child.try_wait(), Ok(None));
         let healthy = alive && !inner.dead.load(Ordering::Acquire);
+        let mut state = lock_recover(&self.state);
         if !healthy || self.shutting_down.load(Ordering::Acquire) {
+            drop(state);
             self.destroy(inner);
             return;
         }
         inner.last_used_at = Instant::now();
-        let mut state = lock_recover(&self.state);
         state.busy = state.busy.saturating_sub(1);
         state.idle.push_back(inner);
         self.available.notify_one();

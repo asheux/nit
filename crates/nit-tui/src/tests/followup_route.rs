@@ -79,6 +79,93 @@ fn writer_topics_and_role_addresses_resolve_only_one_live_task() {
 }
 
 #[test]
+fn short_titles_and_numbers_distinguish_drafts_even_after_one_closes() {
+    for (first, second) in [
+        ("UK label", "US label"),
+        ("Pier 2 notice", "Pier 6 notice"),
+        ("Pier A notice", "Pier B notice"),
+        ("Part I", "Part II"),
+        ("Go guide", "C guide"),
+        ("C guide", "C++ guide"),
+        ("C++ guide", "C# guide"),
+    ] {
+        let (mut swarm, mut state, _dir) = fixture();
+        let tasks = &mut swarm.runs.get_mut(MID).unwrap().tasks;
+        for (t, title) in tasks.iter_mut().zip([first, second]) {
+            t.role = Some("draft".into());
+            t.writes = false;
+            t.title = title.into();
+        }
+        for (title, expected) in [(first, "task-00"), (second, "task-01")] {
+            let text = format!("Drafter, shorten the {title}");
+            let route = swarm.infer_followup(&state, MID, &text).unwrap().unwrap();
+            assert_eq!(route.0, expected, "{text}");
+        }
+        for ambiguous in ["Drafter, tell us more", "Drafter, use 01 as the example"] {
+            assert!(swarm.infer_followup(&state, MID, ambiguous).is_err());
+        }
+        swarm.runs.get_mut(MID).unwrap().tasks[0].state = crate::swarm::SwarmTaskState::Done;
+        let text = format!("Drafter, shorten the {first}");
+        state.agents.chat_input = text.clone();
+        assert!(!send(&mut swarm, &mut state), "{text}");
+        assert_eq!(state.agents.chat_input, text);
+        assert!(swarm.followups.is_empty());
+    }
+}
+
+#[test]
+fn a_verb_quantity_or_pronoun_is_not_a_recipient() {
+    let (mut swarm, state, _dir) = fixture();
+    for (first, second, instruction) in [
+        ("Add login", "Fix layout", "Please add tests"),
+        ("Go guide", "C guide", "Writer, go ahead"),
+        ("Part I", "Part II", "Writer, can I see it?"),
+        ("Pier 2 notice", "Pier 6 notice", "Writer, add 2 lines"),
+    ] {
+        let tasks = &mut swarm.runs.get_mut(MID).unwrap().tasks;
+        tasks[0].title = first.into();
+        tasks[1].title = second.into();
+        assert!(
+            swarm.infer_followup(&state, MID, instruction).is_err(),
+            "{instruction}"
+        );
+    }
+    let tasks = &mut swarm.runs.get_mut(MID).unwrap().tasks;
+    tasks[0].title = "Add login".into();
+    tasks[1].title = "Fix layout".into();
+    assert_eq!(
+        swarm
+            .infer_followup(&state, MID, "Fix login")
+            .unwrap()
+            .unwrap()
+            .0,
+        "task-00"
+    );
+}
+
+#[test]
+fn polite_role_addresses_do_not_route_to_the_subjects_author() {
+    let (mut swarm, mut state, _dir) = fixture();
+    for text in [
+        "Would you ask the reviewer to check the simulation?",
+        "Can we have the reviewer check the simulation?",
+        "Hey reviewer, check the simulation",
+    ] {
+        let route = swarm.infer_followup(&state, MID, text).unwrap().unwrap();
+        assert_eq!(route.0, "task-02", "{text}");
+    }
+    for text in [
+        "Would you ask the researcher about the simulation?",
+        "Have the reviewer and tester check the simulation",
+    ] {
+        state.agents.chat_input = text.into();
+        assert!(!send(&mut swarm, &mut state), "{text}");
+        assert_eq!(state.agents.chat_input, text);
+        assert!(swarm.followups.is_empty());
+    }
+}
+
+#[test]
 fn file_ownership_must_agree_with_the_rest_of_the_request() {
     let (mut swarm, mut state, _dir) = fixture();
     swarm.record_task_write(MID, "engine", Path::new("src/clock.c"));
@@ -326,4 +413,49 @@ fn cancel_paste_and_closed_task_never_forward_the_draft() {
     assert_eq!(target.saved_draft, saved);
     assert_eq!(state.agents.chat_input, format!("{note} Please."));
     assert!(swarm.followups.is_empty());
+}
+
+#[test]
+fn role_addresses_respect_topics_and_never_fall_through_to_the_last_worker() {
+    let (mut swarm, mut state, _dir) = fixture();
+    let tasks = &mut swarm.runs.get_mut(MID).unwrap().tasks;
+    for (i, (t, (role, title))) in tasks
+        .iter_mut()
+        .zip([
+            ("draft", "French label"),
+            ("draft", "English label"),
+            ("analyze", "Price sheet"),
+            ("check", "Price sheet and both labels"),
+        ])
+        .enumerate()
+    {
+        t.writes = false;
+        t.id = format!("t{}", i + 1);
+        t.role = Some(role.into());
+        t.title = title.into();
+    }
+    for (text, id) in [
+        ("Please ask the analyst to compare prices", "t3"),
+        ("Checker, confirm the price sheet", "t4"),
+        ("Drafter, shorten the French label", "t1"),
+        ("Tell the drafter to shorten the English label", "t2"),
+    ] {
+        assert_eq!(
+            swarm.infer_followup(&state, MID, text).unwrap().unwrap().0,
+            id
+        );
+    }
+    swarm.runs.get_mut(MID).unwrap().tasks[0].state = crate::swarm::SwarmTaskState::Done;
+    for text in [
+        "Drafter, shorten the French label",
+        "Ask the analyst and the checker to compare totals",
+        "Tell t99 to shorten the English label",
+        "Ask the researcher about the price sheet",
+        "Drafter, tell t3 to continue",
+    ] {
+        state.agents.chat_input = text.into();
+        assert!(!send(&mut swarm, &mut state), "{text}");
+        assert_eq!(state.agents.chat_input, text);
+        assert!(swarm.followups.is_empty());
+    }
 }

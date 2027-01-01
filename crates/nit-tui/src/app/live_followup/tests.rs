@@ -180,7 +180,7 @@ fn claude_echo_remains_received_after_parent_failure_until_its_own_result() {
         let message = desk.state.agents.messages.last().unwrap();
         assert_eq!(message.prompt_msg_idx, Some(1));
         assert_eq!(
-            message.turn.unwrap().outcome,
+            message.turn.as_ref().unwrap().outcome,
             if failed {
                 TurnOutcome::Failed
             } else {

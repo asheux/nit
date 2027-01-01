@@ -146,6 +146,14 @@ fn decay_is_monotonic_and_lazy() {
 }
 
 #[test]
+fn a_signal_cannot_regain_strength_after_a_large_generation_jump() {
+    let signal = mk_signal("s", SignalKind::DoneMarker, 0, SignalTarget::Global);
+    for generation in [1 << 31, 1 << 32, u64::MAX] {
+        assert_eq!(signal.effective_strength(generation), 0.);
+    }
+}
+
+#[test]
 fn decay_rate_varies_by_kind() {
     let done = mk_signal("d", SignalKind::DoneMarker, 0, SignalTarget::Global);
     let help = mk_signal("h", SignalKind::HelpNeeded, 0, SignalTarget::Global);
@@ -235,6 +243,62 @@ fn next_signal_id_format_and_monotonic() {
     assert_eq!(first, "5-agent-a-0");
     assert_eq!(second, "5-agent-a-1");
     assert_eq!(state.signal_counter, 2);
+}
+
+#[test]
+fn simultaneous_updates_and_claim_retries_have_a_stable_order() {
+    let mut state = SubstrateState::new();
+    for id in ["d", "b", "a", "c"] {
+        state.emit_signal(mk_signal(id, SignalKind::Warning, 0, SignalTarget::Global));
+        let mut reader = excl_claim(id, id, "shared.rs");
+        reader.kind = ClaimKind::SharedRead;
+        state.assert_claim(reader).unwrap();
+        state.assert_assumption(Assumption {
+            id: id.into(),
+            posted_by: id.into(),
+            target: AssumptionTarget::Global,
+            posted_at_gen: 0,
+            ttl_gens: 50,
+            fact: serde_json::Value::Null,
+            rationale: "shared dependency".into(),
+        });
+    }
+    let expected = ["a", "b", "c", "d"];
+    assert_eq!(
+        state
+            .signals_sorted_by_strength()
+            .into_iter()
+            .map(|(s, _)| s.id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        state
+            .claims_sorted_by_remaining_ttl()
+            .into_iter()
+            .map(|(c, _)| c.id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        state
+            .assumptions_sorted_by_remaining_ttl()
+            .into_iter()
+            .map(|(a, _)| a.id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let conflict = state
+        .assert_claim(excl_claim("writer", "writer", "shared.rs"))
+        .unwrap_err();
+    assert_eq!(
+        conflict
+            .conflicts
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
 }
 
 #[test]

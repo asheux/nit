@@ -33,11 +33,12 @@ pub(super) fn handle_turn_started(
     }
 
     if let Some(mid) = mission_id.as_deref() {
+        // A start already in the event queue can arrive after an operator abort.
         let mission_match = state
             .agents
             .missions
             .iter_mut()
-            .find(|mission| mission.id == mid);
+            .find(|mission| mission.id == mid && mission.status != "ABORTED");
         if let Some(mission) = mission_match {
             mission.status = "RUNNING".into();
             mission.updated_at = at;
@@ -58,12 +59,21 @@ pub(super) fn handle_turn_heartbeat(
     agent_id: &str,
     mission_id: &Option<String>,
 ) {
+    // Only TurnStarted establishes ownership. Late telemetry must never
+    // move a shared lane to a different mission or invalidate an abort.
+    if state
+        .agents
+        .agents_get(agent_id)
+        .and_then(|agent| agent.current_mission.as_deref())
+        != mission_id.as_deref()
+    {
+        return;
+    }
     if let Some(turn) = state.agents.active_turns.get_mut(agent_id) {
         turn.last_heartbeat_at = Instant::now();
-    }
-    if let Some(agent) = state.agents.agents_get_mut(agent_id) {
-        agent.heartbeat_age_secs = 0;
-        agent.current_mission = mission_id.clone();
+        if let Some(agent) = state.agents.agents_get_mut(agent_id) {
+            agent.heartbeat_age_secs = 0;
+        }
     }
 }
 
@@ -75,15 +85,18 @@ pub(super) fn handle_turn_stage(
 ) {
     // Completion is applied by the typed terminal event. An informational
     // protocol marker can arrive while another turn on the same lane is active.
-    if matches!(stage, "turn.completed" | "turn_completed") {
+    if matches!(stage, "turn.completed" | "turn_completed")
+        || state
+            .agents
+            .agents_get(agent_id)
+            .and_then(|agent| agent.current_mission.as_deref())
+            != mission_id.as_deref()
+    {
         return;
     }
     if let Some(turn) = state.agents.active_turns.get_mut(agent_id) {
         turn.last_output_at = Instant::now();
         turn.stage = Some(stage.to_string());
-    }
-    if let Some(agent) = state.agents.agents_get_mut(agent_id) {
-        agent.current_mission = mission_id.clone();
     }
 }
 

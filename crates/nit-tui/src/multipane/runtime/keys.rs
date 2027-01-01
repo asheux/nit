@@ -482,7 +482,11 @@ pub(super) fn revert_focused_pane_to_roster(state: &mut AppState) {
     if let Some(pane) = focused_pane_mut(state) {
         pane.selected_agent_id = None;
         pane.agent_id.clear();
-        pane.swarm_draft_target = None;
+        // Ctrl+R keeps the draft. Its task address and any pending recipient
+        // confirmation must survive the switch to another agent too.
+        if pane.chat_input.is_empty() {
+            pane.swarm_draft_target = None;
+        }
         pane.mission_id = None;
         pane.mission_ids.clear();
         // Re-derive the synthetic chat id so subsequent default-chat

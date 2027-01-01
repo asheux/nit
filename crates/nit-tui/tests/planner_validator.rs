@@ -64,6 +64,84 @@ fn role_hint_violation_is_caught() {
 }
 
 #[test]
+fn role_hints_constrain_every_assignment_without_creating_work() {
+    let available = agents(&["checker", "flex", "writer", "spare"]);
+    let hints = HashMap::from([
+        ("checker".into(), " CHECK ".into()),
+        ("flex".into(), "all".into()),
+        ("spare".into(), "research".into()),
+    ]);
+    for (template, request) in [
+        (SwarmTemplate::Bulk, "No edits. Draft an agenda."),
+        (SwarmTemplate::Lab, "Write the agenda to agenda.md"),
+        (SwarmTemplate::Parallel, "Compare possible agendas."),
+    ] {
+        for author in ["checker", "flex"] {
+            let mut tasks = vec![
+                task("check", "checker", "check", &["outline", "agenda"]),
+                task("outline", author, "analyze", &[]),
+                task("agenda", author, "draft", &["outline"]),
+            ];
+            if template == SwarmTemplate::Lab {
+                tasks.push(task("save", "writer", "integrate", &["check"]));
+            }
+            let ctx = ValidationContext {
+                tasks: &tasks,
+                available_agents: &available,
+                integrator_agent_id: Some("writer"),
+                role_hints: &hints,
+                template,
+                mission_kind: SwarmMissionKind::General,
+                root_prompt: request,
+                intent: Default::default(),
+            };
+            let violations = validate_plan(&ctx);
+            if author == "flex" {
+                assert!(no_must_fix(&violations), "{template:?}: {violations:?}");
+                continue;
+            }
+            assert_eq!(violations.len(), 1, "{template:?}: {violations:?}");
+            let conflict = &violations[0];
+            assert_eq!(conflict.id, "INV-14 role_hint_honored");
+            assert_eq!(conflict.severity, Severity::MustFix);
+            assert_eq!(conflict.agent_id.as_deref(), Some("checker"));
+            assert_eq!(conflict.task_id.as_deref(), Some("outline"));
+            assert!(conflict.human.contains("agenda"));
+            assert!(conflict.hint.contains("role=check"));
+        }
+    }
+}
+
+#[test]
+fn reply_only_role_checks_respect_mission_restrictions_and_aliases() {
+    let available = agents(&["writer", "modeler"]);
+    let hints = HashMap::from([
+        ("writer".into(), "integrate".into()),
+        ("modeler".into(), "computational research".into()),
+    ]);
+    let tasks = [
+        task("draft", "writer", "draft", &[]),
+        task("compare", "modeler", "analyze", &["draft"]),
+    ];
+    let mut ctx = ValidationContext {
+        tasks: &tasks,
+        available_agents: &available,
+        integrator_agent_id: None,
+        role_hints: &hints,
+        template: SwarmTemplate::Bulk,
+        mission_kind: SwarmMissionKind::General,
+        root_prompt: "No edits. Compare the models.",
+        intent: Default::default(),
+    };
+    assert!(validate_plan(&ctx).is_empty());
+    ctx.mission_kind = SwarmMissionKind::ComputationalResearch;
+    let violations = validate_plan(&ctx);
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].agent_id.as_deref(), Some("modeler"));
+    assert!(violations[0].hint.contains("role=computational-research"));
+}
+
+#[test]
 fn missing_integrate_on_code_change_request_is_caught() {
     // Operator request is a code-change ("implement ..."), mission kind is
     // General, and the plan has propose + judge but NO integrate task. The
@@ -325,9 +403,7 @@ fn parallel_over_capacity_intent_triggers_bundling_hint() {
 }
 
 #[test]
-fn parallel_ambiguous_intent_yields_advisory_not_must_fix() {
-    // Prose prompt with no ticket structure → INV-17 still computes a
-    // floor but as an Advisory (planner is informed, not forced).
+fn ambiguous_intent_does_not_ask_for_more_writers() {
     let tasks = vec![
         task("recon", "agent-recon", "propose", &[]),
         task("integrate", "agent-int", "integrate", &["recon"]),
@@ -360,12 +436,7 @@ fn parallel_ambiguous_intent_yields_advisory_not_must_fix() {
         .iter()
         .filter(|v| v.id.contains("parallel_min_integrators"))
         .collect();
-    assert_eq!(inv17.len(), 1);
-    assert!(
-        matches!(inv17[0].severity, Severity::Advisory),
-        "ambiguous-intent violation must be Advisory; got {:?}",
-        inv17[0].severity
-    );
+    assert!(inv17.is_empty(), "extra capacity should not invent work");
 }
 
 #[test]

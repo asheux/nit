@@ -1,4 +1,4 @@
-//! One connection per turn. Request IDs address RPC replies, item IDs
+//! One approval tracker per turn. Request IDs address RPC replies, item IDs
 //! associate a file approval with the exact patch received on this turn.
 use super::{CodexLiveTurn, CodexRunnerConfig, Rpc};
 use nit_core::approval::{ApprovalQueue, ApprovalRequest, ApprovalTicket};
@@ -101,6 +101,10 @@ impl<'a> Approvals<'a> {
             self.previews.insert(id.into(), preview);
         }
         Ok(())
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        !self.waiting.is_empty()
     }
 
     pub(super) fn withdraw(&mut self, id: &Value) {

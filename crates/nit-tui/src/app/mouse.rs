@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Borders};
 
 use crate::layout;
-use crate::swarm::{SwarmRuntime, SWARM_CLONE_INFIX};
+use crate::swarm::{is_any_clone_agent_id, SwarmRuntime};
 use crate::theme::Theme;
 use crate::widgets::{
     agent_console_view, agent_ops_view, artifacts_history_popup, artifacts_popup, editor_view,
@@ -31,7 +31,14 @@ pub(super) fn handle_mouse_event_with_swarm(
 ) -> bool {
     match mouse.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-            handle_scroll_event(swarm, mouse, screen, state, fuzzy_runtime, theme)
+            reader.handle(
+                &crossterm::event::Event::Mouse(mouse),
+                state,
+                input_state,
+                syntax,
+                theme,
+                clipboard,
+            ) || handle_scroll_event(swarm, mouse, screen, state, fuzzy_runtime, theme)
         }
         MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
             if state.fuzzy_search.in_tree {
@@ -71,6 +78,7 @@ pub(super) fn handle_mouse_event_with_swarm(
                 )
             }
         }
+        _ if state.fuzzy_search.open => true,
         MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
             handle_mouse_drag_with_swarm(swarm, mouse, screen, state, input_state, clipboard, theme)
         }
@@ -87,6 +95,25 @@ pub(super) fn handle_mouse_event_with_swarm(
             true
         }
         _ => false,
+    }
+}
+
+/// Terminals already send a burst of wheel events for a trackpad swipe.
+/// Use one display row per tick so a slow gesture or a reversal stays precise.
+/// Modified scrolling keeps at least half a page in view for orientation.
+pub(crate) fn pane_scroll_delta(mouse: &MouseEvent, height: u16) -> i32 {
+    let step = if mouse
+        .modifiers
+        .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL)
+    {
+        i32::from(height / 2).clamp(1, SCROLL_LINES_FAST as i32)
+    } else {
+        1
+    };
+    if mouse.kind == MouseEventKind::ScrollUp {
+        -step
+    } else {
+        step
     }
 }
 
@@ -122,56 +149,27 @@ fn scroll_fuzzy_search_popup(
     mouse: &MouseEvent,
     screen: Rect,
     state: &mut AppState,
-    fuzzy_runtime: &mut FuzzySearchRuntime,
-    delta: i32,
+    runtime: &mut FuzzySearchRuntime,
 ) {
-    use ratatui::layout::{Constraint, Direction, Layout};
     let area = dynamic_popup_rect(screen, fuzzy_popup_size(screen, state));
-    let list_height = area
-        .height
-        .saturating_sub(6) // outer(2) + header/footer(2) + results block(2)
-        .max(1) as usize;
-    let mut over_preview = false;
-    if point_in_rect(mouse.column, mouse.row, area) {
-        let inner = Rect {
-            x: area.x.saturating_add(1),
-            y: area.y.saturating_add(1),
-            width: area.width.saturating_sub(2),
-            height: area.height.saturating_sub(2),
-        };
-        let body = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Min(1),
-                Constraint::Length(1),
-            ])
-            .split(inner)[1];
-        let halves = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(body);
-        over_preview = point_in_rect(mouse.column, mouse.row, halves[1]);
+    let panes = fuzzy_search_popup::areas(area, state.fuzzy_search.mode);
+    let point = (mouse.column, mouse.row).into();
+    if panes.preview.contains(point) {
+        runtime
+            .preview_view
+            .scroll(pane_scroll_delta(mouse, panes.preview.height));
+    } else if panes.results.contains(point) {
+        let len = fuzzy_results_len(state);
+        let search = &mut state.fuzzy_search;
+        scroll_tree_rows(
+            &mut search.scroll_offset,
+            &mut search.selected,
+            len,
+            panes.results.height,
+            pane_scroll_delta(mouse, panes.results.height),
+        );
+        runtime.request_preview_for_selection(state);
     }
-    if over_preview {
-        fuzzy_runtime.preview_scroll_delta =
-            fuzzy_runtime.preview_scroll_delta.saturating_add(delta);
-        return;
-    }
-    let len = fuzzy_results_len(state);
-    if len == 0 {
-        return;
-    }
-    if delta.is_negative() {
-        state.fuzzy_search.selected = state
-            .fuzzy_search
-            .selected
-            .saturating_sub(delta.unsigned_abs() as usize);
-    } else {
-        state.fuzzy_search.selected = (state.fuzzy_search.selected + delta as usize).min(len - 1);
-    }
-    adjust_fuzzy_scroll(state, list_height);
-    fuzzy_runtime.request_preview_for_selection(state);
 }
 
 fn scroll_artifacts_popup(
@@ -221,48 +219,51 @@ fn scroll_main_layout_panes(
     }
     if layout.tree.contains(point) {
         if state.file_tree.prompt.is_none() {
-            state.file_tree.selected = state
-                .file_tree
-                .selected
-                .saturating_add_signed(delta as isize)
-                .min(state.file_tree.rows.len().saturating_sub(1));
-            adjust_file_tree_scroll(state, layout.tree);
+            let rows = file_tree_view::rows_area(layout.tree, state);
+            let delta = pane_scroll_delta(mouse, rows.height);
+            let tree = &mut state.file_tree;
+            scroll_tree_rows(
+                &mut tree.scroll_offset,
+                &mut tree.selected,
+                tree.rows.len(),
+                rows.height,
+                delta,
+            );
         }
         return true;
     }
     if layout.editor.contains(point) {
+        let delta = pane_scroll_delta(mouse, layout.editor.height.saturating_sub(2));
         scroll_buffer(state.editor_buffer_mut(), delta);
         return true;
     }
     if point_in_rect(mouse.column, mouse.row, layout.notes) {
-        if let Some(metrics) = agent_console_view::chat_input_scroll_metrics(layout.notes, state) {
-            if point_in_rect(mouse.column, mouse.row, metrics.area) {
-                let mut start = metrics.window_start;
-                bump_scroll(&mut start, delta);
-                state.agents.chat_input_scroll = start.min(metrics.max_scroll);
+        if let Some((thread_area, input)) = agent_console_view::scroll_areas(layout.notes, state) {
+            if input.area.contains(point) {
+                let delta = pane_scroll_delta(mouse, input.area.height);
+                let mut start = input.window_start;
+                bump_scroll_clamped(&mut start, delta, input.max_scroll);
+                state.agents.chat_input_scroll = start;
                 return true;
             }
-        }
-        if let Some(thread_area) = agent_console_view::thread_text_area(layout.notes, state) {
+            let delta = pane_scroll_delta(mouse, thread_area.height);
             let width = thread_area.width.max(1) as usize;
             let height = thread_area.height.max(1) as usize;
-            let max_scroll = if state.station_chat_center()
-                && state.agents.console_page_height == height
-                && agent_console_view::history_is_current(state, width)
-            {
+            // Scroll the frame the user can see. Incoming tokens may have
+            // invalidated its cache key. Rewrapping the whole conversation
+            // per wheel tick would also count lines not on screen yet.
+            let max_scroll = if state.agents.console_page_height == height {
                 state.agents.console_max_scroll
             } else {
                 agent_console_view::thread_lines_for_selection_with_swarm(state, swarm, width)
                     .len()
                     .saturating_sub(height)
             };
-            let mut scroll = state.agents.console_scroll.min(max_scroll);
-            bump_scroll(&mut scroll, delta);
-            state.agents.console_scroll = scroll.min(max_scroll);
+            bump_scroll_clamped(&mut state.agents.console_scroll, delta, max_scroll);
         } else {
             bump_scroll_clamped(
                 &mut state.agents.console_scroll,
-                delta,
+                pane_scroll_delta(mouse, layout.notes.height),
                 state.agents.console_max_scroll,
             );
         }
@@ -292,14 +293,13 @@ fn scroll_main_layout_panes(
             scroll_buffer(state.notes_buffer_mut(), delta);
         } else {
             let text_area = job_output_text_area(layout.job);
-            let text_width = text_area.width as usize;
-            let lines =
-                agent_ops_view::current_lines_for_width_with_swarm(state, Some(swarm), text_width);
-            let height = text_area.height as usize;
-            let max_scroll = lines.len().saturating_sub(height);
-            let mut scroll = state.agents.ops_scroll;
-            bump_scroll(&mut scroll, delta);
-            state.agents.ops_scroll = scroll.min(max_scroll);
+            let max = agent_ops_view::scroll_limit(
+                state,
+                swarm,
+                text_area.width.into(),
+                text_area.height.into(),
+            );
+            bump_scroll_clamped(&mut state.agents.ops_scroll, delta, max);
         }
         return true;
     }
@@ -319,18 +319,23 @@ fn handle_scroll_event(
         return true;
     }
     if state.fuzzy_search.in_tree {
-        let rows = file_tree_view::search_rows(layout::split_for_state(screen, state).tree);
-        if point_in_rect(mouse.column, mouse.row, rows) {
-            state.fuzzy_search.selected = state
-                .fuzzy_search
-                .selected
-                .saturating_add_signed(delta as isize);
-            adjust_fuzzy_scroll(state, rows.height as usize);
+        let tree = layout::split_for_state(screen, state).tree;
+        let rows = file_tree_view::search_rows(tree);
+        let list = Rect::new(tree.x, rows.y, tree.width, rows.height);
+        if point_in_rect(mouse.column, mouse.row, list) {
+            let search = &mut state.fuzzy_search;
+            scroll_tree_rows(
+                &mut search.scroll_offset,
+                &mut search.selected,
+                search.file_results.len(),
+                rows.height,
+                pane_scroll_delta(&mouse, rows.height),
+            );
         }
         return true;
     }
     if state.fuzzy_search.open {
-        scroll_fuzzy_search_popup(&mouse, screen, state, fuzzy_runtime, delta);
+        scroll_fuzzy_search_popup(&mouse, screen, state, fuzzy_runtime);
         return true;
     }
     // Match the draw order. A wheel outside the modal must not move a pane beneath it.
@@ -404,56 +409,21 @@ pub(super) fn handle_fuzzy_search_mouse_down(
     state: &mut AppState,
     runtime: &mut FuzzySearchRuntime,
 ) -> bool {
-    use ratatui::layout::{Constraint, Direction, Layout, Rect};
-
     let area = dynamic_popup_rect(screen, fuzzy_popup_size(screen, state));
-    // Modal: ignore clicks outside the popup (and prevent underlying panes from receiving them).
-    if !point_in_rect(mouse.column, mouse.row, area) {
-        return true;
-    }
-
-    let list_height = area
-        .height
-        .saturating_sub(6) // outer(2) + header/footer(2) + results block(2)
-        .max(1) as usize;
-
-    let inner = Rect {
-        x: area.x.saturating_add(1),
-        y: area.y.saturating_add(1),
-        width: area.width.saturating_sub(2),
-        height: area.height.saturating_sub(2),
-    };
-    let body = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
-        .split(inner)[1];
-    let halves = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(body);
-
-    // RESULTS block has its own border.
-    let results_inner = Rect {
-        x: halves[0].x.saturating_add(1),
-        y: halves[0].y.saturating_add(1),
-        width: halves[0].width.saturating_sub(2),
-        height: halves[0].height.saturating_sub(2),
-    };
-    if point_in_rect(mouse.column, mouse.row, results_inner) {
-        let idx_in_view = mouse.row.saturating_sub(results_inner.y) as usize;
-        let target = state.fuzzy_search.scroll_offset.saturating_add(idx_in_view);
-        let len = fuzzy_results_len(state);
-        if len > 0 && target < len {
+    let panes = fuzzy_search_popup::areas(area, state.fuzzy_search.mode);
+    let point = (mouse.column, mouse.row).into();
+    if let Some((action, _)) = panes.controls().find(|(_, rect)| rect.contains(point)) {
+        apply_search_control(action, state, runtime);
+    } else if let Some(byte) = panes.query_hit(&state.fuzzy_search, point) {
+        state.fuzzy_search.query_cursor = Some(byte);
+    } else if panes.results.contains(point) {
+        adjust_fuzzy_scroll(state, usize::from(panes.results.height));
+        let target = state.fuzzy_search.scroll_offset + usize::from(mouse.row - panes.results.y);
+        if target < fuzzy_results_len(state) {
             state.fuzzy_search.selected = target;
-            adjust_fuzzy_scroll(state, list_height);
             runtime.request_preview_for_selection(state);
         }
     }
-
     true
 }
 
@@ -954,6 +924,10 @@ pub(super) fn handle_mouse_down_with_swarm(
         return true;
     }
     if layout.tree.contains(point) {
+        if mouse.column + 1 == layout.tree.right() {
+            input_state.mouse_select_anchor = None;
+            return true;
+        }
         let station = state.station_chat_center();
         state.focus_file_tree();
         let inner = file_tree_view::rows_area(layout.tree, state);
@@ -971,6 +945,11 @@ pub(super) fn handle_mouse_down_with_swarm(
         return true;
     }
     if layout.editor.contains(point) {
+        // The right border carries the scroll indicator, outside the text.
+        if mouse.column + 1 == layout.editor.right() {
+            input_state.mouse_select_anchor = None;
+            return true;
+        }
         set_buffer_cursor_from_mouse(
             state,
             PaneId::Editor,
@@ -1114,6 +1093,10 @@ pub(super) fn handle_mouse_down_with_swarm(
                 nit_core::state::ConsoleAction::Artifact(idx) => {
                     super::popup_keys::open_station_reply_artifact(state, idx)
                 }
+                nit_core::state::ConsoleAction::UpdatePage(page) => {
+                    agent_console_view::page_updates(state, Some(page));
+                    true
+                }
                 nit_core::state::ConsoleAction::TeamUpdates(first) => {
                     agent_console_view::toggle_updates(state, first);
                     true
@@ -1179,28 +1162,19 @@ pub(super) fn handle_mouse_down_with_swarm(
         reset_ui_selection(state, input_state);
         state.focus = PaneId::JobOutput;
         let rel_col = mouse.column.saturating_sub(agent_ops_tabs_area.x) as usize;
-        if let Some(tab) = agent_ops_view::tab_at_column(
+        if let Some(tab) = agent_ops_view::tab_at(
             rel_col,
-            agent_ops_tabs_area.width as usize,
+            usize::from(mouse.row - agent_ops_tabs_area.y),
+            agent_ops_tabs_area,
             state.agents.dock_tab,
         ) {
-            if state.agents.dock_tab != tab {
-                state.agents.dock_tab = tab;
-                state.agents.roster_tree_selected = None;
-                state.agents.ops_scroll = 0;
-            }
-            state.mode = if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                Mode::Insert
-            } else {
-                Mode::Normal
-            };
-            state.agents.note_event();
+            select_agent_ops_tab(state, tab);
         }
         input_state.mouse_select_anchor = None;
         return true;
     }
     let scratchpad_area = agent_ops_scratchpad_editor_area(layout.job);
-    if point_in_rect(mouse.column, mouse.row, scratchpad_area)
+    if point_in_rect(mouse.column, mouse.row, job_output_text_area(layout.job))
         && state.agents.dock_tab == AgentOpsTab::Scratchpad
     {
         set_buffer_cursor_from_mouse(
@@ -1318,10 +1292,16 @@ pub(super) fn handle_mouse_down_with_swarm(
         );
         return true;
     }
-    if let Some((line_idx, col, text_width, lines)) =
+    if let Some((line_idx, col, text_width, doc)) =
         map_job_output_mouse_with_swarm(swarm, mouse, screen, state, false)
     {
         state.focus = PaneId::JobOutput;
+        if let Some(action) = doc.action_at(line_idx, col) {
+            reset_ui_selection(state, input_state);
+            activate_panel_action(state, action);
+            return true;
+        }
+        let lines = doc.rows;
         apply_agent_ops_click_selection(state, line_idx, col, text_width, &lines);
         if state.focus == PaneId::Notes {
             reset_ui_selection(state, input_state);
@@ -1439,8 +1419,8 @@ pub(super) fn apply_agent_ops_click_selection(
             if matches!(meta.node, agent_ops_view::RosterBodyNode::Agent) {
                 if let Some(agent) = state.agents.agents.get(agent_idx) {
                     let checkbox_hit = agent.supports_swarm_priority()
-                        && !agent.id.contains(SWARM_CLONE_INFIX)
-                        && (1..5).contains(&col);
+                        && !is_any_clone_agent_id(&agent.id)
+                        && (1..4).contains(&col);
                     if checkbox_hit {
                         if !state.agents.swarm_priority_agent_ids.remove(&agent.id) {
                             state
@@ -1453,7 +1433,8 @@ pub(super) fn apply_agent_ops_click_selection(
                 }
             }
 
-            let was_selected = agent_idx == state.agents.roster_selected;
+            let was_selected = state.agents.roster_selected_backend.is_none()
+                && agent_idx == state.agents.roster_selected;
             sync_roster_selected_agent(state, agent_idx);
             if matches!(meta.node, agent_ops_view::RosterBodyNode::Agent)
                 && confirm_chat_recipient(state)
@@ -1463,7 +1444,12 @@ pub(super) fn apply_agent_ops_click_selection(
             if let Some(agent) = state.agents.agents.get(agent_idx) {
                 match meta.node {
                     agent_ops_view::RosterBodyNode::Agent => {
-                        let model_hit = agent_ops_view::roster_role_cell_hit(col, text_width);
+                        if is_any_clone_agent_id(&agent.id) {
+                            return;
+                        }
+                        let model_hit = lines.get(line_idx).is_some_and(|line| {
+                            agent_ops_view::roster_role_cell_hit(line, col, text_width, agent)
+                        });
                         if model_hit && !was_selected {
                             state
                                 .agents
@@ -1483,55 +1469,16 @@ pub(super) fn apply_agent_ops_click_selection(
                         }
                     }
                     agent_ops_view::RosterBodyNode::Branch { branch } => {
-                        let leaf_idx = match branch {
-                            nit_core::RosterTreeBranch::Size => {
-                                let efforts = state
-                                    .agents
-                                    .codex_supported_reasoning_efforts
-                                    .get(&agent.id)
-                                    .map(|v| v.as_slice())
-                                    .unwrap_or(&[]);
-                                let current = state
-                                    .agents
-                                    .codex_selected_reasoning_effort
-                                    .get(&agent.id)
-                                    .or_else(|| {
-                                        state.agents.codex_default_reasoning_effort.get(&agent.id)
-                                    })
-                                    .map(|s| s.as_str());
-                                current
-                                    .and_then(|effort| efforts.iter().position(|e| e == effort))
-                                    .unwrap_or(0)
-                                    .min(efforts.len().saturating_sub(1))
-                            }
-                            nit_core::RosterTreeBranch::Role => {
-                                let current = state
-                                    .agents
-                                    .swarm_role_by_agent_id
-                                    .get(&agent.id)
-                                    .map(|s| s.trim())
-                                    .filter(|s| !s.is_empty());
-                                current
-                                    .and_then(|role| {
-                                        let current = normalize_swarm_role_hint_for_roster(role);
-                                        SWARM_ROLE_OPTIONS.iter().position(|candidate| {
-                                            current
-                                                == normalize_swarm_role_hint_for_roster(candidate)
-                                        })
-                                    })
-                                    .unwrap_or(0)
-                                    .min(SWARM_ROLE_OPTIONS.len().saturating_sub(1))
-                            }
-                        };
                         state.agents.roster_tree_selected =
-                            Some(nit_core::RosterTreeSelection { branch, leaf_idx });
+                            Some(roster_branch_choice(state, &agent.id, branch));
                     }
                     agent_ops_view::RosterBodyNode::Leaf { branch, leaf_idx } => {
                         state.agents.roster_tree_selected =
                             Some(nit_core::RosterTreeSelection { branch, leaf_idx });
                         let _ = select_roster_tree_leaf(state);
                     }
-                    agent_ops_view::RosterBodyNode::Backend { .. } => (),
+                    agent_ops_view::RosterBodyNode::Backend { .. }
+                    | agent_ops_view::RosterBodyNode::BackendNotice => (),
                 }
             }
         }
@@ -1555,9 +1502,8 @@ pub(super) fn apply_agent_ops_click_selection(
         }
         AgentOpsTab::Evidence => {
             if let Some(card_idx) = agent_ops_view::artifacts_card_index_for_line(lines, line_idx) {
-                state.agents.artifacts_selected = card_idx;
-                state.agents.artifacts_popup_open = true;
-                state.agents.artifacts_popup_scroll = 0;
+                let fold = agent_ops_view::artifact_disclosure_hit(&lines[line_idx], col);
+                activate_artifact(state, card_idx, fold);
             }
         }
         AgentOpsTab::Patch
@@ -1675,7 +1621,7 @@ pub(super) fn handle_mouse_drag_with_swarm(
             let result = match pane {
                 UiSelectionPane::JobOutput => {
                     { map_job_output_mouse_with_swarm(swarm, mouse, screen, state, true) }
-                        .map(|(line_idx, col, _text_width, lines)| (line_idx, col, lines))
+                        .map(|(line_idx, col, _text_width, doc)| (line_idx, col, doc.rows))
                 }
                 UiSelectionPane::AgentConsole => {
                     auto_scroll_agent_console_for_drag(mouse, screen, state);

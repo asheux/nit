@@ -206,22 +206,6 @@ pub fn reference_dir() -> Option<&'static std::path::Path> {
     DIR.as_deref()
 }
 
-pub fn reference_hint() -> String {
-    if let Some(dir) = reference_dir() {
-        return format!(
-            "NitSkills: read INDEX.md or NAME.md in {} on demand.",
-            dir.display()
-        );
-    }
-    match std::env::current_exe() {
-        Ok(path) => format!(
-            "NitSkills: run the executable at {} with arguments skills [NAME].",
-            path.display()
-        ),
-        Err(_) => "NitSkills: use nit_skill or run nit skills [NAME].".into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

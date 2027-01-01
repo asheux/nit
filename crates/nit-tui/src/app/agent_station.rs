@@ -10,8 +10,8 @@ use nit_core::{
 };
 
 use crate::swarm::{
-    chat_clone_base_id, normalize_role_label, GateReport, GateReportGate, SwarmArtifactFocus,
-    SwarmRuntime, SWARM_CLONE_INFIX,
+    chat_clone_base_id, is_any_clone_agent_id, normalize_role_label, GateReport, GateReportGate,
+    SwarmArtifactFocus, SwarmRuntime,
 };
 use crate::{
     claude_runner::ClaudeRunner,
@@ -78,6 +78,67 @@ pub(super) fn handle_agent_station_key_with_clipboard(
     }
 }
 
+pub(super) fn activate_panel_action(state: &mut AppState, action: agent_ops_view::EmptyAction) {
+    use agent_ops_view::EmptyAction;
+    match action {
+        EmptyAction::NewMission => create_mission_draft(state),
+        EmptyAction::Tab(tab) => select_agent_ops_tab(state, tab),
+        EmptyAction::Chat => {
+            state.select_station_center(nit_core::StationCenterTab::Chat);
+            state.mode = Mode::Normal;
+            state.agents.console_scroll = CONSOLE_SCROLL_BOTTOM;
+        }
+        EmptyAction::SavedRuns => {
+            state.agents.global_archive_open = true;
+            state.agents.global_archive_query.clear();
+            state.agents.global_archive_query_cursor = 0;
+            state.agents.global_archive_selected = 0;
+            state.agents.global_archive_scroll = 0;
+            state.agents.global_archive_filter = SavedRunHistoryFilter::All;
+            state.agents.global_archive_index = agent_ops_view::build_global_archive_index(state);
+            state.agents.global_archive_filtered = agent_ops_view::filter_global_archive(
+                &state.agents.global_archive_index,
+                "",
+                SavedRunHistoryFilter::All,
+            );
+        }
+    }
+}
+
+pub(super) fn activate_artifact(state: &mut AppState, idx: usize, fold: bool) {
+    state.agents.artifacts_selected = idx;
+    if fold {
+        if !state.agents.artifacts_collapsed_prompts.remove(&idx) {
+            state.agents.artifacts_collapsed_prompts.insert(idx);
+        }
+    } else {
+        state.agents.artifacts_popup_open = true;
+        state.agents.artifacts_popup_scroll = 0;
+    }
+}
+
+pub(super) fn select_agent_ops_tab(state: &mut AppState, tab: AgentOpsTab) {
+    if state.agents.dock_tab != tab {
+        state.agents.dock_tab = tab;
+        state.agents.roster_tree_selected = None;
+        state.agents.ops_scroll = 0;
+        state.agents.ops_scroll_limit = None;
+        if state
+            .ui_selection
+            .as_ref()
+            .is_some_and(|s| s.pane == UiSelectionPane::JobOutput)
+        {
+            state.ui_selection = None;
+        }
+    }
+    state.mode = if tab == AgentOpsTab::Scratchpad {
+        Mode::Insert
+    } else {
+        Mode::Normal
+    };
+    state.agents.note_event();
+}
+
 pub(super) fn handle_agent_ops_key(
     key: KeyEvent,
     state: &mut AppState,
@@ -87,72 +148,23 @@ pub(super) fn handle_agent_ops_key(
     swarm: &mut SwarmRuntime,
     shadow: &mut crate::shadow::ShadowRuntime,
 ) -> bool {
-    if state.agents.dock_tab == AgentOpsTab::Scratchpad {
+    let tab = state.agents.dock_tab;
+    let editing = tab == AgentOpsTab::Scratchpad && state.mode == Mode::Insert;
+    let target = match key.code {
+        KeyCode::BackTab => Some(tab.prev()),
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => Some(tab.prev()),
+        KeyCode::Tab => Some(tab.next()),
+        KeyCode::Left if !editing => Some(tab.prev()),
+        KeyCode::Right if !editing => Some(tab.next()),
+        _ => None,
+    };
+    if let Some(next) = target {
+        select_agent_ops_tab(state, next);
+        vitals.record_agent_event(Instant::now());
+        return true;
+    }
+    if tab == AgentOpsTab::Scratchpad {
         match key {
-            KeyEvent {
-                code: KeyCode::Tab,
-                modifiers: KeyModifiers::SHIFT,
-                ..
-            } => {
-                state.agents.dock_tab = state.agents.dock_tab.prev();
-                state.agents.roster_tree_selected = None;
-                state.agents.ops_scroll = 0;
-                state.mode = if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                    Mode::Insert
-                } else {
-                    Mode::Normal
-                };
-                state.agents.note_event();
-                vitals.record_agent_event(Instant::now());
-                return true;
-            }
-            KeyEvent {
-                code: KeyCode::Tab, ..
-            } => {
-                state.agents.dock_tab = state.agents.dock_tab.next();
-                state.agents.roster_tree_selected = None;
-                state.agents.ops_scroll = 0;
-                state.mode = if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                    Mode::Insert
-                } else {
-                    Mode::Normal
-                };
-                state.agents.note_event();
-                vitals.record_agent_event(Instant::now());
-                return true;
-            }
-            KeyEvent {
-                code: KeyCode::Left,
-                ..
-            } if state.mode != Mode::Insert => {
-                state.agents.dock_tab = state.agents.dock_tab.prev();
-                state.agents.roster_tree_selected = None;
-                state.agents.ops_scroll = 0;
-                state.mode = if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                    Mode::Insert
-                } else {
-                    Mode::Normal
-                };
-                state.agents.note_event();
-                vitals.record_agent_event(Instant::now());
-                return true;
-            }
-            KeyEvent {
-                code: KeyCode::Right,
-                ..
-            } if state.mode != Mode::Insert => {
-                state.agents.dock_tab = state.agents.dock_tab.next();
-                state.agents.roster_tree_selected = None;
-                state.agents.ops_scroll = 0;
-                state.mode = if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                    Mode::Insert
-                } else {
-                    Mode::Normal
-                };
-                state.agents.note_event();
-                vitals.record_agent_event(Instant::now());
-                return true;
-            }
             KeyEvent {
                 code: KeyCode::Char(_),
                 modifiers,
@@ -233,14 +245,22 @@ pub(super) fn handle_agent_ops_key(
             modifiers: KeyModifiers::NONE,
             ..
         } if state.agents.dock_tab == AgentOpsTab::Roster => {
-            let intake = state
-                .agents
-                .pending_intake
-                .as_ref()
-                .map(|p| p.intake_agent_id.clone());
-            changed = reset_roster_context(state, swarm, shadow);
-            if let Some(lane) = intake.filter(|_| state.agents.pending_intake.is_none()) {
-                chat_input::cancel_targets(codex, claude, swarm, &[lane]);
+            // A provider heading remembers its last lane. A free lane may
+            // also remember a different mission for the current draft.
+            if state.agents.roster_tree_selected.is_none() {
+                if let Some(agent_ops_view::RosterSelectableRow::Agent { agent_idx }) =
+                    agent_ops_view::roster_selected_row(state)
+                {
+                    if agent_ops_view::roster_reset_available(state, agent_idx) {
+                        changed = reset_roster_context(state, swarm, shadow);
+                    } else {
+                        state.status = Some(
+                            "Select a model in the current chat before resetting its context."
+                                .into(),
+                        );
+                        changed = true;
+                    }
+                }
             }
         }
         // Missions tab: `x` aborts the highlighted mission. Targeted
@@ -259,13 +279,13 @@ pub(super) fn handle_agent_ops_key(
                 .get(state.agents.mission_selected)
                 .cloned()
             {
-                let agent_ids = swarm.abort_mission(state, &mission.id);
-                if agent_ids.is_empty() {
+                if !swarm.is_active_mission(&mission.id) {
                     state.status = Some(format!(
                         "Mission `{}` is not active (already complete).",
                         mission.id
                     ));
                 } else {
+                    let agent_ids = swarm.abort_mission(state, &mission.id);
                     chat_input::cancel_targets(codex, claude, swarm, &agent_ids);
                     changed = true;
                 }
@@ -377,54 +397,6 @@ pub(super) fn handle_agent_ops_key(
             }
         }
         KeyEvent {
-            code: KeyCode::Tab,
-            modifiers: KeyModifiers::SHIFT,
-            ..
-        } => {
-            state.agents.dock_tab = state.agents.dock_tab.prev();
-            state.agents.roster_tree_selected = None;
-            state.agents.ops_scroll = 0;
-            if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                state.mode = Mode::Insert;
-            }
-            changed = true;
-        }
-        KeyEvent {
-            code: KeyCode::Tab, ..
-        } => {
-            state.agents.dock_tab = state.agents.dock_tab.next();
-            state.agents.roster_tree_selected = None;
-            state.agents.ops_scroll = 0;
-            if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                state.mode = Mode::Insert;
-            }
-            changed = true;
-        }
-        KeyEvent {
-            code: KeyCode::Left,
-            ..
-        } => {
-            state.agents.dock_tab = state.agents.dock_tab.prev();
-            state.agents.roster_tree_selected = None;
-            state.agents.ops_scroll = 0;
-            if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                state.mode = Mode::Insert;
-            }
-            changed = true;
-        }
-        KeyEvent {
-            code: KeyCode::Right,
-            ..
-        } => {
-            state.agents.dock_tab = state.agents.dock_tab.next();
-            state.agents.roster_tree_selected = None;
-            state.agents.ops_scroll = 0;
-            if state.agents.dock_tab == AgentOpsTab::Scratchpad {
-                state.mode = Mode::Insert;
-            }
-            changed = true;
-        }
-        KeyEvent {
             code: KeyCode::Up, ..
         }
         | KeyEvent {
@@ -446,34 +418,7 @@ pub(super) fn handle_agent_ops_key(
             changed = move_agent_ops_selection(state, swarm, 1);
         }
         KeyEvent {
-            code: KeyCode::Char(' '),
-            modifiers: KeyModifiers::NONE,
-            ..
-        } if state.agents.dock_tab == AgentOpsTab::Roster
-            && state.agents.roster_tree_selected.is_none() =>
-        {
-            changed = toggle_roster_priority(state);
-        }
-        KeyEvent {
-            code: KeyCode::Char(' '),
-            modifiers: KeyModifiers::NONE,
-            ..
-        } if state.agents.dock_tab == AgentOpsTab::Roster
-            && state.agents.roster_tree_selected.is_some() =>
-        {
-            changed = select_roster_tree_leaf(state);
-        }
-        KeyEvent {
-            code: KeyCode::Enter,
-            modifiers: KeyModifiers::NONE,
-            ..
-        } if state.agents.dock_tab == AgentOpsTab::Roster
-            && state.agents.roster_tree_selected.is_some() =>
-        {
-            changed = select_roster_tree_leaf(state);
-        }
-        KeyEvent {
-            code: KeyCode::Enter,
+            code: KeyCode::Char(' ') | KeyCode::Enter,
             modifiers: KeyModifiers::NONE,
             ..
         } if state.agents.dock_tab == AgentOpsTab::Roster => {
@@ -482,6 +427,10 @@ pub(super) fn handle_agent_ops_key(
             {
                 select_roster_backend(state, backend);
                 changed = toggle_roster_backend_expanded(state, backend);
+            } else if state.agents.roster_tree_selected.is_some() {
+                changed = select_roster_tree_leaf(state);
+            } else if key.code == KeyCode::Char(' ') {
+                changed = toggle_roster_priority(state);
             } else {
                 if confirm_chat_recipient(state) {
                     return true;
@@ -523,32 +472,13 @@ pub(super) fn handle_agent_ops_key(
             modifiers: KeyModifiers::NONE,
             ..
         } if state.agents.dock_tab == AgentOpsTab::Evidence => {
-            // Check if the selected card is a PROMPT — toggle collapse.
-            let selected_card_kind = {
-                let text_width = state.agents.ops_viewport_width.max(32);
-                let widths = agent_ops_view::artifact_list_widths(text_width);
-                let preview_chars = widths
-                    .get(3)
-                    .copied()
-                    .unwrap_or(120)
-                    .saturating_sub(1)
-                    .max(10);
-                let cards =
-                    agent_ops_view::artifact_cards_for_context(state, Some(swarm), preview_chars);
-                let sel = state
-                    .agents
-                    .artifacts_selected
-                    .min(cards.len().saturating_sub(1));
-                cards.get(sel).map(|c| c.kind.to_string())
-            };
-            if selected_card_kind.as_deref() == Some("PROMPT") {
-                let idx = state.agents.artifacts_selected;
-                if !state.agents.artifacts_collapsed_prompts.remove(&idx) {
-                    state.agents.artifacts_collapsed_prompts.insert(idx);
-                }
-            } else {
-                state.agents.artifacts_popup_open = true;
-                state.agents.artifacts_popup_scroll = 0;
+            let cards = agent_ops_view::artifact_cards_for_context(state, Some(swarm), 0);
+            let idx = state
+                .agents
+                .artifacts_selected
+                .min(cards.len().saturating_sub(1));
+            if !cards.is_empty() {
+                activate_artifact(state, idx, agent_ops_view::artifact_can_fold(&cards, idx));
             }
             changed = true;
         }
@@ -557,27 +487,14 @@ pub(super) fn handle_agent_ops_key(
             modifiers,
             ..
         } if modifiers.is_empty() && state.agents.dock_tab == AgentOpsTab::Evidence => {
-            state.agents.global_archive_open = true;
-            state.agents.global_archive_query.clear();
-            state.agents.global_archive_query_cursor = 0;
-            state.agents.global_archive_selected = 0;
-            state.agents.global_archive_scroll = 0;
-            state.agents.global_archive_filter = SavedRunHistoryFilter::All;
-            state.agents.global_archive_index = agent_ops_view::build_global_archive_index(state);
-            state.agents.global_archive_filtered = agent_ops_view::filter_global_archive(
-                &state.agents.global_archive_index,
-                "",
-                SavedRunHistoryFilter::All,
-            );
+            activate_panel_action(state, agent_ops_view::EmptyAction::SavedRuns);
             changed = true;
         }
         KeyEvent {
             code: KeyCode::Enter,
             ..
         } => {
-            state.select_station_center(nit_core::StationCenterTab::Chat);
-            state.mode = Mode::Normal;
-            state.agents.console_scroll = CONSOLE_SCROLL_BOTTOM;
+            activate_panel_action(state, agent_ops_view::EmptyAction::Chat);
             changed = true;
         }
         KeyEvent {
@@ -585,7 +502,7 @@ pub(super) fn handle_agent_ops_key(
             modifiers,
             ..
         } if modifiers.is_empty() => {
-            create_mission_draft(state);
+            activate_panel_action(state, agent_ops_view::EmptyAction::NewMission);
             changed = true;
         }
         KeyEvent {
@@ -671,29 +588,13 @@ pub(crate) fn choose_chat_recipient(state: &mut AppState) {
         state.agents.roster_selected = idx;
         state.agents.roster_selected_backend = None;
         state.agents.roster_tree_selected = None;
-        scroll_to_recipient(state);
+        // Re-entering the picker also reveals an unchanged selection after
+        // a manual scroll. The renderer already has the exact document rows.
+        state.agents.compact_roster_anchor = None;
         state.status = Some("Select a model and press Enter to return to your draft".into());
     } else {
         state.status =
             Some("No chat models. Set up Codex or Claude CLI and launch nit --agents all .".into());
-    }
-}
-
-fn scroll_to_recipient(state: &mut AppState) {
-    let height = state.agents.ops_viewport_height.max(1);
-    let mut line = 0;
-    while let Some(meta) = agent_ops_view::roster_meta_for_body_line(state, line) {
-        if meta.agent_idx == Some(state.agents.roster_selected)
-            && meta.node == agent_ops_view::RosterBodyNode::Agent
-        {
-            let selected = agent_ops_view::roster_body_offset(state) + line;
-            state.agents.ops_scroll = state
-                .agents
-                .ops_scroll
-                .clamp(selected.saturating_sub(height - 1), selected);
-            break;
-        }
-        line += 1;
     }
 }
 
@@ -815,11 +716,10 @@ pub(super) fn move_roster_primary_selection(state: &mut AppState, delta: i32) ->
         }
         agent_ops_view::RosterSelectableRow::Agent { agent_idx } => {
             sync_roster_selected_agent(state, agent_idx);
-            if state.agents.chat_needs_recipient {
-                scroll_to_recipient(state);
-            }
         }
     }
+    // A reordered model can occupy the same row as the previous selection.
+    state.agents.compact_roster_anchor = None;
     true
 }
 
@@ -846,15 +746,13 @@ pub(super) fn move_agent_ops_selection(
                         .agents
                         .swarm_default_template
                         .eq_ignore_ascii_case("parallel");
-                let efforts = state
-                    .agents
-                    .codex_supported_reasoning_efforts
-                    .get(&agent.id)
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[]);
-                let size_len = efforts.len();
-                let has_roles = show_roles && agent.is_codex();
-                let roles_len = if has_roles { 8usize } else { 0usize };
+                let size_len = roster_efforts(state, &agent.id).len();
+                let has_roles = show_roles && (agent.is_codex() || agent.is_claude());
+                let roles_len = if has_roles {
+                    SWARM_ROLE_OPTIONS.len()
+                } else {
+                    0
+                };
 
                 match sel.branch {
                     nit_core::RosterTreeBranch::Size => {
@@ -958,59 +856,46 @@ pub(super) fn move_agent_ops_selection(
             true
         }
         AgentOpsTab::Evidence => {
-            let text_width = state.agents.ops_viewport_width.max(32).max(1);
-            let lines =
-                agent_ops_view::current_lines_for_width_with_swarm(state, Some(swarm), text_width);
-            let count = agent_ops_view::artifacts_card_count(&lines);
-            if count == 0 {
+            let cards = agent_ops_view::artifact_cards_for_context(state, Some(swarm), 0);
+            let Some((next, line_idx)) =
+                agent_ops_view::artifact_selection_step(state, &cards, delta)
+            else {
                 return false;
-            }
-            let max = count.saturating_sub(1) as i32;
-            let next = (state.agents.artifacts_selected as i32 + delta).clamp(0, max) as usize;
+            };
             if next == state.agents.artifacts_selected {
-                return false;
+                // The final card can have a multi-line file and run summary.
+                let width = state.agents.ops_viewport_width.max(1);
+                let height = state.agents.ops_viewport_height.max(1);
+                let limit = agent_ops_view::scroll_limit(state, swarm, width, height);
+                let before = state.agents.ops_scroll;
+                bump_scroll_clamped(&mut state.agents.ops_scroll, delta, limit);
+                return before != state.agents.ops_scroll;
             }
             state.agents.artifacts_selected = next;
-
-            if let Some(line_idx) = agent_ops_view::artifacts_card_line_for_index(&lines, next) {
-                let height = state.agents.ops_viewport_height.max(1);
-                if line_idx < state.agents.ops_scroll {
-                    state.agents.ops_scroll = line_idx;
-                } else if line_idx >= state.agents.ops_scroll.saturating_add(height) {
-                    state.agents.ops_scroll = line_idx.saturating_sub(height.saturating_sub(1));
-                }
+            let height = state.agents.ops_viewport_height.max(1);
+            if line_idx < state.agents.ops_scroll {
+                state.agents.ops_scroll = line_idx;
+            } else if line_idx >= state.agents.ops_scroll.saturating_add(height) {
+                state.agents.ops_scroll = line_idx.saturating_sub(height.saturating_sub(1));
             }
             true
         }
-        AgentOpsTab::Alerts => {
-            if state.agents.alerts.is_empty() {
-                return false;
-            }
-            let max = state.agents.alerts.len().saturating_sub(1) as i32;
-            let next = (state.agents.alert_selected as i32 + delta).clamp(0, max) as usize;
-            if next == state.agents.alert_selected {
-                return false;
-            }
-            state.agents.alert_selected = next;
-            true
-        }
+        AgentOpsTab::Alerts => agent_ops_view::move_alert(state, delta),
         AgentOpsTab::Mcp
         | AgentOpsTab::Patch
         | AgentOpsTab::Diagnostics
         | AgentOpsTab::Dag
         | AgentOpsTab::Scratchpad => {
             let text_width = state.agents.ops_viewport_width.max(1);
-            let lines =
-                agent_ops_view::current_lines_for_width_with_swarm(state, Some(swarm), text_width);
             let height = state.agents.ops_viewport_height.max(1);
-            let max_scroll = lines.len().saturating_sub(height);
+            let max_scroll = agent_ops_view::scroll_limit(state, swarm, text_width, height);
             bump_scroll_clamped(&mut state.agents.ops_scroll, delta, max_scroll);
             true
         }
     }
 }
 
-pub(super) const SWARM_ROLE_OPTIONS: [&str; 8] = [
+pub(crate) const SWARM_ROLE_OPTIONS: &[&str] = &[
     "all",
     "propose",
     "research",
@@ -1019,6 +904,9 @@ pub(super) const SWARM_ROLE_OPTIONS: [&str; 8] = [
     "integrate",
     "review",
     "test",
+    "analyze",
+    "draft",
+    "check",
 ];
 
 pub(super) fn normalize_swarm_role_hint_for_roster(raw: &str) -> String {
@@ -1040,6 +928,9 @@ pub(super) fn enter_roster_tree_cursor(state: &mut AppState) -> bool {
         state.agents.roster_tree_selected = None;
         return false;
     };
+    if is_any_clone_agent_id(&agent.id) {
+        return false;
+    }
 
     let show_roles = state
         .agents
@@ -1050,68 +941,61 @@ pub(super) fn enter_roster_tree_cursor(state: &mut AppState) -> bool {
             .swarm_default_template
             .eq_ignore_ascii_case("parallel");
 
-    let efforts = state
-        .agents
-        .codex_supported_reasoning_efforts
-        .get(&agent.id)
-        .or_else(|| state.agents.claude_supported_efforts.get(&agent.id))
-        .map(|v| v.as_slice())
-        .unwrap_or(&[]);
-    let has_size = !efforts.is_empty();
-    let has_roles = show_roles && (agent.is_codex() || agent.is_claude());
-    if !has_size && !has_roles {
-        state.agents.roster_tree_selected = None;
+    let has_size = !roster_efforts(state, &agent.id).is_empty();
+    let branch = if has_size {
+        nit_core::RosterTreeBranch::Size
+    } else if show_roles && (agent.is_codex() || agent.is_claude()) {
+        nit_core::RosterTreeBranch::Role
+    } else {
         return false;
-    }
+    };
     state
         .agents
         .roster_tree_collapsed_agent_ids
         .remove(&agent.id);
-    if has_size {
-        let current = state
-            .agents
-            .codex_selected_reasoning_effort
-            .get(&agent.id)
-            .or_else(|| state.agents.codex_default_reasoning_effort.get(&agent.id))
-            .or_else(|| state.agents.claude_selected_effort.get(&agent.id))
-            .or_else(|| state.agents.claude_default_effort.get(&agent.id))
-            .map(|s| s.as_str());
-        let idx = current
-            .and_then(|effort| efforts.iter().position(|e| e == effort))
-            .unwrap_or(0)
-            .min(efforts.len().saturating_sub(1));
-        state.agents.roster_tree_selected = Some(nit_core::RosterTreeSelection {
-            branch: nit_core::RosterTreeBranch::Size,
-            leaf_idx: idx,
-        });
-        return true;
-    }
+    state.agents.roster_tree_selected = Some(roster_branch_choice(state, &agent.id, branch));
+    true
+}
 
-    if has_roles {
-        let current = state
-            .agents
-            .swarm_role_by_agent_id
-            .get(&agent.id)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty());
-        let idx = current
-            .and_then(|role| {
+fn roster_efforts<'a>(state: &'a AppState, id: &str) -> &'a [String] {
+    state
+        .agents
+        .codex_supported_reasoning_efforts
+        .get(id)
+        .or_else(|| state.agents.claude_supported_efforts.get(id))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Keyboard and mouse entry must land on the same checked option.
+pub(super) fn roster_branch_choice(
+    state: &AppState,
+    id: &str,
+    branch: nit_core::RosterTreeBranch,
+) -> nit_core::RosterTreeSelection {
+    let agents = &state.agents;
+    let leaf_idx = match branch {
+        nit_core::RosterTreeBranch::Size => agents
+            .codex_selected_reasoning_effort
+            .get(id)
+            .or_else(|| agents.codex_default_reasoning_effort.get(id))
+            .or_else(|| agents.claude_selected_effort.get(id))
+            .or_else(|| agents.claude_default_effort.get(id))
+            .and_then(|chosen| {
+                roster_efforts(state, id)
+                    .iter()
+                    .position(|item| item == chosen)
+            }),
+        nit_core::RosterTreeBranch::Role => {
+            agents.swarm_role_by_agent_id.get(id).and_then(|role| {
                 let current = normalize_swarm_role_hint_for_roster(role);
                 SWARM_ROLE_OPTIONS.iter().position(|candidate| {
                     current == normalize_swarm_role_hint_for_roster(candidate)
                 })
             })
-            .unwrap_or(0)
-            .min(SWARM_ROLE_OPTIONS.len().saturating_sub(1));
-        state.agents.roster_tree_selected = Some(nit_core::RosterTreeSelection {
-            branch: nit_core::RosterTreeBranch::Role,
-            leaf_idx: idx,
-        });
-        return true;
+        }
     }
-
-    state.agents.roster_tree_selected = None;
-    false
+    .unwrap_or(0);
+    nit_core::RosterTreeSelection { branch, leaf_idx }
 }
 
 pub(super) fn exit_roster_tree_cursor(state: &mut AppState) -> bool {
@@ -1125,6 +1009,9 @@ pub(super) fn exit_roster_tree_cursor(state: &mut AppState) -> bool {
     let Some(agent) = state.agents.agents.get(state.agents.roster_selected) else {
         return false;
     };
+    if is_any_clone_agent_id(&agent.id) {
+        return false;
+    }
     if state
         .agents
         .roster_tree_collapsed_agent_ids
@@ -1145,15 +1032,7 @@ pub(super) fn select_roster_tree_leaf(state: &mut AppState) -> bool {
 
     match sel.branch {
         nit_core::RosterTreeBranch::Size => {
-            let efforts = state
-                .agents
-                .codex_supported_reasoning_efforts
-                .get(&agent.id)
-                .or_else(|| state.agents.claude_supported_efforts.get(&agent.id));
-            let Some(efforts) = efforts else {
-                return false;
-            };
-            let Some(effort) = efforts.get(sel.leaf_idx) else {
+            let Some(effort) = roster_efforts(state, &agent.id).get(sel.leaf_idx) else {
                 return false;
             };
 
@@ -1172,10 +1051,11 @@ pub(super) fn select_roster_tree_leaf(state: &mut AppState) -> bool {
                 if current == Some(effort) {
                     return false;
                 }
+                let value = effort.to_owned();
                 state
                     .agents
                     .claude_selected_effort
-                    .insert(agent.id.clone(), effort.to_string());
+                    .insert(agent.id.clone(), value);
             } else {
                 let current = state
                     .agents
@@ -1185,10 +1065,11 @@ pub(super) fn select_roster_tree_leaf(state: &mut AppState) -> bool {
                 if current == Some(effort) {
                     return false;
                 }
+                let value = effort.to_owned();
                 state
                     .agents
                     .codex_selected_reasoning_effort
-                    .insert(agent.id.clone(), effort.to_string());
+                    .insert(agent.id.clone(), value);
             }
             true
         }
@@ -1243,7 +1124,7 @@ pub(super) fn toggle_roster_priority(state: &mut AppState) -> bool {
     if !agent.supports_swarm_priority() {
         return false;
     }
-    if agent.id.contains(SWARM_CLONE_INFIX) {
+    if is_any_clone_agent_id(&agent.id) {
         return false;
     }
     if state.agents.swarm_priority_agent_ids.remove(&agent.id) {
@@ -1306,14 +1187,7 @@ fn clear_context_messages(
         .drain()
         .filter_map(remap)
         .collect();
-    agents.console_rows_cache.key = None;
-    if let Some(pending) = &mut agents.pending_intake {
-        if let Some(new) = remap(pending.prompt_msg_idx) {
-            pending.prompt_msg_idx = new;
-        } else {
-            crate::intake::cancel_pending_intake(state);
-        }
-    }
+    agents.console_rows_cache = Default::default();
     shadow.remap_prompts(remap);
     swarm.remap_followup_notices(remap);
     swarm.chat_steers.remap_prompts(state, remap);
@@ -1670,8 +1544,22 @@ pub(super) fn handle_agent_console_key(
             } if state.station_chat_center()
                 && state.station_center_tab() == nit_core::StationCenterTab::Chat =>
             {
-                if let Some(first) = state.agents.console_rows_cache.last_visible_updates() {
+                let cache = &state.agents.console_rows_cache;
+                if let Some(first) = cache.last_visible_updates().or(cache.expanded_updates) {
                     agent_console_view::toggle_updates(state, first);
+                    return true;
+                }
+            }
+            KeyEvent {
+                code: KeyCode::PageUp | KeyCode::PageDown,
+                modifiers: KeyModifiers::ALT,
+                ..
+            } if state.station_chat_center()
+                && state.station_center_tab() == nit_core::StationCenterTab::Chat =>
+            {
+                let older = key.code == KeyCode::PageUp;
+                if let Some(page) = state.agents.console_rows_cache.visible_update_page(older) {
+                    agent_console_view::page_updates(state, Some(page));
                     return true;
                 }
             }
@@ -1803,3 +1691,7 @@ pub(super) fn handle_agent_console_key(
     }
     handled
 }
+
+#[cfg(test)]
+#[path = "../tests/agent_station_roles.rs"]
+mod roster_role_tests;

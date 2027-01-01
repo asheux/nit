@@ -19,12 +19,12 @@
 //! same two invariants apply (it runs with `cwd = a`, and a judge that fails to
 //! resolve is a dead merge branch the valuer gates, never an engine abort).
 
+use crossbeam_channel::RecvTimeoutError;
 use std::error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::Duration;
 

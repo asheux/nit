@@ -1041,6 +1041,7 @@ fn abort_finalizing_only_removes_queued_shadow_prompt() {
             .queued_codex_turns
             .push_back(nit_core::QueuedCodexTurn {
                 session: Default::default(),
+                auto: None,
                 operator_workspace: None,
                 agent_id: "main".into(),
                 mission_id: None,

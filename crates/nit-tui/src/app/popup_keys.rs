@@ -16,7 +16,12 @@ pub(super) fn maybe_follow_swarm_artifact_in_popup(
     let Some(focus) = focus else {
         return;
     };
-    if state.agents.artifacts_selected_saved_run_path.is_some() {
+    // Following a result rebuilds the mission's cards. Leave the selection
+    // alone when neither the artifact list nor its popup is visible.
+    if (!state.agents.artifacts_popup_open
+        && state.agents.dock_tab != nit_core::AgentOpsTab::Evidence)
+        || state.agents.artifacts_selected_saved_run_path.is_some()
+    {
         return;
     }
     let mission_id = match focus {

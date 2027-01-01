@@ -1,23 +1,21 @@
 use std::collections::HashMap;
-use std::io::{self, Stdout};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
+use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
 use nit_core::AppState;
 use ratatui::{
-    backend::CrosstermBackend,
     layout::Rect,
     style::Style,
     widgets::{Block, Borders, Clear},
-    Terminal,
 };
 
 use super::keys::handle_key;
 use super::mouse::handle_mouse;
 use super::render::{grid_area, grid_too_small, render_grid, render_help_overlay};
-use crate::app::{clear_chat_esc_state, is_global_quit_key};
+use crate::app::{clear_chat_esc_state, is_global_quit_key, FrameResult, FrameTerminal};
 use crate::claude_runner::{ClaudeRunner, ClaudeRunnerConfig};
 use crate::codex_runner::{CodexRunner, CodexRunnerConfig, CodexRuntimeMode};
 use crate::multipane::dir_search_runner::{DirSearchEvent, DirSearchRunner};
@@ -32,7 +30,7 @@ use crate::widgets::artifacts_popup;
 const TICK_RATE: Duration = Duration::from_millis(50);
 
 pub fn run_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut FrameTerminal,
     state: &mut AppState,
     theme: &Theme,
     log_rx: Receiver<String>,
@@ -99,14 +97,21 @@ pub fn run_loop(
     // A resize notification can arrive before the grid is visible again.
     // Resume input only after a full-sized frame has actually been drawn.
     let mut size_warning = false;
+    let mut ui = crate::app::ui_events::UiEvents::start(&codex.events, &claude.events)?;
+    // On I/O errors, restore keyboard mode before dropping the input reader.
+    let keyboard = terminal.keyboard_session();
+    let mut first = None;
     loop {
+        if ui.terminal_gone() {
+            break;
+        }
         needs_redraw |= approvals.changed();
         // Drain any already-buffered input BEFORE the agent-bus drain so
         // wheel / PgUp / Ctrl+Q events don't get queued behind a 100+
         // event swarm burst. Non-blocking drain (capped at 32 per pass)
         // so a runaway producer can't starve the bus. The bottom-of-loop
-        // `event::poll(TICK_RATE)` remains the idle-wait pump.
-        if event::poll(Duration::from_millis(0))? {
+        // wait also wakes on agent events.
+        if first.is_some() || !ui.input.is_empty() {
             needs_redraw = true;
             let area = terminal_size(terminal)?;
             let should_quit = drain_input_burst(
@@ -118,24 +123,34 @@ pub fn run_loop(
                 &mut shadow,
                 &dir_search_runner,
                 &mut terminals,
-                &terminal_popup,
+                &mut terminal_popup,
                 &mut clipboard,
                 theme,
                 area,
                 &mut size_warning,
-                ready_events()
-                    .take(32)
+                ui.input_burst(first.take())
+                    .inspect(|event| {
+                        if matches!(event, Ok(Event::Resize(..))) {
+                            terminal.invalidate();
+                        }
+                    })
                     .filter(|event| !event.as_ref().is_ok_and(|e| approvals.consumes(e))),
             )?;
             if should_quit {
-                return finalize_session(
-                    state,
-                    &workspace_root,
-                    had_prior_session,
-                    &mut terminals,
-                    &mut terminal_popup,
-                );
+                break;
             }
+        }
+        // Save a focus change once the debounce expires, even if the next
+        // wake is a provider event instead of another key.
+        let current_focus = state.multipane.as_ref().map(|mp| mp.focused);
+        if current_focus != last_focused && last_save.elapsed() >= save_debounce {
+            last_focused = current_focus;
+            if let Some(mp) = state.multipane.as_ref() {
+                if let Err(err) = persistence::save_session(mp, &workspace_root) {
+                    tracing::warn!(%err, "multipane autosave failed");
+                }
+            }
+            last_save = Instant::now();
         }
         for log_line in log_rx.try_iter() {
             // v1: discard. Phase 5 may route to a status row.
@@ -149,7 +164,8 @@ pub fn run_loop(
         needs_redraw |= swarm.chat_steers.poll(state, &mut vitals, &codex, &claude);
         needs_redraw |= swarm.poll_live_followups(state);
         let mut codex_batch = swarm.take_ready_live_terminals();
-        codex_batch.extend(codex.events.try_iter());
+        codex_batch.extend(ui.codex.drain());
+        codex_batch.append(&mut state.agents.rejected_codex_turns);
         if !codex_batch.is_empty() {
             needs_redraw = true;
             crate::app::event_coalesce::coalesce_heartbeats(&mut codex_batch);
@@ -167,7 +183,8 @@ pub fn run_loop(
                 );
             }
         }
-        let mut claude_batch: Vec<nit_core::AgentBusEvent> = claude.events.try_iter().collect();
+        let mut claude_batch: Vec<nit_core::AgentBusEvent> = ui.claude.drain().collect();
+        claude_batch.append(&mut state.agents.rejected_claude_turns);
         if !claude_batch.is_empty() {
             needs_redraw = true;
             crate::app::event_coalesce::coalesce_heartbeats(&mut claude_batch);
@@ -184,6 +201,18 @@ pub fn run_loop(
                     event,
                 );
             }
+        }
+
+        // Publish swarm snapshots in each pane's own workspace. Chat
+        // archives belong to the single-pane runner.
+        if crate::app::flush_mission_snapshots(
+            state,
+            &mut swarm,
+            crate::app::write_swarm_run_provenance,
+        )
+        .is_err()
+        {
+            vitals.record_diag_event(Instant::now(), crate::vitals::DiagSeverity::Warn);
         }
 
         // Async backend-probe events (cache-miss path of init_agents).
@@ -206,9 +235,6 @@ pub fn run_loop(
             state.agents.active_turns.len(),
         );
 
-        if needs_redraw {
-            capture_pane_mission_ids(state);
-        }
         let mut reap_terminal = false;
         for (idx, session) in &terminals {
             reap_terminal |= session.has_exited();
@@ -244,30 +270,33 @@ pub fn run_loop(
                     .any(|id| swarm.is_active_mission(id))
             });
         if (needs_redraw || animating) && last_render.elapsed() >= frame_interval {
-            state.metrics.frame_count = state.metrics.frame_count.wrapping_add(1);
+            // Submission already captures the target immediately. Reconcile
+            // background updates once per dirty frame, not per provider wake.
+            if needs_redraw {
+                capture_pane_mission_ids(state);
+            }
 
-            // Sample the queue before drawing. A key sent in response to the
-            // restored frame must not be mistaken for hidden input.
-            let backlog = size_warning && event::poll(Duration::ZERO)?;
-            let rendered = terminal.draw(|frame| {
+            let cursor_style = if state.terminal_popup.visible
+                || (!state.agents.artifacts_popup_open && focused_terminal_active(state))
+            {
+                crossterm::cursor::SetCursorStyle::SteadyBar
+            } else {
+                crossterm::cursor::SetCursorStyle::BlinkingBar
+            };
+            last_render = Instant::now();
+            let rendered = terminal.draw(theme, cursor_style, |frame| {
                 // Don't reveal a composer or a live shell while keys are
                 // still being discarded, even if the grid now fits.
-                if backlog && !grid_too_small(state, frame.size()) {
+                if size_warning && !grid_too_small(state, frame.size()) && !ui.input_drained() {
                     approvals.hide_controls();
                     state.terminal_select_regions.clear();
-                    super::render::paint_bar(
-                        frame,
-                        frame.size(),
-                        "Restoring panes…  ·  Ctrl+Q quit".to_owned(),
-                        super::render::top_strip_style(theme),
-                    );
-                    return;
+                    return false;
                 }
                 if approvals.changed() || approvals.visible() {
                     state.terminal_select_regions.clear();
                     render_grid(frame, frame.size(), state, &swarm, theme);
                     if approvals.render(frame, &popup_theme) {
-                        return;
+                        return true;
                     }
                 }
                 draw_grid_frame(
@@ -279,18 +308,15 @@ pub fn run_loop(
                     &terminals,
                     terminal_popup.as_ref(),
                 );
+                true
             })?;
-            size_warning = suppress_after_frame(state, rendered.area, backlog);
-            let cursor_style = if state.terminal_popup.visible
-                || (!state.agents.artifacts_popup_open && focused_terminal_active(state))
-            {
-                crossterm::cursor::SetCursorStyle::SteadyBar
-            } else {
-                crossterm::cursor::SetCursorStyle::BlinkingBar
-            };
-            let _ = crossterm::execute!(terminal.backend_mut(), cursor_style);
-            last_render = Instant::now();
-            needs_redraw = false;
+            if matches!(rendered, FrameResult::Painted(_)) {
+                state.metrics.frame_count = state.metrics.frame_count.wrapping_add(1);
+            }
+            size_warning = suppress_after_frame(state, size_warning, rendered);
+            // The last hidden event can land during the draw. Retry at
+            // the next frame boundary without needing another keypress.
+            needs_redraw = rendered == FrameResult::Retry;
         }
 
         // Input interrupts poll immediately. Keep checking background workers
@@ -303,59 +329,18 @@ pub fn run_loop(
         } else {
             TICK_RATE
         };
-        if !event::poll(wait)? {
-            continue;
-        }
-        needs_redraw = true;
-        let area = terminal_size(terminal)?;
-        // Coalesce a burst of input (e.g. wheel scroll fires 5–20
-        // events per gesture) so we render once per batch instead of
-        // once per event. Bounded at 32 so a runaway producer can't
-        // starve the redraw indefinitely.
-        let should_quit = drain_input_burst(
-            state,
-            &mut vitals,
-            &codex,
-            &claude,
-            &mut swarm,
-            &mut shadow,
-            &dir_search_runner,
-            &mut terminals,
-            &terminal_popup,
-            &mut clipboard,
-            theme,
-            area,
-            &mut size_warning,
-            ready_events()
-                .take(32)
-                .filter(|event| !event.as_ref().is_ok_and(|e| approvals.consumes(e))),
-        )?;
-        if should_quit {
-            return finalize_session(
-                state,
-                &workspace_root,
-                had_prior_session,
-                &mut terminals,
-                &mut terminal_popup,
-            );
-        }
-
-        // Debounced session save: focus change or cwd change is the
-        // signal; an idle pane never costs disk IO.
-        let current_focus = state.multipane.as_ref().map(|mp| mp.focused);
-        let focus_changed = current_focus != last_focused;
-        if focus_changed {
-            last_focused = current_focus;
-        }
-        if focus_changed && last_save.elapsed() >= save_debounce {
-            if let Some(mp) = state.multipane.as_ref() {
-                if let Err(err) = persistence::save_session(mp, &workspace_root) {
-                    tracing::warn!(%err, "multipane autosave failed");
-                }
-            }
-            last_save = Instant::now();
-        }
+        first = ui.wait(wait)?;
     }
+    // Ctrl+Q exits the grid immediately. Stop requesting key releases
+    // while the input reader is alive and before waiting on child PTYs.
+    drop(keyboard);
+    finalize_session(
+        state,
+        &workspace_root,
+        had_prior_session,
+        &mut terminals,
+        &mut terminal_popup,
+    )
 }
 
 /// Scroll whichever embedded terminal the multipane pointer sits over: the
@@ -421,21 +406,18 @@ fn scroll_terminal_mp(
     true
 }
 
-// A redraw can land between 32-event batches. Keep dropping a hidden
-// burst, even across full-sized redraws, until the ready queue is empty.
-pub(super) fn suppress_after_frame(state: &AppState, area: Rect, hidden_backlog: bool) -> bool {
-    hidden_backlog || grid_too_small(state, area)
-}
-
-// The caller has already polled the first event.
-fn ready_events() -> impl Iterator<Item = io::Result<Event>> {
-    std::iter::once_with(event::read).chain(std::iter::from_fn(|| {
-        match event::poll(Duration::ZERO) {
-            Ok(true) => Some(event::read()),
-            Ok(false) => None,
-            Err(error) => Some(Err(error)),
-        }
-    }))
+// A redraw can land between 32-event batches. Only a published frame
+// can re-enable input after a pane was hidden.
+pub(super) fn suppress_after_frame(
+    state: &AppState,
+    suppressed: bool,
+    result: FrameResult,
+) -> bool {
+    match result {
+        FrameResult::Painted(area) => grid_too_small(state, area),
+        FrameResult::Hidden => true,
+        FrameResult::Retry => suppressed,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -448,7 +430,7 @@ pub(super) fn drain_input_burst(
     shadow: &mut ShadowRuntime,
     dir_runner: &DirSearchRunner,
     terminals: &mut HashMap<usize, crate::pty::PtySession>,
-    terminal_popup: &Option<crate::pty::PtySession>,
+    terminal_popup: &mut Option<crate::pty::PtySession>,
     clipboard: &mut Option<arboard::Clipboard>,
     theme: &Theme,
     mut area: Rect,
@@ -467,7 +449,22 @@ pub(super) fn drain_input_burst(
     // lag.
     let mut pending_drag: Option<MouseEvent> = None;
     for event in events.take(32) {
-        match event? {
+        let event = event?;
+        // A popup requested earlier in this burst owns the next key or
+        // click. Keep quit immediate and preserve the explicit rejection
+        // of a paste arriving before its target terminal is ready.
+        if state.terminal_popup.toggle_requested
+            && !*size_warning
+            && matches!(&event, Event::Mouse(_) | Event::Key(_))
+            && !matches!(&event, Event::Key(key) if is_global_quit_key(key))
+        {
+            reconcile_grid_terminal_popup(state, terminal_popup, area);
+            if !state.terminal_popup.visible {
+                // A failed launch must never submit the underlying draft.
+                continue;
+            }
+        }
+        match event {
             Event::Resize(width, height) => {
                 pending_drag = None;
                 area = Rect::new(0, 0, width, height);
@@ -566,7 +563,7 @@ pub(super) fn drain_input_burst(
                             if let Some(drag) = pending_drag.take() {
                                 handle_mouse(state, swarm, theme, clipboard, area, drag);
                             }
-                            state.terminal_popup.toggle_requested = true;
+                            state.terminal_popup.visible = false;
                         }
                         MouseEventKind::Drag(_) => {
                             pending_drag = Some(mouse);
@@ -616,7 +613,7 @@ fn handle_paste(state: &mut AppState, swarm: &SwarmRuntime, text: &str) {
         return;
     }
     if state.agents.artifacts_popup_open {
-        let _ = crate::app::insert_popup_chat_text(state, text);
+        let _ = crate::app::paste_artifact_reply(state, swarm, text);
         return;
     }
     let pane_idx = super::keys::focused_pane_idx(state);
@@ -657,7 +654,7 @@ fn finalize_session(
     })
 }
 
-fn terminal_size(terminal: &Terminal<CrosstermBackend<Stdout>>) -> io::Result<Rect> {
+fn terminal_size(terminal: &FrameTerminal) -> io::Result<Rect> {
     let size = terminal.size()?;
     Ok(Rect::new(0, 0, size.width, size.height))
 }
@@ -691,43 +688,36 @@ pub(super) fn popup_rect_for(screen: Rect, desired: (u16, u16)) -> Rect {
 }
 
 pub(in crate::multipane) fn capture_pane_mission_ids(state: &mut AppState) {
-    // pre-collect to avoid two simultaneous borrows on state inside the loop
-    let real_mission_ids: std::collections::HashSet<String> =
-        state.agents.missions.iter().map(|m| m.id.clone()).collect();
-    let lane_missions: std::collections::HashMap<String, Option<String>> = state
-        .agents
-        .agents
-        .iter()
-        .map(|l| (l.id.clone(), l.current_mission.clone()))
-        .collect();
     let Some(mp) = state.multipane.as_mut() else {
         return;
     };
+    let agents = &state.agents;
+    if agents.missions.is_empty() {
+        return;
+    }
+    let real_mission_ids: std::collections::HashSet<&str> =
+        agents.missions.iter().map(|m| m.id.as_str()).collect();
     for pane in &mut mp.panes {
-        // Only short-circuit when the pane already has a *real* swarm
-        // mission overlaid; the synthetic chat id (or a stale id no
-        // longer in `state.agents.missions`) must not block capture.
-        let already_real = pane
+        // Keep real overlays pinned. Synthetic chat IDs and stale overlays
+        // may be replaced by a mission on the pane's lane. Use the roster
+        // index instead of copying every swarm lane on each frame.
+        if pane
             .mission_id
             .as_deref()
-            .is_some_and(|m| real_mission_ids.contains(m));
-        if already_real {
-            if let Some(mid) = pane.mission_id.clone() {
-                if !pane.mission_ids.iter().any(|m| m == &mid) {
-                    pane.mission_ids.push(mid);
-                }
-            }
-            continue;
+            .is_none_or(|m| !real_mission_ids.contains(m))
+        {
+            let candidate = Some(pane.agent_id.as_str())
+                .filter(|s| !s.is_empty())
+                .or(pane.selected_agent_id.as_deref())
+                .and_then(|id| agents.agents_get(id))
+                .and_then(|lane| lane.current_mission.as_deref())
+                .filter(|id| real_mission_ids.contains(id));
+            let Some(mid) = candidate else { continue };
+            pane.mission_id = Some(mid.to_owned());
         }
-        let lookup_id = Some(pane.agent_id.as_str())
-            .filter(|s| !s.is_empty())
-            .or(pane.selected_agent_id.as_deref());
-        let Some(lookup_id) = lookup_id else { continue };
-        let candidate = lane_missions.get(lookup_id).cloned().unwrap_or(None);
-        if let Some(mid) = candidate.filter(|id| real_mission_ids.contains(id)) {
-            pane.mission_id = Some(mid.clone());
-            if !pane.mission_ids.iter().any(|m| m == &mid) {
-                pane.mission_ids.push(mid);
+        if let Some(mid) = &pane.mission_id {
+            if !pane.mission_ids.contains(mid) {
+                pane.mission_ids.push(mid.clone());
             }
         }
     }
@@ -870,8 +860,8 @@ fn forward_key_to_focused_terminal(
 }
 
 /// Route a key to the focused modal popup: the clipboard chords act on the
-/// clipboard, the close intercepts request a close (serviced by
-/// `reconcile_grid_terminal_popup`), everything else forwards to the shell.
+/// clipboard, close intercepts hide the popup immediately so the next
+/// event in the burst goes to the pane, and other keys go to the shell.
 fn forward_key_to_terminal_popup(
     state: &mut AppState,
     popup: &Option<crate::pty::PtySession>,
@@ -888,7 +878,7 @@ fn forward_key_to_terminal_popup(
     }
     match crate::app::popup_keys::terminal_popup_session_key(&key, popup.as_ref()) {
         crate::app::popup_keys::TerminalPopupKey::Close => {
-            state.terminal_popup.toggle_requested = true;
+            state.terminal_popup.visible = false;
         }
         crate::app::popup_keys::TerminalPopupKey::Forward(bytes) => {
             if let Some(session) = popup.as_ref() {
@@ -899,7 +889,7 @@ fn forward_key_to_terminal_popup(
             if let Some(session) = popup.as_ref() {
                 let _ = session.write_input(&bytes);
             }
-            state.terminal_popup.toggle_requested = true;
+            state.terminal_popup.visible = false;
         }
         crate::app::popup_keys::TerminalPopupKey::Ignore => {}
     }

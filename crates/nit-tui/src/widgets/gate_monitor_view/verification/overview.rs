@@ -284,9 +284,9 @@ pub(super) fn lines(
             && r.verdict == VerificationVerdict::Verified
         {
             lines.push(("Swarm size · Kani".into(), strong));
-            lines.push(("1–256 agents by open-file limit".into(), body));
-            lines.push(("32 slots reserved · 4 per agent".into(), muted));
-            lines.push(("Below 36 slots, Nit uses one agent".into(), muted));
+            lines.push(("Active turns by open-file limit".into(), body));
+            lines.push(("32 reserved · 4 per active turn".into(), muted));
+            lines.push(("Below 36 slots, try one turn".into(), muted));
         } else {
             let engine = r.checker.split_whitespace().next().unwrap_or_default();
             let subject = match r.verdict {

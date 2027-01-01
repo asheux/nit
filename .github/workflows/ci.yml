@@ -153,6 +153,13 @@ jobs:
           NIT_SNAPSHOT_QUEUE: "64"
         run: cargo test --workspace --locked --no-fail-fast
 
+      - name: Test the agent board and replay
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked -p nit-core --example agent_board
+          python3 -B -m unittest discover -s scripts/agent_board
+          node --test scripts/agent_board/test_live.js
+
       - name: Check tests left the checkout free of Nit session data
         shell: bash
         run: |
@@ -190,6 +197,12 @@ jobs:
 
       - name: cargo build --release
         run: cargo build --workspace --release --locked
+
+      - name: Check terminal handoff after discarding edits
+        run: python3 -B crates/nit/tests/terminal_quit.py target/release/nit
+
+      - name: Check file and content previews in a terminal
+        run: python3 -B crates/nit/tests/terminal_search.py target/release/nit
 
   ci-pass:
     name: CI Pass

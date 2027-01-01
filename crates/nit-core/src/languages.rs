@@ -475,38 +475,42 @@ pub const MARKUP_AUXILIARY_EXTENSIONS: &[&str] = &["txt", "conf"];
 
 // ---------- Lookup helpers ----------
 
-/// Resolve a file's language by trying filename match → extension match →
-/// pattern-based filename suffix/prefix (Dockerfile.prod, foo.mk,
-/// .env.production, etc.). Returns `None` if the path doesn't match any
-/// registered language.
+/// Try a special filename before its extension. Preserve a valid extension
+/// even when a basename cannot be decoded.
 #[must_use]
 pub fn detect_by_path(path: &Path) -> Option<&'static LanguageInfo> {
-    if let Some(filename) = path.file_name().and_then(|os| os.to_str()) {
-        let lower = filename.to_ascii_lowercase();
-        if let Some(info) = detect_by_filename(&lower) {
-            return Some(info);
-        }
-        // Pattern-based filenames: Dockerfile.<x>, <x>.dockerfile,
-        // .env.<x>, etc. Each language entry lists its primary filenames;
-        // suffix/prefix variants are checked here so we don't have to
-        // enumerate every possible Dockerfile.* / .env.* in the table.
-        if lower.starts_with("dockerfile.") || lower.ends_with(".dockerfile") {
-            return detect_by_label("dockerfile");
-        }
-        if lower.starts_with("makefile.") || lower.ends_with(".make") || lower.ends_with(".mk") {
-            return detect_by_label("make");
-        }
-        // `.env`, `.env.local`, `.env.production`, etc. The bare `.env`
-        // is already handled by `detect_by_filename` above; this arm
-        // catches every dotted variant (`.env.<tag>`).
-        if lower.starts_with(".env.") {
-            return detect_by_label("dotenv");
-        }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        return if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            detect_by_lowercase_name(&name.to_ascii_lowercase())
+        } else {
+            detect_by_lowercase_name(name)
+        };
     }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .and_then(|ext| detect_by_extension(&ext))
+    let ext = path.extension()?.to_str()?;
+    detect_by_extension(&ext.to_ascii_lowercase())
+}
+
+/// Look up a normalized basename without re-allocating it for each caller.
+/// Includes Dockerfile.prod, Makefile.local and .env.production variants.
+#[must_use]
+pub fn detect_by_lowercase_name(name: &str) -> Option<&'static LanguageInfo> {
+    if let Some(info) = detect_by_filename(name) {
+        return Some(info);
+    }
+    if name.starts_with("dockerfile.") || name.ends_with(".dockerfile") {
+        return detect_by_label("dockerfile");
+    }
+    if name.starts_with("makefile.") || name.ends_with(".make") || name.ends_with(".mk") {
+        return detect_by_label("make");
+    }
+    if name.starts_with(".env.") {
+        return detect_by_label("dotenv");
+    }
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    detect_by_extension(ext)
 }
 
 /// Resolve by lowercase extension (no leading dot).
@@ -599,6 +603,29 @@ mod tests {
                 info.label
             );
         }
+    }
+
+    #[test]
+    fn lookup_keeps_filename_precedence_and_dotfile_semantics() {
+        for (name, expected) in [
+            ("project/HELLO.RS", Some("rust")),
+            ("project/.rs", None),
+            ("project/.env.rs", Some("dotenv")),
+            ("project/Makefile.Dockerfile", Some("dockerfile")),
+        ] {
+            assert_eq!(
+                detect_by_path(Path::new(name)).map(|lang| lang.label),
+                expected
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_stems_can_still_have_a_known_extension() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let path = Path::new(OsStr::from_bytes(b"invalid-\xff.RS"));
+        assert_eq!(detect_by_path(path).unwrap().label, "rust");
     }
 
     #[test]

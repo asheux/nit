@@ -30,9 +30,9 @@ use jsonl::{
 
 pub use evaluate_genome::handle_evaluate_genome_request;
 
-/// Only completed, explicitly public messages belong in the live feed.
+/// Publish public commentary when deltas are missing or need correction.
 fn publish_commentary(
-    events: &Sender<AgentBusEvent>,
+    events: &crossbeam_channel::Sender<AgentBusEvent>,
     agent: &str,
     mission: Option<&str>,
     item: &serde_json::Value,
@@ -253,7 +253,7 @@ pub struct CodexRunner {
     pub(crate) proof: TurnProof,
     live: app_server::LiveRoutes,
     cmd_tx: Sender<CodexCommand>,
-    pub events: Receiver<AgentBusEvent>,
+    pub events: crossbeam_channel::Receiver<AgentBusEvent>,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -272,7 +272,7 @@ impl CodexRunner {
 
     fn channel_pair() -> (Self, Receiver<CodexCommand>) {
         let (cmd_tx, commands) = mpsc::channel();
-        let (_, events) = mpsc::channel();
+        let (_, events) = crossbeam_channel::unbounded();
         (
             Self {
                 proof: Default::default(),
@@ -292,7 +292,7 @@ impl CodexRunner {
         mcp_backchannel_socket: Option<String>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (event_tx, event_rx) = mpsc::channel();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let proof = TurnProof::default();
         let event_tx = proof.events(event_tx);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -355,17 +355,17 @@ impl CodexRunner {
 
     /// Returns `true` if the command was accepted, `false` if the runner's
     /// channel is disconnected (runner shut down or crashed).
-    pub fn send(&self, mut command: CodexCommand) -> bool {
-        if let CodexCommand::RunTurn { prompt, .. } = &mut command {
-            prompt.push('\n');
-            prompt.push_str(&nit_core::skills::reference_hint());
+    pub fn send(&self, command: CodexCommand) -> bool {
+        let sent = self.cmd_tx.send(command).is_ok();
+        if let Some(handle) = &self.handle {
+            handle.thread().unpark();
         }
-        self.cmd_tx.send(command).is_ok()
+        sent
     }
 
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        let _ = self.cmd_tx.send(CodexCommand::Shutdown);
+        let _ = self.send(CodexCommand::Shutdown);
         let Some(handle) = self.handle.take() else {
             return;
         };
@@ -403,7 +403,7 @@ impl CodexCommand {
 
 fn cancel_queued_turns(
     queue: &mut VecDeque<CodexCommand>,
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &crossbeam_channel::Sender<AgentBusEvent>,
     cancel: &CodexCommand,
 ) {
     queue.retain(|command| {
@@ -573,7 +573,7 @@ fn mcp_unavailable_reason(config: &CodexRunnerConfig, shutdown: &AtomicBool) -> 
 #[cfg(test)]
 fn runner_loop_exec(
     cmd_rx: Receiver<CodexCommand>,
-    event_tx: Sender<AgentBusEvent>,
+    event_tx: crossbeam_channel::Sender<AgentBusEvent>,
     config: CodexRunnerConfig,
 ) {
     runner_loop_process(cmd_rx, TurnProof::default().events(event_tx), config, None);
@@ -587,6 +587,7 @@ fn runner_loop_process(
     let mut seq = 0u64;
     let mut queue: VecDeque<CodexCommand> = VecDeque::new();
     let mut active: Vec<ActiveTurn> = Vec::new();
+    let mut idle = app_server::reuse::Idle::default();
     // exec resume inherits the previous sandbox when -s is absent. Only
     // resume unqualified threads we saw complete with default access here.
     let (default_tx, default_rx) = mpsc::channel::<(String, PathBuf)>();
@@ -596,16 +597,25 @@ fn runner_loop_process(
     let max_parallel = config.max_parallel_turns.max(1);
 
     loop {
-        // Keep this control loop responsive so `Shutdown` can cancel an in-flight Codex process.
-        let cmd = if active.is_empty() && queue.is_empty() && !shutting_down {
-            cmd_rx.recv().ok()
+        idle.reap();
+        // Commands and worker completions both unpark this runner. Retain
+        // a timeout for unexpected worker exits and CLI cleanup in progress.
+        let cmd = if active.is_empty() && queue.is_empty() && !shutting_down && idle.is_empty() {
+            let Ok(cmd) = cmd_rx.recv() else { break };
+            Some(cmd)
         } else {
-            match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+            thread::park_timeout(if active.is_empty() && queue.is_empty() {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_millis(50)
+            });
+            match cmd_rx.try_recv() {
                 Ok(cmd) => Some(cmd),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
                     shutting_down = true;
-                    shutdown_deadline = Some(Instant::now() + Duration::from_millis(400));
+                    shutdown_deadline
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(400));
                     None
                 }
             }
@@ -631,7 +641,8 @@ fn runner_loop_process(
                 | CodexCommand::CancelAll => {
                     for turn in active.iter() {
                         if cmd.cancels(&turn.agent_id) {
-                            turn.cancel.cancelled.store(true, Ordering::Relaxed);
+                            turn.cancel.cancelled.store(true, Ordering::Release);
+                            turn.handle.thread().unpark();
                         }
                     }
                     cancel_queued_turns(&mut queue, event_tx.unobserved(), &cmd);
@@ -642,7 +653,13 @@ fn runner_loop_process(
         let mut idx = 0usize;
         while idx < active.len() {
             let done = match active[idx].done_rx.try_recv() {
-                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => true,
+                Ok(server) => {
+                    if let Some(server) = server {
+                        idle.put(server);
+                    }
+                    true
+                }
+                Err(mpsc::TryRecvError::Disconnected) => true,
                 Err(mpsc::TryRecvError::Empty) => false,
             };
             if done {
@@ -726,16 +743,11 @@ fn runner_loop_process(
                     mission_id: mission_id.clone(),
                     resume_thread_id: resume_thread_id.clone(),
                 });
-                if live.is_none() {
-                    crate::swarm::report_provider_followup_input(
-                        event_tx.unobserved(),
-                        &model,
-                        mission_id.as_deref(),
-                        &prompt,
-                    );
-                }
                 seq = seq.wrapping_add(1);
-                active.push(spawn_turn_worker(
+                let connection = live
+                    .as_ref()
+                    .map(|routes| idle.take(routes.clone(), &model, resume_thread_id.as_deref()));
+                let Some(turn) = spawn_turn_worker(
                     &event_tx,
                     seq,
                     model,
@@ -747,8 +759,12 @@ fn runner_loop_process(
                     prompt,
                     config.sandbox.is_none().then(|| default_tx.clone()),
                     config,
-                    live.clone(),
-                ));
+                    connection,
+                ) else {
+                    // Reap finished workers before attempting the next queued turn.
+                    break;
+                };
+                active.push(turn);
             }
         }
 
@@ -756,6 +772,7 @@ fn runner_loop_process(
             for turn in active.iter() {
                 turn.cancel.shutdown.store(true, Ordering::Release);
                 turn.cancel.cancelled.store(true, Ordering::Release);
+                turn.handle.thread().unpark();
             }
             if active.is_empty() {
                 break;
@@ -778,7 +795,7 @@ enum McpIncoming {
 struct McpServer {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
-    rx: Receiver<McpIncoming>,
+    rx: crossbeam_channel::Receiver<McpIncoming>,
     _stdout_handle: JoinHandle<()>,
     _stderr_handle: JoinHandle<()>,
     next_id: u64,
@@ -821,18 +838,19 @@ impl McpServer {
             .take()
             .ok_or_else(|| "Failed to open stderr for `codex mcp-server`".to_string())?;
 
-        let (tx, rx) = mpsc::channel();
-
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let runner = thread::current();
         let stdout_handle = thread::Builder::new()
             .name("nit-codex-mcp-stdout".into())
             .spawn({
                 let tx = tx.clone();
-                move || read_mcp_stdout(stdout, tx)
+                let runner = runner.clone();
+                move || read_mcp_output(stdout, tx, runner, true)
             })
             .map_err(|err| format!("Failed to spawn MCP stdout reader: {err}"))?;
         let stderr_handle = thread::Builder::new()
             .name("nit-codex-mcp-stderr".into())
-            .spawn(move || read_mcp_stderr(stderr, tx))
+            .spawn(move || read_mcp_output(stderr, tx, runner, false))
             .map_err(|err| format!("Failed to spawn MCP stderr reader: {err}"))?;
 
         Ok(Self {
@@ -931,8 +949,8 @@ impl McpServer {
                 Ok(McpIncoming::StderrLine(line)) => {
                     last_stderr = Some(line);
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                     return Err("MCP server disconnected".into());
                 }
             }
@@ -951,51 +969,40 @@ impl Drop for McpServer {
     }
 }
 
-fn read_mcp_stdout(stdout: impl Read, tx: Sender<McpIncoming>) {
-    let mut reader = BufReader::new(stdout);
+fn read_mcp_output(
+    stream: impl Read,
+    tx: crossbeam_channel::Sender<McpIncoming>,
+    runner: thread::Thread,
+    stdout: bool,
+) {
+    let mut reader = BufReader::new(stream);
     let mut line = String::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                let raw = line.trim();
-                if raw.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<serde_json::Value>(raw) {
-                    Ok(value) => {
-                        let _ = tx.send(McpIncoming::Json(value));
-                    }
-                    Err(err) => {
-                        let _ = tx.send(McpIncoming::StderrLine(format!(
-                            "MCP stdout JSON parse error: {err} (raw={raw})"
-                        )));
-                    }
-                }
-            }
-            Err(_) => break,
+        if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+            break;
         }
-    }
-}
-
-fn read_mcp_stderr(stderr: impl Read, tx: Sender<McpIncoming>) {
-    let mut reader = BufReader::new(stderr);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                let raw = line.trim();
-                if raw.is_empty() {
-                    continue;
-                }
-                let _ = tx.send(McpIncoming::StderrLine(raw.to_string()));
-            }
-            Err(_) => break,
+        let raw = line.trim();
+        if raw.is_empty() {
+            continue;
         }
+        let incoming = if stdout {
+            match serde_json::from_str(raw) {
+                Ok(value) => McpIncoming::Json(value),
+                Err(err) => McpIncoming::StderrLine(format!(
+                    "MCP stdout JSON parse error: {err} (raw={raw})"
+                )),
+            }
+        } else {
+            McpIncoming::StderrLine(raw.to_owned())
+        };
+        if tx.send(incoming).is_err() {
+            return;
+        }
+        runner.unpark();
     }
+    drop(tx);
+    runner.unpark();
 }
 
 fn mcp_endpoint_from_initialize_response(resp: &serde_json::Value) -> Option<String> {
@@ -1147,7 +1154,7 @@ fn fail_in_flight_mcp_turns(
 
 fn fail_queued_mcp_turns(
     queue: &mut VecDeque<CodexCommand>,
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &crossbeam_channel::Sender<AgentBusEvent>,
     error: &str,
     preserve_thread: bool,
 ) {
@@ -1221,9 +1228,34 @@ fn runner_loop_mcp(
             break;
         }
 
-        let command = deferred_control
-            .take()
-            .map_or_else(|| cmd_rx.recv_timeout(Duration::from_millis(30)), Ok);
+        // Both CodexRunner::send and the two server readers wake this
+        // thread. Check the queues first since wakeups can coalesce, e.g.
+        // when a burst spans multiple 50-message drain passes.
+        let command = if let Some(cmd) = deferred_control.take() {
+            Ok(cmd)
+        } else if let Some(srv) = &server {
+            let pending = cmd_rx.try_recv();
+            if matches!(pending, Err(mpsc::TryRecvError::Empty)) && srv.rx.is_empty() {
+                // Keep checking child exit and per-turn deadlines in silence.
+                thread::park_timeout(if in_flight.is_empty() {
+                    Duration::from_millis(200)
+                } else {
+                    Duration::from_millis(30)
+                });
+                cmd_rx.try_recv()
+            } else {
+                pending
+            }
+        } else if mcp_enabled {
+            cmd_rx
+                .recv_timeout(next_connect_attempt_at.saturating_duration_since(Instant::now()))
+                .map_err(|err| match err {
+                    mpsc::RecvTimeoutError::Timeout => mpsc::TryRecvError::Empty,
+                    mpsc::RecvTimeoutError::Disconnected => mpsc::TryRecvError::Disconnected,
+                })
+        } else {
+            cmd_rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+        };
         match command {
             Ok(cmd) => match cmd {
                 CodexCommand::RunTurn { .. } => queue.push_back(cmd),
@@ -1249,8 +1281,8 @@ fn runner_loop_mcp(
                     cancel_queued_turns(&mut queue, event_tx.unobserved(), &cmd);
                 }
             },
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
                 shutting_down = true;
                 queue.clear();
             }
@@ -1570,6 +1602,23 @@ fn runner_loop_mcp(
                             };
 
                             match extract_codex_mcp_output(result) {
+                                Some((thread_id, _))
+                                    if turn
+                                        .resume_thread_id
+                                        .as_ref()
+                                        .is_some_and(|expected| *expected != thread_id) =>
+                                {
+                                    // A matching RPC id alone cannot rebind a resumed
+                                    // conversation or overwrite another thread's context.
+                                    let _ = event_tx.send(AgentBusEvent::TurnFailed {
+                                        agent_id: turn.agent_id,
+                                        mission_id: turn.mission_id,
+                                        thread_id: turn.resume_thread_id,
+                                        token_count: turn.last_token_count,
+                                        message: "MCP reply belongs to a different Codex thread"
+                                            .into(),
+                                    });
+                                }
                                 Some((thread_id, content)) => {
                                     srv.threads
                                         .insert(thread_id.clone(), (turn.cwd, turn.sandbox));
@@ -1605,12 +1654,13 @@ fn runner_loop_mcp(
                             continue;
                         }
 
-                        // Notifications (codex/event) update stage/token counts.
-                        let request_id = value
-                            .get("params")
-                            .and_then(|p| p.get("_meta"))
-                            .and_then(|m| m.get("requestId"))
-                            .and_then(|v| v.as_u64());
+                        // Our requests use numeric IDs. Only a missing ID can
+                        // fall back to the single remaining turn.
+                        let request_id = match value.pointer("/params/_meta/requestId") {
+                            Some(id) => id.as_u64(),
+                            None if in_flight.len() == 1 => in_flight.keys().next().copied(),
+                            None => None,
+                        };
                         if let Some(request_id) = request_id {
                             if let Some(turn) = in_flight.get_mut(&request_id) {
                                 turn.last_activity_at = Instant::now();
@@ -1619,21 +1669,6 @@ fn runner_loop_mcp(
                                     &turn.agent_id,
                                     turn.mission_id.as_deref(),
                                     request_id,
-                                    &turn.cwd,
-                                    &value,
-                                    &mut turn.last_stage,
-                                    &mut turn.last_stage_sent_at,
-                                    &mut turn.last_token_count,
-                                );
-                            }
-                        } else if in_flight.len() == 1 {
-                            if let Some((&only_id, turn)) = in_flight.iter_mut().next() {
-                                turn.last_activity_at = Instant::now();
-                                let _ = handle_codex_mcp_notification(
-                                    event_tx.unobserved(),
-                                    &turn.agent_id,
-                                    turn.mission_id.as_deref(),
-                                    only_id,
                                     &turn.cwd,
                                     &value,
                                     &mut turn.last_stage,
@@ -1667,8 +1702,8 @@ fn runner_loop_mcp(
                             }
                         }
                     }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
                         let msg = "MCP server disconnected".to_string();
                         let _ = event_tx.send(AgentBusEvent::McpStatus {
                             status: McpStatus {
@@ -1879,7 +1914,7 @@ fn mcp_turn_idle_timeout() -> Option<Duration> {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_codex_mcp_notification(
-    event_tx: &Sender<AgentBusEvent>,
+    event_tx: &crossbeam_channel::Sender<AgentBusEvent>,
     agent_id: &str,
     mission_id: Option<&str>,
     request_id: u64,
@@ -1899,12 +1934,8 @@ fn handle_codex_mcp_notification(
     let Some(params) = value.get("params") else {
         return true;
     };
-    if let Some(meta_id) = params
-        .get("_meta")
-        .and_then(|meta| meta.get("requestId"))
-        .and_then(|v| v.as_u64())
-    {
-        if meta_id != request_id {
+    if let Some(id) = params.pointer("/_meta/requestId") {
+        if id.as_u64() != Some(request_id) {
             return true;
         }
     }
@@ -1976,14 +2007,41 @@ fn handle_codex_mcp_notification(
     true
 }
 
+// Only successful patches identify a writer. This also covers a rename's
+// destination, which may not exist by the time we read a terminal snapshot.
+fn confirmed_patch_paths<'a>(
+    item: &'a serde_json::Value,
+    cwd: &'a std::path::Path,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    let changes = item["changes"]
+        .as_array()
+        .filter(|_| item["status"] == "completed" && !unsuccessful_edit(item));
+    changes
+        .into_iter()
+        .flatten()
+        .filter(|change| !unsuccessful_edit(change))
+        .flat_map(|change| {
+            [
+                change["path"].as_str(),
+                change.pointer("/kind/move_path").and_then(|v| v.as_str()),
+            ]
+        })
+        .flatten()
+        .filter_map(|raw| crate::runner_output::workspace_change(cwd, raw))
+}
+
+fn unsuccessful_edit(item: &serde_json::Value) -> bool {
+    item.get("status").is_some_and(|s| s != "completed")
+        || item["is_error"] == true
+        || item["isError"] == true
+        || item["success"] == false
+        || !item["error"].is_null()
+}
+
 // A path in a tool's result, a shell command, or a Read request is not
 // evidence of a write. Only use the targets of a completed edit.
 fn extract_file_write_paths(item: &serde_json::Value, cwd: &std::path::Path) -> Vec<PathBuf> {
-    if item.get("status").is_some_and(|s| s != "completed")
-        || item["is_error"] == true
-        || item["success"] == false
-        || !item["error"].is_null()
-    {
+    if unsuccessful_edit(item) || unsuccessful_edit(&item["result"]) {
         return Vec::new();
     }
     let mut paths = std::collections::BTreeSet::new();
@@ -1993,19 +2051,7 @@ fn extract_file_write_paths(item: &serde_json::Value, cwd: &std::path::Path) -> 
         }
     };
     match item["type"].as_str() {
-        Some("file_change" | "fileChange") if item["status"] == "completed" => {
-            for change in item["changes"].as_array().into_iter().flatten() {
-                for raw in [
-                    change["path"].as_str(),
-                    change.pointer("/kind/move_path").and_then(|v| v.as_str()),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    add(raw);
-                }
-            }
-        }
+        Some("file_change" | "fileChange") => paths.extend(confirmed_patch_paths(item, cwd)),
         Some("tool_use" | "tool_call") => {
             let input = item.get("input").unwrap_or(&item["arguments"]);
             let name = item["name"].as_str().unwrap_or_default();
@@ -2132,6 +2178,7 @@ struct ExecStop {
     cancelled: AtomicBool,
     shutdown: AtomicBool,
     draining: AtomicBool,
+    runner: Option<thread::Thread>,
     default_thread: Option<Sender<(String, PathBuf)>>,
 }
 
@@ -2147,13 +2194,14 @@ struct ActiveTurn {
     agent_id: String,
     resume_thread_id: Option<String>,
     cancel: Arc<ExecStop>,
-    done_rx: Receiver<()>,
+    done_rx: Receiver<Option<app_server::reuse::Parked>>,
     handle: JoinHandle<()>,
 }
 
 /// Follow complete JSONL records while the CLI runs, then drain just its final
 /// file length. An inherited writer cannot keep a turn or reader thread alive.
 struct ExecOutput {
+    parked: Option<Arc<AtomicBool>>,
     file: std::fs::File,
     exited: Arc<AtomicBool>,
     position: u64,
@@ -2161,6 +2209,9 @@ struct ExecOutput {
 }
 impl Read for ExecOutput {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // The private capture file has no readiness notifications. Check
+        // promptly after a burst and back off to the idle polling interval.
+        let mut delay_ms = 1;
         loop {
             if self.end.is_none() && self.exited.load(Ordering::Acquire) {
                 self.end = Some(self.file.metadata()?.len());
@@ -2176,7 +2227,19 @@ impl Read for ExecOutput {
                 self.position += n as u64;
                 return Ok(n);
             }
-            thread::sleep(Duration::from_millis(10));
+            if self
+                .parked
+                .as_ref()
+                .is_some_and(|p| p.load(Ordering::Acquire))
+            {
+                thread::park();
+                // The next turn just acquired this connection. Do not
+                // carry the previous turn's idle delay into its handshake.
+                delay_ms = 1;
+            } else {
+                thread::park_timeout(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(10);
+            }
         }
     }
 }
@@ -2192,8 +2255,8 @@ struct StdoutCapture {
 /// turn ends, and those terminal events live at the tail of the stream — so on
 /// overflow we drop from the FRONT (at a newline boundary, to keep JSONL
 /// parseable). 100 MB is roughly 10× a worst-case legitimate Codex turn (large
-/// reasoning + many tool calls); anything larger is a runaway and would OOM at
-/// `MAX_SWARM_SIZE` concurrency without this cap.
+/// reasoning + many tool calls); retaining more per turn risks exhausting
+/// memory when many providers run concurrently.
 const STDOUT_TAIL_CAP_BYTES: usize = 100 * 1024 * 1024;
 /// Max retained JSON error messages per turn. Bounded because a malformed
 /// stream can spam errors line-after-line. We keep the latest by dropping the
@@ -2219,13 +2282,24 @@ fn append_stdout_line_capped(buf: &mut Vec<u8>, line: &[u8]) {
 
 use nit_core::agent_bus::failure_label;
 
-fn exec_error_message(payload: &serde_json::Value) -> Option<&str> {
-    payload
-        .pointer("/error/code")
-        .or_else(|| payload.get("code"))
-        .and_then(|code| failure_label(code.as_str()?))
-        .or_else(|| payload.get("message")?.as_str())
-        .or_else(|| payload.pointer("/error/message")?.as_str())
+// Exec and app-server can send either a typed rejection or just a message.
+// Keep the original numeric limit for Artifacts and Diag. A typed context
+// overflow must take precedence over what may be a quoted input rejection.
+fn codex_error_message(payload: &serde_json::Value) -> Option<&str> {
+    let error = payload.get("error").unwrap_or(payload);
+    let message = error
+        .get("message")
+        .and_then(|v| v.as_str())
+        .or_else(|| payload.get("message")?.as_str());
+    let label = ["codexErrorInfo", "code"]
+        .into_iter()
+        .find_map(|key| failure_label(error.get(key).or_else(|| payload.get(key))?.as_str()?));
+    if label.is_some_and(nit_core::agent_bus::input_too_long)
+        && message.is_some_and(nit_core::agent_bus::input_too_long)
+    {
+        return message;
+    }
+    label.or(message)
 }
 
 #[test]
@@ -2241,11 +2315,19 @@ fn structured_error_codes_override_provider_details() {
             "Failed · provider rate limit",
         ),
         (
+            json!({"error":{"code":"input_too_long","message":"Input exceeds the maximum length of 100 characters."}}),
+            "Input exceeds the maximum length of 100 characters.",
+        ),
+        (
+            json!({"error":{"code":"context_length_exceeded"}}),
+            "Failed · model context full",
+        ),
+        (
             json!({"error":{"code":"unknown","message":"original failure"}}),
             "original failure",
         ),
     ] {
-        assert_eq!(exec_error_message(&error), Some(expected));
+        assert_eq!(codex_error_message(&error), Some(expected));
     }
 }
 
@@ -2269,23 +2351,27 @@ fn spawn_turn_worker(
     prompt: String,
     default_thread: Option<Sender<(String, PathBuf)>>,
     config: CodexRunnerConfig,
-    live: Option<app_server::LiveRoutes>,
-) -> ActiveTurn {
+    live: Option<app_server::reuse::Connection>,
+) -> Option<ActiveTurn> {
     let agent_id = model.clone();
     let session = resume_thread_id.clone();
+    let runner = thread::current();
     let cancel = Arc::new(ExecStop {
+        runner: Some(runner.clone()),
         default_thread,
         ..Default::default()
     });
     let (done_tx, done_rx) = mpsc::channel();
-    let event_tx = event_tx.clone();
+    let events = event_tx.clone();
+    let mission = mission_id.clone();
+    let app_server = live.is_some();
     let cancel_worker = Arc::clone(&cancel);
     let handle = thread::Builder::new()
         .name(format!("nit-codex-turn-{seq}"))
         .spawn(move || {
-            if let Some(live) = live {
+            let server = if let Some(live) = live {
                 app_server::run(
-                    &event_tx,
+                    &events,
                     model,
                     cwd,
                     mission_id,
@@ -2296,10 +2382,16 @@ fn spawn_turn_worker(
                     config,
                     cancel_worker,
                     live,
-                );
+                )
             } else {
+                crate::swarm::report_provider_followup_input(
+                    events.unobserved(),
+                    &model,
+                    mission_id.as_deref(),
+                    &prompt,
+                );
                 run_turn(
-                    &event_tx,
+                    &events,
                     seq,
                     model,
                     cwd,
@@ -2311,17 +2403,33 @@ fn spawn_turn_worker(
                     config,
                     cancel_worker,
                 );
-            }
-            let _ = done_tx.send(());
-        })
-        .expect("spawn codex turn worker");
-    ActiveTurn {
+                None
+            };
+            let _ = done_tx.send(server);
+            runner.unpark();
+        });
+    let handle = match handle {
+        Ok(handle) => handle,
+        Err(err) => {
+            codex_launch_failed(
+                event_tx,
+                agent_id,
+                mission,
+                session,
+                app_server,
+                None,
+                format!("Failed to start Codex turn worker: {err}"),
+            );
+            return None;
+        }
+    };
+    Some(ActiveTurn {
         agent_id,
         resume_thread_id: session,
         cancel,
         done_rx,
         handle,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2381,9 +2489,11 @@ fn run_turn(
 }
 
 /// The exec protocol reports applied patches separately from shell commands.
-/// Keep one batch on the reader thread so large patches need only one event.
+/// Preserve verification-only batches for direct chats. A swarm must see
+/// confirmed edits, including non-code files, before the task signs off.
 #[derive(Default)]
 struct ExecChanges {
+    mission_id: Option<String>,
     paths: std::collections::BTreeSet<PathBuf>,
     truncated: bool,
 }
@@ -2391,30 +2501,13 @@ struct ExecChanges {
 impl ExecChanges {
     fn observe(&mut self, cwd: &std::path::Path, value: &serde_json::Value) {
         let item = &value["item"];
-        if self.truncated
-            || value["type"] != "item.completed"
-            || item["type"] != "file_change"
-            || item["status"] != "completed"
-        {
+        if self.truncated || value["type"] != "item.completed" || item["type"] != "file_change" {
             return;
         }
-        let Some(changes) = item["changes"].as_array() else {
-            return;
-        };
-        for change in changes {
-            for raw in [
-                change["path"].as_str(),
-                change.pointer("/kind/move_path").and_then(|v| v.as_str()),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let Some(path) = crate::runner_output::workspace_change(cwd, raw) else {
-                    continue;
-                };
-                if !crate::file_watcher::is_verification_file(&path) {
-                    continue;
-                }
+        for path in confirmed_patch_paths(item, cwd) {
+            if self.mission_id.is_some() {
+                self.paths.insert(path);
+            } else if crate::file_watcher::is_verification_file(&path) {
                 self.paths.insert(path);
                 if self.paths.len() > nit_core::verification::MAX_TURN_PATHS {
                     self.paths.pop_last();
@@ -2425,8 +2518,16 @@ impl ExecChanges {
         }
     }
 
-    fn publish(&mut self, events: &Sender<AgentBusEvent>, agent: &str) {
-        if !self.paths.is_empty() {
+    fn publish(&mut self, events: &crossbeam_channel::Sender<AgentBusEvent>, agent: &str) {
+        if self.mission_id.is_some() {
+            for path in std::mem::take(&mut self.paths) {
+                let _ = events.send(AgentBusEvent::FileWrite {
+                    agent_id: agent.to_owned(),
+                    mission_id: self.mission_id.clone(),
+                    path,
+                });
+            }
+        } else if !self.paths.is_empty() {
             let _ = events.send(AgentBusEvent::VerificationHints {
                 turn: nit_core::verification::VerificationTurn {
                     agent: agent.into(),
@@ -2436,6 +2537,75 @@ impl ExecChanges {
             });
         }
     }
+}
+
+fn codex_launch_failed(
+    events: &ProviderEvents,
+    agent_id: String,
+    mission_id: Option<String>,
+    thread_id: Option<String>,
+    app_server: bool,
+    child: Option<(&mut std::process::Child, &std::path::Path)>,
+    message: String,
+) {
+    if let Some((child, out_file)) = child {
+        // The CLI already owns its input. Stop and reap it before another
+        // turn can resume this session or write to the same workspace.
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(out_file);
+    }
+    let _ = events.send(AgentBusEvent::McpStatus {
+        status: McpStatus {
+            state: McpConnectionState::Error,
+            endpoint: if app_server {
+                "codex app-server (stdio)".into()
+            } else {
+                codex_exec_endpoint_label(&agent_id, thread_id.as_deref())
+            },
+            latency_ms: None,
+            last_error: Some(message.clone()),
+        },
+    });
+    let _ = events.send(AgentBusEvent::TurnFailed {
+        agent_id,
+        mission_id,
+        thread_id,
+        token_count: None,
+        message,
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn reader_launch_failure_reaps_cli_and_finishes_only_its_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("reply");
+    std::fs::write(&out, "partial").unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("10")
+        .spawn()
+        .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    codex_launch_failed(
+        &TurnProof::default().events(tx),
+        "agent".into(),
+        Some("mission".into()),
+        Some("session".into()),
+        false,
+        Some((&mut child, &out)),
+        "Failed to start Codex output reader".into(),
+    );
+    assert!(child.try_wait().unwrap().is_some());
+    assert!(!out.exists());
+    assert!(
+        matches!(rx.recv().unwrap(), AgentBusEvent::McpStatus { status }
+        if status.state == McpConnectionState::Error)
+    );
+    assert!(matches!(rx.recv().unwrap(), AgentBusEvent::TurnFailed {
+        agent_id, mission_id: Some(mission), thread_id: Some(session), ..
+    } if agent_id == "agent" && mission == "mission" && session == "session"));
+    assert!(rx.recv().is_err());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2464,21 +2634,15 @@ fn run_exec_command(
     let (mut child, stdout, stderr) = match spawned {
         Ok(streams) => streams,
         Err(err) => {
-            let _ = event_tx.send(AgentBusEvent::McpStatus {
-                status: McpStatus {
-                    state: McpConnectionState::Error,
-                    endpoint: codex_exec_endpoint_label(&model, resume_thread_id.as_deref()),
-                    latency_ms: None,
-                    last_error: Some(format!("Failed to spawn codex: {err}")),
-                },
-            });
-            let _ = event_tx.send(AgentBusEvent::TurnFailed {
-                agent_id: model,
+            codex_launch_failed(
+                event_tx,
+                model,
                 mission_id,
-                thread_id: resume_thread_id.clone(),
-                token_count: None,
-                message: format!("Failed to spawn codex: {err}"),
-            });
+                resume_thread_id,
+                false,
+                None,
+                format!("Failed to spawn codex: {err}"),
+            );
             return;
         }
     };
@@ -2495,9 +2659,11 @@ fn run_exec_command(
     });
 
     let (reply_tx, reply_rx) = mpsc::channel();
+    let worker = thread::current();
     let exited = Arc::new(AtomicBool::new(false));
     let stdout_handle = {
         let stdout = ExecOutput {
+            parked: None,
             file: stdout,
             exited: exited.clone(),
             position: 0,
@@ -2513,7 +2679,12 @@ fn run_exec_command(
             .spawn(move || {
                 let mut terminal = false;
                 let mut reply = jsonl::ExecReply::default();
-                let mut changes = ExecChanges::default();
+                let mut changes = ExecChanges {
+                    mission_id: mission_id
+                        .clone()
+                        .filter(|id| !crate::multipane::agent_id::is_pane_chat_mission_id(id)),
+                    ..Default::default()
+                };
                 let mut buf = Vec::new();
                 let mut json_errors = Vec::new();
                 let mut failed = false;
@@ -2563,9 +2734,36 @@ fn run_exec_command(
                                 // The worker may release this lane before CLI exit.
                                 changes.publish(event_tx.unobserved(), &model);
                                 let _ = reply_tx.send(completed);
+                                worker.unpark();
                                 terminal = true;
                                 continue;
                             }
+                            let payload = value.get("payload").unwrap_or(&value);
+                            if reply.failure.is_some() || payload["type"] == "error" {
+                                // Some versions repeat the error in turn.failed or
+                                // send an empty terminal event after the real error.
+                                let fallback = reply.failure.filter(|_| {
+                                    json_errors.is_empty() || payload["type"] != "turn.failed"
+                                });
+                                if let Some(msg) =
+                                    codex_error_message(payload).or(fallback).filter(|msg| {
+                                        json_errors.last().map(String::as_str) != Some(*msg)
+                                    })
+                                {
+                                    push_json_error_capped(&mut json_errors, msg.to_string());
+                                    let _ = event_tx.send(AgentBusEvent::TurnLog {
+                                        agent_id: model.clone(),
+                                        message: msg.to_string(),
+                                    });
+                                }
+                            }
+                            if reply.failure.is_some() {
+                                // Keep earlier confirmed changes, but never attribute
+                                // trailing cleanup, another turn or its output file.
+                                failed = true;
+                                break;
+                            }
+                            terminal = payload["type"] == "turn.completed";
                             if let Some((kind, item)) = reply.live_item(&value) {
                                 if let Some(stage) = stages.observe(kind, item) {
                                     let _ = event_tx.send(AgentBusEvent::TurnStage {
@@ -2594,27 +2792,6 @@ fn run_exec_command(
                                     token_count,
                                 });
                             }
-
-                            let payload = value.get("payload").unwrap_or(&value);
-                            let kind = payload.get("type").and_then(|v| v.as_str());
-                            if matches!(
-                                kind,
-                                Some("turn.failed" | "turn.cancelled" | "turn.aborted")
-                            ) {
-                                failed = true;
-                            }
-                            if matches!(
-                                kind,
-                                Some("error" | "turn.failed" | "turn.cancelled" | "turn.aborted")
-                            ) {
-                                if let Some(msg) = exec_error_message(payload) {
-                                    push_json_error_capped(&mut json_errors, msg.to_string());
-                                    let _ = event_tx.send(AgentBusEvent::TurnLog {
-                                        agent_id: model.clone(),
-                                        message: msg.to_string(),
-                                    });
-                                }
-                            }
                         }
                         Err(_) => break,
                     }
@@ -2627,7 +2804,21 @@ fn run_exec_command(
                     failed,
                 }
             })
-            .expect("spawn codex stdout reader")
+    };
+    let stdout_handle = match stdout_handle {
+        Ok(handle) => handle,
+        Err(err) => {
+            codex_launch_failed(
+                event_tx,
+                model,
+                mission_id,
+                resume_thread_id,
+                false,
+                Some((&mut child, &out_file)),
+                format!("Failed to start Codex output reader: {err}"),
+            );
+            return;
+        }
     };
 
     let publish = |thread_id: Option<String>, message, token_count| {
@@ -2653,10 +2844,14 @@ fn run_exec_command(
     let publish_protocol = |(id, message, usage)| {
         publish(Some(id), message, usage);
         cancel.draining.store(true, Ordering::Release);
+        if let Some(runner) = &cancel.runner {
+            runner.unpark();
+        }
     };
     let mut published = false;
     let mut cleanup_started = None;
     let mut killed = false;
+    let mut wait_ms = 1;
     let mut last_heartbeat_at = Instant::now();
     let status = loop {
         if !killed && !published && !cancel.cancelled.load(Ordering::Acquire) {
@@ -2694,7 +2889,12 @@ fn run_exec_command(
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                // A terminal JSON reply wakes us immediately. Poll child exit
+                // for older CLIs which only write the last-message file.
+                thread::park_timeout(Duration::from_millis(wait_ms));
+                wait_ms = (wait_ms * 2).min(50);
+            }
             Err(err) => {
                 let message = format!("Codex wait failed: {err}");
                 if published {
@@ -2718,6 +2918,7 @@ fn run_exec_command(
                 let _ = child.kill();
                 let _ = child.wait();
                 exited.store(true, Ordering::Release);
+                stdout_handle.thread().unpark();
                 let _ = stdout_handle.join();
                 let _ = std::fs::remove_file(&out_file);
                 return;
@@ -2727,6 +2928,7 @@ fn run_exec_command(
 
     // Stop tailing at the parent exit even when a descendant still has both streams.
     exited.store(true, Ordering::Release);
+    stdout_handle.thread().unpark();
     if !published && !killed && !cancel.cancelled.load(Ordering::Acquire) {
         if let Ok(reply) = reply_rx.recv() {
             publish_protocol(reply);
@@ -2815,7 +3017,7 @@ fn run_exec_command(
                 last_error: Some(message.clone()),
             },
         });
-        let thread_id = extract_thread_id_from_jsonl(&stdout);
+        let thread_id = resume_thread_id.or_else(|| extract_thread_id_from_jsonl(&stdout));
         let token_count = extract_token_count_from_jsonl(&stdout);
         let _ = event_tx.send(AgentBusEvent::TurnFailed {
             agent_id: model,

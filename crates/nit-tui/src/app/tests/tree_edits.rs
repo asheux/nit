@@ -116,6 +116,122 @@ fn home_selects_root_for_sibling_directories_and_files() {
 }
 
 #[test]
+fn refreshing_a_scrolled_folder_keeps_the_selected_file_and_its_screen_row() {
+    let mut tree = Tree::new();
+    let src = tree.workspace.path().join("src");
+    fs::create_dir(&src).unwrap();
+    for n in 0..30 {
+        fs::write(src.join(format!("sample-{n:02}.rs")), "").unwrap();
+    }
+    fs::write(src.join(".env"), "").unwrap();
+    tree.wait_for_entry("src");
+    tree.key(KeyCode::Enter);
+    tree.wait_for_entry("src/sample-29.rs");
+    tree.key(KeyCode::End);
+    let screen_row =
+        |tree: &Tree| tree.state.file_tree.selected - tree.state.file_tree.scroll_offset;
+    let row = screen_row(&tree);
+    assert!(tree.state.file_tree.scroll_offset > 0);
+    tree.key(KeyCode::Char('.'));
+    tree.wait_for_entry("src/.env");
+    assert_eq!(
+        file_tree::selected_path(&tree.state),
+        src.join("sample-29.rs")
+    );
+    assert_eq!(screen_row(&tree), row);
+    tree.key(KeyCode::Char('i'));
+    assert_eq!(
+        file_tree::selected_path(&tree.state),
+        src.join("sample-29.rs")
+    );
+
+    fs::write(src.join("first.rs"), "").unwrap();
+    tree.key(KeyCode::Char('R'));
+    tree.key(KeyCode::Up);
+    tree.wait_for_entry("src/first.rs");
+    assert_eq!(
+        file_tree::selected_path(&tree.state),
+        src.join("sample-28.rs")
+    );
+    assert_eq!(screen_row(&tree), row - 1);
+}
+
+#[test]
+fn hiding_an_expanded_ignored_folder_clears_descendants_and_keeps_home() {
+    let mut tree = Tree::new();
+    let root = tree.workspace.path().to_owned();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    let ignored = root.join("generated");
+    fs::create_dir(&ignored).unwrap();
+    fs::write(ignored.join("temp.txt"), "").unwrap();
+    fs::write(root.join(".gitignore"), "generated/\n").unwrap();
+    fs::write(root.join("README.md"), "").unwrap();
+    tree.wait_for_entry("README.md");
+    tree.key(KeyCode::Home);
+    tree.key(KeyCode::Char('i'));
+    tree.wait_for_entry("generated");
+    assert_eq!(file_tree::selected_path(&tree.state), root);
+    tree.key(KeyCode::Down);
+    tree.key(KeyCode::Enter);
+    tree.wait_for_entry("generated/temp.txt");
+    tree.key(KeyCode::Home);
+    tree.key(KeyCode::Char('i'));
+    tree.wait(|s| s.file_tree.has_ignored && s.file_tree.rows.len() == 2);
+    assert_eq!(file_tree::selected_path(&tree.state), root);
+    assert!(tree.state.file_tree.expanded_dirs.is_empty());
+    assert!(!tree.state.file_tree.cache.contains_key(&ignored));
+}
+
+#[test]
+fn selection_follows_renames_across_siblings_unless_the_user_moved() {
+    let mut tree = Tree::new();
+    let root = tree.workspace.path().to_owned();
+    for name in ["a", "b", "c"] {
+        fs::write(root.join(name), "").unwrap();
+    }
+    tree.wait_for_entry("b");
+    tree.key(KeyCode::Down);
+    tree.submit('r', "z");
+    tree.wait(|s| s.file_tree.rows.last().unwrap().path == root.join("z"));
+    assert_eq!(file_tree::selected_path(&tree.state), root.join("z"));
+    tree.submit('r', "aa");
+    assert!(file_tree_tick(&mut tree.state, &tree.runner));
+    tree.key(KeyCode::Up);
+    tree.wait(|s| s.file_tree.rows[2].path == root.join("aa"));
+    assert_eq!(file_tree::selected_path(&tree.state), root.join("c"));
+}
+
+#[test]
+fn renamed_folder_keeps_nested_expansions_and_collapse_drops_only_its_children() {
+    let mut tree = Tree::new();
+    let root = tree.workspace.path().to_owned();
+    fs::create_dir_all(root.join("src/sub")).unwrap();
+    fs::write(root.join("src/sub/main.rs"), "").unwrap();
+    fs::write(root.join("other.rs"), "").unwrap();
+    tree.wait_for_entry("src");
+    tree.key(KeyCode::Enter);
+    tree.wait_for_entry("src/sub");
+    tree.key(KeyCode::Down);
+    tree.key(KeyCode::Enter);
+    tree.wait_for_entry("src/sub/main.rs");
+    tree.key(KeyCode::Up);
+    tree.submit('r', "lib");
+    tree.wait_for_entry("lib/sub/main.rs");
+    assert_eq!(file_tree::selected_path(&tree.state), root.join("lib"));
+    assert!(!tree.state.file_tree.cache.contains_key(&root.join("src")));
+    tree.key(KeyCode::Enter);
+    assert!(tree.state.file_tree.expanded_dirs.is_empty());
+    assert_eq!(tree.state.file_tree.rows.len(), 3);
+    tree.key(KeyCode::Down);
+    assert_eq!(file_tree::selected_path(&tree.state), root.join("other.rs"));
+}
+
+#[test]
 fn paste_in_name_prompt_only_commits_on_enter_and_rejects_control_characters() {
     let mut tree = Tree::new();
     tree.wait(|state| state.file_tree.cache.contains_key(&state.workspace_root));
@@ -291,4 +407,47 @@ fn removed_destinations_held_by_open_documents_block_file_and_directory_rename()
         assert_eq!(fs::read_to_string(old).unwrap(), "first");
         assert!(!destination.exists());
     }
+}
+
+#[test]
+fn horizontal_keys_follow_the_tree_without_opening_files_or_skipping_empty_folders() {
+    let mut tree = Tree::new();
+    let root = tree.workspace.path().to_path_buf();
+    fs::create_dir_all(root.join("src/empty")).unwrap();
+    fs::write(root.join("src/lib.rs"), "").unwrap();
+    fs::write(root.join("README.md"), "").unwrap();
+    tree.wait_for_entry("src");
+    tree.key(KeyCode::Home);
+    tree.key(KeyCode::Right);
+    assert_eq!(file_tree::selected_path(&tree.state), root.join("src"));
+    tree.key(KeyCode::Char('l'));
+    tree.wait_for_entry("src/lib.rs");
+    tree.key(KeyCode::Right);
+    tree.key(KeyCode::Right);
+    tree.key(KeyCode::Right);
+    tree.wait(|s| s.file_tree.cache.contains_key(&root.join("src/empty")));
+    tree.key(KeyCode::Char('l'));
+    assert_eq!(
+        file_tree::selected_path(&tree.state),
+        root.join("src/empty")
+    );
+    tree.key(KeyCode::Left);
+    assert!(!tree
+        .state
+        .file_tree
+        .expanded_dirs
+        .contains(&root.join("src/empty")));
+    tree.key(KeyCode::Down);
+    tree.key(KeyCode::Char('l'));
+    assert_eq!(
+        file_tree::selected_path(&tree.state),
+        root.join("src/lib.rs")
+    );
+    assert!(tree.state.station_chat_center());
+    tree.key(KeyCode::Char('h'));
+    assert_eq!(file_tree::selected_path(&tree.state), root.join("src"));
+    tree.key(KeyCode::Left);
+    assert!(tree.state.file_tree.expanded_dirs.is_empty());
+    tree.key(KeyCode::Char('h'));
+    assert_eq!(file_tree::selected_path(&tree.state), root);
 }

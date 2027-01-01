@@ -61,6 +61,26 @@ Use these arguments with `tools/call` to ask for five generations of exclusive a
 
 Send one JSON object per line, up to 1 MiB. Use `ping` to check the connection. Only requests with an ID receive replies. nit attributes events to the agent or session that started the server.
 
+## How reviews reach the writer
+
+A reviewer can report an issue even after the writer has finished. For example, two agents change the menu and the game clock. A reviewer finds a missing label in `menu.c`. Who gets the report?
+
+- In a parallel run, nit checks which task actually wrote `menu.c` during this mission. If one eligible writer changed it, that writer gets a new task. The original result stays in the history.
+- If several writers touched the file, or the provider did not report a write, nit sends the finding to the designated integrator. The integrator also handles single-writer runs.
+- In a read-only mission, the report stays available for the operator. A finding cannot grant permission to edit.
+
+A review or test task must include the file and issue in `artifacts.findings` and sign off. Ordinary comments and mentions do not reopen finished tasks. The board carries a reference and a count. The issue text goes into the repair request.
+
+nit waits for the checks already running or ready on that version, groups duplicate reports by file, line and issue, and sends one request per responsible writer. A blocked write stops pending repairs. If you set a prompt limit, check the handoff records for omitted details.
+
+One independent reviewer checks the repairs together. The reviewer must identify the task in a version 1 report, describe what they checked in `artifacts.notes` and return an empty `artifacts.findings` list in that same report. If the reviewer stops, leaves issues open or skips the evidence, nit cannot mark the recheck as passed. Project tests and formal proofs have separate results.
+
+nit compares the files named in the findings with the versions the reviewer started with. It checks again before accepting the final summary or a successful local proof. If a file changed or nit could not read it, inspect the reported path and ask the team to review the current version. Edits to unrelated files leave the review intact.
+
+If a later task edits the files, nit asks for a fresh check. Each plan gets one automatic round of repairs. When you send a new request to the same team after it finishes, the new plan gets its own repair round.
+
+Agents can also [send short notes to dependent tasks](SWARM.md#send-a-note-to-the-next-task). The [local agent board](SUBSTRATE_TESTING.md#watch-a-swarm-on-the-local-board) shows the sender, recipient and which messages fit in the request. The replay separately demonstrates simulated teams replying and acknowledging messages.
+
 ## Saved state and previous missions
 
 - `.nit/substrate/state.json` stores current records. A missing or unreadable file can leave the views empty.

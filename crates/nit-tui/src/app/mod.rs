@@ -84,6 +84,7 @@ mod chords;
 mod draw;
 pub(crate) mod event_coalesce;
 mod file_tree_fuzzy;
+mod frame_output;
 mod fuzzy_runtime;
 mod input_state;
 mod key_dispatch;
@@ -99,11 +100,14 @@ mod scroll;
 mod source_review;
 mod startup_proof;
 mod startup_source;
+pub(crate) mod ui_events;
 pub use startup_source::{scan_saved_sources, SavedScan};
 mod terminal;
 mod ui_selection;
 mod vitals_log;
 
+pub(crate) use frame_output::FrameResult;
+pub use frame_output::FrameTerminal;
 pub(crate) use runner::frame_interval;
 pub use runner::{run, run_with_proof};
 

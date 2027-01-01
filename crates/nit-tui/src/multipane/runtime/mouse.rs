@@ -42,11 +42,12 @@ pub(super) fn handle_mouse(
         MouseEventKind::Up(MouseButton::Left) if !CONSUMED_CLICK.replace(false) => {
             handle_mouse_left_up(state, swarm, grid_area, mouse.column, mouse.row);
         }
-        MouseEventKind::ScrollUp => {
-            handle_mouse_scroll(state, swarm, grid_area, mouse.column, mouse.row, -3);
-        }
-        MouseEventKind::ScrollDown => {
-            handle_mouse_scroll(state, swarm, grid_area, mouse.column, mouse.row, 3);
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let height = state.multipane.as_ref().map_or(grid_area.height, |mp| {
+                grid_area.height / (mp.grid_rows as u16).max(1)
+            });
+            let delta = crate::app::pane_scroll_delta(&mouse, height.saturating_sub(2));
+            handle_mouse_scroll(state, swarm, grid_area, mouse.column, mouse.row, delta);
         }
         _ => {}
     }

@@ -59,6 +59,42 @@ fn fixture_state_no_backend() -> AppState {
 }
 
 #[test]
+fn mission_capture_keeps_pinned_overlays_and_recovers_stale_ones_once() {
+    let mut state = fixture_state_no_backend();
+    for id in ["pinned", "active"] {
+        state.agents.missions.push(MissionRecord {
+            id: id.into(),
+            title: id.into(),
+            phase: nit_core::MissionPhase::Plan,
+            swarm: true,
+            assigned_agents: vec![],
+            status: "Planning".into(),
+            updated_at: "t+0".into(),
+        });
+    }
+    state.agents.rebuild_agents_index();
+    state.agents.agents[0].current_mission = Some("active".into());
+    state.agents.agents[1].current_mission = Some("mp-pane-01-chat".into());
+    let panes = &mut state.multipane.as_mut().unwrap().panes;
+    panes[0].mission_id = Some("pinned".into());
+    panes[0].agent_id = state.agents.agents[0].id.clone();
+    panes[1].mission_id = Some("stale".into());
+    panes[1].selected_agent_id = Some(state.agents.agents[1].id.clone());
+    capture_pane_mission_ids(&mut state);
+    let panes = &state.multipane.as_ref().unwrap().panes;
+    assert_eq!(panes[0].mission_id.as_deref(), Some("pinned"));
+    assert!(panes[1].mission_ids.is_empty());
+
+    state.agents.agents[1].current_mission = Some("active".into());
+    capture_pane_mission_ids(&mut state);
+    capture_pane_mission_ids(&mut state);
+    let panes = &state.multipane.as_ref().unwrap().panes;
+    assert_eq!(panes[0].mission_ids, ["pinned"]);
+    assert_eq!(panes[1].mission_id.as_deref(), Some("active"));
+    assert_eq!(panes[1].mission_ids, ["active"]);
+}
+
+#[test]
 fn failed_launch_is_consumed_and_never_falls_back_to_the_restored_cwd() {
     let mut state = fixture_state_no_backend();
     let valid = tempfile::tempdir().unwrap();
@@ -130,6 +166,67 @@ fn choosing_another_agent_keeps_the_unsent_draft() {
     assert_eq!(pane.chat_input, "first line\nsecond line");
     assert_eq!(pane.chat_input_cursor, 7);
     assert_eq!(pane.chat_input_selection_anchor, Some(2));
+}
+
+#[test]
+fn roster_switch_preserves_a_task_address_and_a_restored_drafts_choice_requirement() {
+    use crate::multipane::{dispatch::with_pane_aliased, setup::materialise_pane_lane};
+    let mid = "mis-001";
+    for needs_choice in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = fixture_state_no_backend();
+        state.workspace_root = dir.path().to_owned();
+        let mut swarm = crate::swarm::test_runtime_with_running_tasks(
+            mid,
+            &[("drafter", "draft"), ("checker", "check")],
+        );
+        swarm.set_test_workspace(mid, dir.path());
+        materialise_pane_lane(&mut state, 0, "claude-haiku-4-5").unwrap();
+        let pane = focused_pane_mut(&mut state).unwrap();
+        pane.cwd = dir.path().to_owned();
+        pane.mission_id = Some(mid.into());
+        pane.chat_input = "Keep the blue ticket".into();
+        pane.swarm_draft_target = Some(nit_core::SwarmDraftTarget {
+            mission_id: mid.into(),
+            task_id: Some("task-00".into()),
+            needs_choice,
+            ..Default::default()
+        });
+
+        revert_focused_pane_to_roster(&mut state);
+        materialise_pane_lane(&mut state, 0, "gpt-5").unwrap();
+        let submitted = with_pane_aliased(&mut state, 0, |state| {
+            assert_eq!(crate::app::followup_mission(state, &swarm), Some(mid));
+            crate::app::submit_chat_input_and_dispatch(
+                state,
+                &mut VitalsState::default(),
+                None,
+                None,
+                &mut swarm,
+                &mut crate::shadow::ShadowRuntime::default(),
+            )
+        });
+        assert_eq!(submitted, !needs_choice);
+        let pane = focused_pane_mut(&mut state).unwrap();
+        if needs_choice {
+            assert_eq!(pane.chat_input, "Keep the blue ticket");
+            assert!(pane.swarm_draft_target.as_ref().unwrap().needs_choice);
+            assert!(!nit_core::followups::directory(dir.path(), mid).exists());
+            clear_focused_pane_input(&mut state);
+            assert!(focused_pane_mut(&mut state)
+                .unwrap()
+                .swarm_draft_target
+                .is_none());
+        } else {
+            assert!(pane.chat_input.is_empty() && pane.swarm_draft_target.is_none());
+            assert!(state
+                .agents
+                .messages
+                .iter()
+                .any(|m| m.mission_id.as_deref() == Some(mid)
+                    && m.text.starts_with("Queued for task-00")));
+        }
+    }
 }
 
 #[test]
@@ -1353,7 +1450,7 @@ fn size_warning_blocks_input_until_a_visible_frame_and_keeps_quit() {
             &mut shadow,
             &dirs,
             &mut Default::default(),
-            &None,
+            &mut None,
             &mut None,
             &crate::theme::Theme::default(),
             area,
@@ -1423,8 +1520,12 @@ fn size_warning_blocks_input_until_a_visible_frame_and_keeps_quit() {
     while let Some(batch) = batches.next() {
         assert!(warning);
         assert!(!send(&mut state, large, &mut warning, batch.to_vec()));
-        let backlog = warning && batches.peek().is_some();
-        warning = event_loop::suppress_after_frame(&state, large, backlog);
+        let result = if batches.peek().is_some() {
+            crate::app::FrameResult::Retry
+        } else {
+            crate::app::FrameResult::Painted(large)
+        };
+        warning = event_loop::suppress_after_frame(&state, warning, result);
     }
     assert!(!warning);
     let mp = state.multipane.as_ref().unwrap();

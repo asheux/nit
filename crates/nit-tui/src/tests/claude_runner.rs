@@ -79,7 +79,7 @@ fn queue_len_returns_to_zero_after_cancel_all_with_queued_turns() {
         pending("other", "unrelated"),
         pending("claude-opus", "second"),
     ]);
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     super::cancel_queued_turns(&mut queue, &tx, Some("other"));
     assert!(
         matches!(rx.try_recv().unwrap(), AgentBusEvent::TurnFailed { agent_id, .. } if agent_id == "other")
@@ -358,6 +358,7 @@ fn test_build_claude_args_resume() {
     assert!(has_arg(&args, "--resume"));
     assert!(has_arg(&args, "session-abc-123"));
     assert!(has_arg(&args, "--no-session-persistence"));
+    assert!(!has_arg(&args, "--include-partial-messages"));
 }
 
 #[test]
@@ -626,7 +627,7 @@ fn claude_turn_idle_timeout_env_parsing() {
 
 #[test]
 fn provider_error_result_never_completes_the_turn() {
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let stream = br#"{"type":"assistant","message":"Starting"}
 {"type":"result","subtype":"success","is_error":true,"session_id":"abc","result":"Subscription access disabled"}"#;
     assert!(report_terminal_error(
@@ -651,6 +652,13 @@ fn provider_error_result_never_completes_the_turn() {
         .as_deref(),
         Some("bad argument")
     );
+    assert_eq!(
+        terminal_result_error(
+            br#"{"type":"result","api_error_status":503,"result":"provider unavailable"}"#
+        )
+        .as_deref(),
+        Some("provider unavailable")
+    );
     assert!(terminal_result_error(
         br#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#
     )
@@ -661,7 +669,7 @@ fn provider_error_result_never_completes_the_turn() {
 #[test]
 fn cold_result_and_same_lane_successor_finish_while_descendants_hold_streams() {
     let dir = tempfile::tempdir().unwrap();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let worker = tx.clone();
     let work = dir.path().to_owned();
     let join = thread::spawn(move || {
@@ -714,6 +722,55 @@ fn cold_result_and_same_lane_successor_finish_while_descendants_hold_streams() {
 
 #[cfg(unix)]
 #[test]
+fn cold_turn_ignores_foreign_session_writes_and_results() {
+    let dir = tempfile::tempdir().unwrap();
+    for resume in [None, Some("saved".to_owned())] {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut cmd = Command::new("/bin/sh");
+        let init = if resume.is_some() { "foreign" } else { "saved" };
+        cmd.arg("-c")
+            .arg(r#"printf '%s\n' "$1"
+cat <<'EOF'
+{"type":"assistant","session_id":"foreign","message":{"content":[{"type":"tool_use","id":"tool","name":"Write","input":{"file_path":"foreign.rs"}}]}}
+{"type":"user","session_id":"foreign","message":{"content":[{"type":"tool_result","tool_use_id":"tool","content":"done"}]}}
+{"type":"result","session_id":"foreign","result":"wrong"}
+{"type":"result","session_id":"saved","result":"right"}
+EOF"#)
+            .arg("fixture")
+            .arg(format!(r#"{{"type":"system","subtype":"init","session_id":"{init}"}}"#));
+        run_cold_process(
+            cmd,
+            &crate::verification::TurnProof::default().events(tx),
+            17,
+            "model".into(),
+            dir.path().into(),
+            None,
+            resume,
+            "hi".into(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut replies = 0;
+        for event in rx.try_iter() {
+            match event {
+                AgentBusEvent::TurnCompleted {
+                    message, thread_id, ..
+                } => {
+                    assert_eq!(message, "right");
+                    assert_eq!(thread_id.as_deref(), Some("saved"));
+                    replies += 1;
+                }
+                AgentBusEvent::FileWrite { .. } => panic!("foreign write attributed to the turn"),
+                AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(replies, 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn cold_error_malformed_and_cancel_emit_one_failure_while_streams_are_inherited() {
     let dir = tempfile::tempdir().unwrap();
     for (result, cancelled, expected) in [
@@ -724,12 +781,17 @@ fn cold_error_malformed_and_cancel_emit_one_failure_while_streams_are_inherited(
         ),
         (r#"{"type":"result"}"#, false, "incomplete result"),
         (
+            r#"{"type":"assistant","message":"I am still working"}"#,
+            false,
+            "before a result",
+        ),
+        (
             r#"{"type":"result","result":"late answer"}"#,
             true,
             nit_core::OPERATOR_CANCEL_TURN_MESSAGE,
         ),
     ] {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
             .arg("sleep 5 & printf '%s\\n' \"$1\"")
@@ -777,6 +839,7 @@ fn live_followup_keeps_both_uuid_correlated_results_in_their_original_session() 
             assert!(args.windows(2).any(|a| a == ["--effort", "high"]));
             assert!(args.windows(2).any(|a| a == ["--tools", "Read,Glob,Grep"]));
             assert!(args.iter().any(|a| a == "--replay-user-messages"));
+            assert!(args.iter().any(|a| a == "--include-partial-messages"));
             assert!(!args.iter().any(|a| a == "--no-session-persistence"));
             let code = r#"
 import json, sys
@@ -785,6 +848,8 @@ def emit(kind, **fields):
     print(json.dumps(dict(type=kind, session_id=session, **fields)), flush=True)
 a=get(); session=a['session_id']; aid=a['uuid']
 emit('system',subtype='init',user_message_uuids=[aid])
+emit('stream_event',event=dict(type='content_block_start',index=0,content_block=dict(type='text',text='')))
+emit('stream_event',event=dict(type='content_block_delta',index=0,delta=dict(type='text_delta',text='First words')))
 emit('user',uuid=aid,isReplay=True)
 b=get(); bid=b['uuid']; assert b['session_id']==session
 assert b['message']['content']=='please check the limit'
@@ -851,6 +916,9 @@ sys.stdin.read()
         thread::sleep(Duration::from_millis(10));
     };
     assert!(target.matches_chat_prompt("first question"));
+    assert!(runner.events.try_iter().any(|event| matches!(
+        event, AgentBusEvent::TurnProgress { message, .. } if message == "First words"
+    )));
     assert!(runner
         .live_turn("sonnet", Some("different-mission"), cwd.path())
         .is_none());
@@ -900,7 +968,7 @@ sys.stdin.read()
 fn claude_stage_ignores_replays_children_and_custom_metadata() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let mut stream = TurnStream::new();
     for item in [
         json!({"type":"assistant","isReplay":true,"subtype":"old"}),
@@ -923,7 +991,7 @@ fn claude_stage_ignores_replays_children_and_custom_metadata() {
 #[test]
 fn claude_stage_restores_other_active_tools_then_returns_to_working() {
     use serde_json::json;
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let mut stream = TurnStream::new();
     for item in [
         json!({"type":"system","subtype":"init"}),
@@ -983,10 +1051,49 @@ fn claude_stage_bounds_tracking_and_deduplicates_streamed_calls() {
 }
 
 #[test]
+fn nested_and_replayed_events_cannot_complete_or_pollute_a_claude_turn() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut stream = TurnStream::new();
+    for item in [
+        json!({"type":"assistant","isReplay":true,"message":"previous reply"}),
+        json!({"type":"assistant","parent_tool_use_id":"child","message":{"content":[
+            {"type":"text","text":"nested reply"},
+            {"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":"child.rs"}}
+        ]}}),
+        json!({"type":"user","parent_tool_use_id":"child","message":{"content":[
+            {"type":"tool_result","tool_use_id":"edit","content":"ok"}
+        ]}}),
+        json!({"type":"result","parent_tool_use_id":"child","result":"nested result"}),
+        json!({"type":"result","isReplay":true,"result":"previous result"}),
+        json!({"type":"assistant","message":"parent reply"}),
+    ] {
+        stream.observe(&format!("{item}\n"), &tx, "sonnet", &None, dir.path());
+        assert!(!stream.result_seen);
+    }
+    assert!(rx.try_iter().any(
+        |ev| matches!(ev, AgentBusEvent::FileWrite { path, .. } if path.ends_with("child.rs"))
+    ));
+    stream.observe(
+        r#"{"type":"result","result":"parent reply"}"#,
+        &tx,
+        "sonnet",
+        &None,
+        dir.path(),
+    );
+    assert!(stream.result_seen);
+    assert_eq!(
+        extract_result_text_from_jsonl(&stream.stdout_buf).as_deref(),
+        Some("parent reply")
+    );
+}
+
+#[test]
 fn claude_only_shares_public_text_when_followed_by_a_tool() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let mut stream = TurnStream::new();
     for item in [
         json!({"type":"assistant","isReplay":true,"message":{"content":[{"type":"text","text":"old"}]}}),
@@ -1009,10 +1116,41 @@ fn claude_only_shares_public_text_when_followed_by_a_tool() {
 }
 
 #[test]
+fn nested_write_results_cannot_confirm_or_replace_another_tool_scope() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut stream = TurnStream::new();
+    let mut feed = |parent: Option<&str>, role: &str, block: serde_json::Value| {
+        let item = json!({"type":role, "parent_tool_use_id":parent,"message":{"content":[block]}});
+        stream.observe(&item.to_string(), &tx, "sonnet", &None, dir.path());
+        rx.try_iter()
+            .filter_map(|ev| match ev {
+                AgentBusEvent::FileWrite { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let edit = |path: &str| json!({"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":path}});
+    let result = |failed| json!({"type":"tool_result","tool_use_id":"edit","is_error":failed});
+    feed(None, "assistant", edit("parent.rs"));
+    assert!(feed(Some("unrelated"), "user", result(false)).is_empty());
+    feed(Some("child"), "assistant", edit("child.rs"));
+    assert!(feed(None, "user", result(true)).is_empty());
+    assert_eq!(
+        feed(Some("child"), "user", result(false)),
+        [dir.path().canonicalize().unwrap().join("child.rs")]
+    );
+    // Replayed request and response records must not reopen a completed edit.
+    feed(Some("child"), "assistant", edit("child.rs"));
+    assert!(feed(Some("child"), "user", result(false)).is_empty());
+}
+
+#[test]
 fn write_reporting_waits_for_successful_correlated_results() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let mut stream = TurnStream::new();
     let mut observe = |role: &str, blocks: serde_json::Value| {
         let event = json!({"type":role, "message":{"content":blocks}});
@@ -1076,7 +1214,7 @@ fn cancellation_does_not_wait_for_cold_prompt_reader() {
 #[cfg(unix)]
 fn cancel_blocked_cold_reader(approvals: Option<nit_core::approval::ApprovalQueue>) {
     let root = tempfile::tempdir().unwrap();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let stop = Arc::new(AtomicBool::new(false));
     let cancel = stop.clone();
     let cwd = root.path().to_owned();
@@ -1105,6 +1243,142 @@ fn cancel_blocked_cold_reader(approvals: Option<nit_core::approval::ApprovalQueu
         matches!(rx.recv_timeout(Duration::from_secs(3)), Ok(AgentBusEvent::TurnFailed {message, ..}) if message == nit_core::OPERATOR_CANCEL_TURN_MESSAGE)
     );
     task.join().unwrap();
+}
+
+#[cfg(unix)]
+fn pooled_shell_fixture(cwd: &Path, body: &str) -> PoolWorker {
+    let script = cwd.join("worker.sh");
+    std::fs::write(&script, body).unwrap();
+    let spawner = ClaudeCliSpawner::new(ClaudeRunnerConfig {
+        executable: Some("/bin/sh".into()),
+        fixture_script: Some(script),
+        ..Default::default()
+    });
+    ClaudePool::new(1, Box::new(spawner))
+        .checkout(
+            &WorkerKey::new("sonnet", cwd, true),
+            "sonnet",
+            Duration::ZERO,
+        )
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn pooled_eof_needs_a_terminal_result_even_after_assistant_text() {
+    for (ending, success) in [
+        ("exit 7", false),
+        (r#"echo '{"type":"result","result":"finished"}'"#, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            r#"read -r prompt
+echo '{{"type":"assistant","message":"working"}}'
+{ending}
+"#
+        );
+        let worker = pooled_shell_fixture(dir.path(), &script);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        run_turn_pooled(
+            &crate::verification::TurnProof::default().events(tx),
+            worker,
+            1,
+            "sonnet".into(),
+            dir.path().into(),
+            None,
+            None,
+            "hello".into(),
+            Default::default(),
+            Arc::new(false.into()),
+        );
+        let terminal: Vec<_> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                AgentBusEvent::TurnCompleted { message, .. } => Some((true, message)),
+                AgentBusEvent::TurnFailed { message, .. } => Some((false, message)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].0, success, "{terminal:?}");
+        assert!(terminal[0].1.contains(if success {
+            "finished"
+        } else {
+            "before a result"
+        }));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn busy_stdout_cannot_starve_steering_or_mix_followup_text_into_the_primary() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let mut worker = pooled_shell_fixture(
+        cwd,
+        r#"read -r prompt
+while [ ! -f ready ]; do sleep 0.01; done
+printf 'first\nsecond\nthird\n'
+exec cat
+"#,
+    );
+    worker.write_envelope(b"hello\n").unwrap();
+    std::fs::write(cwd.join("ready"), "").unwrap();
+    let registry = live::Registry::default();
+    let mut live = live::LiveInput::new(
+        registry.clone(),
+        "sonnet",
+        None,
+        cwd,
+        "session",
+        "primary".into(),
+        "hello",
+    );
+    live.observe(r#"{"type":"system","subtype":"init","session_id":"session","user_message_uuid":"primary"}"#);
+    live.observe(r#"{"type":"user","isReplay":true,"session_id":"session","uuid":"primary"}"#);
+    let target = registry.lookup("sonnet", None, cwd).unwrap();
+    let id = live::uuid().unwrap();
+    let receipt = registry.steer(target, id.clone(), "please check".into());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while worker.lines().len() < 3 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        live.receive(&mut worker, Duration::ZERO).unwrap().raw,
+        "first\n"
+    );
+    assert!(live.receive(&mut worker, Duration::ZERO).is_none());
+    assert_eq!(
+        live.receive(&mut worker, Duration::ZERO).unwrap().raw,
+        "second\n"
+    );
+
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut turn = TurnStream::new();
+    for record in [
+        json!({"type":"assistant","message":"unlabelled follow-up"}),
+        json!({"type":"result","session_id":"session","user_message_uuid":id,"result":"follow-up answer"}),
+        json!({"type":"assistant","message":"original answer"}),
+        json!({"type":"result","session_id":"session","user_message_uuid":"primary","result":"original answer"}),
+    ] {
+        turn.observe_scoped(
+            &format!("{record}\n"),
+            &tx,
+            "sonnet",
+            &None,
+            cwd,
+            Some(&mut live),
+        );
+    }
+    assert!(
+        matches!(receipt.try_recv(), Ok(crate::steering::SteerOutcome::Completed {message, failed:false}) if message == "follow-up answer")
+    );
+    assert_eq!(
+        extract_result_text_from_jsonl(&turn.stdout_buf).as_deref(),
+        Some("original answer")
+    );
 }
 
 #[cfg(unix)]
@@ -1160,7 +1434,7 @@ time.sleep(8)
         let worker = pool.checkout(&key, stage, Duration::from_secs(1)).unwrap();
         let registry = live::Registry::default();
         let sessions = registry.clone();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let large = || "x".repeat(2 * 1024 * 1024);
@@ -1288,6 +1562,23 @@ fn claude_access_modes_do_not_cross_turns_or_override_advisory_tools() {
 }
 
 #[test]
+fn cold_and_pooled_workers_leave_the_provider_system_prompt_unchanged() {
+    let cwd = Path::new("/project");
+    for (read_only, edits) in [(false, false), (false, true), (true, false)] {
+        let config = ClaudeRunnerConfig::default().for_turn(read_only, edits, false);
+        let key = WorkerKey::new("claude", cwd, read_only);
+        for args in [
+            build_claude_args("claude", cwd, true, None, None, read_only, None, &config),
+            build_pool_worker_args(&key, &config),
+        ] {
+            assert!(!args
+                .iter()
+                .any(|arg| arg.starts_with("--") && arg.contains("system-prompt")));
+        }
+    }
+}
+
+#[test]
 fn workspace_edits_never_add_the_shared_skill_cache_as_a_writable_directory() {
     let config = ClaudeRunnerConfig::default().for_turn(false, true, false);
     let cwd = Path::new("/project");
@@ -1296,7 +1587,6 @@ fn workspace_edits_never_add_the_shared_skill_cache_as_a_writable_directory() {
         build_claude_args("sonnet", cwd, true, None, None, false, None, &config),
         build_pool_worker_args(&key, &config),
     ] {
-        assert!(has_arg(&args, "--append-system-prompt"));
         assert!(has_arg(&args, "acceptEdits"));
         let dirs: Vec<_> = args
             .windows(2)
@@ -1388,4 +1678,132 @@ for line in sys.stdin:
         fs::read_to_string(dir.path().join("spawns")).unwrap(),
         "default\nauto\ndefault\n"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn queued_same_lane_turns_preserve_order_and_public_stream_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fixture.sh");
+    std::fs::write(&script, r#"
+case " $* " in
+    *" --include-partial-messages "*)
+        echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+        echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Public preview"}}}'
+        ;;
+esac
+IFS= read -r prompt
+printf '{"type":"result","subtype":"success","result":"done %s"}\n' "$prompt"
+"#).unwrap();
+    let config = ClaudeRunnerConfig {
+        executable: Some("/bin/sh".into()),
+        fixture_script: Some(script),
+        max_parallel_turns: 1,
+        ..Default::default()
+    };
+    let mut runner = ClaudeRunner::spawn_with_pool(config, None);
+    let start = Instant::now();
+    let count = 12;
+    for turn in 0..count {
+        assert!(runner.send(ClaudeCommand::RunTurn {
+            model: "sonnet".into(),
+            cwd: dir.path().into(),
+            mission_id: None,
+            resume_session_id: None,
+            persist_session: true,
+            effort: None,
+            prompt: format!("{turn}\n"),
+            read_only: true,
+            workspace_edits: false,
+            auto: None,
+            max_turns: None,
+        }));
+    }
+    let mut updates = 0;
+    let mut finished = 0;
+    while finished < count {
+        match runner.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            AgentBusEvent::TurnProgress { message, .. } => {
+                assert_eq!(message, "Public preview");
+                assert_eq!(updates, finished);
+                updates += 1;
+            }
+            AgentBusEvent::TurnCompleted { message, .. } => {
+                assert_eq!(message, format!("done {finished}"));
+                finished += 1;
+            }
+            AgentBusEvent::TurnFailed { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    eprintln!(
+        "{count} same-lane turns: {:?}, {updates} previews",
+        start.elapsed()
+    );
+    assert_eq!(updates, count);
+    runner.shutdown();
+}
+
+#[test]
+fn partial_updates_are_public_direct_text_only_and_do_not_complete_the_turn() {
+    use serde_json::json;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut stream = TurnStream::new();
+    let start =
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}});
+    let delta = |text: &str| json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}});
+    let mut feed = |event, mission, replay, parent: Option<&str>| {
+        let frame = json!({"type":"stream_event","event":event,"isReplay":replay,"parent_tool_use_id":parent});
+        stream.observe(&frame.to_string(), &tx, "sonnet", &mission, Path::new("."));
+    };
+    for (mission, replay, parent) in [
+        (Some("mis-001".into()), false, None),
+        (None, true, None),
+        (None, false, Some("tool")),
+    ] {
+        feed(start.clone(), mission.clone(), replay, parent);
+        feed(delta("private"), mission, replay, parent);
+    }
+    for private in ["thinking", "tool_use", "redacted_thinking"] {
+        feed(
+            json!({"type":"content_block_start","index":0,"content_block":{"type":private}}),
+            None,
+            false,
+            None,
+        );
+        feed(delta("private"), None, false, None);
+    }
+    feed(start, None, false, None);
+    feed(
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","text":"private"}}),
+        None,
+        false,
+        None,
+    );
+    feed(
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"private"}}),
+        None,
+        false,
+        None,
+    );
+    feed(delta("Hello"), None, false, None);
+    feed(delta(" world"), None, false, None);
+    feed(
+        json!({"type":"content_block_stop","index":0}),
+        None,
+        false,
+        None,
+    );
+    feed(delta("after stop"), None, false, None);
+    let updates = rx
+        .try_iter()
+        .filter_map(|event| match event {
+            AgentBusEvent::TurnProgress { message, .. } => Some(message),
+            AgentBusEvent::TurnStage { .. } => None,
+            unexpected => panic!("{unexpected:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(updates, ["Hello", "Hello world"]);
+    assert!(stream.stdout_buf.is_empty());
+    assert!(!stream.result_seen && !stream.has_write_activity());
 }

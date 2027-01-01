@@ -8,6 +8,42 @@ NIT_TUI_FPS=30 nit .
 
 Compare scrolling and CPU use with the same file and terminal size. See [environment settings](ENVIRONMENT.md) for PowerShell instructions and other options.
 
+## Typing and scrolling
+
+nit compares the screen with the last frame. On ANSI terminals it sends just the changed cells and skips output entirely if the cells and cursor are unchanged. A cursor move still reaches the terminal when the text stays the same. Long runs of plain spaces use [Erase Character](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) on supported terminals. Multiplexers and unrecognized terminals get literal spaces.
+
+Quiet chat and shell panes refresh background readings every quarter second. Input, new shell output and live work can request earlier frames. In development builds Cargo optimizes Ratatui's screen comparison and buffer resets while keeping nit's own code unoptimized for debugging.
+
+## Project search
+
+**Files** and **Content** share the project file list. When you change the query, nit cancels outdated work and checks for changed files before reusing text. **F5** rebuilds the list and clears saved previews. The content search cache holds up to 16 MiB of text or 8,192 files and is released when you leave content search.
+
+To time search on macOS or Linux, run these commands from the repository root.
+
+```sh
+cargo build --release --locked -p nit
+python3 -B crates/nit/tests/terminal_search.py target/release/nit --samples 30
+```
+
+The test creates 1,000 small files in a temporary Git project. It alternates between two queries in a 176×54 pseudoterminal and checks for text that appears only in the expected preview. The median and 95th percentile measure the time from a keystroke to receipt of the complete frame after warmup. Initial indexing and the terminal emulator’s display time are excluded. Omit `--samples` to run just the correctness checks.
+
+## Resizing the window
+
+The editor and Multipane keep the last complete screen visible while preparing the next one. On Windows, macOS and Linux, nit checks the dimensions again before sending a frame. If the window changed during drawing, nit prepares a fresh frame at the next opportunity. A window reporting zero rows or columns receives no new image until it has space again.
+
+Two details matter when resizing quickly.
+
+- [Crossterm can report a batch of resizes](https://docs.rs/crossterm/0.27.0/crossterm/event/enum.Event.html#variant.Resize). A window can shrink and return to its original size between frames. The terminal may have discarded cells in the meantime. Like [tmux](https://github.com/tmux/tmux/blob/master/server-client.c#L2469-L2505), nit treats this as a reason to repaint the whole screen.
+- [Ratatui clears the screen during resize](https://github.com/ratatui/ratatui/blob/v0.26.3/src/terminal/terminal.rs#L200-L234). On ANSI terminals, nit buffers that clear together with the replacement text, borders and cursor, then sends them in a synchronized update. [Helix](https://github.com/helix-editor/helix/blob/master/helix-tui/src/terminal.rs#L249-L257) also defers the clear, and [Neovim](https://github.com/neovim/neovim/blob/master/src/nvim/tui/tui.c#L2641-L2665) synchronizes output. Legacy Windows consoles keep their native drawing order.
+
+The terminal still controls when pixels appear. For example, [iTerm2 can reflow the alternate screen](https://github.com/gnachman/iTerm2/blob/v3.6.10/sources/VT100ScreenMutableState%2BResizing.m#L1226-L1245) before nit learns the new dimensions. You may briefly see the old layout during a drag.
+
+To check both layouts on macOS or Linux, build with `cargo build --locked -p nit` and run `python3 crates/nit/tests/terminal_resize.py target/debug/nit`. The test checks recovery after a rapid shrink and restore, then verifies that nit exits when the pseudoterminal closes. A zero-size window stays open. On Unix, nit checks for a terminal hangup even when the host sends no signal.
+
+To measure your machine, add `--samples 100`. The test alternates between 142×44 and 220×72, then reports the median and 95th percentile from the resize request to receipt of the complete frame. It excludes the terminal emulator's display time. To measure a release build, use `cargo build --release --locked -p nit` and pass `target/release/nit` to the same test.
+
+## Earlier measurements
+
 The results below come from earlier versions of nit on specific machines. Your results will depend on your computer, terminal, files, and tasks.
 
 ## How quickly does an edit appear?
@@ -59,6 +95,12 @@ Even when nit had chosen the colors, it sometimes waited for the next screen ref
 Each release build ran in 20 fresh sessions on the same Mac with local agents. We split the sessions evenly between small Rust and Python files and the two ways of opening them.
 
 For a generated 12.9 MB Rust file, the first screen took about 1.46 seconds to show colors in one run. When nit colored the first few lines and handled the rest in the background, the same screen took 54, 54, and 55 ms in three runs. This test covered only the top of the file.
+
+## How much text does nit add to direct chat?
+
+We sent a 41-byte message without extra context through both chat paths using stand-ins for the providers. At `d2dd879`, the request was 577 bytes for Codex and 442 for Claude. Both now receive the original 41 bytes. The old Codex hint included a local directory path, so its length varied. These sizes measure text before the provider processes it.
+
+Selected guides and [local file hints](INTAKE.md) can add context. nit leaves the provider’s own system instructions in place.
 
 ## How much text do agent guides save?
 

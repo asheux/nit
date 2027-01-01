@@ -1,12 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use nit_core::AppState;
 #[cfg(test)]
 use nit_core::{AgentBusEvent, AgentStatus, MissionPhase};
 
+/// The runner did not accept this command, so no terminal event will arrive.
+pub(crate) const RUNNER_DISCONNECTED: &str =
+    "The agent runner disconnected before accepting this task. No work started on this turn.";
+// UTF-8 bytes conservatively bound the provider's character count. Leave
+// one character for the newline added by the exec transport.
+pub(crate) const CODEX_INPUT_BYTES: usize = 1_048_576 - 1;
+pub(crate) use nit_core::agent_bus::INPUT_TOO_LARGE;
+
 mod artifacts;
 mod budgets;
 mod bulk_plan;
+mod callsign;
 mod capacity;
 mod clones;
 mod command;
@@ -15,11 +24,14 @@ mod constants;
 mod dag;
 mod dashboard;
 mod delivery;
+mod evidence;
+mod evidence_files;
 mod fallback;
 mod finished_followup;
 mod followup_route;
 mod gate_retry;
 mod graph_exec;
+mod input;
 pub mod intent;
 mod json;
 pub(crate) mod limits;
@@ -31,14 +43,18 @@ mod plan_parser;
 mod prompts;
 mod proof;
 pub(crate) use operator_followups::report_provider_followup_input;
+pub(crate) const TASK_FOLLOWUP_KIND: &str = "task-followup";
 mod repair;
 mod runtime;
 mod runtime_events;
+mod scheduler;
 mod scope;
 mod signals;
+mod task_mail;
 mod types;
 pub mod validator;
 mod verifier_retry;
+mod work_groups;
 
 pub(crate) const RETIRED_GENOME_GATE: &str =
     "The Genome gate has been retired. Configure real tests in .nit/config.toml using a supported swarm.gates.default or swarm.gates.custom commands.";
@@ -83,6 +99,10 @@ pub struct SwarmRuntime {
     live_followups: live_followups::LiveFollowups,
     followups: HashMap<String, operator_followups::Inbox>,
     task_writes: HashMap<String, finished_followup::TaskWrites>,
+    /// Coalesce actual task starts until the next provenance flush.
+    pub(crate) pending_task_starts: BTreeSet<String>,
+    /// A task start cannot publish metadata ahead of unsaved evidence.
+    pub(crate) failed_full_saves: BTreeSet<String>,
     runs: HashMap<String, SwarmRun>,
     completed_runs: HashMap<String, SwarmRun>,
     /// Resolved once at construction from `NIT_PLANNER_LEGACY`. When `true`,
@@ -108,6 +128,8 @@ impl Default for SwarmRuntime {
             live_followups: Default::default(),
             followups: HashMap::new(),
             task_writes: HashMap::new(),
+            pending_task_starts: BTreeSet::new(),
+            failed_full_saves: BTreeSet::new(),
             runs: HashMap::new(),
             completed_runs: HashMap::new(),
             legacy_planner: read_legacy_planner_env(),
@@ -135,11 +157,8 @@ pub struct SwarmSessionConfig {
     pub planner_agent_id: String,
 }
 
-// Returns the full list of agent IDs (planner + clones) ready for dispatch.
-// Re-applies parallel-template clone role coverage so follow-up dispatches
-// see the same role assignments as the original mission, and writes the
-// agent list back to `mission.assigned_agents` so broadcast targeting can
-// find them.
+/// Recover the original planning pool from a saved session configuration.
+/// The runtime already retains this pool for an in-memory follow-up.
 pub fn ensure_swarm_agents_for_followup(
     state: &mut AppState,
     mission_id: &str,
@@ -147,29 +166,28 @@ pub fn ensure_swarm_agents_for_followup(
 ) -> Vec<String> {
     let template = parse_swarm_template(Some(config.template.as_str()));
     let size = SwarmSize::Count(config.size);
-    let mut agents = vec![config.planner_agent_id.clone()];
-    ensure_size_clones(
+    // Completion removes mission clones but retains the assigned roster.
+    // Marks may have changed since launch, so never reselect base workers.
+    let mut agents = state
+        .agents
+        .missions
+        .iter()
+        .find(|mission| mission.id == mission_id)
+        .map(|mission| mission.assigned_agents.clone())
+        .unwrap_or_default();
+    agents.retain(|id| !clones::is_swarm_clone_for_mission(id, mission_id));
+    if agents.is_empty() {
+        agents.push(config.planner_agent_id.clone());
+    }
+    if !clones::reserve_clone_ids(
         state,
         mission_id,
         template,
         size,
         &config.planner_agent_id,
         &mut agents,
-    );
-    let _ = assign_clone_roles_for_parallel_coverage(
-        state,
-        template,
-        &config.planner_agent_id,
-        None,
-        &agents,
-    );
-    if let Some(mission) = state
-        .agents
-        .missions
-        .iter_mut()
-        .find(|m| m.id == mission_id)
-    {
-        mission.assigned_agents = agents.clone();
+    ) {
+        return Vec::new();
     }
     agents
 }
@@ -181,64 +199,60 @@ pub use limits::effective_max_swarm_size;
 pub use multiway::swarm_multiway_policy;
 
 use artifacts::{
-    dependency_payload_text, dependency_payload_text_full, merge_task_artifacts,
-    parse_task_artifacts, task_artifacts_summary_for_prompt,
+    dependency_payload_text, merge_task_artifacts, parse_task_artifacts,
+    task_artifacts_summary_for_prompt,
 };
 use bulk_plan::{
-    apply_lab_lenses, ensure_agent_coverage, ensure_integrate_task,
-    ensure_judge_task_for_multi_proposer, ensure_proposer_task, normalize_bulk_plan,
-    normalize_lab_plan, validate_bulk_plan, ParsedSwarmPlan, SwarmPlanTaskV2, SwarmPlanV1,
-    SwarmPlanV2,
+    apply_lab_lenses, ensure_integrate_task, ensure_judge_task_for_multi_proposer,
+    normalize_bulk_plan, normalize_lab_plan, validate_bulk_plan, ParsedSwarmPlan, SwarmPlanTaskV2,
+    SwarmPlanV1, SwarmPlanV2,
 };
+pub(crate) use callsign::clone_callsign;
 pub use clones::{
     chat_clone_base_id, cleanup_idle_chat_clone, compact_agent_display_id, create_chat_clone,
     is_any_clone_agent_id, is_chat_clone_agent_id, SWARM_CLONE_INFIX,
 };
-use clones::{
-    cleanup_swarm_clones_for_mission, drain_queued_turns_for_agent, ensure_size_clones,
-    is_swarm_clone_agent_id, swarm_clone_base_id,
-};
+use clones::{cleanup_swarm_clones_for_mission, is_swarm_clone_agent_id, swarm_clone_base_id};
 pub(crate) use clones::{
     copy_claude_runtime_metadata, copy_codex_runtime_metadata, insert_swarm_clone_lane,
 };
 pub(crate) use clones::{
     drain_matching_turns, drain_queued_turns_for_agent as drain_queued_turns_for_agent_pub,
+    drain_queued_turns_for_agents,
 };
 pub(crate) use command::SwarmLaunch;
 pub use command::{parse_swarm_command, SwarmCommand};
 use config::{
     read_workspace_custom_gates, read_workspace_dag_validation_mode, read_workspace_gate_default,
 };
-pub(crate) use constants::{
-    code_hygiene_preamble, DEFAULT_SWARM_SIZE, FINDINGS_RETRY_CLAUSE, LARGE_SWARM_WARN_THRESHOLD,
-    NO_PADDING_CLAUSE, NO_REVERT_CLAUSE,
-    SWARM_DEP_OUTPUT_MAX_CHARS_FULL as DEP_BUDGET_PER_DEP_CEILING, TEST_DISCIPLINE_CLAUSE,
-};
 use constants::{
-    COMPUTATIONAL_RESEARCH_ROLE, COMPUTATIONAL_RESEARCH_ROLE_LEGACY, MAX_SWARM_SIZE,
-    REPAIR_RETRY_LIMIT, SWARM_DEP_OUTPUT_MAX_CHARS, SWARM_DEP_OUTPUT_MAX_CHARS_FULL,
+    COMPUTATIONAL_RESEARCH_ROLE, COMPUTATIONAL_RESEARCH_ROLE_LEGACY, REPAIR_RETRY_LIMIT,
+    SWARM_DEP_OUTPUT_MAX_CHARS, SWARM_DEP_OUTPUT_MAX_CHARS_FULL,
     SWARM_DEP_OUTPUT_TOTAL_MAX_CHARS_FULL, SWARM_VERIFY_MAX_CHARS,
+};
+pub(crate) use constants::{
+    DEFAULT_SWARM_SIZE, FINDINGS_RETRY_CLAUSE, NO_PADDING_CLAUSE, NO_REVERT_CLAUSE,
+    TEST_DISCIPLINE_CLAUSE,
 };
 use dag::{analyze_swarm_dag, ensure_deps_resolve, find_swarm_cycle_path, repair_swarm_dag};
 use dashboard::{
-    blocked_on, dashboard_gate_rows, derive_cargo_packages, effective_scope_files,
-    gate_bundle_label, run_effective_gates, run_gates_label, stage_label,
-    task_state_dashboard_label,
+    blocked_on, dashboard_gate_rows, gate_bundle_label, run_effective_gates, run_gates_label,
+    stage_label, task_state_dashboard_label,
 };
+#[cfg(test)]
+use dashboard::{derive_cargo_packages, effective_scope_files};
 use fallback::fallback_tasks;
 use gate_retry::{build_verify_prompt, parse_gate_report, truncate_chars, try_dispatch_gate_retry};
 #[cfg(test)]
-use graph_exec::build_task_prompt_for_test;
+use graph_exec::{build_task_prompt_for_test, dispatch_ready_tasks, task_uses_full_output_budget};
 use graph_exec::{
-    dispatch_ready_tasks, initialize_task_graph, mark_task_finished, mark_task_running,
-    maybe_resolve_deadlock, refresh_task_readiness, structural_compliance_missing_files,
-    structural_split_gaps, tasks_terminal_count,
+    dispatch_ready_tasks_in, initialize_task_graph, mark_task_finished, mark_task_running,
+    maybe_resolve_deadlock, per_dep_budget, refresh_task_readiness,
+    structural_compliance_missing_files, structural_split_gaps, tasks_terminal_count,
 };
-pub(crate) use graph_exec::{per_dep_budget, task_uses_full_output_budget};
 use json::{extract_json_code_block, extract_json_code_blocks};
 pub(crate) use limits::{
-    current_fd_soft_limit, is_light_planner, large_swarm_warn_threshold, BULK_PRACTICAL_MAX,
-    LIGHT_PLANNER_SWARM_THRESHOLD,
+    is_light_planner, large_swarm_warn_threshold, LIGHT_PLANNER_SWARM_THRESHOLD,
 };
 pub(crate) use mission::next_mission_id;
 use mission::{
@@ -251,25 +265,26 @@ pub use mission::{
     push_system_message_to_mission, resolve_base_agent_id, select_swarm_agents,
     swarm_intended_size, SYSTEM_ALERT_KIND,
 };
-pub(crate) use mission::{is_agent_in_flight, push_system_alert};
+pub(crate) use mission::{is_agent_in_flight, push_system_alert, select_runnable_swarm_agents};
 #[cfg(test)]
 use plan_parser::recommended_writer_count;
 use plan_parser::{
-    apply_role_dependency_ordering, assign_clone_roles_for_parallel_coverage,
-    classify_swarm_mission_kind, deduplicate_inherited_role_hints, direct_role_hint_for_agent,
-    parse_plan_from_planner, partition_files_for_shard, planner_role_hint_for_agent,
-    shard_integrate_for_large_scope,
+    apply_role_dependency_ordering, classify_swarm_mission_kind, deduplicate_inherited_role_hints,
+    direct_role_hint_for_agent, parse_plan_from_planner, partition_files_for_shard,
+    planner_role_hint_for_agent, shard_integrate_for_large_scope,
 };
 pub(crate) use plan_parser::{detect_swarm_mission_kind_from_prompt, normalize_role_label};
 #[cfg(test)]
 use prompts::append_task_continuation_preamble;
+#[cfg(test)]
+use prompts::build_planner_prompt;
 pub(crate) use prompts::role_contract_lines;
-use prompts::{
-    build_planner_prompt, build_synthesis_prompt, detect_incomplete_signoff, wrap_task_prompt,
-};
+use prompts::{build_synthesis_prompt, detect_incomplete_signoff, wrap_task_prompt};
 pub(crate) use prompts::{is_provider_quota_exhausted_in_result, is_provider_rate_limit_failure};
-pub(crate) use scope::enumerate_scope_files;
-use scope::sanitize_for_filename;
+pub(crate) use scope::task_directory;
+#[cfg(test)]
+pub(crate) use scope::with_walk_timeout;
+pub(crate) use scope::{enumerate_scope_files, intake_directory_files};
 #[cfg(all(test, unix))]
 use scope::{
     enumerate_scope_files_with_deadline, scope_walk_timeout, SCOPE_WALK_DEFAULT_TIMEOUT_MS,
@@ -305,7 +320,5 @@ pub(crate) use types::SwarmTemplate as SwarmTemplateForTests;
 
 #[cfg(test)]
 use capacity::NIT_BASELINE_FDS;
-#[cfg(test)]
-use constants::CODE_HYGIENE_OPEN_MARKER;
 #[cfg(test)]
 use limits::{compute_effective_max_swarm_size, compute_large_swarm_warn_threshold};

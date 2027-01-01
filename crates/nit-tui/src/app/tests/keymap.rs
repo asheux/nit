@@ -170,35 +170,104 @@ fn agent_ops_tabs_are_clickable() {
     let mut input_state = InputState::new();
     let mut clipboard = None;
     let theme = Theme::default();
-    let screen = ratatui::layout::Rect {
-        x: 0,
-        y: 0,
-        width: 200,
-        height: 42,
-    };
-    let layout = layout::split(screen);
-    let tabs_area = agent_ops_tab_bar_area(layout.job);
-    let missions_start = "ROSTER".len() + 2; // two spaces between tabs
-    let click = MouseEvent {
-        kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: tabs_area
-            .x
-            .saturating_add(missions_start as u16)
-            .saturating_add(1),
-        row: tabs_area.y,
-        modifiers: KeyModifiers::NONE,
-    };
+    use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+    for width in [160, 200, 247, 320] {
+        let screen = Rect::new(0, 0, width, 42);
+        let tabs_area = agent_ops_tab_bar_area(layout::split(screen).job);
+        let mut terminal = Terminal::new(TestBackend::new(width, screen.height)).unwrap();
+        for (name, target) in [
+            ("Missions", AgentOpsTab::Missions),
+            ("MCP", AgentOpsTab::Mcp),
+            ("Scratchpad", AgentOpsTab::Scratchpad),
+            ("Roster", AgentOpsTab::Roster),
+        ] {
+            terminal
+                .draw(|f| agent_ops_view::render_tab_bar(f, tabs_area, &state, &theme))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let (column, row) = (tabs_area.top()..tabs_area.bottom())
+                .find_map(|y| {
+                    let text: String = (tabs_area.left()..tabs_area.right())
+                        .map(|x| buffer.get(x, y).symbol())
+                        .collect();
+                    text.find(name).map(|x| (tabs_area.left() + x as u16, y))
+                })
+                .unwrap_or_else(|| panic!("missing {name} at width {width}"));
+            let click = MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert!(handle_mouse_down(
+                click,
+                screen,
+                &mut state,
+                &mut input_state,
+                &mut clipboard,
+                &theme
+            ));
+            assert_eq!(state.focus, PaneId::JobOutput);
+            assert_eq!(state.agents.dock_tab, target);
+        }
+    }
+}
 
-    assert!(handle_mouse_down(
-        click,
-        screen,
-        &mut state,
-        &mut input_state,
-        &mut clipboard,
-        &theme
-    ));
-    assert_eq!(state.focus, PaneId::JobOutput);
-    assert_eq!(state.agents.dock_tab, AgentOpsTab::Missions);
+#[test]
+fn reverse_tab_enters_scratchpad_and_still_allows_cursor_keys() {
+    let mut state = state_for_test();
+    state.focus = PaneId::JobOutput;
+    state.agents.dock_tab = AgentOpsTab::Roster;
+    state.agents.ops_scroll = 32;
+    let mut vitals = VitalsState::default();
+    let mut swarm = SwarmRuntime::default();
+    let mut press = |state: &mut AppState, code, modifiers| {
+        handle_agent_station_key(
+            KeyEvent::new(code, modifiers),
+            state,
+            &mut vitals,
+            None,
+            None,
+            &mut swarm,
+        )
+    };
+    assert!(press(&mut state, KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(state.agents.dock_tab, AgentOpsTab::Scratchpad);
+    assert_eq!(state.mode, Mode::Insert);
+    assert_eq!(state.agents.ops_scroll, 0);
+    assert!(!press(&mut state, KeyCode::Left, KeyModifiers::NONE));
+    assert!(press(&mut state, KeyCode::Tab, KeyModifiers::SHIFT));
+    assert_eq!(state.agents.dock_tab, AgentOpsTab::Diagnostics);
+    assert_eq!(state.mode, Mode::Normal);
+}
+
+#[test]
+fn scratchpad_click_maps_to_first_character_under_both_tab_layouts() {
+    let mut state = state_for_test();
+    state.focus = PaneId::JobOutput;
+    state.agents.dock_tab = AgentOpsTab::Scratchpad;
+    state.mode = Mode::Insert;
+    nit_core::apply_action(&mut state, Action::InsertChar('a'));
+    for width in [160, 280] {
+        let screen = ratatui::layout::Rect::new(0, 0, width, 52);
+        let body = job_output_text_area(layout::split(screen).job);
+        state.notes_buffer_mut().cursor.col = 1;
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: body.x + 7,
+            row: body.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_mouse_down(
+            click,
+            screen,
+            &mut state,
+            &mut InputState::new(),
+            &mut None,
+            &Theme::default()
+        ));
+        assert_eq!(state.notes_buffer().cursor.col, 0);
+    }
 }
 
 #[test]
@@ -497,9 +566,8 @@ fn roster_enter_toggles_selected_backend() {
     );
 }
 
-#[test]
-fn write_swarm_run_provenance_persists_final_report_markdown() {
-    let mut state = state_for_test_in_workspace("swarm-final-report");
+fn provenance_run(name: &str) -> (AppState, SwarmRuntime, String, String) {
+    let mut state = state_for_test_in_workspace(name);
     fs::write(state.workspace_root.join("Cargo.toml"), "[workspace]\n").unwrap();
     state.agents.messages.clear();
     state.agents.missions.clear();
@@ -530,7 +598,53 @@ fn write_swarm_run_provenance_persists_final_report_markdown() {
         )
         .expect("swarm start");
     let clone_id = format!("planner#swarm-{mission_id}-clone-01");
+    (state, swarm, mission_id, clone_id)
+}
 
+#[test]
+fn write_swarm_run_provenance_records_dispatched_dependency_bytes_only() {
+    let (mut state, mut swarm, mission_id, clone_id) = provenance_run("swarm-handoffs");
+    let plan = serde_json::json!({
+        "version": 2,
+        "template": "parallel",
+        "tasks": [
+            {"id":"t1","agent_id":clone_id,"title":"Survey","prompt":"Survey"},
+            {"id":"t2","agent_id":clone_id,"title":"Check","prompt":"Check","deps":["t1"]}
+        ]
+    });
+    for (agent, message) in [
+        ("planner", plan.to_string()),
+        (
+            clone_id.as_str(),
+            "private 港\n<SWARM_TASK_COMPLETE>".into(),
+        ),
+    ] {
+        let event = AgentBusEvent::TurnCompleted {
+            agent_id: agent.into(),
+            mission_id: Some(mission_id.clone()),
+            thread_id: None,
+            token_count: None,
+            message,
+        };
+        event.apply(&mut state);
+        swarm.handle_event_outcome(&mut state, &event);
+    }
+    write_swarm_run_provenance(&state, &swarm, &mission_id).unwrap();
+    let run = state.workspace_root.join(".nit/swarm").join(mission_id);
+    let data = fs::read_to_string(run.join("run.json")).unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert!(!data.contains("private 港"));
+    let payload = fs::read_to_string(run.join("tasks/t1/output.md")).unwrap();
+    assert_eq!(metadata["tasks"][0]["handoffs"], serde_json::json!([]));
+    assert_eq!(
+        metadata["tasks"][1]["handoffs"],
+        serde_json::json!([{"from_task":"t1","dispatch":1,"mode":"full","bytes":payload.trim().len()}])
+    );
+}
+
+#[test]
+fn write_swarm_run_provenance_persists_final_report_markdown() {
+    let (mut state, mut swarm, mission_id, clone_id) = provenance_run("swarm-final-report");
     let planner_message = format!(
         r#"
 ```json
@@ -1756,7 +1870,7 @@ fn artifact_popup_dispatches_idle_agent_even_when_other_agents_busy() {
         Some("agent-b".into()),
         None,
         "question about artifact".into(),
-        true,
+        TurnOrigin::Direct,
     );
 
     assert!(matches!(
@@ -2260,4 +2374,112 @@ fn tree_recovers_a_missing_root_and_reopens_a_folder_between_ticks() {
     assert_eq!(state.file_tree.rows[2].path, child);
     assert!(state.file_tree.loading_dirs.is_empty());
     runner.shutdown();
+}
+
+#[test]
+fn empty_agent_ops_buttons_work_at_both_tab_heights_and_ignore_blank_space() {
+    for width in [164, 292] {
+        for (tab, label) in [
+            (AgentOpsTab::Missions, "New mission"),
+            (AgentOpsTab::Dag, "Agent Chat"),
+            (AgentOpsTab::Evidence, "Saved runs"),
+            (AgentOpsTab::Alerts, "Diagnostics"),
+        ] {
+            let (_dir, mut state) = isolated_test_state();
+            state.focus = PaneId::JobOutput;
+            state.agents.dock_tab = tab;
+            let screen = ratatui::layout::Rect::new(0, 0, width, 60);
+            let body = job_output_text_area(layout::split(screen).job);
+            state.agents.ops_viewport_height = body.height as usize;
+            let lines = agent_ops_view::current_lines_for_width(&state, body.width.into());
+            let (row, col) = lines
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(y, line)| line.find(label).map(|i| (y, line[..i].chars().count())))
+                .unwrap();
+            let click = |state: &mut AppState, y: u16| {
+                handle_mouse_down(
+                    MouseEvent {
+                        kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                        column: body.x + col as u16,
+                        row: y,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    screen,
+                    state,
+                    &mut InputState::new(),
+                    &mut None,
+                    &Theme::default(),
+                )
+            };
+            click(&mut state, body.bottom() - 1);
+            assert!(state.agents.missions.is_empty());
+            assert_eq!(state.agents.dock_tab, tab);
+            assert!(!state.agents.global_archive_open);
+            assert!(click(&mut state, body.y + row as u16));
+            match tab {
+                AgentOpsTab::Missions => assert_eq!(state.agents.missions.len(), 1),
+                AgentOpsTab::Dag => assert_eq!(state.focus, PaneId::Notes),
+                AgentOpsTab::Evidence => assert!(state.agents.global_archive_open),
+                AgentOpsTab::Alerts => assert_eq!(state.agents.dock_tab, AgentOpsTab::Diagnostics),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
+fn scratchpad_soft_wrap_hit_tracks_source_after_resize() {
+    let mut state = state_for_test();
+    state.focus = PaneId::JobOutput;
+    state.agents.dock_tab = AgentOpsTab::Scratchpad;
+    state.mode = Mode::Insert;
+    let text =
+        "- [ ] Follow up on the highlighted Unicode 界 title and verify the next line. ".repeat(3);
+    *state.notes_buffer_mut() = nit_core::Buffer::from_str("notes", &text, None);
+    for width in [160, 292, 195] {
+        let screen = ratatui::layout::Rect::new(0, 0, width, 60);
+        let body = job_output_text_area(layout::split(screen).job);
+        let notes = state.notes_buffer_mut();
+        notes.resize_editor_viewport(body.height.into(), usize::from(body.width) - 7, 4, true);
+        let second = notes.wrapped_rows(0, &text).nth(1).unwrap().start_char();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: body.x + 7,
+            row: body.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_mouse_down(
+            click,
+            screen,
+            &mut state,
+            &mut InputState::new(),
+            &mut None,
+            &Theme::default()
+        ));
+        assert_eq!(state.notes_buffer().cursor.col, second);
+        assert_eq!(state.notes_buffer().lines_len(), 1);
+    }
+}
+
+#[test]
+fn discard_requires_a_plain_or_shifted_press() {
+    let mut state = state_for_test();
+    let mut input = InputState::new();
+    for prompt in [Prompt::ConfirmQuit, Prompt::ConfirmCloseBuffer] {
+        state.prompt = Some(prompt);
+        let mut key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert!(map_key_to_action(key, &state, &mut input).is_none());
+        key.modifiers = KeyModifiers::NONE;
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            key.kind = kind;
+            assert!(map_key_to_action(key, &state, &mut input).is_none());
+        }
+        let yes = KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT);
+        assert!(matches!(
+            map_key_to_action(yes, &state, &mut input),
+            Some(Action::ConfirmQuitYes | Action::ConfirmCloseBufferYes)
+        ));
+    }
 }

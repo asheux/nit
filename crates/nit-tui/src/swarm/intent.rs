@@ -1,13 +1,7 @@
 //! Operator-intent extraction from the raw `@swarm` prompt.
 //!
-//! The planner LLM has a strong consolidation prior — given a prompt with
-//! nine bullets it will still try to produce a single integrator plan.
-//! Extracting an explicit ticket count up front gives the planner prompt
-//! a numeric `MUST` it can't ignore, and gives the post-parse validator
-//! something concrete to enforce + auto-repair against.
-//!
-//! Ticket counts guide planning. Read-only requests also constrain the
-//! permissions of the tasks Nit dispatches for the current turn.
+//! A list can justify parallel analysis without implying separate edits.
+//! Only explicit tickets count toward a writer requirement.
 
 // Share the edit verbs with automatic team selection.
 pub(crate) fn write_verb(word: &str) -> bool {
@@ -67,20 +61,254 @@ fn named_exclusion(tail: &str) -> bool {
         )
 }
 
-/// Conservative routing for the current operator turn. Never infer edit
-/// authority from a prior mission, a planner reply or an attached diff.
-pub(crate) fn read_only_request(prompt: &str) -> bool {
+/// A response can describe a file without creating it. Check delivery
+/// instructions per clause so "save it and summarize in chat" still saves.
+pub(super) fn reply_requested(text: &str) -> bool {
+    let mut reply = false;
+    let mut chat = false;
+    for clause in text
+        .split([';', '!', '?', ',', '\n'])
+        .flat_map(|s| s.split(". "))
+        .flat_map(|s| s.split(" and "))
+        .flat_map(|s| s.split(" then "))
+    {
+        let mut words = clause
+            .split_whitespace()
+            .map(|word| word.trim_matches(['.', ':', '`', '"', '\'']));
+        let Some(verb) = words.find(|word| {
+            !matches!(
+                *word,
+                "please" | "just" | "can" | "could" | "would" | "you" | "also" | "then"
+            )
+        }) else {
+            continue;
+        };
+        let writing = matches!(verb, "write" | "create" | "rewrite");
+        if matches!(
+            verb,
+            "save" | "commit" | "apply" | "delete" | "rename" | "modify"
+        ) || (write_verb(verb) && !writing)
+        {
+            return false;
+        }
+        let mut destination = verb == "in";
+        let mut direct = true;
+        let mut content = false;
+        let mut subject = false;
+        for word in words {
+            match word {
+                "to" | "into" | "as" | "under" | "in" => {
+                    destination = true;
+                    continue;
+                }
+                "a" | "an" | "the" | "your" | "this" | "my" | "me" => continue,
+                "chat" | "reply" | "response" | "answer" if destination => chat = true,
+                "of" | "about" | "from" | "for" | "on" => subject = true,
+                "email" | "letter" | "poem" | "haiku" | "story" | "summary" | "report"
+                | "outline" | "paragraph" | "message" | "response" | "explanation" | "review"
+                | "proposal" | "itinerary" | "briefing" | "translation" => content |= !subject,
+                _ => {}
+            }
+            // "Write" has its own subject/destination rules below. A
+            // translation may instead name its source as a direct object.
+            if destination && word == "place" {
+                return false;
+            }
+            if verb != "write"
+                && (destination || (direct && (writing || verb == "draft")))
+                && (word.contains(['/', '\\', '.'])
+                    || matches!(word, "file" | "files" | "disk" | "readme" | "makefile"))
+            {
+                return false;
+            }
+            direct = false;
+            destination = false;
+        }
+        if chat {
+            // Only a leading "In your reply, ..." applies to the next clause.
+            reply = true;
+            chat = verb == "in";
+        } else if matches!(
+            verb,
+            "draft"
+                | "translate"
+                | "compose"
+                | "paraphrase"
+                | "brainstorm"
+                | "outline"
+                | "classify"
+                | "calculate"
+        ) || clause.trim().starts_with("reply only")
+            || clause.trim().starts_with("chat only")
+        {
+            reply = true;
+        } else if writing {
+            if !content || (verb == "write" && super::validator::explicit_edit_request(clause)) {
+                return false;
+            }
+            reply = true;
+        }
+    }
+    reply
+}
+
+/// Match only complete prohibitions. "Do not edit files but run tests"
+/// and "do not run tests unless ..." must still count as requests.
+fn declines_checks(clause: &str) -> bool {
+    fn check_target(words: &[&str]) -> bool {
+        matches!(
+            words,
+            ["tests" | "checks" | "ci" | "gates"]
+                | [
+                    "project" | "local",
+                    "checks" | "verification" | "tests" | "gates"
+                ]
+        )
+    }
+    let words = clause.split_whitespace().collect::<Vec<_>>();
+    let words = words.strip_prefix(&["please"]).unwrap_or(&words);
+    let action = match words {
+        ["no", "edits", "or", rest @ ..] | ["no", rest @ ..] => return check_target(rest),
+        ["do", "not", rest @ ..] | ["don't", rest @ ..] => rest,
+        _ => return false,
+    };
+    let check = match action {
+        ["edit" | "change" | "modify", "files", "or", rest @ ..]
+        | ["edit" | "change" | "modify", "any", "files", "or", rest @ ..] => rest,
+        _ => action,
+    };
+    let ["run" | "perform" | "execute" | "trigger" | "do" | "include" | "require", target @ ..] =
+        check
+    else {
+        return false;
+    };
+    check_target(match target {
+        ["the" | "any", rest @ ..] => rest,
+        _ => target,
+    })
+}
+
+/// An explicit opt-out can disambiguate a proposal for a chat answer.
+/// Keep project references and positive requests in other clauses intact.
+pub(super) fn can_skip_project_checks(
+    prompt: &str,
+    require_opt_out: bool,
+    require_chat_only: bool,
+) -> bool {
+    const CHECKS: &[&str] = &[
+        "run", "verify", "build", "test", "tests", "ci", "gates", "lint", "clippy", "pytest",
+        "npm", "cargo", "ruff", "mypy", "gofmt",
+    ];
+    const PROJECT_TERMS: &[&str] = &[
+        "code",
+        "codebase",
+        "repo",
+        "repository",
+        "workspace",
+        "diff",
+        "patch",
+        "commit",
+        "parser",
+        "function",
+        "implementation",
+        "implementations",
+    ];
     let lower = prompt.to_ascii_lowercase().replace('’', "'");
-    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    let words = normalized
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty());
-    let first = words
-        .clone()
-        .find(|s| !matches!(*s, "please" | "just"))
-        .unwrap_or_default();
-    let explicit_edit = write_verb(first) || matches!(first, "write" | "save");
-    if [
+    let mut declined = false;
+    let mut planning_term = false;
+    for clause in lower.split(['.', '!', '?', ';', ',', '\n']) {
+        let mut words = clause
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty());
+        if matches!(
+            clause.split_whitespace().next(),
+            Some("please" | "no" | "do" | "don't")
+        ) && declines_checks(clause)
+        {
+            declined = true;
+            continue;
+        }
+        while let Some(word) = words.next() {
+            // A feasibility report can include an implementation timeline
+            // without referring to the project's implementation. Keep
+            // scanning for actual commands, code or paths in the request.
+            if word == "implementation"
+                && matches!(
+                    words.clone().next(),
+                    Some("timeline" | "plan" | "schedule" | "roadmap" | "phases")
+                )
+            {
+                planning_term = true;
+                continue;
+            }
+            // Transcript-level reasoning (e.g. a mathematical proof or a
+            // project timeline) does not imply a repository command.
+            if matches!(
+                word,
+                "do" | "perform" | "execute" | "include" | "require" | "trigger"
+            ) && matches!(
+                words.clone().find(|w| !matches!(
+                    *w,
+                    "the" | "all" | "any" | "these" | "required" | "usual"
+                )),
+                Some("checks")
+            ) {
+                return false;
+            }
+            let next = words.clone().next();
+            if matches!(
+                (word, next),
+                (
+                    "project" | "local" | "required",
+                    Some("checks" | "verification" | "proof" | "build" | "gate")
+                ) | ("check" | "verification", Some("suite" | "commands"))
+            ) {
+                return false;
+            }
+            // "Build a timetable" and "verify the calculation" describe the
+            // answer. Continue scanning for actual commands in the same clause.
+            if matches!(word, "build" | "verify" | "run") {
+                let object = words
+                    .clone()
+                    .find(|w| !matches!(*w, "a" | "an" | "the" | "full"));
+                if matches!(
+                    object,
+                    Some(
+                        "table"
+                            | "timetable"
+                            | "schedule"
+                            | "timeline"
+                            | "calculation"
+                            | "calculations"
+                            | "arithmetic"
+                            | "numbers"
+                            | "answer"
+                    )
+                ) {
+                    continue;
+                }
+            }
+            if CHECKS.contains(&word) || PROJECT_TERMS.contains(&word) {
+                return false;
+            }
+        }
+    }
+    if planning_term || require_chat_only {
+        let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Only disambiguate in a reply with an unqualified edit prohibition.
+        if !reply_requested(&lower) || !declines_edits(&normalized, true) {
+            return false;
+        }
+    }
+    (!require_opt_out || declined)
+        && !lower.split_whitespace().any(|token| {
+            let token = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
+            (token.len() > 1 && token.ends_with('/')) || super::scope::has_source_basename(token)
+        })
+}
+
+fn declines_edits(normalized: &str, explicit_edit: bool) -> bool {
+    [
         "no edits",
         "no file edits",
         "no code changes",
@@ -122,15 +350,31 @@ pub(crate) fn read_only_request(prompt: &str) -> bool {
             }
             !named_exclusion(tail)
         })
-    }) {
-        return true;
-    }
-    if normalized.split(['.', '!', '?', ',', ';']).any(|clause| {
+    }) || normalized.split(['.', '!', '?', ',', ';']).any(|clause| {
         matches!(
             clause.trim(),
             "read-only" | "read only" | "read-only please" | "read only please"
         )
-    }) {
+    })
+}
+
+/// Conservative routing for the current operator turn. Never infer edit
+/// authority from a prior mission, a planner reply or an attached diff.
+pub(crate) fn read_only_request(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase().replace('’', "'");
+    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty());
+    let first = words
+        .clone()
+        .find(|s| !matches!(*s, "please" | "just"))
+        .unwrap_or_default();
+    let explicit_edit = write_verb(first) || matches!(first, "write" | "save");
+    if declines_edits(&normalized, explicit_edit) {
+        return true;
+    }
+    if reply_requested(&lower) {
         return true;
     }
     if explicit_edit {
@@ -138,7 +382,28 @@ pub(crate) fn read_only_request(prompt: &str) -> bool {
         return false;
     }
     if normalized.contains("read-only") || normalized.contains("read only") {
-        return true;
+        // Require a separate edit instruction before a review-scoped
+        // restriction. A global restriction anywhere still wins.
+        let text = normalized.replace("read only", "read-only");
+        let mut requested_edit = false;
+        for clause in text.split(['.', '!', '?', ';']) {
+            if clause.contains("read-only") {
+                let scoped = clause.split_whitespace().collect::<Vec<_>>();
+                if !requested_edit
+                    || !scoped.windows(3).any(|w| {
+                        matches!(w[0], "in" | "during")
+                            && w[1] == "read-only"
+                            && matches!(w[2], "reviews" | "review")
+                    })
+                    || clause.matches("read-only").count() > 1
+                {
+                    return true;
+                }
+            } else if clause.split_whitespace().next().is_some_and(write_verb) {
+                requested_edit = true;
+            }
+        }
+        return !requested_edit;
     }
     if matches!(
         first,
@@ -190,10 +455,23 @@ pub struct OperatorIntent {
 /// bullets in prose). Three is the threshold where the operator
 /// almost certainly meant a list.
 const MIN_LIST_ITEMS_FOR_INTENT: usize = 3;
-/// Above this we assume the operator's count is approximate and clamp,
-/// preventing a runaway prompt with 30 incidental bullets from
-/// requesting 30 integrators.
-const MAX_TICKET_COUNT: usize = 32;
+/// Ordinary examples, cases or criteria may all feed a single deliverable.
+/// Require a ticket heading or repeated ticket/file headers before using
+/// the list count to impose a minimum number of writers.
+pub(crate) fn writer_intent(prompt: &str) -> OperatorIntent {
+    if count_ticket_headers(prompt) >= MIN_LIST_ITEMS_FOR_INTENT
+        || count_files_blocks(prompt) >= MIN_LIST_ITEMS_FOR_INTENT
+        || prompt.lines().any(|line| {
+            line.trim_start_matches(['#', ' ', '\t'])
+                .trim_end()
+                .eq_ignore_ascii_case("tickets:")
+        })
+    {
+        detect_intent(prompt)
+    } else {
+        OperatorIntent::default()
+    }
+}
 
 pub fn detect_intent(prompt: &str) -> OperatorIntent {
     let bullet = count_bullets(prompt);
@@ -214,7 +492,7 @@ pub fn detect_intent(prompt: &str) -> OperatorIntent {
         return OperatorIntent::default();
     }
     OperatorIntent {
-        ticket_count: Some(raw_count.min(MAX_TICKET_COUNT)),
+        ticket_count: Some(raw_count),
         structured_list: true,
     }
 }
@@ -235,21 +513,29 @@ fn count_bullets(prompt: &str) -> usize {
 }
 
 fn count_numbered_items(prompt: &str) -> usize {
-    prompt
-        .lines()
-        .filter(|line| {
-            // `1.` or `1)` followed by whitespace, with the number
-            // bounded to 1..=99 so a year ("2026.") doesn't false-match.
-            let trimmed = line.trim_start();
-            let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if digits.is_empty() || digits.len() > 2 {
-                return false;
-            }
-            let rest = &trimmed[digits.len()..];
-            rest.strip_prefix(['.', ')'])
-                .is_some_and(|tail| tail.starts_with(char::is_whitespace))
-        })
-        .count()
+    // A list may run through four-digit numbers. Avoid interpreting an
+    // isolated timeline of years as a request to launch a team.
+    let mut count = 0;
+    let mut only_years = true;
+    for line in prompt.lines() {
+        let line = line.trim_start();
+        let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() == line.len()
+            || !rest
+                .strip_prefix(['.', ')'])
+                .is_some_and(|s| s.starts_with(char::is_whitespace))
+        {
+            continue;
+        }
+        let digits = &line[..line.len() - rest.len()];
+        only_years &= digits.len() == 4 && ("1900"..="2099").contains(&digits);
+        count += 1;
+    }
+    if only_years {
+        0
+    } else {
+        count
+    }
 }
 
 fn count_ticket_headers(prompt: &str) -> usize {
@@ -261,11 +547,8 @@ fn count_ticket_headers(prompt: &str) -> usize {
                 return false;
             };
             // `T13.` `T1.` `t22.` — digits then period.
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if digits.is_empty() || digits.len() > 3 {
-                return false;
-            }
-            rest[digits.len()..].starts_with('.')
+            let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            tail.len() < rest.len() && tail.starts_with('.')
         })
         .count()
 }
@@ -289,6 +572,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reply_only_content_needs_no_writer() {
+        for request in [
+            "Draft a welcome email.",
+            "Please translate README.md into French",
+            "Can you paraphrase this paragraph?",
+            "Write me a poem.",
+            "Write an explanation of src/lib.rs",
+            "Write a review of the tests in src/lib.rs",
+            "Create a haiku in your reply.",
+            "Create a sample configuration in the chat",
+            "In your reply, write an example patch",
+            "Write tests in chat",
+            "Write the test results in the chat.",
+            "Research the options and write the report in chat",
+            "Calculate the total for each item",
+        ] {
+            assert!(read_only_request(request), "{request}");
+        }
+    }
+
+    #[test]
+    fn separate_edits_and_output_destinations_still_need_a_writer() {
+        for request in [
+            "Draft a welcome email and save it",
+            "Draft the letter in `docs/letter.md`",
+            "Translate README.md in place",
+            "Translate the paragraph and update the documentation",
+            "Write a poem to sonnet.txt",
+            "Write the final report in chat.md",
+            "Write the report to a file",
+            "Write regression tests for the summary function",
+            "Create a file for the report",
+            "Create src/main.rs and describe it in your reply",
+            "Fix the parser. Summarize the results in chat.",
+            "Write the tests and summarize in chat",
+            "Draft a message in chat then write tests",
+        ] {
+            assert!(!read_only_request(request), "{request}");
+        }
+    }
+
+    #[test]
+    fn only_explicit_tickets_can_require_multiple_writers() {
+        for request in [
+            "Inputs:\n- blue\n- red\n- yellow",
+            "Create one file:\n1. First line\n2. Second line\n3. Third line",
+            "Files: summary.md\n- Table\n- Notes\n- Appendix",
+        ] {
+            assert_eq!(detect_intent(request).ticket_count, Some(3));
+            assert_eq!(writer_intent(request), OperatorIntent::default());
+        }
+        for request in [
+            "Tickets:\n- API\n- UI\n- CLI",
+            "## TICKETS:\n1. API\n2. UI\n3. CLI",
+            "T1. API\nT2. UI\nT3. CLI",
+            "Files: api.rs\nFiles: ui.rs\nFiles: cli.rs",
+        ] {
+            assert_eq!(writer_intent(request).ticket_count, Some(3));
+        }
+    }
+
+    #[test]
     fn permissions_follow_the_current_request() {
         for request in [
             "No edits. How many grams for three cups?",
@@ -303,6 +648,9 @@ mod tests {
             "Fix the parser. Do not edit any files.",
             "Update the plan. No edits.",
             "Fix the parser. No edits unless approved.",
+            "Polish the game. Fix the layout. No edits. Avoid builds in read-only reviews.",
+            "Polish the game. Fix the layout. Read-only for now. Avoid builds in read-only reviews.",
+            "Polish the plan in read-only reviews.",
         ] {
             assert!(read_only_request(request), "{request}");
         }
@@ -313,6 +661,7 @@ mod tests {
             "Update docs. Do not edit src/lib.rs.",
             "Fix the parser. Do not edit tests.",
             "Can you implement this?",
+            "Polish the game UI. Fix the escort banner. Add regression tests. Avoid running builds in read-only reviews.",
             "Compare two approaches and implement one.",
             "Compare alternatives and save the best to report.md",
         ] {
@@ -421,14 +770,13 @@ Files:
     }
 
     #[test]
-    fn ticket_count_caps_at_max() {
-        // Runaway bullet list should still produce a sane integer.
+    fn ticket_count_reports_all_items_even_when_they_need_bundling() {
         let bullets = (0..50)
             .map(|i| format!("- item {i}"))
             .collect::<Vec<_>>()
             .join("\n");
         let intent = detect_intent(&bullets);
-        assert_eq!(intent.ticket_count, Some(MAX_TICKET_COUNT));
+        assert_eq!(intent.ticket_count, Some(50));
     }
 
     #[test]
@@ -449,9 +797,18 @@ Files:
     }
 
     #[test]
+    fn all_tickets_count_across_digit_boundaries() {
+        for prefix in ["", "T"] {
+            let list = (1..=4096)
+                .map(|i| format!("{prefix}{i}. Fix task {i}\n"))
+                .collect::<String>();
+            assert_eq!(detect_intent(&list).ticket_count, Some(4096));
+        }
+    }
+
+    #[test]
     fn year_like_numbers_not_counted_as_list() {
-        // `2026.` shouldn't false-match a numbered list. Three-digit+
-        // numbers are rejected (max two digits for list items).
+        // A list of years alone shouldn't start a swarm.
         let prompt = "2026. some date\n2027. another\n2028. last";
         let intent = detect_intent(prompt);
         // All three rejected → falls below threshold → ambiguous.

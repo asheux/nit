@@ -29,7 +29,7 @@ impl Buffer {
         // Preserve the first visible text through reflow, even halfway down
         // a paragraph. Only follow a caret the reader could already see.
         let reflow = wrap && self.wrap_offset.is_some();
-        let follow = !reflow || self.cursor_screen_row().is_some();
+        let follow = self.viewport.height == 0 || self.cursor_screen_row().is_some();
         let top = self.top_row();
         let anchor = if reflow && top.part != 0 {
             let text = self.row_text(top.line);
@@ -46,6 +46,16 @@ impl Buffer {
         }
         if follow {
             self.ensure_visible();
+        }
+        // A larger window or wider wrap may expose empty rows beyond EOF.
+        // Keep the last page full without pulling a scrolled-away caret back.
+        if wrap {
+            self.set_top(self.clamp_page(self.top_row(), height));
+        } else {
+            self.viewport.offset_line = self
+                .viewport
+                .offset_line
+                .min(self.lines_len().saturating_sub(height.max(1)));
         }
     }
 
@@ -215,17 +225,27 @@ impl Buffer {
         (target.line, self.char_on_row(target, x))
     }
 
+    fn clamp_page(&self, top: Row, height: usize) -> Row {
+        // Each remaining source line supplies at least one screen row.
+        if (top.line == 0 && top.part == 0) || self.lines_len() - top.line >= height {
+            return top;
+        }
+        let tail = height.saturating_sub(1) as isize;
+        let bottom = self.shift_row(top, tail);
+        if bottom.line + 1 == self.lines_len() {
+            self.shift_row(bottom, -tail)
+        } else {
+            top
+        }
+    }
+
     /// Scroll text without moving the caret. Clamp at the last full screen.
     pub fn scroll_rows(&mut self, delta: isize, height: usize) -> bool {
         let old = self.top_row();
         if self.wrap_offset.is_some() {
             let mut next = self.shift_row(old, delta);
             if delta > 0 {
-                let tail = height.saturating_sub(1) as isize;
-                let bottom = self.shift_row(next, tail);
-                if bottom.line + 1 == self.lines_len() {
-                    next = self.shift_row(bottom, -tail).max(old);
-                }
+                next = self.clamp_page(next, height).max(old);
             }
             self.set_top(next);
         } else {

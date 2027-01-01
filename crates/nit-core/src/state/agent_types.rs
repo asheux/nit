@@ -335,8 +335,12 @@ pub struct AgentAlert {
 }
 
 /// Facts captured when the provider finished a single turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentTurnReceipt {
+    /// Latest public note for the expanded team view in this session.
+    /// Keep it out of saved history, artifacts and downstream prompts.
+    #[serde(skip)]
+    pub team_update: Option<std::sync::Arc<str>>,
     pub outcome: TurnOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
@@ -419,6 +423,15 @@ pub enum ReplyTone {
     Muted,
 }
 
+/// Anchor paging to a message, so incoming completions do not move a reader
+/// who has gone back to an earlier report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdatePage {
+    pub message: usize,
+    pub part: usize,
+    pub older: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentConsoleRowKind {
     User,
@@ -426,6 +439,8 @@ pub enum AgentConsoleRowKind {
     ArtifactLink,
     TeamUpdates {
         first: usize,
+        /// Byte ranges in the rendered heading, shared by styling and hit testing.
+        pages: Vec<(std::ops::Range<usize>, UpdatePage)>,
     },
     FinishedBand {
         artifact: Option<usize>,
@@ -438,9 +453,29 @@ pub enum AgentConsoleRowKind {
     /// Live public text. Keep the speaker available when the roster scrolls away.
     Progress {
         speaker: std::sync::Arc<str>,
-        panel_width: usize,
+        /// Byte offset after the connector, including the left margin.
+        body_start: usize,
+        frame_width: Option<u16>,
+    },
+    /// Activity between the agent and its update shares the same connector.
+    ProgressDetail {
+        body_start: usize,
+        frame_width: Option<u16>,
+    },
+    ProgressBottom {
+        width: u16,
     },
     Breather,
+    /// Display-only activity strip. Indices are UTF-8 boundaries in the row.
+    LiveTurn {
+        marker_end: usize,
+        title_end: usize,
+        warning: bool,
+        /// Byte offset of the clock when the agent heads a framed update.
+        frame_clock: Option<std::num::NonZeroUsize>,
+    },
+    /// Secondary activity on the normal chat background.
+    LiveDetail,
     StatusHeader,
     StatusRow,
     StatusSubRow,
@@ -476,6 +511,7 @@ pub struct AgentConsoleRowsCache {
     /// Positions `(row_index, message_index)` after prompts and follow-up receipts.
     pub breather_slots: Vec<(usize, usize)>,
     pub expanded_updates: Option<usize>,
+    pub update_page: Option<UpdatePage>,
     /// Only changing disclosure should hold the reader in place on reflow.
     pub hold_scroll_on_refresh: bool,
     visible_buttons: Vec<ConsoleButton>,
@@ -485,6 +521,7 @@ pub struct AgentConsoleRowsCache {
 pub enum ConsoleAction {
     Artifact(usize),
     TeamUpdates(usize),
+    UpdatePage(UpdatePage),
 }
 
 #[derive(Clone, Debug)]
@@ -520,11 +557,20 @@ impl AgentConsoleRowsCache {
             .map(|b| b.action)
     }
     pub fn last_visible_updates(&self) -> Option<usize> {
+        // Prefer the open group. Otherwise the last visible heading wins.
         self.visible_buttons
             .iter()
-            .rev()
-            .find_map(|b| match b.action {
+            .filter_map(|b| match b.action {
                 ConsoleAction::TeamUpdates(first) => Some(first),
+                _ => None,
+            })
+            .max_by_key(|&first| self.expanded_updates == Some(first))
+    }
+    pub fn visible_update_page(&self, older: bool) -> Option<UpdatePage> {
+        self.visible_buttons
+            .iter()
+            .find_map(|button| match button.action {
+                ConsoleAction::UpdatePage(page) if page.older == older => Some(page),
                 _ => None,
             })
     }
@@ -545,7 +591,7 @@ pub struct AgentTurnState {
     pub last_heartbeat_at: Instant,
     pub last_output_at: Instant,
     pub stage: Option<String>,
-    /// Latest public update, dropped with the turn. Never a transcript entry.
+    /// Latest public update. Never a separate transcript entry.
     pub progress: Option<AgentTurnProgress>,
 }
 
@@ -586,6 +632,8 @@ pub enum TurnSession {
 /// preserved so the eventual reply can be linked back in the chat log.
 #[derive(Clone, Debug)]
 pub struct QueuedCodexTurn {
+    /// Only this grant can authorize Auto when the runner becomes available.
+    pub auto: Option<AutoGrant>,
     pub session: TurnSession,
     pub agent_id: String,
     pub mission_id: Option<String>,
@@ -598,6 +646,8 @@ pub struct QueuedCodexTurn {
 /// Claude analogue of [`QueuedCodexTurn`] — see that struct for semantics.
 #[derive(Clone, Debug)]
 pub struct QueuedClaudeTurn {
+    /// Only this grant can authorize Auto when the runner becomes available.
+    pub auto: Option<AutoGrant>,
     pub session: TurnSession,
     pub agent_id: String,
     pub mission_id: Option<String>,
@@ -605,23 +655,6 @@ pub struct QueuedClaudeTurn {
     pub prompt_msg_idx: Option<usize>,
     /// Workspace shown to the operator when this follow-up was queued.
     pub operator_workspace: Option<PathBuf>,
-}
-
-/// Operator chat-state stashed while an intake turn is in flight. The
-/// bus-event handler resumes the deferred dispatch using this snapshot
-/// once the intake decision lands (or on parse-fail / timeout / abort).
-/// Runtime-only — `started_at` is an `Instant`, so this is never persisted.
-#[derive(Clone, Debug)]
-pub struct PendingIntake {
-    pub mission_id: Option<String>,
-    pub prompt_msg_idx: usize,
-    pub channel: AgentChannel,
-    pub force_new: bool,
-    pub raw_prompt: String,
-    pub target_cwd: PathBuf,
-    pub target_agent_id: String,
-    pub intake_agent_id: String,
-    pub started_at: std::time::Instant,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
