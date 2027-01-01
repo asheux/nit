@@ -1,17 +1,21 @@
 //! Ratatui flushes on resize, cursor changes and at the end of draw. Even
 //! a large BufWriter can therefore expose an empty or partial screen.
-use std::{
-    cell::RefCell,
-    io::{self, Stdout, Write},
-    rc::Rc,
-};
+use std::io::{self, Stdout, Write};
+
+mod ansi;
 
 use crossterm::{
     cursor::SetCursorStyle,
+    style::{Attribute, SetAttribute},
     terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
     QueueableCommand,
 };
-use ratatui::{backend::CrosstermBackend, layout::Rect, Frame, Terminal};
+use ratatui::{
+    backend::{Backend, CrosstermBackend, WindowSize},
+    buffer::Cell,
+    layout::Rect,
+    Frame, Terminal,
+};
 
 use crate::theme::Theme;
 
@@ -22,27 +26,103 @@ pub(super) fn ansi_output() -> bool {
     true
 }
 
-// CrosstermBackend owns its writer. Share one reusable buffer with the
-// frame publisher on the UI thread. On legacy Windows, Crossterm interleaves
-// text with direct console calls, so its flushes must take effect immediately.
-#[derive(Clone)]
-struct FrameBytes(Option<Rc<RefCell<Vec<u8>>>>);
+// The ANSI path owns a single reusable frame. Legacy Windows consoles
+// interleave text and WinAPI calls, so keep Crossterm's native flush order.
+#[derive(Default)]
+struct StagedFrame {
+    bytes: Vec<u8>,
+    erase: bool,
+    paint_start: usize,
+    cursor_start: usize,
+    last_cursor: Vec<u8>,
+}
 
-impl Write for FrameBytes {
+impl StagedFrame {
+    fn begin(&mut self) -> io::Result<()> {
+        self.bytes.clear();
+        self.bytes.queue(BeginSynchronizedUpdate)?;
+        self.paint_start = self.bytes.len();
+        Ok(())
+    }
+
+    fn publish(&mut self, output: &mut impl Write) -> io::Result<()> {
+        // Ratatui writes the cursor after drawing cells. The small suffix
+        // includes visibility, position, shape and the sync terminator.
+        // A clear before draw counts as paint even for an empty diff.
+        let cursor = &self.bytes[self.cursor_start..];
+        if self.paint_start == self.cursor_start && cursor == self.last_cursor {
+            return Ok(());
+        }
+        output.write_all(&self.bytes)?;
+        output.flush()?;
+        self.last_cursor.clear();
+        self.last_cursor.extend_from_slice(cursor);
+        Ok(())
+    }
+}
+
+struct FrameBackend {
+    staged: Option<StagedFrame>,
+}
+
+impl Write for FrameBackend {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if let Some(bytes) = &self.0 {
-            bytes.borrow_mut().extend_from_slice(data);
-            Ok(data.len())
-        } else {
-            io::stdout().write(data)
+        match &mut self.staged {
+            Some(frame) => frame.bytes.write(data),
+            None => io::stdout().write(data),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.0.is_none() {
+        if self.staged.is_none() {
             io::stdout().flush()?;
         }
         Ok(())
+    }
+}
+
+impl Backend for FrameBackend {
+    fn draw<'a, I>(&mut self, cells: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        match &mut self.staged {
+            Some(frame) => {
+                ansi::draw(&mut frame.bytes, cells, frame.erase)?;
+                frame.cursor_start = frame.bytes.len();
+                Ok(())
+            }
+            None => CrosstermBackend::new(io::stdout()).draw(cells),
+        }
+    }
+    fn size(&self) -> io::Result<Rect> {
+        CrosstermBackend::new(io::sink()).size()
+    }
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        CrosstermBackend::new(self).window_size()
+    }
+    fn clear(&mut self) -> io::Result<()> {
+        // A shell can enter the alternate screen with bold or reverse
+        // still set. Establish the same baseline as the end of a diff.
+        if self.staged.is_some() {
+            self.queue(SetAttribute(Attribute::Reset))?;
+        }
+        CrosstermBackend::new(self).clear()
+    }
+    fn show_cursor(&mut self) -> io::Result<()> {
+        CrosstermBackend::new(self).show_cursor()
+    }
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        CrosstermBackend::new(self).hide_cursor()
+    }
+    fn get_cursor(&mut self) -> io::Result<(u16, u16)> {
+        CrosstermBackend::new(self).get_cursor()
+    }
+    fn set_cursor(&mut self, x: u16, y: u16) -> io::Result<()> {
+        CrosstermBackend::new(self).set_cursor(x, y)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Write::flush(self)
     }
 }
 
@@ -53,9 +133,9 @@ pub(crate) enum FrameResult {
     Hidden,
 }
 
-impl FrameBytes {
+impl FrameBackend {
     fn publish(
-        &self,
+        &mut self,
         area: Rect,
         current: Rect,
         output: &mut impl Write,
@@ -67,9 +147,8 @@ impl FrameBytes {
         if area != current {
             return Ok(FrameResult::Retry);
         }
-        if let Some(bytes) = &self.0 {
-            output.write_all(&bytes.borrow())?;
-            output.flush()?;
+        if let Some(frame) = &mut self.staged {
+            frame.publish(output)?;
         }
         Ok(FrameResult::Painted(area))
     }
@@ -77,18 +156,20 @@ impl FrameBytes {
 
 /// Shared fullscreen renderer for the station and Multipane.
 pub struct FrameTerminal {
-    terminal: Terminal<CrosstermBackend<FrameBytes>>,
-    bytes: FrameBytes,
+    terminal: Terminal<FrameBackend>,
     output: Stdout,
     invalidated: bool,
 }
 
 impl FrameTerminal {
     pub fn new(output: Stdout) -> io::Result<Self> {
-        let bytes = FrameBytes(ansi_output().then(Default::default));
         Ok(Self {
-            terminal: Terminal::new(CrosstermBackend::new(bytes.clone()))?,
-            bytes,
+            terminal: Terminal::new(FrameBackend {
+                staged: ansi_output().then(|| StagedFrame {
+                    erase: ansi::can_erase(),
+                    ..Default::default()
+                }),
+            })?,
             output,
             invalidated: true,
         })
@@ -112,9 +193,8 @@ impl FrameTerminal {
         style: SetCursorStyle,
         render: impl FnOnce(&mut Frame) -> bool,
     ) -> io::Result<FrameResult> {
-        if let Some(bytes) = &self.bytes.0 {
-            bytes.borrow_mut().clear();
-            self.terminal.backend_mut().queue(BeginSynchronizedUpdate)?;
+        if let Some(frame) = &mut self.terminal.backend_mut().staged {
+            frame.begin()?;
         }
         if self.invalidated {
             let area = self.size()?;
@@ -138,15 +218,17 @@ impl FrameTerminal {
             return Ok(FrameResult::Retry);
         }
         self.terminal.backend_mut().queue(style)?;
-        if self.bytes.0.is_some() {
-            self.terminal.backend_mut().queue(EndSynchronizedUpdate)?;
+        if let Some(frame) = &mut self.terminal.backend_mut().staged {
+            frame.bytes.queue(EndSynchronizedUpdate)?;
         }
 
         // Ratatui swapped its buffers even if we discard a stale frame.
         // Invalidate its diff baseline before the next visible paint.
+        let current = self.size()?;
         let result = self
-            .bytes
-            .publish(area, self.size()?, &mut self.output.lock())?;
+            .terminal
+            .backend_mut()
+            .publish(area, current, &mut self.output.lock())?;
         self.invalidated = !matches!(result, FrameResult::Painted(_));
         Ok(result)
     }
@@ -168,13 +250,14 @@ mod tests {
 
     #[test]
     fn flushes_are_deferred_and_stale_or_hidden_frames_never_escape() {
-        let bytes = FrameBytes(Some(Default::default()));
-        let mut writer = bytes.clone();
+        let mut bytes = FrameBackend {
+            staged: Some(StagedFrame::default()),
+        };
         let mut out = Vec::new();
         let area = Rect::new(0, 0, 180, 60);
-        writer.write_all(b"clear").unwrap();
-        writer.flush().unwrap();
-        writer.write_all(b"paint").unwrap();
+        bytes.write_all(b"clear").unwrap();
+        Backend::flush(&mut bytes).unwrap();
+        bytes.write_all(b"paint").unwrap();
         assert_eq!(
             bytes.publish(area, Rect::default(), &mut out).unwrap(),
             FrameResult::Hidden
@@ -191,6 +274,48 @@ mod tests {
             FrameResult::Painted(area)
         );
         assert_eq!(out, b"clearpaint");
+    }
+
+    #[test]
+    fn unchanged_frames_are_silent_but_cursor_changes_and_clears_are_sent() {
+        if !ansi_output() {
+            return;
+        }
+        let mut backend = FrameBackend {
+            staged: Some(StagedFrame::default()),
+        };
+        let area = Rect::new(0, 0, 80, 24);
+        let mut emit = |x, style, clear, current| {
+            backend.staged.as_mut().unwrap().begin().unwrap();
+            if clear {
+                backend.clear().unwrap();
+            }
+            backend.draw(std::iter::empty()).unwrap();
+            if let Some(x) = x {
+                backend.show_cursor().unwrap();
+                backend.set_cursor(x, 1).unwrap();
+            } else {
+                backend.hide_cursor().unwrap();
+            }
+            backend
+                .queue(style)
+                .unwrap()
+                .queue(EndSynchronizedUpdate)
+                .unwrap();
+            let mut out = Vec::new();
+            backend.publish(area, current, &mut out).unwrap();
+            !out.is_empty()
+        };
+        use SetCursorStyle::{SteadyBar, SteadyBlock};
+        assert!(emit(None, SteadyBlock, false, area));
+        assert!(!emit(None, SteadyBlock, false, area));
+        assert!(emit(Some(2), SteadyBlock, false, area));
+        assert!(!emit(Some(3), SteadyBlock, false, Rect::default()));
+        assert!(emit(Some(3), SteadyBlock, false, area));
+        assert!(emit(Some(3), SteadyBar, false, area));
+        assert!(!emit(Some(3), SteadyBar, false, area));
+        assert!(emit(Some(3), SteadyBar, true, area));
+        assert!(emit(None, SteadyBar, false, area));
     }
 
     #[test]

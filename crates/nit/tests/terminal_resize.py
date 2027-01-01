@@ -34,7 +34,10 @@ def repaint_size(frame, labels):
     height = max(rows, default=0)
     assert height and rows == set(range(1, height + 1)), ("incomplete repaint", rows)
     bottom = paint.split(f"\x1b[{height};1H".encode(), 1)[1]
-    size = height, len(CSI.sub(b"", bottom).decode())
+    # An ECH run paints blanks without printing them. Its accompanying
+    # cursor movement only advances through those same columns.
+    erased = sum(map(int, re.findall(rb"\x1b\[(\d+)X", bottom)))
+    size = height, len(CSI.sub(b"", bottom).decode()) + erased
     assert size in BURST or size == FINAL, ("unexpected repaint size", size)
     text = CSI.sub(b"", paint)
     assert all(label in text for label in labels), (size, labels, text[:200])
