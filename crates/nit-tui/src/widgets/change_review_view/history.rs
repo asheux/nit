@@ -431,6 +431,9 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         } else {
             format!("{date} · {author}")
         };
+        frame
+            .buffer_mut()
+            .set_style(r.detail, Style::default().bg(theme.background));
         section(frame, r.detail, label, &info, theme);
         if review.preview_commit.as_deref() != Some(commit.id.as_str()) || review.message.is_some()
         {

@@ -172,8 +172,9 @@ fn git_colors_keep_patch_headers_distinct_from_source_and_indices() {
 }
 
 #[test]
-fn history_and_expanded_patches_keep_the_roster_background_while_loading() {
+fn history_keeps_the_file_bar_dark_between_the_commit_list_and_patch() {
     let mut state = fixture();
+    state.change_review.commit_file_count = 4;
     state
         .change_review
         .preview_files
@@ -200,7 +201,10 @@ fn history_and_expanded_patches_keep_the_roster_background_while_loading() {
                     theme.list_background()
                 );
             }
-            for area in [r.summary, r.tracking, r.heading, r.detail, r.path, r.patch] {
+            for x in r.detail.x..r.detail.right() {
+                assert_eq!(buf.get(x, r.detail.y).bg, theme.background);
+            }
+            for area in [r.summary, r.tracking, r.heading, r.path, r.patch] {
                 for y in area.y..area.bottom() {
                     for x in area.x..area.right() {
                         assert_eq!(buf.get(x, y).bg, theme.list_background(), "({x}, {y})");
