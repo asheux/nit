@@ -198,6 +198,9 @@ jobs:
       - name: cargo build --release
         run: cargo build --workspace --release --locked
 
+      - name: Check file and content previews in a terminal
+        run: python3 -B crates/nit/tests/terminal_search.py target/release/nit
+
   ci-pass:
     name: CI Pass
     if: always()

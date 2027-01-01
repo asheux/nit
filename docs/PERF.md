@@ -14,6 +14,19 @@ nit compares the screen with the last frame. On ANSI terminals it sends just the
 
 Quiet chat and shell panes refresh background readings every quarter second. Input, new shell output and live work can request earlier frames. In development builds Cargo optimizes Ratatui's screen comparison and buffer resets while keeping nit's own code unoptimized for debugging.
 
+## Project search
+
+**Files** and **Content** share the project file list. When you change the query, nit cancels outdated work and checks for changed files before reusing text. **F5** rebuilds the list and clears saved previews. The content search cache holds up to 16 MiB of text or 8,192 files and is released when you leave content search.
+
+To time search on macOS or Linux, run these commands from the repository root.
+
+```sh
+cargo build --release --locked -p nit
+python3 -B crates/nit/tests/terminal_search.py target/release/nit --samples 30
+```
+
+The test creates 1,000 small files in a temporary Git project. It alternates between two queries in a 176×54 pseudoterminal and checks for text that appears only in the expected preview. The median and 95th percentile measure the time from a keystroke to receipt of the complete frame after warmup. Initial indexing and the terminal emulator’s display time are excluded. Omit `--samples` to run just the correctness checks.
+
 ## Resizing the window
 
 The editor and Multipane keep the last complete screen visible while preparing the next one. On Windows, macOS and Linux, nit checks the dimensions again before sending a frame. If the window changed during drawing, nit prepares a fresh frame at the next opportunity. A window reporting zero rows or columns receives no new image until it has space again.

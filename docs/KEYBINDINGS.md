@@ -23,17 +23,22 @@ Shortcuts are case-sensitive. For `gg`, press lowercase **g** twice. To run a co
 
 ### Search the project
 
-1. Press **Ctrl+P** and type part of a file name. Press **Tab** to switch between file names and file contents.
+1. Press **Ctrl+P** for a file name or path, or **Ctrl+F** for text inside files. Press **Tab** or click **Files** or **Content** to try the same query in the other mode.
 2. Click a result or select one with **↑** and **↓** or **Ctrl+K** and **Ctrl+J**. Use **PageUp** and **PageDown** to move by a page, or **Home** and **End** to jump to the first and last results.
 3. Press **Enter** to open the file at the match, or **Esc** to close the search.
 
 | While searching | Control |
 | --- | --- |
-| Delete a character or word | **Backspace** or **Ctrl+Backspace** |
+| Move the caret | Click in the query or press **←** and **→**. Pasting inserts the first line at the caret. |
+| Delete a character or the preceding word | **Backspace**, **Delete**, or **Ctrl+Backspace** |
 | Include or hide hidden files | **F2** or **Ctrl+.** |
 | Include or hide ignored files | **F3** or **Ctrl+G** |
-| Refresh results | **F5** or **Ctrl+R** |
-| Scroll the preview | Use the wheel, **Ctrl+Y** and **Ctrl+E** for single lines, or **Ctrl+U** and **Ctrl+D** for larger steps. |
+| Rebuild the file list and refresh previews | **F5** or **Ctrl+R** |
+| Scroll the preview | **Ctrl+↑** and **Ctrl+↓** or **Ctrl+Y** and **Ctrl+E** move one line. **Ctrl+U** and **Ctrl+D** move half a page. |
+
+Scroll over the results or preview to move just that pane. Hold **Shift** or **Ctrl** for larger steps. In a narrow window, the preview moves below the list. If space runs out, the list takes priority.
+
+**Files** shows up to 2,000 ranked paths. **Content** searches saved UTF-8 files up to 5 MiB for literal, case-sensitive text and lists the first 2,000 matching lines. The position in the preview header gives the line and column of the first match on that line. Previews show up to 240 lines and include unsaved edits, so they can differ from the saved matches.
 
 ### Browse and organize files
 
