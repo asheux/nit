@@ -13,7 +13,7 @@ fn check_rows(state: &AppState, width: usize) -> Vec<String> {
     let rows = current_lines_for_width(state, width);
     let theme = Theme::default();
     for (index, line) in rows.iter().enumerate() {
-        let painted = ops_styled_line(state, index, line, width, &theme);
+        let painted = ops_styled_line(state, index, line, width, &theme, None);
         assert_eq!(painted.to_string(), *line);
         assert!(painted.width() <= width, "{width}: {line:?}");
     }
@@ -54,9 +54,27 @@ fn wrapped_alerts_preserve_mouse_targets_and_follow_keyboard_selection() {
         }
         state.agents.ops_viewport_width = width;
         state.agents.ops_scroll = 0;
-        position_alert(&mut state);
+        state.agents.alert_selected = 0;
+        let mut seen = vec![false; rows.len()];
+        for _ in 0..=rows.len() {
+            let start = state.agents.ops_scroll;
+            seen[start..(start + 3).min(rows.len())].fill(true);
+            if !move_alert(&mut state, 1) {
+                break;
+            }
+        }
+        assert!(seen.iter().all(|&yes| yes));
+        assert_eq!(state.agents.alert_selected, 1);
         assert!(state.agents.ops_scroll <= selected);
         assert!(state.agents.ops_scroll + 3 >= rows.len());
+        for _ in 0..=rows.len() {
+            if !move_alert(&mut state, -1) {
+                break;
+            }
+        }
+        assert_eq!(state.agents.alert_selected, 0);
+        assert_eq!(state.agents.ops_scroll, 0);
+        state.agents.alert_selected = 1;
     }
 }
 
@@ -81,6 +99,55 @@ fn diagnostics_show_latest_issues_once_and_bound_recent_logs() {
     assert!(text.find("Failure 24").unwrap() < text.find("Failure 23").unwrap());
     assert!(!text.contains("Log 12"));
     check_rows(&state, 18);
+}
+
+#[test]
+fn migration_warning_uses_the_full_pane_and_a_slim_selection_rail() {
+    let mut state = activity_state();
+    state.agents.dock_tab = AgentOpsTab::Alerts;
+    let path = "/Users/test/Projects/Configs/nit/.nit/legacy_notes.md";
+    state.agents.alerts.push(AgentAlert {
+        severity: AgentAlertSeverity::Warn,
+        source: "migration".into(),
+        at: "t+0".into(),
+        message: format!(
+            "Legacy Notes were preserved in {path} and are available in Agent Ops > Scratchpad."
+        ),
+    });
+    let theme = Theme::default();
+    let rows = check_rows(&state, 70);
+    assert_eq!(rows[0], " Alerts  1 warning");
+    assert!(rows[2].contains("WARN  t+0  migration"));
+    assert!(rows[3].contains("Legacy Notes"));
+    assert!(rows[4].contains(path));
+    for (index, row) in rows.iter().enumerate().skip(2) {
+        let line = ops_styled_line(&state, index, row, 70, &theme, None);
+        assert_eq!(line.spans[0].style.fg, Some(theme.accent));
+        assert!(line.style.bg.is_none());
+    }
+    let narrow = check_rows(&state, 32);
+    assert!(narrow.iter().any(|row| row.ends_with("Projects/")));
+    assert!(narrow.iter().any(|row| row.contains("legacy_notes.md")));
+}
+
+#[test]
+fn diagnostics_label_only_recognized_logs_and_show_log_location_once() {
+    let mut state = activity_state();
+    state.agents.dock_tab = AgentOpsTab::Diagnostics;
+    state
+        .logs
+        .push("2026-03-09T18:26:35.337654Z  INFO nit: Log file: /tmp/nit.log");
+    state.logs.push("Still.working on task number four");
+    let rows = check_rows(&state, 72).join("\n");
+    assert!(rows.contains("18:26:35 INFO nit Log file: /tmp/nit.log"));
+    assert!(rows.contains("Still.working on task number four"));
+    assert_eq!(rows.matches("/tmp/nit.log").count(), 1);
+    for i in 0..12 {
+        state.logs.push(format!("Event {i}"));
+    }
+    let rows = check_rows(&state, 72).join("\n");
+    assert_eq!(rows.matches("/tmp/nit.log").count(), 1);
+    assert!(!rows.contains("18:26:35"));
 }
 
 #[test]

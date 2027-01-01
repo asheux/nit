@@ -30,11 +30,18 @@ fn mission_rows_keep_status_visible_and_map_each_agent_to_its_mission() {
     position_mission(&mut state, 1);
     for width in 18..=96 {
         let rows = mission_lines(&state, width);
+        assert!(rows[0].contains("2 missions"));
+        assert!(rows[1].is_empty());
         assert!(rows[state.agents.ops_scroll].contains("mis-002"));
+        assert!(rows[2..6].iter().all(|row| row.starts_with(' ')));
+        assert!(rows[6..].iter().all(|row| row.starts_with(['▌', '|'])));
         assert!(rows[2].contains("mis-001") && rows[2].ends_with("FAILED"));
         assert!(rows[4].contains("作業者") && rows[5].contains("tester"));
         if width >= 72 {
             assert!(rows[2].contains("Review 統合"));
+            assert!(rows[0].contains("2 failed"));
+            let heading = mission_styled_line(&state, 0, &rows[0], width, &theme);
+            assert_eq!(heading.spans.last().unwrap().style.fg, Some(theme.error));
         }
         for (idx, row) in rows.iter().enumerate() {
             assert!(row.width() <= width, "{width}: {row:?}");
@@ -69,7 +76,7 @@ fn dag_preserves_task_titles_status_and_commands_across_pane_widths() {
             agent_id: "worker".into(),
             state: "Running".into(),
             deps: vec!["plan".into()],
-            blocked_on: vec![],
+            blocked_on: vec!["plan".into()],
             writes: false,
             done_when: None,
             output_present: false,
@@ -85,13 +92,24 @@ fn dag_preserves_task_titles_status_and_commands_across_pane_widths() {
     let theme = Theme::default();
     for width in 18..=96 {
         let rows = dag_lines_for_dashboard(&dashboard, width);
+        assert!(rows[0].ends_with("RUNNING") && rows[0].contains("mis-001"));
+        assert!(rows.iter().any(|r| r.contains("0/1 done")));
+        assert!(rows.iter().any(|r| r.contains("1 running")));
+        assert!(rows.iter().any(|r| r.contains("Needs  plan")));
         assert!(rows.iter().any(|r| r.ends_with("Running")));
+        if width >= 48 {
+            assert!(rows[1].contains("──────────") || rows[1].contains("----------"));
+            assert!(rows.iter().any(|r| r.contains("Blocked by  plan")));
+        }
         assert!(rows.iter().any(|r| r.contains('!')));
         assert!(rows.iter().any(|r| r.contains("--check")));
         for (idx, row) in rows.iter().enumerate() {
             assert!(row.width() <= width, "{width}: {row:?}");
             let painted = dag_styled_line(idx, row, width, &theme);
             assert_eq!(painted.to_string(), *row);
+            if row.starts_with("    Blocked by") {
+                assert_eq!(painted.spans[0].style.fg, Some(theme.warning));
+            }
             if row.ends_with("ERROR") {
                 assert_eq!(painted.spans.last().unwrap().style.fg, Some(theme.error));
             }

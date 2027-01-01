@@ -98,9 +98,9 @@ fn dag_lines_include_tasks_and_gates() {
     };
 
     let lines = dag_lines_for_dashboard(&dashboard, 80);
-    assert!(lines.iter().any(|line| line.contains("Status:")));
+    assert!(lines.iter().any(|line| line.ends_with("RUNNING")));
     assert!(lines.iter().any(|line| line.contains("t1")));
-    assert!(lines.iter().any(|line| line.contains("writer: yes")));
+    assert!(lines.iter().any(|line| line.contains("can write")));
     assert!(lines.iter().any(|line| line.contains("fmt")));
 }
 
@@ -547,9 +547,7 @@ fn swarm_clone_callsign_matches_roster_dag_and_artifact_without_changing_the_own
     assert!(lines.iter().any(|line| line.contains(&label)), "{lines:?}");
     let dashboard = runtime.swarm_dashboard(&state, "mis-001").unwrap();
     let dag = dag_lines_for_dashboard(&dashboard, 96);
-    assert!(dag
-        .iter()
-        .any(|line| line.contains(&format!("agent: {name}"))));
+    assert!(dag.iter().any(|line| line.trim_start().starts_with(&name)));
     assert_eq!(dashboard.tasks[0].agent_id, id);
 
     let card = super::ArtifactCard {
@@ -564,7 +562,7 @@ fn swarm_clone_callsign_matches_roster_dag_and_artifact_without_changing_the_own
     };
     let mut widths = super::artifact_list_widths(96);
     super::fit_artifact_callsigns(&mut widths, std::slice::from_ref(&card));
-    let row = super::artifact_card_row(&card, &widths, true, true);
+    let row = super::artifact_card_row(&card, &widths, true, None);
     assert!(row.contains(&name) && !row.contains("#swarm-"));
     assert_eq!(card.owner, id);
     let (owner, search, _) = super::build_search_fields("REPLY", id, "mis-001", "Answer");
@@ -815,11 +813,16 @@ fn roster_shows_priority_checkbox_for_supported_backend_models() {
 
     let lines = current_lines_for_width(&state, 120);
 
-    assert!(lines.iter().any(|line| line.contains("[ ] gpt-5.4")));
-    assert!(lines
-        .iter()
-        .any(|line| line.contains("[ ] claude-sonnet-4")));
-    assert!(lines.iter().any(|line| line.contains("[ ] gemini-2.5-pro")));
+    let badge = if super::arrow_glyph() == super::ARROW_FALLBACK {
+        "[ ] "
+    } else {
+        " ◇  "
+    };
+    for name in ["gpt-5.4", "claude-sonnet-4", "gemini-2.5-pro"] {
+        assert!(lines
+            .iter()
+            .any(|line| line.contains(&format!("{badge}{name}"))));
+    }
 }
 
 #[test]
@@ -854,20 +857,18 @@ fn roster_setup_uses_theme_colors_and_aligns_with_text_selection() {
 }
 
 #[test]
-fn roster_backend_palette_stays_on_primary_theme_colors() {
+fn roster_backend_palette_uses_readable_theme_text_colors() {
     let theme = Theme::default();
-    assert_eq!(
-        roster_lane_backend_accent(AgentLaneKind::Codex, &theme),
-        theme.title
-    );
-    assert_eq!(
-        roster_lane_backend_accent(AgentLaneKind::Gemini, &theme),
-        theme.accent
-    );
-    assert_eq!(
-        roster_lane_backend_accent(AgentLaneKind::Mock, &theme),
-        theme.border
-    );
+    for (backend, ink) in [
+        (AgentLaneKind::Codex, theme.hl.link),
+        (AgentLaneKind::Claude, theme.accent),
+        (AgentLaneKind::Gemini, theme.accent),
+        (AgentLaneKind::Mock, theme.muted),
+        (AgentLaneKind::Unknown, theme.title),
+    ] {
+        assert_eq!(roster_lane_backend_accent(backend, &theme), ink);
+        assert_ne!(ink, theme.list_background(), "{backend:?}");
+    }
 }
 
 #[test]
@@ -953,11 +954,25 @@ fn roster_choices_fit_and_click_the_same_cells_at_each_width() {
                 assert_eq!(targets, values);
             }
         }
-        let footer = super::footer_line(&state, width, &Theme::default());
+        let footer = super::footer_line(
+            &state,
+            width,
+            &Theme::default(),
+            false,
+            super::roster_selected_row(&state),
+        );
         assert!(footer.width() <= width);
         assert!(footer.to_string().split("  ").all(|hint| matches!(
             hint,
-            "Tab tabs" | "j/k move" | "h/l size" | "Space set" | "c reset" | "Enter chat"
+            "Tab tabs"
+                | "j/k move"
+                | "l options"
+                | "Space priority"
+                | "Enter expand"
+                | "Enter collapse"
+                | "Space toggle"
+                | "c reset"
+                | "Enter chat"
         )));
     }
 }
@@ -1225,7 +1240,8 @@ fn roster_column_widths_prioritize_pri_role_with_stable_total_width() {
     let widths = roster_column_widths(80);
     assert_eq!(widths.len(), 5);
     assert_eq!(widths.iter().sum::<usize>() + 4, 79);
-    assert_eq!(widths[4], 10);
+    assert_eq!(widths[1], 10);
+    assert_eq!(widths[4], 9);
     assert!(widths[0] > widths[4]);
 }
 
@@ -1460,17 +1476,17 @@ fn roster_labels_distinguish_visible_rows_from_backend_inventory() {
     state.agents.dock_tab = AgentOpsTab::Roster;
     let group = roster_body_offset(&state);
     let collapsed = current_lines_for_width(&state, 72);
-    assert!(collapsed[group].contains("Codex · 24 roster entries"));
+    assert!(collapsed[group].contains("Codex  24 models"));
     assert!(!collapsed[group].contains("shown"));
     state
         .agents
         .roster_expanded_backend_kinds
         .insert(AgentLaneKind::Codex);
     for (width, expected) in [
-        (72, "Codex · 12 of 24 roster entries shown"),
-        (27, "Codex · 12 of 24 shown"),
+        (72, "Codex  12 of 24 shown"),
+        (27, "Codex  12 of 24 shown"),
         (20, "Codex 12/24 shown"),
-        (17, "Codex 12 shown"),
+        (17, "Codex  12/24"),
         (12, "Codex"),
     ] {
         let rows = current_lines_for_width(&state, width);
@@ -1580,10 +1596,9 @@ fn roster_running_priority_orders_states_correctly() {
     assert_eq!(roster_running_priority(&state, 2), 0);
     // codex-01 has Running status, no active turn ⇒ priority 2.
     assert_eq!(roster_running_priority(&state, 1), 2);
-    // codex-00 is Idle ⇒ priority 3.
-    assert_eq!(roster_running_priority(&state, 0), 3);
-    // codex-03 is Error ⇒ priority 4 (lowest).
-    assert_eq!(roster_running_priority(&state, 3), 4);
+    // A failed lane needs attention before an idle one.
+    assert_eq!(roster_running_priority(&state, 3), 3);
+    assert_eq!(roster_running_priority(&state, 0), 4);
 }
 
 // Pins the bug where swarm clones from a non-first parent lane rendered
@@ -1758,12 +1773,14 @@ fn parse_roster_truncation_disabled_handles_common_inputs() {
 
 #[test]
 fn ops_columns_and_word_wrap_respect_terminal_cells() {
-    use super::{fit_left, fit_right, split_marker_and_columns, wrap_cell_text};
+    use super::{fit_left, fit_right, split_at_cells, wrap_cell_text};
     let mark = "a\u{301}";
     let row = format!(">{} {}", fit_left("水a", 4), fit_right(mark, 3));
-    let (marker, cols) = split_marker_and_columns(&row, &[4, 3]).unwrap();
+    let (marker, rest) = split_at_cells(&row, 1);
+    let (model, status) = split_at_cells(rest, 4);
     assert_eq!(marker, ">");
-    assert_eq!(cols, ["水a ".to_owned(), format!("  {mark}")]);
+    assert_eq!(model, "水a ");
+    assert_eq!(status, format!("   {mark}"));
     assert_eq!(fit_left("水水水", 4), "水… ");
     assert_eq!(wrap_cell_text("水水 水界", 4), ["水水", "水界"]);
     assert_eq!(wrap_cell_text("one two three", 7), ["one two", "three"]);
@@ -1796,10 +1813,13 @@ fn compact_roster_opens_on_models_and_keeps_setup_scrollable() {
         let visible: String = styled.to_string().chars().take(width).collect();
         assert!(visible.contains(text), "{visible:?}");
         if index > group {
-            assert!(visible.contains("IDLE"), "{visible:?}");
+            assert!(
+                !visible.contains("0s") && !visible.contains("--"),
+                "{visible:?}"
+            );
         } else {
             assert!(
-                visible.contains('4') && visible.contains("entries"),
+                visible.contains('4') && visible.contains("models"),
                 "{visible:?}"
             );
         }

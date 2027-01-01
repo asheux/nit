@@ -245,17 +245,61 @@ pub fn render_tab_bar(frame: &mut Frame, area: Rect, state: &AppState, theme: &T
     }
 }
 
-pub(super) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line<'static> {
+pub(super) fn footer_line(
+    state: &AppState,
+    width: usize,
+    theme: &Theme,
+    empty: bool,
+    selected: Option<super::RosterSelectableRow>,
+) -> Line<'static> {
+    use super::RosterSelectableRow::*;
     use AgentOpsTab::*;
     let hints: &[(&str, &str)] = match state.agents.dock_tab {
-        Roster => &[
-            ("j/k", "move"),
-            ("Space", "set"),
-            ("Enter", "chat"),
-            ("Tab", "tabs"),
-            ("h/l", "size"),
-            ("c", "reset"),
-        ],
+        _ if empty => &[("Tab", "next"), ("Shift+Tab", "previous")],
+        Roster => match selected {
+            Some(Backend { backend }) if super::roster_backend_is_expanded(state, backend) => &[
+                ("j/k", "move"),
+                ("Enter", "collapse"),
+                ("Space", "toggle"),
+                ("Tab", "tabs"),
+            ],
+            Some(Backend { .. }) => &[
+                ("j/k", "move"),
+                ("Enter", "expand"),
+                ("Space", "toggle"),
+                ("Tab", "tabs"),
+            ],
+            Some(Agent { .. }) if state.agents.roster_tree_selected.is_some() => &[
+                ("j/k", "move"),
+                ("Enter", "choose"),
+                ("h", "back"),
+                ("Tab", "tabs"),
+            ],
+            Some(Agent { agent_idx }) => {
+                let agent = &state.agents.agents[agent_idx];
+                if super::is_any_clone_agent_id(&agent.id) || !agent.supports_swarm_priority() {
+                    &[("j/k", "move"), ("Enter", "chat"), ("Tab", "tabs")]
+                } else if super::roster_table::has_options(state, agent) {
+                    &[
+                        ("j/k", "move"),
+                        ("Space", "priority"),
+                        ("Enter", "chat"),
+                        ("l", "options"),
+                        ("c", "reset"),
+                        ("Tab", "tabs"),
+                    ]
+                } else {
+                    &[
+                        ("j/k", "move"),
+                        ("Space", "priority"),
+                        ("Enter", "chat"),
+                        ("c", "reset"),
+                        ("Tab", "tabs"),
+                    ]
+                }
+            }
+            None => &[("Tab", "tabs")],
+        },
         Missions => &[
             ("j/k", "move"),
             ("Enter", "chat"),
@@ -284,15 +328,38 @@ pub(super) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line
             ("Ctrl+C", "copy"),
         ],
     };
+    let mut right = Vec::new();
+    let mut reserved = 0;
+    if state.agents.dock_tab == Scratchpad {
+        let notes = state.notes_buffer();
+        // Leave room for the save shortcut before adding contextual details.
+        if notes.is_dirty() && width >= 21 {
+            right.push(Span::styled(
+                "Unsaved",
+                Style::default().fg(theme.diff_modified),
+            ));
+            reserved += 9;
+        }
+        let pos = format!("Ln {}  Col {}", notes.cursor.line + 1, notes.cursor.col + 1);
+        if width >= reserved + pos.len() + 22 {
+            right.push(Span::styled(format!("  {pos}"), theme.status_idle_style()));
+            reserved += pos.len() + 2;
+        }
+    }
     let key_style = Style::default()
         .fg(theme.title)
         .add_modifier(Modifier::BOLD);
     let mut spans = Vec::with_capacity(3 * hints.len());
     let mut used = 0;
     for &(key, action) in hints {
+        if key == "c"
+            && !matches!(selected, Some(Agent{agent_idx}) if super::roster_reset_available(state,agent_idx))
+        {
+            continue;
+        }
         let gap = if used == 0 { 0 } else { 2 };
         let cells = gap + key.len() + 1 + action.len();
-        if used + cells > width {
+        if used + cells + reserved > width {
             continue;
         }
         if gap > 0 {
@@ -304,6 +371,11 @@ pub(super) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line
             theme.status_idle_style(),
         ));
         used += cells;
+    }
+    if !right.is_empty() {
+        let padding = width - used - right.iter().map(Span::width).sum::<usize>();
+        spans.push(Span::raw(" ".repeat(padding)));
+        spans.extend(right);
     }
     Line::from(spans)
 }
@@ -343,10 +415,10 @@ fn footer_only_shows_complete_relevant_controls() {
     let mut state = super::tests::roster_state(false);
     for (active, _) in TABS {
         state.agents.dock_tab = active;
-        let full = footer_line(&state, 120, &Theme::default()).to_string();
+        let full = footer_line(&state, 120, &Theme::default(), false, None).to_string();
         assert!(full.matches("j/k").count() <= 1);
         for width in 0..80 {
-            let line = footer_line(&state, width, &Theme::default());
+            let line = footer_line(&state, width, &Theme::default(), false, None);
             assert!(line.width() <= width);
             for hint in line.to_string().split("  ") {
                 assert!(full.contains(hint));

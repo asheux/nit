@@ -2377,6 +2377,59 @@ fn tree_recovers_a_missing_root_and_reopens_a_folder_between_ticks() {
 }
 
 #[test]
+fn empty_agent_ops_buttons_work_at_both_tab_heights_and_ignore_blank_space() {
+    for width in [164, 292] {
+        for (tab, label) in [
+            (AgentOpsTab::Missions, "New mission"),
+            (AgentOpsTab::Dag, "Agent Chat"),
+            (AgentOpsTab::Evidence, "Saved runs"),
+            (AgentOpsTab::Alerts, "Diagnostics"),
+        ] {
+            let (_dir, mut state) = isolated_test_state();
+            state.focus = PaneId::JobOutput;
+            state.agents.dock_tab = tab;
+            let screen = ratatui::layout::Rect::new(0, 0, width, 60);
+            let body = job_output_text_area(layout::split(screen).job);
+            state.agents.ops_viewport_height = body.height as usize;
+            let lines = agent_ops_view::current_lines_for_width(&state, body.width.into());
+            let (row, col) = lines
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(y, line)| line.find(label).map(|i| (y, line[..i].chars().count())))
+                .unwrap();
+            let click = |state: &mut AppState, y: u16| {
+                handle_mouse_down(
+                    MouseEvent {
+                        kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                        column: body.x + col as u16,
+                        row: y,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    screen,
+                    state,
+                    &mut InputState::new(),
+                    &mut None,
+                    &Theme::default(),
+                )
+            };
+            click(&mut state, body.bottom() - 1);
+            assert!(state.agents.missions.is_empty());
+            assert_eq!(state.agents.dock_tab, tab);
+            assert!(!state.agents.global_archive_open);
+            assert!(click(&mut state, body.y + row as u16));
+            match tab {
+                AgentOpsTab::Missions => assert_eq!(state.agents.missions.len(), 1),
+                AgentOpsTab::Dag => assert_eq!(state.focus, PaneId::Notes),
+                AgentOpsTab::Evidence => assert!(state.agents.global_archive_open),
+                AgentOpsTab::Alerts => assert_eq!(state.agents.dock_tab, AgentOpsTab::Diagnostics),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
 fn scratchpad_soft_wrap_hit_tracks_source_after_resize() {
     let mut state = state_for_test();
     state.focus = PaneId::JobOutput;

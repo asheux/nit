@@ -1355,10 +1355,16 @@ pub(super) fn handle_mouse_down_with_swarm(
         );
         return true;
     }
-    if let Some((line_idx, col, text_width, lines)) =
+    if let Some((line_idx, col, text_width, doc)) =
         map_job_output_mouse_with_swarm(swarm, mouse, screen, state, false)
     {
         state.focus = PaneId::JobOutput;
+        if let Some(action) = doc.action_at(line_idx, col) {
+            reset_ui_selection(state, input_state);
+            activate_panel_action(state, action);
+            return true;
+        }
+        let lines = doc.rows;
         apply_agent_ops_click_selection(state, line_idx, col, text_width, &lines);
         if state.focus == PaneId::Notes {
             reset_ui_selection(state, input_state);
@@ -1477,7 +1483,7 @@ pub(super) fn apply_agent_ops_click_selection(
                 if let Some(agent) = state.agents.agents.get(agent_idx) {
                     let checkbox_hit = agent.supports_swarm_priority()
                         && !is_any_clone_agent_id(&agent.id)
-                        && (1..5).contains(&col);
+                        && (1..4).contains(&col);
                     if checkbox_hit {
                         if !state.agents.swarm_priority_agent_ids.remove(&agent.id) {
                             state
@@ -1490,7 +1496,8 @@ pub(super) fn apply_agent_ops_click_selection(
                 }
             }
 
-            let was_selected = agent_idx == state.agents.roster_selected;
+            let was_selected = state.agents.roster_selected_backend.is_none()
+                && agent_idx == state.agents.roster_selected;
             sync_roster_selected_agent(state, agent_idx);
             if matches!(meta.node, agent_ops_view::RosterBodyNode::Agent)
                 && confirm_chat_recipient(state)
@@ -1503,7 +1510,9 @@ pub(super) fn apply_agent_ops_click_selection(
                         if is_any_clone_agent_id(&agent.id) {
                             return;
                         }
-                        let model_hit = agent_ops_view::roster_role_cell_hit(col, text_width);
+                        let model_hit = lines.get(line_idx).is_some_and(|line| {
+                            agent_ops_view::roster_role_cell_hit(line, col, text_width, agent)
+                        });
                         if model_hit && !was_selected {
                             state
                                 .agents
@@ -1523,48 +1532,8 @@ pub(super) fn apply_agent_ops_click_selection(
                         }
                     }
                     agent_ops_view::RosterBodyNode::Branch { branch } => {
-                        let leaf_idx = match branch {
-                            nit_core::RosterTreeBranch::Size => {
-                                let efforts = state
-                                    .agents
-                                    .codex_supported_reasoning_efforts
-                                    .get(&agent.id)
-                                    .map(|v| v.as_slice())
-                                    .unwrap_or(&[]);
-                                let current = state
-                                    .agents
-                                    .codex_selected_reasoning_effort
-                                    .get(&agent.id)
-                                    .or_else(|| {
-                                        state.agents.codex_default_reasoning_effort.get(&agent.id)
-                                    })
-                                    .map(|s| s.as_str());
-                                current
-                                    .and_then(|effort| efforts.iter().position(|e| e == effort))
-                                    .unwrap_or(0)
-                                    .min(efforts.len().saturating_sub(1))
-                            }
-                            nit_core::RosterTreeBranch::Role => {
-                                let current = state
-                                    .agents
-                                    .swarm_role_by_agent_id
-                                    .get(&agent.id)
-                                    .map(|s| s.trim())
-                                    .filter(|s| !s.is_empty());
-                                current
-                                    .and_then(|role| {
-                                        let current = normalize_swarm_role_hint_for_roster(role);
-                                        SWARM_ROLE_OPTIONS.iter().position(|candidate| {
-                                            current
-                                                == normalize_swarm_role_hint_for_roster(candidate)
-                                        })
-                                    })
-                                    .unwrap_or(0)
-                                    .min(SWARM_ROLE_OPTIONS.len().saturating_sub(1))
-                            }
-                        };
                         state.agents.roster_tree_selected =
-                            Some(nit_core::RosterTreeSelection { branch, leaf_idx });
+                            Some(roster_branch_choice(state, &agent.id, branch));
                     }
                     agent_ops_view::RosterBodyNode::Leaf { branch, leaf_idx } => {
                         state.agents.roster_tree_selected =
@@ -1715,7 +1684,7 @@ pub(super) fn handle_mouse_drag_with_swarm(
             let result = match pane {
                 UiSelectionPane::JobOutput => {
                     { map_job_output_mouse_with_swarm(swarm, mouse, screen, state, true) }
-                        .map(|(line_idx, col, _text_width, lines)| (line_idx, col, lines))
+                        .map(|(line_idx, col, _text_width, doc)| (line_idx, col, doc.rows))
                 }
                 UiSelectionPane::AgentConsole => {
                     auto_scroll_agent_console_for_drag(mouse, screen, state);
