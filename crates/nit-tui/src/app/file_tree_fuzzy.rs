@@ -42,7 +42,6 @@ pub(super) fn file_tree_tick(state: &mut AppState, runner: &FileTreeRunner) -> b
         return false;
     }
     state.file_tree.listings_scheduled = true;
-    let preserve = file_tree::selected_path(state);
     let dirs = file_tree::needed_dirs(state);
     let tree = &mut state.file_tree;
     let mut requested = Vec::new();
@@ -51,7 +50,7 @@ pub(super) fn file_tree_tick(state: &mut AppState, runner: &FileTreeRunner) -> b
             requested.push(dir.clone());
         }
     }
-    let rebuild = !requested.is_empty() || tree.rows.is_empty();
+    let redraw = !requested.is_empty() || tree.rows.is_empty();
     runner.send(FileTreeCommand::Watch {
         generation: tree.watch_generation,
         dirs,
@@ -60,11 +59,10 @@ pub(super) fn file_tree_tick(state: &mut AppState, runner: &FileTreeRunner) -> b
         show_ignored: tree.show_ignored,
     });
 
-    if rebuild {
-        file_tree::rebuild_view(state, Some(preserve));
-        return true;
+    if tree.rows.is_empty() {
+        file_tree::rebuild_view(state, None);
     }
-    false
+    redraw
 }
 
 pub(super) fn drain_tree_events(
@@ -76,7 +74,7 @@ pub(super) fn drain_tree_events(
     if events.peek().is_none() {
         return false;
     }
-    let preserve = file_tree::selected_path(state);
+    let mut preserve = file_tree::selected_path(state);
     let tree = &mut state.file_tree;
     let mut changed = false;
     for event in events {
@@ -91,6 +89,13 @@ pub(super) fn drain_tree_events(
                     state.status = Some(format!("NITTree: {message}"));
                     continue;
                 }
+                // The acknowledgement can arrive a frame before the sorted
+                // parent listing. Keep the visible item attached to its name
+                // across both events without stealing a newer selection.
+                if preserve == rename.from {
+                    preserve.clone_from(&rename.to);
+                }
+                follow_tree_rename(tree, &rename.from, &rename.to);
                 for buffer in &mut state.buffers {
                     if let Some(path) = rename.documents.remove(&buffer.document_id()) {
                         buffer.follow_rename(path);
@@ -168,6 +173,41 @@ pub(super) fn drain_tree_events(
         file_tree::rebuild_view(state, Some(preserve));
     }
     changed
+}
+
+fn follow_tree_rename(
+    tree: &mut nit_core::state::file_tree::FileTreeState,
+    from: &Path,
+    to: &Path,
+) {
+    if let Some(entry) = from
+        .parent()
+        .and_then(|parent| tree.cache.get_mut(parent))
+        .and_then(|entries| entries.iter_mut().find(|entry| entry.path == from))
+    {
+        entry.path = to.to_owned();
+        entry.name = to
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+    }
+    if tree.expanded_dirs.contains(from) {
+        let expanded: Vec<_> = tree
+            .expanded_dirs
+            .iter()
+            .filter_map(|p| p.strip_prefix(from).ok())
+            .map(|suffix| {
+                if suffix.as_os_str().is_empty() {
+                    to.to_owned()
+                } else {
+                    to.join(suffix)
+                }
+            })
+            .collect();
+        discard_subtrees(tree, &HashSet::from([from.to_owned()]));
+        tree.expanded_dirs.extend(expanded);
+    }
 }
 
 fn discard_subtrees(
@@ -456,7 +496,7 @@ pub(super) fn handle_file_tree_key(
             true
         }
         KeyCode::Char('R') => {
-            file_tree::clear_cache(state);
+            file_tree::refresh(state);
             state.fuzzy_search.invalidate_paths();
             state.status = Some("NITTree refreshed".into());
             true
@@ -475,7 +515,7 @@ pub(super) fn handle_file_tree_key(
         }
         KeyCode::Char('.') => {
             state.file_tree.show_hidden = !state.file_tree.show_hidden;
-            file_tree::clear_cache(state);
+            file_tree::refresh(state);
             state.status = Some(if state.file_tree.show_hidden {
                 "NITTree: hidden files ON".into()
             } else {
@@ -485,7 +525,7 @@ pub(super) fn handle_file_tree_key(
         }
         KeyCode::Char('i') => {
             state.file_tree.show_ignored = !state.file_tree.show_ignored;
-            file_tree::clear_cache(state);
+            file_tree::refresh(state);
             state.status = Some(if state.file_tree.show_ignored {
                 "NITTree: ignored files ON".into()
             } else {
@@ -493,34 +533,57 @@ pub(super) fn handle_file_tree_key(
             });
             true
         }
-        KeyCode::Enter => {
-            let Some(row) = state.file_tree.rows.get(state.file_tree.selected) else {
+        KeyCode::Enter | KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l')
+            if key.code == KeyCode::Enter || key.modifiers.is_empty() =>
+        {
+            let tree = &mut state.file_tree;
+            let Some(row) = tree.rows.get(tree.selected) else {
                 return true;
             };
-            match row.kind {
-                nit_core::FileTreeKind::File => {
-                    let path = row.path.clone();
-                    apply_action_with_syntax(state, syntax, Action::OpenFile(path.clone()));
-                    state.file_tree.open =
-                        state.station_chat_center() || !state.editor_has_path(&path);
-                    true
+            let left = matches!(key.code, KeyCode::Left | KeyCode::Char('h'));
+            let right = matches!(key.code, KeyCode::Right | KeyCode::Char('l'));
+            let directory = row.kind == FileTreeKind::Dir;
+            let expanded = directory && tree.expanded_dirs.contains(&row.path);
+            if left && !expanded {
+                // Root and its immediate children both have depth zero.
+                tree.selected = if row.depth == 0 {
+                    0
+                } else {
+                    tree.rows[..tree.selected]
+                        .iter()
+                        .rposition(|parent| parent.depth < row.depth)
+                        .unwrap_or(0)
+                };
+            } else if right && (!directory || expanded) {
+                // A loading or empty folder must never jump to its next sibling.
+                if tree.rows.get(tree.selected + 1).is_some_and(|next| {
+                    row.kind == FileTreeKind::Root || (expanded && next.depth > row.depth)
+                }) {
+                    tree.selected += 1;
                 }
-                nit_core::FileTreeKind::Dir => {
-                    let path = row.path.clone();
-                    if state.file_tree.expanded_dirs.contains(&path) {
-                        // Collapse the directory and any expanded descendants to avoid
-                        // background work for items that are no longer visible.
-                        discard_subtrees(&mut state.file_tree, &HashSet::from([path.clone()]));
-                    } else {
-                        state.file_tree.expanded_dirs.insert(path.clone());
-                    }
-                    state.file_tree.listings_scheduled = false;
-                    file_tree::rebuild_view(state, Some(path));
-                    adjust_file_tree_scroll(state, editor_area);
-                    true
+            } else if directory {
+                let path = row.path.clone();
+                let depth = row.depth;
+                if expanded {
+                    discard_subtrees(tree, &HashSet::from([path]));
+                    let first = tree.selected + 1;
+                    let count = tree.rows[first..]
+                        .iter()
+                        .take_while(|r| r.depth > depth)
+                        .count();
+                    tree.rows.drain(first..first + count);
+                } else {
+                    tree.expanded_dirs.insert(path);
                 }
-                nit_core::FileTreeKind::Root | nit_core::FileTreeKind::Loading => true,
+                tree.listings_scheduled = false;
+            } else if row.kind == FileTreeKind::File {
+                let path = row.path.clone();
+                apply_action_with_syntax(state, syntax, Action::OpenFile(path.clone()));
+                state.file_tree.open = state.station_chat_center() || !state.editor_has_path(&path);
+                return true;
             }
+            adjust_file_tree_scroll(state, editor_area);
+            true
         }
         KeyCode::Up
         | KeyCode::Char('k')

@@ -115,6 +115,8 @@ pub fn build_lines(theme: &Theme) -> Vec<Line<'static>> {
                 ("/", " find a path in collapsed folders · Enter open · Esc cancel"),
                 ("Esc / q", " return to center"),
                 ("j/k / Up/Down", " move selection"),
+                ("h / Left", " collapse a folder or go to its parent"),
+                ("l / Right", " expand a folder or go to its first child"),
                 ("PageUp/PageDown", " jump by page"),
                 ("Home/End", " select workspace root / last entry"),
                 ("n / N", " create file / directory here · type or paste a name · Enter to confirm"),
