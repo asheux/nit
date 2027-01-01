@@ -2,9 +2,22 @@
 //! widths so that a clipped numeric value can never look like a smaller one.
 use super::*;
 
+fn content_width(width: usize) -> usize {
+    width - roster_header::inset(width)
+}
+
+// Paint the inset too, so the selection still fills the entire row.
+fn padded_row(mut row: String, width: usize) -> String {
+    if roster_header::inset(width) > 0 {
+        row.push(' ');
+    }
+    row
+}
+
 pub(super) fn roster_column_widths(width: usize) -> [usize; 5] {
     // Model, mission, heartbeat, queue depth, status. Each nonzero field
-    // after the model owns its leading gap.
+    // after the model owns its leading gap. Size HB and Q for their
+    // values so the right edges stay fixed as the numbers change.
     let [mission, beat, queue, status] = match width {
         0..=19 => [0, 0, 0, 0],
         20..=30 => [0, 0, 0, 4],
@@ -12,14 +25,15 @@ pub(super) fn roster_column_widths(width: usize) -> [usize; 5] {
         40..=46 => [8, 0, 0, 7],
         47..=58 => [9, 4, 2, 7],
         59..=65 => [10, 5, 5, 8],
-        _ => [10, 9, 5, 9],
+        _ => [10, 6, 5, 9],
     };
     let used = [mission, beat, queue, status]
         .iter()
         .filter(|&&n| n != 0)
         .map(|n| n + 1)
         .sum::<usize>();
-    [width.saturating_sub(1 + used), mission, beat, queue, status]
+    let model = content_width(width).saturating_sub(1 + used);
+    [model, mission, beat, queue, status]
 }
 
 // An idle model can use otherwise empty telemetry cells for a long name.
@@ -28,7 +42,7 @@ pub(super) fn agent_columns(width: usize, agent: &nit_core::AgentLane) -> [usize
     {
         let status = if width >= 26 { 4 } else { 0 };
         return [
-            width.saturating_sub(1 + status + usize::from(status > 0)),
+            content_width(width).saturating_sub(1 + status + usize::from(status > 0)),
             0,
             0,
             0,
@@ -51,7 +65,7 @@ fn fields(width: usize, cols: [usize; 5], marker: char, model: &str, values: [&s
             row.push_str(&fit_right(value, cells));
         }
     }
-    row
+    padded_row(row, width)
 }
 
 fn heading(state: &AppState, layout: &RosterLayout, width: usize, ascii: bool) -> String {
@@ -72,22 +86,25 @@ fn heading(state: &AppState, layout: &RosterLayout, width: usize, ascii: bool) -
         } else {
             format!("{symbol} {total} priority")
         };
-        return aligned(" Models & roles", &right, width);
+        return padded_row(
+            aligned(" Models & roles", &right, content_width(width)),
+            width,
+        );
     }
     let cols = roster_column_widths(width);
     fields(
         width,
         cols,
         ' ',
-        if cols[0] >= 18 {
-            "    Model / role"
-        } else {
-            "Model"
+        match cols[0] {
+            16.. => "    Model / role",
+            9.. => "    Model",
+            _ => "Model",
         },
         [
             "Mission",
-            if cols[2] >= 9 { "Heartbeat" } else { "HB" },
-            if cols[3] >= 5 { "Queue" } else { "Q" },
+            "HB",
+            "Q",
             if cols[4] >= 6 { "Status" } else { "Stat" },
         ],
     )
@@ -240,7 +257,9 @@ pub(super) fn roster_lines(
     for (row, meta) in layout.body.iter().enumerate() {
         let Some(agent_idx) = meta.agent_idx else {
             out.push(match meta.node {
-                RosterBodyNode::Backend { backend } => group(state, layout, backend, width),
+                RosterBodyNode::Backend { backend } => {
+                    padded_row(group(state, layout, backend, content_width(width)), width)
+                }
                 _ => fit_left("   No Gemini runner", width),
             });
             continue;
@@ -488,6 +507,9 @@ pub(super) fn styled(
                     ));
                     tail = remaining;
                 }
+            }
+            if tail == " " {
+                spans.push(Span::styled(" ", base));
             }
             Line::from(spans)
         }

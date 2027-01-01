@@ -75,12 +75,17 @@ impl Backend {
     }
 }
 
+/// Keep Activity and the model table's Status on the same right edge.
+pub(super) fn inset(width: usize) -> usize {
+    usize::from(width >= 22)
+}
+
 /// Collapse availability into status before the columns would collide.
 /// Reserve enough space for a four-digit count and the activity label.
 fn backend_line(row: Option<Backend>, width: usize, ascii: bool, theme: &Theme) -> Line<'static> {
     let heading = theme.status_idle_style().add_modifier(Modifier::BOLD);
     let wide = width >= 36;
-    let inset = usize::from(width >= 22);
+    let inset = inset(width);
     let space = width.saturating_sub(inset * 2);
     let mut parts = vec![Span::raw(" ".repeat(inset))];
     let name_end = if wide {

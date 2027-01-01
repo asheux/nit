@@ -52,6 +52,10 @@ fn roster_fills_the_body_below_the_models_and_keeps_selection_distinct() {
         }
     }
     assert_eq!(screen.get(body.x + 5, selected).bg, theme.selection_bg);
+    assert_eq!(
+        screen.get(body.right() - 1, selected).bg,
+        theme.selection_bg
+    );
     assert_eq!(screen.get(body.x, panels.footer.y).bg, theme.background);
 
     let header_rule = body.y + roster_header_offsets(&state).table_separator as u16;
@@ -202,6 +206,13 @@ fn checked_roster_table(state: &AppState, width: usize) -> Vec<String> {
 
 #[test]
 fn roster_table_keeps_live_columns_and_copied_rows_aligned_at_every_width() {
+    fn end(row: &str, value: &str) -> usize {
+        let (before, _) = row
+            .rsplit_once(value)
+            .unwrap_or_else(|| panic!("{value:?} missing in {row:?}"));
+        before.width() + value.width()
+    }
+
     let mut state = super::tests::roster_state(false);
     let mut running = lane("main", AgentStatus::Running);
     running.role = "研究モデル with a long title".into();
@@ -221,6 +232,29 @@ fn roster_table_keeps_live_columns_and_copied_rows_aligned_at_every_width() {
         let [backend, live, error, idle] = &rows[first..] else {
             panic!("expected a single backend and three model rows");
         };
+        let heading = &rows[first - 2];
+        assert_eq!(heading.find("Model"), Some(5), "width {width}");
+        assert_eq!(heading.split_whitespace().any(|s| s == "HB"), width >= 47);
+        assert_eq!(heading.split_whitespace().any(|s| s == "Q"), width >= 47);
+        if width >= 47 {
+            // Compare terminal cells, including the wide characters in the model.
+            for (title, value) in [
+                ("Mission", "mis-021"),
+                ("HB", "7s"),
+                ("Q", "23"),
+                ("Status", "Running"),
+            ] {
+                assert_eq!(
+                    end(heading, title),
+                    end(live, value),
+                    "width {width}: {title}"
+                );
+            }
+            let edge = end(&rows[0], "Activity");
+            assert_eq!(end(heading, "Status"), edge);
+            assert_eq!(end(backend, "running"), edge);
+            assert_eq!(end(error, "Error"), edge);
+        }
         assert_eq!(live.contains("mis-021"), width >= 40, "width {width}");
         assert_eq!(live.contains("7s"), width >= 47, "width {width}");
         assert_eq!(

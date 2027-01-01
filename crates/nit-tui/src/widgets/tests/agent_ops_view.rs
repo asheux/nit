@@ -1239,7 +1239,8 @@ fn roster_multiway_graph_button_greyed_until_a_dag_exists() {
 fn roster_column_widths_prioritize_pri_role_with_stable_total_width() {
     let widths = roster_column_widths(80);
     assert_eq!(widths.len(), 5);
-    assert_eq!(widths.iter().sum::<usize>() + 4, 79);
+    // Cursor, four column gaps and the same right inset as Activity.
+    assert_eq!(1 + widths.iter().sum::<usize>() + 4 + 1, 80);
     assert_eq!(widths[1], 10);
     assert_eq!(widths[4], 9);
     assert!(widths[0] > widths[4]);
