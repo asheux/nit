@@ -50,9 +50,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 [target.'cfg(unix)'.dependencies]
 rlimit = "0.10"
 libc = "0.2"
+rustix = { version = "1.1.6", features = ["event", "fs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = "0.27.0"
-
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-rustix = { version = "1.1.6", features = ["event", "fs"] }
